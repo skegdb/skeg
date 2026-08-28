@@ -483,6 +483,7 @@ const MAX_INFLIGHT_PER_SHARD: usize = 1024;
 /// regime it is already exercised at.
 const ERASE_CONCURRENCY: usize = 256;
 
+
 /// Route a key to a shard index.
 #[must_use]
 pub fn shard_for(key: &[u8], n_shards: usize) -> usize {
@@ -786,6 +787,13 @@ async fn ensure_payload_loaded(
         return Ok(());
     }
     let ids = arc.read().backend.live_ids();
+    // Serial on purpose. Running the reads `buffer_unordered` looks like the
+    // obvious win and measured the opposite on the same corpus: open took
+    // 26,7s at concurrency 256 and 15,7s at 16, against 11,1s reading one at a
+    // time. The shard runtime is single-threaded and the hot-key cache behind
+    // `get` is a RefCell, so in-flight reads do not overlap on the device, they
+    // just add scheduling and cache churn. Shards already warm in parallel with
+    // each other, which is where the parallelism actually is.
     let mut parsed = Vec::with_capacity(ids.len());
     for id in ids {
         let key = payload_key(tenant, name, id);
@@ -802,8 +810,43 @@ async fn ensure_payload_loaded(
             g.payload.upsert(id, fields);
         }
         g.payload_loaded = true;
+        skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadIndexRebuilds);
     }
     Ok(())
+}
+
+/// Load every recovered vindex's payload index before the shard reports ready.
+///
+/// The rebuild reads each live id's payload blob, and deferring it to the first
+/// filtered search put the whole cost on one user's query: measured 5.2s
+/// against 6ms for every search after it, on 223k vectors. The readiness
+/// barrier already waits for recovery, so this belongs there.
+///
+/// Best effort by design: a vindex that cannot be warmed is logged and left
+/// alone, and it still loads lazily on its first filtered search. Readiness
+/// must not hinge on an optimisation.
+async fn warm_payload_indexes(vlog: &VLog, vindexes: &RwLock<VindexSet>) {
+    let entries: Vec<(String, VectorEntry)> = vindexes
+        .read()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (scoped, arc) in entries {
+        let (tenant, index) = unscope_key(&scoped);
+        let n = arc.read().backend.live_ids().len();
+        let t0 = std::time::Instant::now();
+        if let Err(e) = ensure_payload_loaded(vlog, &arc, tenant, &index).await {
+            tracing::warn!("warming payload index for vindex '{scoped}' failed: {e}");
+            continue;
+        }
+        // Logged because this is now a visible share of open time, and an
+        // operator staring at a slow start should not have to guess which
+        // part of it is this.
+        tracing::info!(
+            "warmed payload index for vindex '{scoped}': {n} vectors in {:?}",
+            t0.elapsed()
+        );
+    }
 }
 
 /// Run a VSEARCH against one vindex: exact brute-force over a filter's matching
@@ -1392,12 +1435,17 @@ fn run_shard(
                     return;
                 }
             };
-        // Recovery (incl. the multi-second quant-tier build at 500k+) is done;
-        // signal ready so `open` returns and the listener can bind.
-        let _ = ready.send(Ok(()));
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
+                // Recovery (incl. the multi-second quant-tier build at 500k+)
+                // is done. Warm the payload indexes too, then signal ready so
+                // `open` returns and the listener can bind: the barrier is
+                // there so the port opening means queryable, and a search that
+                // still has to rebuild an index is not being served, it is
+                // finishing the startup someone else skipped.
+                warm_payload_indexes(&vlog, &vindexes).await;
+                let _ = ready.send(Ok(()));
                 // Background compaction and snapshots only earn their keep when
                 // the shard accepts writes; a serve-mode shard skips both.
                 if !read_only {
@@ -1504,7 +1552,16 @@ fn run_shard(
                             mmap_graph,
                         )
                         .await;
-                        if let Some(op) = op_kind {
+                        // VSearch is recorded once by the scatter in `vsearch`,
+                        // not once per shard: it is the only op that fans out to
+                        // every worker, so a per-shard tick multiplies the count
+                        // by the shard number and times a fragment of the search
+                        // instead of the search. Per-shard counters carry no
+                        // information for it either, since every shard receives
+                        // exactly one message per search.
+                        if let Some(op) = op_kind
+                            && op != skeg_telemetry::Op::VSearch
+                        {
                             skeg_telemetry::record_op(op, shard_id_u16, t0.elapsed());
                         }
                         let _ = msg.reply.send(resp);
@@ -3087,6 +3144,9 @@ impl ShardSet {
                     .map_err(|_| ShardError::Busy)
             })
             .transpose()?;
+        // The client waits for the scatter, every reply, and the merge: that
+        // whole span is the search, and it is what the histogram must observe.
+        let started = std::time::Instant::now();
         let mut pending = Vec::with_capacity(self.inner.n);
         for sender in &self.inner.senders {
             let (tx, rx) = oneshot::channel();
@@ -3125,6 +3185,8 @@ impl ShardSet {
         }
         merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         merged.truncate(k);
+        // Shard 0 by convention: a scattered op belongs to no single shard.
+        skeg_telemetry::record_op(skeg_telemetry::Op::VSearch, 0, started.elapsed());
         Ok(merged)
     }
 
@@ -3429,6 +3491,101 @@ mod tests {
         for reply in replies {
             reply.await.unwrap().unwrap();
         }
+    }
+
+    /// One client search must move the vsearch counter by one, not by the
+    /// shard count.
+    ///
+    /// vsearch is the only op that scatters to every shard, and the counter was
+    /// ticked inside each shard worker: a single search on an 8-shard server
+    /// reported 8 operations, and the latency histogram measured per-shard work
+    /// instead of what the client waited for. Both numbers are read as query
+    /// traffic and query latency, so both were wrong by the shard count.
+    #[tokio::test]
+    async fn one_search_counts_as_one_operation_not_one_per_shard() {
+        const SHARDS: usize = 4;
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            SHARDS,
+            false,
+            skeg_vector::QuantKind::Int8,
+            1,
+        )
+        .unwrap();
+        shards.vindex_create("idx", 4, 0, 0).await.unwrap();
+        for id in 0..8u64 {
+            shards
+                .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, None)
+                .await
+                .unwrap();
+        }
+
+        let before = skeg_telemetry::vsearch_total();
+        for _ in 0..3 {
+            shards
+                .vsearch("idx", vec![1.0; 4], 2, 16, 0, false, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            skeg_telemetry::vsearch_total() - before,
+            3,
+            "3 searches on {SHARDS} shards must count as 3 operations"
+        );
+    }
+
+    /// A reopened index must serve a filtered search without rebuilding its
+    /// payload index first.
+    ///
+    /// The rebuild reads every live id's payload from the vlog, one await per
+    /// record, and it was deferred to the first filtered search. On a 223k
+    /// corpus that first search took 5.2 seconds against 6 ms for every one
+    /// after it: the whole cost of reopening landed on whichever user arrived
+    /// first. It belongs at open, where the readiness barrier already waits.
+    #[tokio::test]
+    async fn reopen_loads_the_payload_index_before_serving() {
+        let dir = TempDir::new().unwrap();
+        {
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::Int8,
+                1,
+            )
+            .unwrap();
+            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+            for id in 0..16u64 {
+                shards
+                    .vset(
+                        "idx",
+                        id,
+                        vec![id as f32 + 1.0; 4],
+                        0,
+                        None,
+                        Some(Bytes::from(format!("n={id}"))),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let shards =
+            ShardSet::open_mode_with_workers(dir.path(), 2, false, skeg_vector::QuantKind::Int8, 1)
+                .unwrap();
+        let before = skeg_telemetry::counter_value(skeg_telemetry::Counter::PayloadIndexRebuilds);
+        let hits = shards
+            .vsearch("idx", vec![1.0; 4], 4, 32, 0, false, Some(crate::payload::parse_filter("n EXISTS").unwrap()))
+            .await
+            .unwrap();
+        assert!(!hits.is_empty(), "il filtro deve trovare i payload ricaricati");
+        assert_eq!(
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::PayloadIndexRebuilds) - before,
+            0,
+            "la prima ricerca filtrata ha ricostruito l'indice dei payload: \
+             quel costo va pagato all'apertura, non da chi interroga"
+        );
     }
 
     #[tokio::test]
