@@ -1262,7 +1262,14 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
     // winning in: above roughly a quarter of the base dead, delete-patch loses
     // (0,3x at 40%), and when the runs really have grown to base size there is
     // nothing left to reuse.
-    let consolidate_due = run_rows >= base.max(IDLE_CONSOLIDATE_MIN);
+    // Heavy-dead goes straight to the full fold: past roughly a quarter of
+    // the base dead, delete-patch is in its measured losing regime (0,3x at
+    // 40% in the L3 verdict), and it fired at 61% during the demo repair
+    // before this guard existed. Without this arm nothing else would ever
+    // reclaim a heavily-tombstoned base, since the geometric trigger only
+    // watches run growth.
+    let heavy_dead = base >= DELETE_PATCH_MIN_BASE && tombs * 4 > base;
+    let consolidate_due = run_rows >= base.max(IDLE_CONSOLIDATE_MIN) || heavy_dead;
 
     if delta >= FLUSH_ROWS {
         let d = vdir.to_path_buf();
@@ -1277,7 +1284,10 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
         .await;
         return false;
     }
-    if base >= DELETE_PATCH_MIN_BASE && tombs >= base / DELETE_PATCH_DEAD_DIVISOR {
+    if base >= DELETE_PATCH_MIN_BASE
+        && tombs >= base / DELETE_PATCH_DEAD_DIVISOR
+        && tombs * 4 <= base
+    {
         let d = vdir.to_path_buf();
         off_thread_maintenance(
             arc,
@@ -1337,9 +1347,51 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
             )
             .await;
         }
-        return true;
+        // `ran`, not `true`: with the fold budget a due consolidate can skip
+        // its tick, and reporting it as done would reset the caller's idle
+        // tracking over work that never happened. The retry is the next tick.
+        return ran;
     }
     false
+}
+
+/// Process-wide budget on concurrent HEAVY maintenance builds.
+///
+/// The per-fold thread cap does not compose: an explicit consolidate
+/// broadcasts to every shard, and eight folds at two capped threads each
+/// still took the whole machine (measured 947-977% CPU on 10 cores, searches
+/// at p50 158 / p99 534 ms for the duration). The cap protects against one
+/// fold; this protects against the broadcast, by letting at most
+/// `SKEG_FOLD_CONCURRENCY` heavy builds run at once and queueing the rest.
+///
+/// Flushes are exempt: they are frequent, cheap, and gating them behind a
+/// parked fold would stall ingest. The trade is explicit: a gated broadcast
+/// takes longer wall-clock (shards serialise), and in exchange the queries
+/// keep most of the machine. Waiting is safe here because `begin` has already
+/// snapshotted and released the vindex lock, and writes that land while a job
+/// is parked are replayed from the WAL suffix at finish.
+fn fold_budget() -> &'static tokio::sync::Semaphore {
+    static BUDGET: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    BUDGET.get_or_init(|| {
+        let n = std::env::var("SKEG_FOLD_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            // In the test binary dozens of tests fold in parallel and two
+            // process-wide permits would be contended for the whole run,
+            // starving every tick-outcome assertion. The parking behaviour is
+            // still proven by the test that drains all permits explicitly.
+            .unwrap_or(if cfg!(test) { 64 } else { 2 });
+        tokio::sync::Semaphore::new(n)
+    })
+}
+
+/// Which maintenance kinds count against the fold budget.
+///
+/// Everything that rebuilds or rewrites a graph does; the flush only stacks
+/// the delta into a run and must never wait behind a fold.
+fn is_budgeted(label: &str) -> bool {
+    matches!(label, "consolidate" | "runs-merge" | "delete-patch" | "ivf")
 }
 
 /// The three phases (begin under a short lock, build off the lock, finish under
@@ -1353,6 +1405,7 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
 async fn try_off_thread_maintenance<T, B>(
     arc: &VectorEntry,
     label: &str,
+    wait_for_budget: bool,
     begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
     build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
     finish: impl FnOnce(&mut VectorBackend, B) -> std::io::Result<()>,
@@ -1371,7 +1424,36 @@ where
         }
     };
     // NO lock is held here: this is what lets reads proceed while the graph
-    // is rebuilt.
+    // is rebuilt. Heavy kinds also respect the process-wide budget, and HOW
+    // they respect it depends on who asked. An explicit client request parks
+    // and waits its turn. The maintenance loop must NEVER park: it runs one
+    // op per vindex per tick, sequentially, so a parked runs-merge froze the
+    // whole shard's maintenance behind an explicit broadcast - no flushes for
+    // eight minutes, the delta grew unbounded, and every search paid a flat
+    // scan over it. That was measured, not imagined: flush_total stayed 0
+    // across 233k writes while folds_waiting read 6. If there is no permit
+    // now, maintenance skips and retries next tick; the flush always gets its
+    // turn.
+    let _permit = if is_budgeted(label) {
+        if wait_for_budget {
+            skeg_telemetry::incr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
+            let p = fold_budget().acquire().await;
+            skeg_telemetry::decr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
+            Some(p.expect("fold budget semaphore is never closed"))
+        } else {
+            match fold_budget().try_acquire() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    skeg_telemetry::tick_counter(
+                        skeg_telemetry::Counter::MaintenanceBudgetSkips,
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+    } else {
+        None
+    };
     let built = match tokio::task::spawn_blocking(move || build(job)).await {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => return Err(format!("{label} build failed: {e}")),
@@ -1413,7 +1495,7 @@ where
     T: Send + 'static,
     B: Send + 'static,
 {
-    match try_off_thread_maintenance(arc, label, begin, build, finish).await {
+    match try_off_thread_maintenance(arc, label, false, begin, build, finish).await {
         Ok(ran) => {
             if ran && let Some(c) = maintenance_counter(label) {
                 skeg_telemetry::tick_counter(c);
@@ -2108,6 +2190,7 @@ async fn process(
                     match try_off_thread_maintenance(
                         &arc,
                         "consolidate",
+                        true,
                         |b| b.consolidate_begin(),
                         move |job| job.build(&vdir),
                         |b, built| b.consolidate_finish(built),
@@ -4170,6 +4253,82 @@ mod tests {
         assert_eq!(after.len(), before.len(), "consolidate changed what the filter matches");
     }
 
+    /// The fold budget gates heavy builds and never gates a flush.
+    ///
+    /// This is the guard against the measured incident: an explicit
+    /// consolidate broadcasts to every shard, and eight capped folds still
+    /// took 947% of a 10-core machine. With the budget exhausted a
+    /// consolidate must park; a flush must not, because gating the ingest
+    /// path behind a parked fold would stall writes.
+    #[tokio::test]
+    async fn fold_budget_parks_heavy_builds_and_exempts_the_flush() {
+        assert!(is_budgeted("consolidate"));
+        assert!(is_budgeted("runs-merge"));
+        assert!(is_budgeted("delete-patch"));
+        assert!(!is_budgeted("flush"));
+
+        let dir = TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-b");
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            &vdir,
+            64,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
+        idx.set_auto_flush(false);
+        for id in 0u64..(FLUSH_ROWS as u64 + 64) {
+            idx.insert(id, &tvec(id + 1)).unwrap();
+        }
+        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+            VectorBackend::Disk(Box::new(idx)),
+            4,
+        )));
+
+        // Exhaust the budget.
+        let held = fold_budget()
+            .acquire_many(fold_budget().available_permits() as u32)
+            .await
+            .unwrap();
+
+        // A flush must complete regardless.
+        let d = vdir.clone();
+        let ran = try_off_thread_maintenance(
+            &arc,
+            "flush",
+            true,
+            |b| b.flush_begin(),
+            move |job| job.build(&d),
+            |b, built| b.flush_finish(built),
+        )
+        .await
+        .unwrap();
+        assert!(ran, "the flush must run with the budget exhausted");
+
+        // A consolidate must park until a permit frees.
+        let arc2 = arc.clone();
+        let d2 = vdir.clone();
+        let fold = tokio::spawn(async move {
+            try_off_thread_maintenance(
+                &arc2,
+                "consolidate",
+                true,
+                |b| b.consolidate_begin(),
+                move |job| job.build(&d2),
+                |b, built| b.consolidate_finish(built),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !fold.is_finished(),
+            "the consolidate ran past an exhausted fold budget"
+        );
+        drop(held);
+        let ran = fold.await.unwrap().unwrap();
+        assert!(ran, "the parked consolidate must complete once a permit frees");
+    }
+
     #[tokio::test]
     async fn vsearch_pool_rejects_before_scattering_when_saturated() {
         let dir = TempDir::new().unwrap();
@@ -5421,10 +5580,17 @@ mod tests {
         // Note it is the run size that decides, not idleness; the tick is
         // passed `idle` here only because the old chain needed it, and the
         // assertion below holds either way.
-        assert!(
-            maintenance_tick(&arc, &vdir, 0, true).await,
-            "a run grown past the geometric threshold must consolidate",
-        );
+        // A tick can legitimately skip when the global fold budget is held
+        // by a concurrent test; production retries next tick, so so do we.
+        let mut folded = false;
+        for _ in 0..100 {
+            if maintenance_tick(&arc, &vdir, 0, true).await {
+                folded = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(folded, "a run grown past the geometric threshold must consolidate");
         assert_eq!(arc.read().backend.run_count(), 0, "runs did not fold");
 
         // Nothing left to do: quiet tick, no consolidate reported.
@@ -5492,6 +5658,62 @@ mod tests {
         );
     }
 
+    /// Past a quarter of the base dead, the tick folds instead of patching.
+    ///
+    /// Delete-patch loses in that regime (0,3x at 40% in the L3 verdict) and
+    /// during the demo repair it fired on a base 61% dead, which is how this
+    /// guard was found missing. The geometric trigger only watches run growth,
+    /// so without the heavy-dead arm nothing would ever reclaim such a base.
+    #[tokio::test]
+    async fn a_heavily_dead_base_folds_instead_of_patching() {
+        let dir = TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-t");
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            &vdir,
+            64,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
+        for id in 0u64..6_000 {
+            idx.insert(id, &tvec(id + 1)).unwrap();
+        }
+        idx.consolidate().unwrap();
+        // Kill 40% of the base: well past the crossover, squarely in the
+        // regime where patching loses.
+        for id in 0u64..2_400 {
+            idx.delete(id).unwrap();
+        }
+        idx.set_auto_flush(false);
+        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+            VectorBackend::Disk(Box::new(idx)),
+            4,
+        )));
+
+        let patches_before =
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceDeletePatch);
+        let folds_before =
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate);
+        // The budget can make a single tick skip; retry as the shard loop does.
+        for _ in 0..50 {
+            if maintenance_tick(&arc, &vdir, 0, true).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceDeletePatch)
+                - patches_before,
+            0,
+            "delete-patch ran on a 40%-dead base, its measured losing regime"
+        );
+        assert!(
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate)
+                > folds_before,
+            "nothing reclaimed the heavily-dead base"
+        );
+    }
+
     #[tokio::test]
     async fn off_thread_maintenance_runs_merge_and_delete_patch() {
         let dir = TempDir::new().unwrap();
@@ -5524,16 +5746,24 @@ mod tests {
         )));
 
         // L2: runs fold into one.
-        let d = vdir.clone();
-        let ran = off_thread_maintenance(
-            &arc,
-            "runs-merge",
-            0,
-            |b| b.merge_runs_begin(),
-            move |job| job.build(&d),
-            |b, built| b.merge_runs_finish(built),
-        )
-        .await;
+        let mut ran = false;
+        for _ in 0..100 {
+            let d = vdir.clone();
+            if off_thread_maintenance(
+                &arc,
+                "runs-merge",
+                0,
+                |b| b.merge_runs_begin(),
+                move |job| job.build(&d),
+                |b, built| b.merge_runs_finish(built),
+            )
+            .await
+            {
+                ran = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         assert!(ran, "runs-merge ran");
         assert_eq!(arc.read().backend.run_count(), 1, "runs folded to one");
         assert!(
@@ -5549,16 +5779,24 @@ mod tests {
             );
         }
         assert_eq!(arc.read().backend.tombstone_count(), 1000);
-        let d = vdir.clone();
-        let ran = off_thread_maintenance(
-            &arc,
-            "delete-patch",
-            0,
-            |b| b.delete_patch_begin(),
-            move |job| job.build(&d),
-            |b, built| b.delete_patch_finish(built),
-        )
-        .await;
+        let mut ran = false;
+        for _ in 0..100 {
+            let d = vdir.clone();
+            if off_thread_maintenance(
+                &arc,
+                "delete-patch",
+                0,
+                |b| b.delete_patch_begin(),
+                move |job| job.build(&d),
+                |b, built| b.delete_patch_finish(built),
+            )
+            .await
+            {
+                ran = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         assert!(ran, "delete-patch ran");
         assert_eq!(
             arc.read().backend.main_len(),
