@@ -1231,7 +1231,10 @@ fn read_registry(dir: &Path) -> Vec<RegistryEntry> {
         return Vec::new();
     }
     let count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-    let mut out = Vec::with_capacity(count);
+    // A corrupt count must not drive a huge reservation (review P1): every
+    // entry is at least a 2-byte length prefix, so it cannot exceed
+    // bytes.len()/2. The loop still bounds-checks each entry.
+    let mut out = Vec::with_capacity(count.min(bytes.len() / 2));
     pos += 4;
     for _ in 0..count {
         if pos + 2 > bytes.len() {
@@ -2113,7 +2116,17 @@ async fn drop_vindex(
     drop(arc);
     quota.sub(tenant, fragment);
     if was_disk {
-        let _ = std::fs::remove_dir_all(dir.join(format!("vindex-{name}")));
+        // A failed directory removal must not let DROP report success: the
+        // index would reappear at the next open (review P1). NotFound is fine
+        // (already gone / never flushed).
+        let vdir = dir.join(format!("vindex-{name}"));
+        match std::fs::remove_dir_all(&vdir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("vindex dir {} not removed: {e}", vdir.display()));
+            }
+        }
         persist_registry(dir, vindexes);
     }
     // Drop the index's payload blobs. Without this a recreated index reusing
@@ -2850,6 +2863,9 @@ async fn process(
 
 // ── ShardSet ──────────────────────────────────────────────────────────────────
 
+/// id -> (primary shard, optional replica shard) for one routed vindex.
+type OwnerMap = ahash::AHashMap<u64, (u8, Option<u8>)>;
+
 struct ShardSetInner {
     senders: Vec<Sender<ShardMsg>>,
     handles: Vec<JoinHandle<()>>,
@@ -2870,7 +2886,13 @@ struct ShardSetInner {
     /// makes an id's shard computable; semantic placement does not, so the
     /// set keeps the map (8B+overhead per id, rebuilt at open from the
     /// shards' live id sets) and point ops stay O(1) instead of broadcast.
-    owners: parking_lot::RwLock<HashMap<String, ahash::AHashMap<u64, (u8, Option<u8>)>>>,
+    owners: parking_lot::RwLock<HashMap<String, OwnerMap>>,
+    /// Per-id serialisation for routed point ops (review finding): a routed
+    /// vset/vdel is read-await-write on `owners` with shard calls between, so
+    /// concurrent ops on the SAME id could interleave into an untracked
+    /// duplicate or a wrong-shard entry. Ops on one id take its stripe; ops on
+    /// different ids run free; hash-routed vindexes never take a stripe.
+    owner_locks: Vec<tokio::sync::Mutex<()>>,
 }
 
 impl Drop for ShardSetInner {
@@ -3080,6 +3102,7 @@ impl ShardSet {
                 root: base_dir.to_path_buf(),
                 routers: parking_lot::RwLock::new(load_routers(base_dir)),
                 owners: parking_lot::RwLock::new(HashMap::new()),
+                owner_locks: (0..256).map(|_| tokio::sync::Mutex::new(())).collect(),
             }),
         })
     }
@@ -3463,7 +3486,30 @@ impl ShardSet {
             name: name.clone(),
             tenant,
         })
-        .await
+        .await?;
+        // The semantic router is derived state that outlives the shards it
+        // describes: without this, recreating the same name inherits stale
+        // centroids and an owner map for gone data (review P0). Drop the
+        // sidecar and the in-RAM state, propagating a sidecar-removal error.
+        self.drop_router_state(&name)?;
+        Ok(())
+    }
+
+    /// Remove a vindex's semantic-router sidecar and its in-RAM router + owner
+    /// map. Idempotent (absent sidecar is fine). A failed removal of a present
+    /// sidecar is an error - a dropped index must not leave routing behind.
+    fn drop_router_state(&self, name: &str) -> Result<(), ShardError> {
+        self.inner.routers.write().remove(name);
+        self.inner.owners.write().remove(name);
+        let path = crate::router::router_path(&self.inner.root, name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(ShardError::Storage(format!(
+                "router sidecar {} not removed: {e}",
+                path.display()
+            ))),
+        }
     }
 
     /// Consolidate a disk vindex on every shard: fold each shard's streaming
@@ -3556,6 +3602,21 @@ impl ShardSet {
                 ShardResp::Err(e) => return Err(ShardError::Storage(e)),
                 _ => return Err(ShardError::Unavailable),
             }
+        }
+        // Erasure must remove derived routers too, or centroids trained on the
+        // erased vectors survive on disk (review P0). Scoped names are
+        // `{tenant}::name`; drop every router under this tenant's prefix.
+        let prefix = format!("{tenant}::");
+        let scoped: Vec<String> = self
+            .inner
+            .routers
+            .read()
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for name in scoped {
+            self.drop_router_state(&name)?;
         }
         Ok((vindexes, keys))
     }
@@ -3682,18 +3743,37 @@ impl ShardSet {
         // delete-then-set keeps overwrite atomic per shard and the search
         // dedup covers the crash window either way).
         if let Some(router) = self.router(name) {
+            // Serialise the whole read-delete-set-record span against a
+            // concurrent routed vset/vdel on the SAME id (review finding).
+            let _stripe = self.owner_stripe(name, id).lock().await;
+            // A wrong-length vector reaches the router BEFORE any shard worker
+            // validates the dim; Router::assign would assert and, under
+            // panic=abort, kill the whole process for every tenant. Reject it
+            // as a clean error here (found by the security review, C1).
+            if vector.len() != router.dim {
+                return Err(ShardError::Storage(format!(
+                    "vector has {} dims, index has {}",
+                    vector.len(),
+                    router.dim
+                )));
+            }
             self.ensure_owner_map(name).await?;
             let owner = router.assign(&vector);
             let old = self.inner.owners.read().get(name).and_then(|m| m.get(&id).copied());
             if let Some((old_primary, old_replica)) = old {
                 for s in std::iter::once(old_primary).chain(old_replica) {
                     if usize::from(s) != owner {
-                        self.call(usize::from(s), ShardReq::Vdel {
+                        match self.call(usize::from(s), ShardReq::Vdel {
                             name: name.to_owned(),
                             id,
                             tenant,
                         })
-                        .await?;
+                        .await?
+                        {
+                            ShardResp::Existed(_) => {}
+                            ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                            _ => return Err(ShardError::Unavailable),
+                        }
                     }
                 }
             }
@@ -3889,6 +3969,7 @@ impl ShardSet {
         name: &str,
         lambda: f32,
         iters: usize,
+        tenant: u128,
     ) -> Result<u64, ShardError> {
         const BATCH: usize = 512;
         self.train_router(name, lambda, iters).await?;
@@ -3904,7 +3985,7 @@ impl ShardSet {
                     own: source as u8,
                     after,
                     limit: BATCH,
-                    tenant: 0,
+                    tenant,
                 };
                 let (batch, cursor) = match self.call(source, req).await? {
                     ShardResp::Moves(b, c) => (b, c),
@@ -3924,7 +4005,7 @@ impl ShardSet {
                             name: name.to_owned(),
                             id,
                             vector,
-                            tenant: 0,
+                            tenant,
                             limit: None,
                             payload,
                         };
@@ -3934,12 +4015,19 @@ impl ShardSet {
                             _ => return Err(ShardError::Unavailable),
                         }
                     }
-                    self.call(source, ShardReq::Vdel {
+                    // Swallowing this Vdel's response would count the row moved
+                    // while its stale source copy survives (review finding).
+                    match self.call(source, ShardReq::Vdel {
                         name: name.to_owned(),
                         id,
-                        tenant: 0,
+                        tenant,
                     })
-                    .await?;
+                    .await?
+                    {
+                        ShardResp::Existed(_) => {}
+                        ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                        _ => return Err(ShardError::Unavailable),
+                    }
                     self.inner
                         .owners
                         .write()
@@ -3972,7 +4060,12 @@ impl ShardSet {
     /// # Errors
     ///
     /// Index or router missing, a shard unavailable, or a batch failing.
-    pub async fn overlap(&self, name: &str, tau: f32) -> Result<u64, ShardError> {
+    pub async fn overlap(
+        &self,
+        name: &str,
+        tau: f32,
+        tenant: u128,
+    ) -> Result<u64, ShardError> {
         const BATCH: usize = 512;
         let Some(router) = self.router(name) else {
             return Err(ShardError::Storage(format!(
@@ -3990,7 +4083,7 @@ impl ShardSet {
                     after,
                     limit: BATCH,
                     tau,
-                    tenant: 0,
+                    tenant,
                 };
                 let (batch, cursor) = match self.call(source, req).await? {
                     ShardResp::Moves(b, c) => (b, c),
@@ -4014,7 +4107,7 @@ impl ShardSet {
                         name: name.to_owned(),
                         id,
                         vector,
-                        tenant: 0,
+                        tenant,
                         limit: None,
                         payload,
                     };
@@ -4048,16 +4141,14 @@ impl ShardSet {
     pub async fn rebuild_owner_maps(&self) -> Result<(), ShardError> {
         let names: Vec<String> = self.inner.routers.read().keys().cloned().collect();
         for name in names {
-            let mut map: ahash::AHashMap<u64, (u8, Option<u8>)> = ahash::AHashMap::new();
+            let mut map: OwnerMap = ahash::AHashMap::new();
             for shard in 0..self.inner.n {
                 match self.call(shard, ShardReq::LiveIds { name: name.clone() }).await? {
                     ShardResp::Ids(ids) => {
                         for id in ids {
-                            // Second sighting of an id = its replica.
-                            match map.entry(id) {
-                                std::collections::hash_map::Entry::Vacant(_) => {}
-                                _ => {}
-                            }
+                            // First sighting is the primary, a second the
+                            // replica (lowest shard id wins primary - see the
+                            // reshard/overlap note).
                             map.entry(id)
                                 .and_modify(|e| e.1 = Some(shard as u8))
                                 .or_insert((shard as u8, None));
@@ -4111,6 +4202,18 @@ impl ShardSet {
     /// # Errors
     ///
     /// Returns an error if the index is missing or the shard is unavailable.
+    /// The stripe serialising routed point ops on `(name, id)`. Hashing the
+    /// index name in too keeps equal ids across different indexes - and
+    /// adversarial id distributions - from serialising on the same stripe
+    /// (review P2).
+    fn owner_stripe(&self, name: &str, id: u64) -> &tokio::sync::Mutex<()> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        id.hash(&mut h);
+        &self.inner.owner_locks[(h.finish() % self.inner.owner_locks.len() as u64) as usize]
+    }
+
     /// The shard a point op for `id` addresses: the owner map for a
     /// semantically-resharded vindex, hash otherwise (an id absent from the
     /// map is unknown; any shard answers None, hash picks one).
@@ -4137,6 +4240,13 @@ impl ShardSet {
 
     pub async fn vdel(&self, name: &str, id: u64, tenant: u128) -> Result<bool, ShardError> {
         self.ensure_owner_map(name).await?;
+        // Serialise against a concurrent routed vset on the same id (review
+        // finding); a hash-routed vindex has no router so the guard is skipped.
+        let _guard = if self.router(name).is_some() {
+            Some(self.owner_stripe(name, id).lock().await)
+        } else {
+            None
+        };
         let shard = self.point_shard(name, id);
         let req = ShardReq::Vdel {
             name: name.to_owned(),
@@ -4157,12 +4267,19 @@ impl ShardSet {
             .get(name)
             .and_then(|m| m.get(&id).and_then(|&(_, r)| r));
         if let Some(rep) = replica {
-            self.call(usize::from(rep), ShardReq::Vdel {
+            // A failed replica delete must not report success and drop the map
+            // entry: that would leave a resurrectable ghost (review finding).
+            match self.call(usize::from(rep), ShardReq::Vdel {
                 name: name.to_owned(),
                 id,
                 tenant,
             })
-            .await?;
+            .await?
+            {
+                ShardResp::Existed(_) => {}
+                ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                _ => return Err(ShardError::Unavailable),
+            }
         }
         if existed && let Some(m) = self.inner.owners.write().get_mut(name) {
             m.remove(&id);
@@ -4205,7 +4322,7 @@ impl ShardSet {
     /// [`vsearch`](Self::vsearch) with an explicit probe width. With a
     /// semantic router and `probe > 0`, an UNFILTERED search asks only the
     /// `probe` shards whose centroids are nearest the query - the measured
-    /// coverage ceiling at probe 2 on the real corpus is 0,9965 (M2). A
+    /// coverage ceiling at probe 2 on the real corpus is 0,9965. A
     /// filtered search always fans out to every shard: the filter's matches
     /// are orthogonal to semantics and can live anywhere. `probe = 0` (or no
     /// router) keeps the full fan-out.
@@ -6481,7 +6598,7 @@ mod tests {
         for id in 0..400u64 {
             shards.vset("rs", id, vec_for(id), 0, None, None).await.unwrap();
         }
-        let moved = shards.reshard("rs", 0.25, 10).await.expect("reshard");
+        let moved = shards.reshard("rs", 0.25, 10, 0).await.expect("reshard");
         assert!(moved > 0, "an interleaved layout must move rows");
 
         // Each shard now holds one cluster: per-shard counts are ~even and
@@ -6535,6 +6652,65 @@ mod tests {
         }
     }
 
+    /// Concurrent routed vset+vdel on the same id leave the map and the
+    /// shards consistent: exactly one logical copy or none, never an
+    /// untracked duplicate (the race the per-id stripe closes).
+    #[tokio::test]
+    async fn concurrent_routed_ops_on_one_id_stay_consistent() {
+        let dir = TempDir::new().unwrap();
+        let shards = std::sync::Arc::new(
+            ShardSet::open_mode_with_workers(
+                dir.path(),
+                4,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap(),
+        );
+        shards.vindex_create("rc", 8, 4, 1).await.unwrap();
+        for id in 0..400u64 {
+            let mut v = vec![0.05f32; 8];
+            v[(id % 4) as usize] = 1.0;
+            shards.vset("rc", id, v, 0, None, None).await.unwrap();
+        }
+        shards.reshard("rc", 0.25, 10, 0).await.unwrap();
+
+        // Hammer id 7 with interleaved overwrite (to a different cluster) and
+        // delete from many tasks; the stripe must serialise them.
+        let mut set = tokio::task::JoinSet::new();
+        for t in 0..40u64 {
+            let s = shards.clone();
+            set.spawn(async move {
+                if t % 2 == 0 {
+                    let mut v = vec![0.05f32; 8];
+                    v[(t % 4) as usize] = 1.0;
+                    let _ = s.vset("rc", 7, v, 0, None, None).await;
+                } else {
+                    let _ = s.vdel("rc", 7, 0).await;
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
+
+        // Whatever the final state, id 7 has at most one live copy across all
+        // shards, and the map agrees with the shards.
+        let mut live = Vec::new();
+        for shard in 0..4usize {
+            if let ShardResp::Vector(Some(_)) = shards
+                .call(shard, ShardReq::Vget { name: "rc".into(), id: 7 })
+                .await
+                .unwrap()
+            {
+                live.push(shard);
+            }
+        }
+        assert!(live.len() <= 1, "id 7 has {} live copies: {live:?}", live.len());
+        // vget (map-routed) agrees with the shards.
+        let via_map = shards.vget("rc", 7).await.unwrap().is_some();
+        assert_eq!(via_map, !live.is_empty(), "map disagrees with shards on id 7");
+    }
+
     /// Targeted overlap: boundary rows (small margin between their two
     /// nearest centroids) get a replica on the second shard; probe-2 search
     /// then finds them from either side, deletes remove both copies, and an
@@ -6569,7 +6745,7 @@ mod tests {
         for id in 300..340u64 {
             shards.vset("ov", id, boundary(id), 0, None, None).await.unwrap();
         }
-        shards.reshard("ov", 0.25, 10).await.unwrap();
+        shards.reshard("ov", 0.25, 10, 0).await.unwrap();
         // Tau comes from the trained router's own geometry: between the
         // boundary rows' margin and the cluster cores' margin, so the test
         // asserts SELECTIVITY instead of guessing a constant.
@@ -6593,9 +6769,9 @@ mod tests {
             "boundary rows must sit nearer the frontier ({m_boundary} vs {m_core})"
         );
         let tau = (m_boundary + m_core) / 2.0;
-        let replicated = shards.overlap("ov", tau).await.expect("overlap");
+        let replicated = shards.overlap("ov", tau, 0).await.expect("overlap");
         assert!(
-            replicated >= 30 && replicated < 200,
+            (30..200).contains(&replicated),
             "overlap at tau {tau} must catch the ~40 boundary rows, not the cores              (replicated {replicated})"
         );
 
@@ -6654,7 +6830,7 @@ mod tests {
         for id in 0..800u64 {
             shards.vset("pr", id, vec_for(id), 0, None, None).await.unwrap();
         }
-        shards.reshard("pr", 0.25, 10).await.unwrap();
+        shards.reshard("pr", 0.25, 10, 0).await.unwrap();
         for probe_q in 0..4u64 {
             let q = vec_for(probe_q);
             let full = shards
@@ -6676,6 +6852,43 @@ mod tests {
                 "probe=2 must match full fan-out for cluster query {probe_q}"
             );
         }
+    }
+
+    /// Dropping a resharded vindex removes its router sidecar, its in-RAM
+    /// router and owner map; recreating the same name starts routing-free.
+    #[tokio::test]
+    async fn drop_clears_the_semantic_router() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            2,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        shards.vindex_create("dr", 8, 4, 1).await.unwrap();
+        for id in 0..200u64 {
+            let mut v = vec![0.05f32; 8];
+            v[(id % 2) as usize] = 1.0;
+            shards.vset("dr", id, v, 0, None, None).await.unwrap();
+        }
+        shards.reshard("dr", 0.25, 10, 0).await.unwrap();
+        assert!(shards.router("dr").is_some());
+        let sidecar = crate::router::router_path(dir.path(), "dr");
+        assert!(sidecar.exists(), "sidecar written");
+
+        shards.vindex_drop("dr", 0).await.unwrap();
+        assert!(shards.router("dr").is_none(), "router still loaded after drop");
+        assert!(!sidecar.exists(), "sidecar survived the drop");
+        assert!(
+            shards.inner.owners.read().get("dr").is_none(),
+            "owner map survived the drop"
+        );
+
+        // Recreate the same name: no inherited routing.
+        shards.vindex_create("dr", 8, 4, 1).await.unwrap();
+        assert!(shards.router("dr").is_none(), "recreated index inherited a router");
     }
 
     /// Training the router samples every shard, writes the sidecar, and a
