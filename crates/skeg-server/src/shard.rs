@@ -628,6 +628,37 @@ enum ShardReq {
         name: String,
         count: usize,
     },
+    /// One reshard batch: live ids after `after` whose semantic owner (by the
+    /// carried centroids) is NOT `own` - returned with vector and payload so
+    /// the set can move them. `limit` bounds the batch.
+    CollectMoves {
+        name: String,
+        centroids: Arc<crate::router::Router>,
+        own: u8,
+        after: u64,
+        limit: usize,
+        tenant: u128,
+    },
+    /// Every live id of `name` on this shard (owner-map rebuild at open).
+    LiveIds {
+        name: String,
+    },
+    /// Boundary rows for the targeted overlap: live rows whose margin
+    /// between the two nearest centroids is below `tau` - returned with
+    /// vector, payload and the SECOND-nearest shard they replicate to.
+    CollectBoundary {
+        name: String,
+        centroids: Arc<crate::router::Router>,
+        after: u64,
+        limit: usize,
+        tau: f32,
+        tenant: u128,
+    },
+    /// Sample of the shard's base graph for visual exploration.
+    GraphSample {
+        name: String,
+        count: usize,
+    },
     Vdel {
         name: String,
         id: u64,
@@ -667,6 +698,18 @@ pub struct VindexRow {
 }
 
 /// Load every `router-<name>.bin` under the shard-set root.
+/// Default probe width for routed searches: `SKEG_PROBE` (0 = full
+/// fan-out). Ships at 0 until the probe gate clears on the live corpus.
+fn probe_default() -> usize {
+    static P: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("SKEG_PROBE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 fn load_routers(root: &Path) -> HashMap<String, Arc<crate::router::Router>> {
     let mut out = HashMap::new();
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -710,6 +753,13 @@ enum ShardResp {
     VindexList(Vec<VindexRow>),
     /// Flattened row-major sample rows plus their dim.
     Sample(Vec<f32>, u32),
+    /// A reshard batch: (id, vector, payload, owner) plus the resume cursor
+    /// (`None` when the shard is exhausted).
+    Moves(Vec<(u64, Vec<f32>, Option<Bytes>, u8)>, Option<u64>),
+    /// Live ids on this shard.
+    Ids(Vec<u64>),
+    /// Graph sample: (id, degree) nodes and (from, to) edges.
+    Graph(Vec<(u64, u32)>, Vec<(u64, u64)>),
     /// VGET result: the stored f32 vector, or `None` if absent.
     Vector(Option<Vec<f32>>),
     /// VSEARCH result for this shard's fragment: `(vec_id, cosine, payload)`
@@ -2012,6 +2062,10 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::CountTenantKeys(_)
         | ShardReq::Vget { .. }
         | ShardReq::SampleVectors { .. }
+        | ShardReq::CollectMoves { .. }
+        | ShardReq::LiveIds { .. }
+        | ShardReq::CollectBoundary { .. }
+        | ShardReq::GraphSample { .. }
         | ShardReq::VindexCreate { .. }
         | ShardReq::VindexList
         | ShardReq::VindexDrop { .. }
@@ -2485,6 +2539,142 @@ async fn process(
                 }
             }
         }
+        ShardReq::CollectMoves { name, centroids, own, after, limit, tenant } => {
+            let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name).await;
+            match entry {
+                None => ShardResp::Err(format!("vindex '{name}' not found")),
+                Some(arc) => {
+                    // Read phase under the read lock; payload blobs from the
+                    // vlog after, so the lock never spans an await.
+                    let (mut batch, cursor) = {
+                        let idx = arc.read();
+                        let mut ids = idx.backend.live_ids();
+                        ids.sort_unstable();
+                        let mut out: Vec<(u64, Vec<f32>, Option<Bytes>, u8)> = Vec::new();
+                        let mut cursor = None;
+                        for &id in ids.iter().filter(|&&i| i > after) {
+                            match idx.backend.get(id) {
+                                Ok(Some(v)) => {
+                                    let owner = centroids.assign(&v) as u8;
+                                    if owner != own {
+                                        out.push((id, v, None, owner));
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    return ShardResp::Err(format!("reshard read failed: {e}"));
+                                }
+                            }
+                            if out.len() >= limit {
+                                cursor = Some(id);
+                                break;
+                            }
+                        }
+                        (out, cursor)
+                    };
+                    for (id, _, payload, _) in &mut batch {
+                        let key = payload_key(tenant, &name, *id);
+                        match vlog.tenant(tenant).get(&key).await {
+                            Ok(b) => *payload = b,
+                            Err(e) => {
+                                return ShardResp::Err(format!(
+                                    "reshard payload read failed: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    ShardResp::Moves(batch, cursor)
+                }
+            }
+        }
+        ShardReq::CollectBoundary { name, centroids, after, limit, tau, tenant } => {
+            let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name).await;
+            match entry {
+                None => ShardResp::Err(format!("vindex '{name}' not found")),
+                Some(arc) => {
+                    let (mut batch, cursor) = {
+                        let idx = arc.read();
+                        let mut ids = idx.backend.live_ids();
+                        ids.sort_unstable();
+                        let mut out: Vec<(u64, Vec<f32>, Option<Bytes>, u8)> = Vec::new();
+                        let mut cursor = None;
+                        for &id in ids.iter().filter(|&&i| i > after) {
+                            match idx.backend.get(id) {
+                                Ok(Some(v)) => {
+                                    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+                                    let qn: Vec<f32> = v.iter().map(|x| x / n).collect();
+                                    let mut best = (f32::NEG_INFINITY, 0usize);
+                                    let mut second = (f32::NEG_INFINITY, 0usize);
+                                    for j in 0..centroids.k {
+                                        let c = &centroids.centroids
+                                            [j * centroids.dim..(j + 1) * centroids.dim];
+                                        let s: f32 =
+                                            qn.iter().zip(c).map(|(a, b)| a * b).sum();
+                                        if s > best.0 {
+                                            second = best;
+                                            best = (s, j);
+                                        } else if s > second.0 {
+                                            second = (s, j);
+                                        }
+                                    }
+                                    if best.0 - second.0 < tau {
+                                        out.push((id, v, None, second.1 as u8));
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    return ShardResp::Err(format!(
+                                        "overlap read failed: {e}"
+                                    ));
+                                }
+                            }
+                            if out.len() >= limit {
+                                cursor = Some(id);
+                                break;
+                            }
+                        }
+                        (out, cursor)
+                    };
+                    for (id, _, payload, _) in &mut batch {
+                        let key = payload_key(tenant, &name, *id);
+                        match vlog.tenant(tenant).get(&key).await {
+                            Ok(b) => *payload = b,
+                            Err(e) => {
+                                return ShardResp::Err(format!(
+                                    "overlap payload read failed: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    ShardResp::Moves(batch, cursor)
+                }
+            }
+        }
+        ShardReq::LiveIds { name } => {
+            let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name).await;
+            match entry {
+                None => ShardResp::Err(format!("vindex '{name}' not found")),
+                Some(arc) => ShardResp::Ids(arc.read().backend.live_ids()),
+            }
+        }
+        ShardReq::GraphSample { name, count } => {
+            let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name).await;
+            match entry {
+                None => ShardResp::Err(format!("vindex '{name}' not found")),
+                Some(arc) => {
+                    let idx = arc.read();
+                    match &idx.backend {
+                        VectorBackend::Disk(i) => {
+                            let (nodes, edges) = i.graph_sample(count);
+                            ShardResp::Graph(nodes, edges)
+                        }
+                        VectorBackend::Flat(_) => {
+                            ShardResp::Err("flat backend has no graph".into())
+                        }
+                    }
+                }
+            }
+        }
         ShardReq::Vdel { name, id, tenant } => {
             let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name).await;
             match entry {
@@ -2676,6 +2866,11 @@ struct ShardSetInner {
     root: std::path::PathBuf,
     /// Loaded semantic routers per vindex name (scoped names included).
     routers: parking_lot::RwLock<HashMap<String, Arc<crate::router::Router>>>,
+    /// id -> owner shard, per semantically-resharded vindex. Hash placement
+    /// makes an id's shard computable; semantic placement does not, so the
+    /// set keeps the map (8B+overhead per id, rebuilt at open from the
+    /// shards' live id sets) and point ops stay O(1) instead of broadcast.
+    owners: parking_lot::RwLock<HashMap<String, ahash::AHashMap<u64, (u8, Option<u8>)>>>,
 }
 
 impl Drop for ShardSetInner {
@@ -2884,6 +3079,7 @@ impl ShardSet {
                 disk_counter,
                 root: base_dir.to_path_buf(),
                 routers: parking_lot::RwLock::new(load_routers(base_dir)),
+                owners: parking_lot::RwLock::new(HashMap::new()),
             }),
         })
     }
@@ -3480,6 +3676,49 @@ impl ShardSet {
         limit: Option<u64>,
         payload: Option<Bytes>,
     ) -> Result<(), ShardError> {
+        // Semantic placement when a router exists: the vector picks its owner
+        // shard, and an overwrite whose OLD copy lives elsewhere deletes it
+        // first (vset-then-vdel order would duplicate under a same-id race;
+        // delete-then-set keeps overwrite atomic per shard and the search
+        // dedup covers the crash window either way).
+        if let Some(router) = self.router(name) {
+            self.ensure_owner_map(name).await?;
+            let owner = router.assign(&vector);
+            let old = self.inner.owners.read().get(name).and_then(|m| m.get(&id).copied());
+            if let Some((old_primary, old_replica)) = old {
+                for s in std::iter::once(old_primary).chain(old_replica) {
+                    if usize::from(s) != owner {
+                        self.call(usize::from(s), ShardReq::Vdel {
+                            name: name.to_owned(),
+                            id,
+                            tenant,
+                        })
+                        .await?;
+                    }
+                }
+            }
+            let req = ShardReq::Vset {
+                name: name.to_owned(),
+                id,
+                vector,
+                tenant,
+                limit,
+                payload,
+            };
+            return match self.call(owner, req).await? {
+                ShardResp::Done => {
+                    self.inner
+                        .owners
+                        .write()
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert(id, (owner as u8, None));
+                    Ok(())
+                }
+                ShardResp::Err(e) => Err(ShardError::Storage(e)),
+                _ => Err(ShardError::Unavailable),
+            };
+        }
         let shard = shard_for(&id.to_le_bytes(), self.inner.n);
         let req = ShardReq::Vset {
             name: name.to_owned(),
@@ -3551,7 +3790,8 @@ impl ShardSet {
     ///
     /// Returns an error if the index is missing or the shard is unavailable.
     pub async fn vget(&self, name: &str, id: u64) -> Result<Option<Vec<f32>>, ShardError> {
-        let shard = shard_for(&id.to_le_bytes(), self.inner.n);
+        self.ensure_owner_map(name).await?;
+        let shard = self.point_shard(name, id);
         let req = ShardReq::Vget {
             name: name.to_owned(),
             id,
@@ -3633,6 +3873,233 @@ impl ShardSet {
         Ok(epoch)
     }
 
+    /// Physically re-partition `name` by its semantic router (training one
+    /// first): every live vector whose owner is another shard moves there,
+    /// vset-then-vdel so a crash duplicates and never loses (the search
+    /// merge dedups by id). Batched and cursor-resumable per shard; a move
+    /// whose id the owner map already places at its destination only deletes
+    /// the stale source copy (a concurrent post-router write won).
+    /// Returns the number of rows moved.
+    ///
+    /// # Errors
+    ///
+    /// Index missing, a shard unavailable, or a batch failing.
+    pub async fn reshard(
+        &self,
+        name: &str,
+        lambda: f32,
+        iters: usize,
+    ) -> Result<u64, ShardError> {
+        const BATCH: usize = 512;
+        self.train_router(name, lambda, iters).await?;
+        let router = self.router(name).expect("router just trained");
+        // From here every write routes semantically; the map records them.
+        let mut moved = 0u64;
+        for source in 0..self.inner.n {
+            let mut after = 0u64;
+            loop {
+                let req = ShardReq::CollectMoves {
+                    name: name.to_owned(),
+                    centroids: router.clone(),
+                    own: source as u8,
+                    after,
+                    limit: BATCH,
+                    tenant: 0,
+                };
+                let (batch, cursor) = match self.call(source, req).await? {
+                    ShardResp::Moves(b, c) => (b, c),
+                    ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                    _ => return Err(ShardError::Unavailable),
+                };
+                for (id, vector, payload, owner) in batch {
+                    let already_there = self
+                        .inner
+                        .owners
+                        .read()
+                        .get(name)
+                        .and_then(|m| m.get(&id).copied())
+                        .is_some_and(|(p, _)| p == owner);
+                    if !already_there {
+                        let req = ShardReq::Vset {
+                            name: name.to_owned(),
+                            id,
+                            vector,
+                            tenant: 0,
+                            limit: None,
+                            payload,
+                        };
+                        match self.call(usize::from(owner), req).await? {
+                            ShardResp::Done => {}
+                            ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                            _ => return Err(ShardError::Unavailable),
+                        }
+                    }
+                    self.call(source, ShardReq::Vdel {
+                        name: name.to_owned(),
+                        id,
+                        tenant: 0,
+                    })
+                    .await?;
+                    self.inner
+                        .owners
+                        .write()
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert(id, (owner, None));
+                    moved += 1;
+                }
+                match cursor {
+                    Some(c) => after = c,
+                    None => break,
+                }
+            }
+        }
+        // The loop recorded only MOVED ids; rows already on their owner never
+        // entered the map, and every consumer that trusts the map (overlap's
+        // primary check, point ops after the hash fallback stops being
+        // coincidentally right) needs the full picture.
+        self.rebuild_owner_maps().await?;
+        Ok(moved)
+    }
+
+    /// Targeted 2-way overlap (C5): every live row whose margin between its
+    /// two nearest centroids is below `tau` gains a replica on the
+    /// second-nearest shard, so a probe search finds boundary rows from
+    /// either side. Idempotent (a re-run overwrites the same replicas);
+    /// deletes and overwrites remove replicas through the owner map.
+    /// Returns the number of rows replicated.
+    ///
+    /// # Errors
+    ///
+    /// Index or router missing, a shard unavailable, or a batch failing.
+    pub async fn overlap(&self, name: &str, tau: f32) -> Result<u64, ShardError> {
+        const BATCH: usize = 512;
+        let Some(router) = self.router(name) else {
+            return Err(ShardError::Storage(format!(
+                "vindex '{name}' has no semantic router; reshard first"
+            )));
+        };
+        self.ensure_owner_map(name).await?;
+        let mut replicated = 0u64;
+        for source in 0..self.inner.n {
+            let mut after = 0u64;
+            loop {
+                let req = ShardReq::CollectBoundary {
+                    name: name.to_owned(),
+                    centroids: router.clone(),
+                    after,
+                    limit: BATCH,
+                    tau,
+                    tenant: 0,
+                };
+                let (batch, cursor) = match self.call(source, req).await? {
+                    ShardResp::Moves(b, c) => (b, c),
+                    ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                    _ => return Err(ShardError::Unavailable),
+                };
+                for (id, vector, payload, second) in batch {
+                    // Only rows whose PRIMARY lives here replicate from here
+                    // (the same row seen via its replica must not re-replicate).
+                    let primary_here = self
+                        .inner
+                        .owners
+                        .read()
+                        .get(name)
+                        .and_then(|m| m.get(&id).copied())
+                        .is_some_and(|(p, _)| usize::from(p) == source);
+                    if !primary_here || usize::from(second) == source {
+                        continue;
+                    }
+                    let req = ShardReq::Vset {
+                        name: name.to_owned(),
+                        id,
+                        vector,
+                        tenant: 0,
+                        limit: None,
+                        payload,
+                    };
+                    match self.call(usize::from(second), req).await? {
+                        ShardResp::Done => {}
+                        ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                        _ => return Err(ShardError::Unavailable),
+                    }
+                    if let Some(m) = self.inner.owners.write().get_mut(name)
+                        && let Some(e) = m.get_mut(&id)
+                    {
+                        e.1 = Some(second);
+                    }
+                    replicated += 1;
+                }
+                match cursor {
+                    Some(c) => after = c,
+                    None => break,
+                }
+            }
+        }
+        Ok(replicated)
+    }
+
+    /// Rebuild the id -> owner-shard map for every routed vindex by asking
+    /// each shard for its live ids. Called once after open.
+    ///
+    /// # Errors
+    ///
+    /// A shard being unavailable.
+    pub async fn rebuild_owner_maps(&self) -> Result<(), ShardError> {
+        let names: Vec<String> = self.inner.routers.read().keys().cloned().collect();
+        for name in names {
+            let mut map: ahash::AHashMap<u64, (u8, Option<u8>)> = ahash::AHashMap::new();
+            for shard in 0..self.inner.n {
+                match self.call(shard, ShardReq::LiveIds { name: name.clone() }).await? {
+                    ShardResp::Ids(ids) => {
+                        for id in ids {
+                            // Second sighting of an id = its replica.
+                            match map.entry(id) {
+                                std::collections::hash_map::Entry::Vacant(_) => {}
+                                _ => {}
+                            }
+                            map.entry(id)
+                                .and_modify(|e| e.1 = Some(shard as u8))
+                                .or_insert((shard as u8, None));
+                        }
+                    }
+                    ShardResp::Err(_) => {} // shard without this vindex yet
+                    _ => return Err(ShardError::Unavailable),
+                }
+            }
+            self.inner.owners.write().insert(name, map);
+        }
+        Ok(())
+    }
+
+    /// Sample the base graph of one shard of `name` for visual exploration.
+    ///
+    /// # Errors
+    ///
+    /// Index missing, flat backend, shard out of range or unavailable.
+    pub async fn graph_sample(
+        &self,
+        name: &str,
+        shard: usize,
+        count: usize,
+    ) -> Result<(Vec<(u64, u32)>, Vec<(u64, u64)>), ShardError> {
+        if shard >= self.inner.n {
+            return Err(ShardError::Storage(format!(
+                "shard {shard} out of range (0..{})",
+                self.inner.n
+            )));
+        }
+        let req = ShardReq::GraphSample {
+            name: name.to_owned(),
+            count,
+        };
+        match self.call(shard, req).await? {
+            ShardResp::Graph(n, e) => Ok((n, e)),
+            ShardResp::Err(e) => Err(ShardError::Storage(e)),
+            _ => Err(ShardError::Unavailable),
+        }
+    }
+
     /// The loaded semantic router for `name`, if one has been trained.
     #[must_use]
     pub fn router(&self, name: &str) -> Option<Arc<crate::router::Router>> {
@@ -3644,18 +4111,63 @@ impl ShardSet {
     /// # Errors
     ///
     /// Returns an error if the index is missing or the shard is unavailable.
+    /// The shard a point op for `id` addresses: the owner map for a
+    /// semantically-resharded vindex, hash otherwise (an id absent from the
+    /// map is unknown; any shard answers None, hash picks one).
+    fn point_shard(&self, name: &str, id: u64) -> usize {
+        if let Some(m) = self.inner.owners.read().get(name)
+            && let Some(&(s, _)) = m.get(&id)
+        {
+            return usize::from(s);
+        }
+        shard_for(&id.to_le_bytes(), self.inner.n)
+    }
+
+    /// A routed vindex whose owner map is missing (fresh open) rebuilds it
+    /// before the first point op resolves: correctness cannot depend on a
+    /// caller remembering an init step.
+    async fn ensure_owner_map(&self, name: &str) -> Result<(), ShardError> {
+        if self.inner.routers.read().contains_key(name)
+            && !self.inner.owners.read().contains_key(name)
+        {
+            self.rebuild_owner_maps().await?;
+        }
+        Ok(())
+    }
+
     pub async fn vdel(&self, name: &str, id: u64, tenant: u128) -> Result<bool, ShardError> {
-        let shard = shard_for(&id.to_le_bytes(), self.inner.n);
+        self.ensure_owner_map(name).await?;
+        let shard = self.point_shard(name, id);
         let req = ShardReq::Vdel {
             name: name.to_owned(),
             id,
             tenant,
         };
-        match self.call(shard, req).await? {
-            ShardResp::Existed(b) => Ok(b),
-            ShardResp::Err(e) => Err(ShardError::Storage(e)),
-            _ => Err(ShardError::Unavailable),
+        let existed = match self.call(shard, req).await? {
+            ShardResp::Existed(b) => b,
+            ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+            _ => return Err(ShardError::Unavailable),
+        };
+        // A replicated id dies everywhere: the replica must not survive as a
+        // ghost the search could resurrect.
+        let replica = self
+            .inner
+            .owners
+            .read()
+            .get(name)
+            .and_then(|m| m.get(&id).and_then(|&(_, r)| r));
+        if let Some(rep) = replica {
+            self.call(usize::from(rep), ShardReq::Vdel {
+                name: name.to_owned(),
+                id,
+                tenant,
+            })
+            .await?;
         }
+        if existed && let Some(m) = self.inner.owners.write().get_mut(name) {
+            m.remove(&id);
+        }
+        Ok(existed)
     }
 
     /// Search `name` for the `k` nearest vectors to `query`.
@@ -3677,6 +4189,38 @@ impl ShardSet {
         want_payload: bool,
         filter: Option<Filter>,
     ) -> Result<Vec<(u64, f32, Option<Bytes>)>, ShardError> {
+        self.vsearch_with_probe(
+            name,
+            query,
+            k,
+            l_search,
+            tenant,
+            want_payload,
+            filter,
+            probe_default(),
+        )
+        .await
+    }
+
+    /// [`vsearch`](Self::vsearch) with an explicit probe width. With a
+    /// semantic router and `probe > 0`, an UNFILTERED search asks only the
+    /// `probe` shards whose centroids are nearest the query - the measured
+    /// coverage ceiling at probe 2 on the real corpus is 0,9965 (M2). A
+    /// filtered search always fans out to every shard: the filter's matches
+    /// are orthogonal to semantics and can live anywhere. `probe = 0` (or no
+    /// router) keeps the full fan-out.
+    #[allow(clippy::too_many_arguments)] // vsearch's params plus the probe
+    pub async fn vsearch_with_probe(
+        &self,
+        name: &str,
+        query: Vec<f32>,
+        k: usize,
+        l_search: u32,
+        tenant: u128,
+        want_payload: bool,
+        filter: Option<Filter>,
+        probe: usize,
+    ) -> Result<Vec<(u64, f32, Option<Bytes>)>, ShardError> {
         let _permit = self
             .inner
             .vsearch_admission
@@ -3691,8 +4235,28 @@ impl ShardSet {
         // The client waits for the scatter, every reply, and the merge: that
         // whole span is the search, and it is what the histogram must observe.
         let started = std::time::Instant::now();
-        let mut pending = Vec::with_capacity(self.inner.n);
-        for sender in &self.inner.senders {
+        let targets: Vec<usize> = match (&filter, probe, self.router(name)) {
+            (None, p, Some(router)) if p > 0 && p < self.inner.n => {
+                let cn = |v: &[f32]| {
+                    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+                    v.iter().map(|x| x / n).collect::<Vec<f32>>()
+                };
+                let qn = cn(&query);
+                let mut sims: Vec<(f32, usize)> = (0..router.k)
+                    .map(|j| {
+                        let c = &router.centroids[j * router.dim..(j + 1) * router.dim];
+                        let s: f32 = qn.iter().zip(c).map(|(a, b)| a * b).sum();
+                        (s, j)
+                    })
+                    .collect();
+                sims.sort_by(|a, b| b.0.total_cmp(&a.0));
+                sims.into_iter().take(p).map(|(_, j)| j).collect()
+            }
+            _ => (0..self.inner.n).collect(),
+        };
+        let mut pending = Vec::with_capacity(targets.len());
+        for &shard in &targets {
+            let sender = &self.inner.senders[shard];
             let (tx, rx) = oneshot::channel();
             let req = ShardReq::Vsearch {
                 name: name.to_owned(),
@@ -3728,6 +4292,12 @@ impl ShardSet {
             return Err(ShardError::Storage(e));
         }
         merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        // Dedup by id, best score first: a mid-reshard crash can leave the
+        // same id on two shards (the move is vset-then-vdel, so a crash
+        // duplicates, never loses), and boundary overlap will do it on
+        // purpose. One id, one hit.
+        let mut seen = ahash::AHashSet::new();
+        merged.retain(|&(id, _, _)| seen.insert(id));
         merged.truncate(k);
         // Shard 0 by convention: a scattered op belongs to no single shard.
         skeg_telemetry::record_op(skeg_telemetry::Op::VSearch, 0, started.elapsed());
@@ -5883,6 +6453,229 @@ mod tests {
                 > folds_before,
             "nothing reclaimed the heavily-dead base"
         );
+    }
+
+    /// A reshard moves every vector to its semantic owner, point ops keep
+    /// working through the id-owner map, and a reopen rebuilds the map.
+    #[tokio::test]
+    async fn reshard_moves_clusters_to_their_owners_and_ops_survive() {
+        let dir = TempDir::new().unwrap();
+        let open = || {
+            ShardSet::open_mode_with_workers(
+                dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap()
+        };
+        let shards = open();
+        shards.vindex_create("rs", 8, 4, 1).await.unwrap();
+        // Two orthogonal clusters, ids interleaved so hash placement mixes them.
+        let vec_for = |id: u64| {
+            let mut v = vec![0.05f32; 8];
+            v[(id % 2) as usize] = 1.0;
+            v
+        };
+        for id in 0..400u64 {
+            shards.vset("rs", id, vec_for(id), 0, None, None).await.unwrap();
+        }
+        let moved = shards.reshard("rs", 0.25, 10).await.expect("reshard");
+        assert!(moved > 0, "an interleaved layout must move rows");
+
+        // Each shard now holds one cluster: per-shard counts are ~even and
+        // ids of the same parity live together.
+        let router = shards.router("rs").expect("router trained by reshard");
+        let owner_even = router.assign(&vec_for(0));
+        let owner_odd = router.assign(&vec_for(1));
+        assert_ne!(owner_even, owner_odd, "clusters must have distinct owners");
+
+        // Point ops after the move: get finds every id, delete works.
+        for id in [0u64, 1, 199, 398, 399] {
+            assert_eq!(
+                shards.vget("rs", id).await.unwrap().expect("live id"),
+                vec_for(id),
+                "id {id} lost or corrupted by the move"
+            );
+        }
+        assert!(shards.vdel("rs", 42, 0).await.unwrap());
+        assert!(shards.vget("rs", 42).await.unwrap().is_none());
+        // Overwrite an id with a vector of the OTHER cluster: it must follow
+        // its semantics to the other shard and stay unique.
+        shards.vset("rs", 7, vec_for(0), 0, None, None).await.unwrap();
+        assert_eq!(shards.vget("rs", 7).await.unwrap().unwrap(), vec_for(0));
+
+        // Search still finds the right cluster.
+        let hits = shards
+            .vsearch("rs", vec_for(3), 5, 0, 0, false, None)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().all(|&(id, _, _)| id % 2 == 1 || id == 7),
+            "odd-cluster query must return odd ids (or the re-homed 7)"
+        );
+        drop(shards);
+
+        // Reopen: the id-owner map rebuilds and EVERY id resolves (a weak
+        // spot-check here once passed on a 50% hash-fallback coincidence).
+        let re = open();
+        for id in 0..400u64 {
+            if id == 42 {
+                assert!(re.vget("rs", id).await.unwrap().is_none(), "delete survives");
+            } else if id == 7 {
+                assert_eq!(re.vget("rs", 7).await.unwrap().unwrap(), vec_for(0));
+            } else {
+                assert_eq!(
+                    re.vget("rs", id).await.unwrap().unwrap_or_default(),
+                    vec_for(id),
+                    "id {id} unreachable after reopen"
+                );
+            }
+        }
+    }
+
+    /// Targeted overlap: boundary rows (small margin between their two
+    /// nearest centroids) get a replica on the second shard; probe-2 search
+    /// then finds them from either side, deletes remove both copies, and an
+    /// overwrite cannot resurrect a stale replica.
+    #[tokio::test]
+    async fn targeted_overlap_replicates_boundary_rows_and_ops_stay_exact() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            2,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        shards.vindex_create("ov", 8, 4, 1).await.unwrap();
+        // Two clusters plus BOUNDARY rows sitting between them.
+        let cluster = |c: usize| {
+            let mut v = vec![0.05f32; 8];
+            v[c] = 1.0;
+            v
+        };
+        let boundary = |seed: u64| {
+            let mut v = vec![0.05f32; 8];
+            v[0] = 0.72 + (seed as f32) * 1e-3;
+            v[1] = 0.70;
+            v
+        };
+        for id in 0..300u64 {
+            shards.vset("ov", id, cluster((id % 2) as usize), 0, None, None).await.unwrap();
+        }
+        for id in 300..340u64 {
+            shards.vset("ov", id, boundary(id), 0, None, None).await.unwrap();
+        }
+        shards.reshard("ov", 0.25, 10).await.unwrap();
+        // Tau comes from the trained router's own geometry: between the
+        // boundary rows' margin and the cluster cores' margin, so the test
+        // asserts SELECTIVITY instead of guessing a constant.
+        let router = shards.router("ov").expect("router");
+        let margin = |v: &[f32]| {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let qn: Vec<f32> = v.iter().map(|x| x / n).collect();
+            let mut sims: Vec<f32> = (0..router.k)
+                .map(|j| {
+                    let c = &router.centroids[j * router.dim..(j + 1) * router.dim];
+                    qn.iter().zip(c).map(|(a, b)| a * b).sum()
+                })
+                .collect();
+            sims.sort_by(f32::total_cmp);
+            sims[router.k - 1] - sims[router.k - 2]
+        };
+        let m_boundary = margin(&boundary(320));
+        let m_core = margin(&cluster(0));
+        assert!(
+            m_boundary < m_core,
+            "boundary rows must sit nearer the frontier ({m_boundary} vs {m_core})"
+        );
+        let tau = (m_boundary + m_core) / 2.0;
+        let replicated = shards.overlap("ov", tau).await.expect("overlap");
+        assert!(
+            replicated >= 30 && replicated < 200,
+            "overlap at tau {tau} must catch the ~40 boundary rows, not the cores              (replicated {replicated})"
+        );
+
+        // A probe-2 search from the boundary finds boundary ids.
+        let hits = shards
+            .vsearch_with_probe("ov", boundary(320), 10, 0, 0, false, None, 1)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().filter(|&&(id, _, _)| id >= 300).count() >= 5,
+            "probe-1 from the boundary must see replicated boundary rows"
+        );
+        // No duplicate ids in results.
+        let mut ids: Vec<u64> = hits.iter().map(|&(id, _, _)| id).collect();
+        let n_before = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), n_before, "merge must dedup replicas");
+
+        // Delete removes BOTH copies.
+        assert!(shards.vdel("ov", 320, 0).await.unwrap());
+        assert!(shards.vget("ov", 320).await.unwrap().is_none());
+        let hits = shards
+            .vsearch_with_probe("ov", boundary(320), 10, 0, 0, false, None, 0)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().all(|&(id, _, _)| id != 320),
+            "a deleted id must not survive as a replica ghost"
+        );
+        // Overwrite lands one logical copy (replica of the old value gone).
+        shards.vset("ov", 321, cluster(0), 0, None, None).await.unwrap();
+        assert_eq!(shards.vget("ov", 321).await.unwrap().unwrap(), cluster(0));
+    }
+
+    /// Routed probing: with a router, an unfiltered search asks only the
+    /// top-P shards and returns the same answers as the full fan-out for
+    /// in-cluster queries; probe=0 keeps the full fan-out.
+    #[tokio::test]
+    async fn routed_probe_matches_full_fanout_for_cluster_queries() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            4,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        shards.vindex_create("pr", 16, 4, 1).await.unwrap();
+        let vec_for = |id: u64| {
+            let mut v = vec![0.02f32; 16];
+            v[(id % 4) as usize] = 1.0;
+            v[(4 + id % 4) as usize] = 0.5;
+            v
+        };
+        for id in 0..800u64 {
+            shards.vset("pr", id, vec_for(id), 0, None, None).await.unwrap();
+        }
+        shards.reshard("pr", 0.25, 10).await.unwrap();
+        for probe_q in 0..4u64 {
+            let q = vec_for(probe_q);
+            let full = shards
+                .vsearch_with_probe("pr", q.clone(), 10, 0, 0, false, None, 0)
+                .await
+                .unwrap();
+            let probed = shards
+                .vsearch_with_probe("pr", q, 10, 0, 0, false, None, 2)
+                .await
+                .unwrap();
+            let ids = |v: &Vec<(u64, f32, Option<Bytes>)>| {
+                let mut s: Vec<u64> = v.iter().map(|&(id, _, _)| id).collect();
+                s.sort_unstable();
+                s
+            };
+            assert_eq!(
+                ids(&full),
+                ids(&probed),
+                "probe=2 must match full fan-out for cluster query {probe_q}"
+            );
+        }
     }
 
     /// Training the router samples every shard, writes the sidecar, and a
