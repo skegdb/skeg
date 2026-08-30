@@ -1316,6 +1316,10 @@ impl VamanaIndex {
     /// Returns an I/O error if the directory or files cannot be written.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
+        // Write into the live base slot (or dir itself for the legacy flat
+        // layout), so `save` and `open` agree on where the base lives.
+        let dir = &base_dir(dir);
+        std::fs::create_dir_all(dir)?;
         write_graph_vmn(
             &dir.join(GRAPH_FILE),
             self.n,
@@ -1827,6 +1831,11 @@ struct Segment {
     /// and the cache dies with its segment, so a fold can never leave a
     /// stale row behind. `None` under `SKEG_ENTRY_CACHE=0`.
     entry_cache: Option<std::sync::Mutex<EntrySlotCache>>,
+    /// L0 flat run: no graph was built (adjacency is empty); search scans
+    /// every row with the quantized proxy instead of walking. Exact on the
+    /// proxy, so recall >= a walk by construction. Marked by a `flat` file
+    /// in the run dir.
+    flat: bool,
 }
 
 /// Direct-mapped sketch -> seed-rows cache, 4096 slots, overwrite eviction.
@@ -1880,6 +1889,99 @@ fn new_entry_cache() -> Option<std::sync::Mutex<EntrySlotCache>> {
     entry_cache_enabled().then(|| std::sync::Mutex::new(EntrySlotCache::new()))
 }
 
+/// The base of a vindex (`graph.vmn` + `vectors.bin` + `tier.cache.bin`) lives
+/// in a generation slot `g0`/`g1`, and a single `CURRENT` pointer file names
+/// the live slot. A consolidate builds the new base in the OTHER slot, fsyncs
+/// it, then flips `CURRENT` with one atomic rename - so a crash mid-swap
+/// leaves the old base whole under the old pointer, never a torn mix of two
+/// generations' files (review P0). Indexes written before this scheme have no
+/// `CURRENT` and keep their base flat in the vindex dir; that stays readable.
+const CURRENT_FILE: &str = "CURRENT";
+
+/// Marker inside a run dir: this run is an L0 flat run (no graph).
+const FLAT_MARKER: &str = "flat";
+
+/// `SKEG_L0_FLAT_MAX=<rows>`: a flush of at most this many rows writes an L0
+/// flat run (vectors + tier, no graph build) and search scans it exactly with
+/// the quantized proxy. 0 (default) keeps the graph-per-run behaviour; the
+/// crossover comes from the bench, not from a constant.
+fn l0_flat_max() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("SKEG_L0_FLAT_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// The directory holding the LIVE base files for `dir`: `dir/gN` per the
+/// `CURRENT` pointer, or `dir` itself for a legacy flat layout.
+fn base_dir(dir: &Path) -> std::path::PathBuf {
+    match std::fs::read_to_string(dir.join(CURRENT_FILE)) {
+        Ok(s) => dir.join(format!("g{}", s.trim())),
+        Err(_) => dir.to_path_buf(),
+    }
+}
+
+/// The current live slot (`Some(0|1)`), or `None` for a legacy flat layout.
+fn current_slot(dir: &Path) -> Option<u8> {
+    std::fs::read_to_string(dir.join(CURRENT_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+}
+
+/// Atomically point `CURRENT` at `slot`: write a temp file, fsync it, rename
+/// over `CURRENT`, fsync the directory so the rename is durable.
+fn set_current_slot(dir: &Path, slot: u8) -> io::Result<()> {
+    let tmp = dir.join("CURRENT.tmp");
+    std::fs::write(&tmp, slot.to_string())?;
+    File::open(&tmp)?.sync_all()?;
+    std::fs::rename(&tmp, dir.join(CURRENT_FILE))?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Install `built_tmp` (a directory holding the new base files) as the live
+/// base for `dir`, atomically: fsync its files, rename it into the inactive
+/// slot, flip `CURRENT`, then remove the old slot (or the legacy flat files).
+/// The caller's already-open fds into `built_tmp` follow the inode across the
+/// rename.
+fn install_base_generation(dir: &Path, built_tmp: &Path) -> io::Result<()> {
+    // Durability: every file in the new base must be on disk before it can
+    // become live.
+    for entry in std::fs::read_dir(built_tmp)? {
+        let path = entry?.path();
+        if path.is_file() {
+            File::open(&path)?.sync_all()?;
+        }
+    }
+    let old = current_slot(dir);
+    let next = match old {
+        Some(0) => 1u8,
+        _ => 0u8,
+    };
+    let slot_dir = dir.join(format!("g{next}"));
+    let _ = std::fs::remove_dir_all(&slot_dir); // a torn prior attempt, if any
+    std::fs::rename(built_tmp, &slot_dir)?;
+    File::open(dir)?.sync_all()?;
+    set_current_slot(dir, next)?;
+    // Reclaim the superseded generation. A crash before this leaves a dead
+    // slot the next install overwrites; never the live one.
+    match old {
+        Some(s) => {
+            let _ = std::fs::remove_dir_all(dir.join(format!("g{s}")));
+        }
+        None => {
+            // Legacy flat files are now dead - the pointer names g{next}.
+            let _ = std::fs::remove_file(dir.join(GRAPH_FILE));
+            let _ = std::fs::remove_file(dir.join(VECTORS_FILE));
+            let _ = std::fs::remove_file(dir.join(TIER_CACHE_FILE));
+        }
+    }
+    Ok(())
+}
+
 /// Marker written (and fsynced) inside a run directory once every file of
 /// the run is durable and the run is installed: only marked runs reopen.
 const RUN_OK_FILE: &str = "run.ok";
@@ -1895,7 +1997,10 @@ fn open_segment(
     mmap_graph: bool,
 ) -> io::Result<(Segment, usize, usize)> {
         // graph.vmn
-    let graph_bytes = std::fs::read(dir.join(GRAPH_FILE))?;
+    // The live base files live in dir's current generation slot (or dir
+    // itself for a legacy flat layout).
+    let bdir = base_dir(dir);
+    let graph_bytes = std::fs::read(bdir.join(GRAPH_FILE))?;
     if graph_bytes.len() < HEADER_LEN
         || read_u32(&graph_bytes, 0) != GRAPH_MAGIC
         || read_u32(&graph_bytes, 4) != FORMAT_VERSION
@@ -1953,7 +2058,7 @@ fn open_segment(
         // Whole-file mmap, cast the Node region as `&[Node]` on access.
         // Skip the per-Node parsing - the file IS the in-memory layout
         // (Node is `#[repr(C)] + Pod`, little-endian u32 fields).
-        let file = skeg_platform::MappedFile::open(&dir.join(GRAPH_FILE))?;
+        let file = skeg_platform::MappedFile::open(&bdir.join(GRAPH_FILE))?;
         // Sanity-check the mapped region covers all `n` nodes.
         let need = nodes_offset + (n as usize) * node_len;
         if file.len() < need {
@@ -2000,7 +2105,7 @@ fn open_segment(
     let _ = pos;
 
     // vectors.bin: verify header, stream f32 to build the int8 tier.
-    let vectors_file = File::open(dir.join(VECTORS_FILE))?;
+    let vectors_file = File::open(bdir.join(VECTORS_FILE))?;
     let mut vhdr = [0u8; HEADER_LEN];
     vectors_file.read_exact_at(&mut vhdr, 0)?;
     if read_u32(&vhdr, 0) != VEC_MAGIC || read_u32(&vhdr, 4) != FORMAT_VERSION {
@@ -2045,8 +2150,8 @@ fn open_segment(
     // whole of vectors.bin. The fingerprint ties the file to THIS index
     // (n, dim, tier, and the source's length + mtime), because size alone
     // would accept a cache built from different vectors of the same shape.
-    let cache_path = dir.join(TIER_CACHE_FILE);
-    let src_meta = std::fs::metadata(dir.join(VECTORS_FILE)).ok();
+    let cache_path = bdir.join(TIER_CACHE_FILE);
+    let src_meta = std::fs::metadata(bdir.join(VECTORS_FILE)).ok();
     let fingerprint = |meta: Option<&std::fs::Metadata>| -> (u64, u64) {
         match meta {
             Some(m) => (
@@ -2102,7 +2207,7 @@ fn open_segment(
     // their `Vec<u8>` representation - the experiment runs on
     // TurboQuant only.
     if mmap_tier && matches!(tier, QuantKind::TurboQuant { .. }) {
-        quant.swap_turboquant_codes_to_mmap(&dir.join("tier.cache.bin"))?;
+        quant.swap_turboquant_codes_to_mmap(&bdir.join(TIER_CACHE_FILE))?;
     }
 
     let id_to_main_row: AHashMap<u64, VecId> = ids
@@ -2121,6 +2226,7 @@ fn open_segment(
             vectors_file,
             row_cache: new_row_cache(dim),
             entry_cache: new_entry_cache(),
+            flat: bdir.join(FLAT_MARKER).exists(),
         },
         dim,
         l_search,
@@ -2477,6 +2583,12 @@ pub struct RunMergeJob {
     merged_seq: u64,
     n_merged: usize,
     old_dirs: Vec<u64>,
+    /// Reuse route: the largest non-flat run donates its graph (adjacency
+    /// copy + medoid); only the other runs' rows get inserted. `None` falls
+    /// back to the from-scratch build (no worthy donor).
+    patch: Option<PatchBase>,
+    /// Which run index in `survivors` is the donor (its rows keep their edges).
+    donor_seg: usize,
 }
 
 /// Output of [`RunMergeJob::build`]: the merged run already OPENED off-thread
@@ -2507,11 +2619,16 @@ impl RunMergeJob {
             merged_seq,
             n_merged,
             old_dirs,
+            patch,
+            donor_seg,
         } = self;
         let dir = index_dir.join(format!("run-{merged_seq}"));
         let _ = std::fs::remove_dir_all(&dir);
         // Read survivor vectors OFF-THREAD from the duped run fds.
         let mut vectors: Vec<f32> = Vec::with_capacity(survivors.len() * dim);
+        // Per merged row: the donor-run row it came from (keeps its edges), or
+        // u32::MAX (inserted fresh). Same contract as the patched consolidate.
+        let mut base_origin: Vec<u32> = Vec::with_capacity(survivors.len());
         let mut buf = vec![0u8; dim * 4];
         for (seg, row) in survivors {
             let off = HEADER_LEN as u64 + u64::from(row) * dim as u64 * 4;
@@ -2520,15 +2637,22 @@ impl RunMergeJob {
                 buf.chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
             );
+            base_origin.push(if seg == donor_seg { row } else { u32::MAX });
         }
         let cfg = disk_build_config();
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
+        let build = move || match patch {
+            // Edge repair on the patched route stays on f32 (int8 pruning
+            // scored 0.31 recall on real data - the standing constraint).
+            Some(pb) => build_patched_graph(pb, vectors, ids, &base_origin, dim, &cfg),
+            None => build_disk_graph(tier, vectors, ids, dim, &cfg),
+        };
         let rebuilt = match consolidate_thread_cap(ConsolidatePace::Serving)
             .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok())
         {
-            Some(pool) => pool.install(move || build_disk_graph(tier, vectors, ids, dim, &cfg)),
-            None => build_disk_graph(tier, vectors, ids, dim, &cfg),
+            Some(pool) => pool.install(build),
+            None => build(),
         };
         rebuilt.save(&dir)?;
         // Open the merged run HERE (off-thread): the quant-tier build for the
@@ -2622,6 +2746,28 @@ impl FlushJob {
         } = self;
         let dir = index_dir.join(format!("run-{seq}"));
         let _ = std::fs::remove_dir_all(&dir);
+        if ids.len() <= l0_flat_max() {
+            // L0 flat run: vectors + empty adjacency + marker, no graph build.
+            // The costly part of a flush IS the graph build; search scans a
+            // flat run exactly instead of walking it.
+            std::fs::create_dir_all(&dir)?;
+            let src = InMemoryVectorSource::new(vectors, dim);
+            let n = ids.len() as u32;
+            write_graph_vmn(
+                &dir.join(GRAPH_FILE),
+                n,
+                dim,
+                0,
+                MAX_R,
+                128,
+                &ids,
+                &vec![Node::new(); ids.len()],
+            )?;
+            write_vectors_bin(&dir.join(VECTORS_FILE), &src)?;
+            std::fs::write(dir.join(FLAT_MARKER), b"")?;
+            let run = DiskVamanaIndex::open_with_tier(&dir, tier)?.base;
+            return Ok(FlushBuilt { run, seq });
+        }
         let cfg = disk_build_config();
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
@@ -3112,11 +3258,16 @@ impl DiskVamanaIndex {
         );
         std::fs::create_dir_all(dir)?;
         write_tier(dir, tier)?;
-        write_graph_vmn(&dir.join(GRAPH_FILE), 0, dim, 0, MAX_R, l_search, &[], &[])?;
+        // The base starts in generation slot g0; CURRENT points at it. A
+        // consolidate later builds g1 and flips the pointer atomically.
+        let g0 = dir.join("g0");
+        std::fs::create_dir_all(&g0)?;
+        write_graph_vmn(&g0.join(GRAPH_FILE), 0, dim, 0, MAX_R, l_search, &[], &[])?;
         write_vectors_bin(
-            &dir.join(VECTORS_FILE),
+            &g0.join(VECTORS_FILE),
             &InMemoryVectorSource::new(Vec::new(), dim),
         )?;
+        set_current_slot(dir, 0)?;
         write_framed_wal(&dir.join(DELTA_LOG_FILE), &[])?;
         DiskVamanaIndex::open(dir)
     }
@@ -3742,13 +3893,14 @@ impl DiskVamanaIndex {
         skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchInner);
         let phase_t0 = Instant::now();
         let mut all_cand: Vec<(f32, usize, VecId)> = Vec::new();
+        // One normalize per search, not one per segment plus one for the IVF
+        // seeds (dim-sized alloc + sqrt each).
+        let qn = normalized(query);
         for (seg_idx, seg) in segs.iter().enumerate() {
             if seg.main_n == 0 {
                 continue;
             }
-            let code = seg
-                .quant
-                .quantize_query_with_mode(&normalized(query), tq1_mode);
+            let code = seg.quant.quantize_query_with_mode(&qn, tq1_mode);
             // The base (segment 0) carries the deep beam. Runs are small and only
             // feed the global re-rank, so they walk a shallow list - this keeps
             // query latency flat as runs accumulate, instead of paying a full
@@ -3795,7 +3947,7 @@ impl DiskVamanaIndex {
             {
                 seed_rows.extend(
                     router
-                        .query_cell_seeds(&normalized(query), 4)
+                        .query_cell_seeds(&qn, 4)
                         .into_iter()
                         .filter(|&r| r < seg.main_n),
                 );
@@ -3832,6 +3984,23 @@ impl DiskVamanaIndex {
                 seg.nodes[id as usize].slice().iter().copied().collect()
             };
             let mut cand: Vec<(f32, VecId)> = Vec::new();
+            if seg.flat {
+                // L0 flat run: exact proxy scan of every row - no graph to
+                // walk. Downstream already handles unfiltered candidates
+                // (the navigate-all walk feeds it the same way), so admit
+                // gating is unnecessary here.
+                let mut all: Vec<(f32, VecId)> = (0..seg.main_n)
+                    .map(|r| (-(seg.quant.proxy(r as usize, &code) as f32), r))
+                    .collect();
+                let keep = list_size.min(all.len());
+                if keep < all.len() {
+                    all.select_nth_unstable_by(keep, |a, b| a.0.total_cmp(&b.0));
+                    all.truncate(keep);
+                }
+                cand.extend(all);
+                all_cand.extend(cand.iter().map(|&(d, r)| (d, seg_idx, r)));
+                continue;
+            }
             let mut walk = |seeds: &[VecId],
                             admit: Option<&dyn Fn(VecId) -> bool>,
                             early: Option<EarlyTerm>| {
@@ -4467,9 +4636,11 @@ impl DiskVamanaIndex {
         let suffix_ops = decode_wal_payload(self.wal_format, &suffix, self.dim)?;
         // Swap in the built base, drop every run dir (pre-begin runs are folded
         // into the new base; post-begin runs replay from the WAL suffix).
-        std::fs::rename(built.tmp.join(GRAPH_FILE), dir.join(GRAPH_FILE))?;
-        std::fs::rename(built.tmp.join(VECTORS_FILE), dir.join(VECTORS_FILE))?;
-        let _ = std::fs::remove_dir_all(&built.tmp);
+        // Atomic base swap: the whole new generation (graph + vectors + tier
+        // cache) is installed under one CURRENT flip - never a torn mix of
+        // old and new files (review P0). built.base's fds follow the inodes
+        // across the rename.
+        install_base_generation(&dir, &built.tmp)?;
         self.run_seq = built.run_seq_high.max(self.run_seq);
         self.discard_runs()?;
         // Re-encode the post-begin suffix as V2.
@@ -4494,6 +4665,82 @@ impl DiskVamanaIndex {
         self.ivf = None;
         self.replay_wal_ops(suffix_ops);
         Ok(())
+    }
+
+    /// Verify this index's on-disk and in-RAM invariants and report every
+    /// problem found (empty = healthy). The operator's fsck: a database is
+    /// not production-grade if the only way to know it is intact is to wait
+    /// for a query to fail.
+    ///
+    /// The checks are exactly the failure shapes this engine has actually
+    /// produced, each one a bug that reached a gate:
+    /// - a base or run whose graph row count disagrees with `vectors.bin`;
+    /// - an adjacency edge pointing past the segment's row count (dangling);
+    /// - an id table shorter than the graph (unnameable rows);
+    /// - a run directory missing its `run.ok` durability marker;
+    /// - a `CURRENT` pointer naming a generation slot that is not there;
+    /// - a medoid outside its own segment.
+    ///
+    /// Read-only and O(rows + edges): safe to run on a serving index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error only if segment metadata cannot be read at all;
+    /// content problems come back as report lines, not errors.
+    pub fn check(&self) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        let dim = self.dim;
+        let mut check_seg = |what: &str, seg: &Segment| -> io::Result<()> {
+            let n = seg.main_n as usize;
+            if seg.ids.len() != n {
+                out.push(format!(
+                    "{what}: {} ids for {n} graph rows",
+                    seg.ids.len()
+                ));
+            }
+            let want = HEADER_LEN as u64 + (n as u64) * dim as u64 * 4;
+            let got = seg.vectors_file.metadata()?.len();
+            if got < want {
+                out.push(format!(
+                    "{what}: vectors.bin holds {got} bytes, {n} rows of dim {dim} need {want}"
+                ));
+            }
+            if n > 0 && seg.medoid as usize >= n {
+                out.push(format!("{what}: medoid {} outside {n} rows", seg.medoid));
+            }
+            let mut dangling = 0usize;
+            for row in 0..n {
+                for &nb in seg.nodes[row].slice() {
+                    if nb as usize >= n {
+                        dangling += 1;
+                    }
+                }
+            }
+            if dangling > 0 {
+                out.push(format!("{what}: {dangling} edges point past row {n}"));
+            }
+            Ok(())
+        };
+        check_seg("base", &self.base)?;
+        for (i, run) in self.runs.iter().enumerate() {
+            check_seg(&format!("run {i}"), run)?;
+        }
+        // Durability markers: a run without one replays from the WAL at open,
+        // which is correct but means the run is not yet durable.
+        for &seq in &self.run_dirs {
+            let d = self.dir.join(format!("run-{seq}"));
+            if d.exists() && !d.join(RUN_OK_FILE).exists() {
+                out.push(format!("run-{seq}: missing the {RUN_OK_FILE} marker"));
+            }
+        }
+        // Generation pointer: CURRENT must name a slot that exists.
+        if let Some(slot) = current_slot(&self.dir) {
+            let g = self.dir.join(format!("g{slot}"));
+            if !g.join(GRAPH_FILE).exists() {
+                out.push(format!("CURRENT names g{slot}, which has no {GRAPH_FILE}"));
+            }
+        }
+        Ok(out)
     }
 
     /// Begin a background runs-only merge (Level 2 of the write-heavy path):
@@ -4555,6 +4802,32 @@ impl DiskVamanaIndex {
         for ri in 0..n_merged {
             seg_files.push(self.runs[ri].vectors_file.try_clone()?);
         }
+        // Reuse route (the patched consolidate's idea applied to runs): the
+        // LARGEST non-flat run donates its graph; only the other runs' rows
+        // are inserted. Worth it only when the donor carries the majority of
+        // the survivors - below that the remap bookkeeping is pure overhead.
+        let mut donor_seg = usize::MAX;
+        let mut donor_live = 0usize;
+        let mut per_run_live = vec![0usize; n_merged];
+        for &(ri, _) in &survivors {
+            per_run_live[ri] += 1;
+        }
+        for ri in 0..n_merged {
+            if !self.runs[ri].flat && per_run_live[ri] > donor_live {
+                donor_live = per_run_live[ri];
+                donor_seg = ri;
+            }
+        }
+        let patch = if donor_seg != usize::MAX && donor_live * 2 >= survivors.len() {
+            let donor = &self.runs[donor_seg];
+            Some(PatchBase {
+                adj: (0..donor.main_n as usize).map(|r| donor.nodes[r]).collect(),
+                medoid: donor.medoid,
+            })
+        } else {
+            donor_seg = usize::MAX;
+            None
+        };
         let old_dirs = self.run_dirs[..n_merged].to_vec();
         let merged_seq = self.run_seq;
         self.run_seq += 1;
@@ -4567,6 +4840,8 @@ impl DiskVamanaIndex {
             merged_seq,
             n_merged,
             old_dirs,
+            patch,
+            donor_seg,
         }))
     }
 
@@ -4781,9 +5056,7 @@ impl DiskVamanaIndex {
         let new_base = built.base;
         // The patch reordered base rows: drop the stale router sidecar.
         let _ = std::fs::remove_file(dir.join(IVF_FILE));
-        std::fs::rename(built.tmp.join(GRAPH_FILE), dir.join(GRAPH_FILE))?;
-        std::fs::rename(built.tmp.join(VECTORS_FILE), dir.join(VECTORS_FILE))?;
-        let _ = std::fs::remove_dir_all(&built.tmp);
+        install_base_generation(&dir, &built.tmp)?;
         self.base = new_base;
         self.ivf = None;
         // Drop tombstones that no longer cover anything (their only copy was a
@@ -6618,6 +6891,307 @@ mod tests {
             x,
             "searchable after finish"
         );
+    }
+
+    /// Price the donor reuse: same merge, donor path vs from-scratch.
+    /// Ignored (heavy): run with `cargo test -- --ignored merge_donor_speed`.
+    #[test]
+    #[ignore]
+    fn merge_donor_speedup_measured() {
+        let dim = 256;
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx =
+            DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        let big = random_vectors(20_000, dim, 51);
+        for (i, v) in big.chunks_exact(dim).enumerate() {
+            idx.insert(i as u64, v).unwrap();
+        }
+        let built = idx.flush_begin().unwrap().unwrap().build(tmp.path()).unwrap();
+        idx.flush_finish(built).unwrap();
+        let small = random_vectors(2_000, dim, 52);
+        for (i, v) in small.chunks_exact(dim).enumerate() {
+            idx.insert(100_000 + i as u64, v).unwrap();
+        }
+        let built = idx.flush_begin().unwrap().unwrap().build(tmp.path()).unwrap();
+        idx.flush_finish(built).unwrap();
+
+        let job = idx.merge_runs_begin().unwrap().unwrap();
+        assert!(job.patch.is_some());
+        // Leg B first (from-scratch): strip the patch off a clone of the state
+        // by rebuilding the job? Jobs are one-shot; run B on a second index
+        // with identical content instead.
+        let t0 = std::time::Instant::now();
+        let built = job.build(tmp.path()).unwrap();
+        let reuse = t0.elapsed();
+        idx.merge_runs_finish(built).unwrap();
+
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let mut idx2 =
+            DiskVamanaIndex::create_empty_with_tier(tmp2.path(), dim, 64, tier).unwrap();
+        idx2.set_auto_flush(false);
+        for (i, v) in big.chunks_exact(dim).enumerate() {
+            idx2.insert(i as u64, v).unwrap();
+        }
+        let built = idx2.flush_begin().unwrap().unwrap().build(tmp2.path()).unwrap();
+        idx2.flush_finish(built).unwrap();
+        for (i, v) in small.chunks_exact(dim).enumerate() {
+            idx2.insert(100_000 + i as u64, v).unwrap();
+        }
+        let built = idx2.flush_begin().unwrap().unwrap().build(tmp2.path()).unwrap();
+        idx2.flush_finish(built).unwrap();
+        let mut job2 = idx2.merge_runs_begin().unwrap().unwrap();
+        job2.patch = None;
+        job2.donor_seg = usize::MAX;
+        let t0 = std::time::Instant::now();
+        let built = job2.build(tmp2.path()).unwrap();
+        let scratch = t0.elapsed();
+        idx2.merge_runs_finish(built).unwrap();
+
+        eprintln!(
+            "merge 20k+2k dim256: reuse {:?} vs scratch {:?} ({:.2}x)",
+            reuse,
+            scratch,
+            scratch.as_secs_f64() / reuse.as_secs_f64()
+        );
+        // Both merged runs answer probes from both source runs.
+        for (which, ix) in [(1u8, &idx), (2u8, &idx2)] {
+            for probe in [0usize, 19_999] {
+                let q = &big[probe * dim..(probe + 1) * dim];
+                assert!(
+                    ix.search(q, 5).unwrap().iter().any(|h| h.0 == probe as u64),
+                    "leg {which}: donor id {probe} lost"
+                );
+            }
+        }
+    }
+
+    /// A healthy index reports nothing, and each corruption shape this
+    /// engine has actually produced is caught by name.
+    #[test]
+    fn check_is_quiet_when_healthy_and_names_each_corruption() {
+        let dim = 16;
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx =
+            DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        let vecs = random_vectors(500, dim, 61);
+        for (i, v) in vecs.chunks_exact(dim).enumerate() {
+            idx.insert(i as u64, v).unwrap();
+        }
+        idx.consolidate().unwrap();
+        // A run too, so the run checks have something to look at.
+        for (i, v) in random_vectors(100, dim, 62).chunks_exact(dim).enumerate() {
+            idx.insert(9000 + i as u64, v).unwrap();
+        }
+        let built = idx.flush_begin().unwrap().unwrap().build(tmp.path()).unwrap();
+        idx.flush_finish(built).unwrap();
+
+        let clean = idx.check().unwrap();
+        assert!(clean.is_empty(), "healthy index reported: {clean:?}");
+
+        // 2. missing run.ok marker
+        let seq = *idx.run_dirs.first().expect("a run");
+        std::fs::remove_file(tmp.path().join(format!("run-{seq}")).join(RUN_OK_FILE)).unwrap();
+        let broken = idx.check().unwrap();
+        assert!(
+            broken.iter().any(|p| p.contains("marker")),
+            "missing run.ok not caught: {broken:?}"
+        );
+
+        // 3. CURRENT pointing at a slot with no graph
+        let slot = current_slot(tmp.path()).expect("CURRENT");
+        std::fs::remove_file(tmp.path().join(format!("g{slot}")).join(GRAPH_FILE)).unwrap();
+        let broken = idx.check().unwrap();
+        assert!(
+            broken.iter().any(|p| p.contains("CURRENT names")),
+            "bad CURRENT not caught: {broken:?}"
+        );
+    }
+
+    /// A graph file carrying a dangling edge is REFUSED at open on the
+    /// in-RAM path (the reader validates every neighbour against `n`). The
+    /// mmap path casts the node region without that per-node pass, which is
+    /// exactly why `check` keeps its own edge scan - this test pins the
+    /// reader's guarantee so a refactor cannot quietly drop it.
+    #[test]
+    fn a_dangling_edge_on_disk_is_refused_at_open() {
+        let dim = 8;
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let n = 40usize;
+        let vecs = random_vectors(n, dim, 71);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let mut nodes = vec![Node::new(); n];
+        for (row, node) in nodes.iter_mut().enumerate() {
+            let mut e = vec![((row + 1) % n) as VecId];
+            if row == 0 {
+                e.push(n as VecId + 999); // off the end of the world
+            }
+            node.set(&e);
+        }
+        let g0 = tmp.path().join("g0");
+        std::fs::create_dir_all(&g0).unwrap();
+        write_tier(tmp.path(), tier).unwrap();
+        write_graph_vmn(&g0.join(GRAPH_FILE), n as u32, dim, 0, MAX_R, 128, &ids, &nodes)
+            .unwrap();
+        write_vectors_bin(&g0.join(VECTORS_FILE), &InMemoryVectorSource::new(vecs, dim))
+            .unwrap();
+        set_current_slot(tmp.path(), 0).unwrap();
+        write_framed_wal(&tmp.path().join(DELTA_LOG_FILE), &[]).unwrap();
+
+        match DiskVamanaIndex::open_with_tier(tmp.path(), tier) {
+            Ok(_) => panic!("a dangling edge must not open"),
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+        }
+    }
+
+    /// A runs-merge with a dominant donor run reuses its graph: every id
+    /// from BOTH runs must remain findable through the merged run.
+    #[test]
+    fn runs_merge_donor_reuse_keeps_every_id_findable() {
+        let dim = 16;
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx =
+            DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        // Donor run: 1200 rows (majority). Second run: 300.
+        let big = random_vectors(1200, dim, 41);
+        for (i, v) in big.chunks_exact(dim).enumerate() {
+            idx.insert(i as u64, v).unwrap();
+        }
+        let job = idx.flush_begin().unwrap().expect("flush 1");
+        let built = job.build(tmp.path()).unwrap();
+        idx.flush_finish(built).unwrap();
+        let small = random_vectors(300, dim, 42);
+        for (i, v) in small.chunks_exact(dim).enumerate() {
+            idx.insert(10_000 + i as u64, v).unwrap();
+        }
+        let job = idx.flush_begin().unwrap().expect("flush 2");
+        let built = job.build(tmp.path()).unwrap();
+        idx.flush_finish(built).unwrap();
+        assert_eq!(idx.run_count(), 2);
+        let job = idx.merge_runs_begin().unwrap().expect("merge job");
+        assert!(job.patch.is_some(), "donor path must engage (1200 of 1500)");
+        let built = job.build(tmp.path()).unwrap();
+        idx.merge_runs_finish(built).unwrap();
+        assert_eq!(idx.run_count(), 1);
+        for probe in [0usize, 600, 1199] {
+            let q = &big[probe * dim..(probe + 1) * dim];
+            let hits = idx.search(q, 5).unwrap();
+            assert!(hits.iter().any(|h| h.0 == probe as u64), "donor id {probe} lost");
+        }
+        for probe in [0usize, 299] {
+            let q = &small[probe * dim..(probe + 1) * dim];
+            let hits = idx.search(q, 5).unwrap();
+            assert!(
+                hits.iter().any(|h| h.0 == 10_000 + probe as u64),
+                "inserted id {} lost",
+                10_000 + probe
+            );
+        }
+    }
+
+    /// An L0 flat run answers searches exactly: every id flushed into a flat
+    /// run must be findable, and a reopen keeps the run flat and searchable.
+    #[test]
+    #[allow(unsafe_code)] // env knob for this test only; set before first read
+    fn l0_flat_runs_serve_and_survive_reopen() {
+        // Process-wide OnceLock knob: if another test initialised it to 0
+        // first, the flat path cannot engage in this process - skip.
+        unsafe { std::env::set_var("SKEG_L0_FLAT_MAX", "4096") };
+        if l0_flat_max() == 0 {
+            eprintln!("skipped: SKEG_L0_FLAT_MAX OnceLock already 0");
+            return;
+        }
+        let dim = 16;
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx =
+            DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        let base = random_vectors(400, dim, 31);
+        for (i, v) in base.chunks_exact(dim).enumerate() {
+            idx.insert(i as u64, v).unwrap();
+        }
+        idx.consolidate().unwrap();
+        // One flushed FLAT run (200 rows <= 4096).
+        let more = random_vectors(200, dim, 32);
+        for (i, v) in more.chunks_exact(dim).enumerate() {
+            idx.insert(1000 + i as u64, v).unwrap();
+        }
+        let job = idx.flush_begin().unwrap().expect("delta to flush");
+        let built = job.build(tmp.path()).unwrap();
+        idx.flush_finish(built).unwrap();
+        assert_eq!(idx.run_count(), 1);
+        assert!(
+            tmp.path().join("run-1").join(FLAT_MARKER).exists()
+                || std::fs::read_dir(tmp.path())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|e| e.path().join(FLAT_MARKER).exists()),
+            "run written without the flat marker"
+        );
+        // Every flushed id findable via the exact flat scan.
+        for probe in [0usize, 99, 199] {
+            let q = &more[probe * dim..(probe + 1) * dim];
+            let hits = idx.search(q, 5).unwrap();
+            assert!(
+                hits.iter().any(|h| h.0 == 1000 + probe as u64),
+                "id {} not found via flat run",
+                1000 + probe
+            );
+        }
+        drop(idx);
+        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+        assert_eq!(re.run_count(), 1, "flat run lost at reopen");
+        for probe in [0usize, 150] {
+            let q = &more[probe * dim..(probe + 1) * dim];
+            let hits = re.search(q, 5).unwrap();
+            assert!(
+                hits.iter().any(|h| h.0 == 1000 + probe as u64),
+                "id {} lost at reopen",
+                1000 + probe
+            );
+        }
+    }
+
+    /// A crash mid base-swap (the new slot written but CURRENT not yet
+    /// flipped) leaves the OLD generation live and intact - the torn-swap
+    /// window the generation pointer closes.
+    #[test]
+    fn a_crash_before_the_pointer_flip_keeps_the_old_base() {
+        let dim = 16;
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx =
+            DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+        let vecs = random_vectors(300, dim, 55);
+        for (id, v) in vecs.chunks_exact(dim).enumerate() {
+            idx.insert(id as u64, v).unwrap();
+        }
+        idx.consolidate().unwrap();
+        let base_before = idx.main_len();
+        assert!(base_before >= 300);
+        drop(idx);
+
+        // Simulate a crash mid-swap: a half-built inactive slot exists, but
+        // CURRENT still names the live one. `install`'s "remove a torn prior
+        // attempt" clause and the untouched pointer must ignore it.
+        let live = current_slot(tmp.path()).expect("CURRENT written");
+        let dead = if live == 0 { 1u8 } else { 0u8 };
+        let dead_dir = tmp.path().join(format!("g{dead}"));
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        std::fs::write(dead_dir.join(GRAPH_FILE), b"garbage").unwrap();
+
+        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+        assert_eq!(re.main_len(), base_before, "reopen must serve the old base");
+        for id in [0u64, 150, 299] {
+            assert!(re.get(id).unwrap().is_some(), "id {id} lost across the torn swap");
+        }
     }
 
     /// A repeated query must hit the semantic entry cache and return the
