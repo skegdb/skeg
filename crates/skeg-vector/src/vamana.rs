@@ -225,6 +225,21 @@ pub fn set_speed_enabled(enable: bool) -> Result<(), SpeedAlreadySet> {
 /// [`set_speed_enabled`]; `SKEG_SPEED` env var is a fallback for tests
 /// and ad-hoc invocations that have no Rust API access (e.g. running a
 /// bench harness against an externally built server).
+/// Stability window for the early-terminated walk: stop after this many
+/// consecutive expansions leave the top-`k` signature unchanged. The recall
+/// vs walk-time knob: 5 measured -1,4pt recall for walk/3 at 150k mxbai;
+/// wider windows trade time back for recall. `SKEG_SPEED_WINDOW` overrides.
+fn speed_window() -> usize {
+    static W: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("SKEG_SPEED_WINDOW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&w| w >= 1)
+            .unwrap_or(5)
+    })
+}
+
 fn speed_enabled() -> bool {
     *SPEED_FLAG.get_or_init(|| {
         matches!(
@@ -1274,7 +1289,7 @@ impl VamanaIndex {
         let sig_k = (k * 4).max(32).min(list_size);
         let early = speed_enabled().then_some(EarlyTerm {
             k: sig_k,
-            window: 5,
+            window: speed_window(),
         });
         let list = greedy_search(
             &[self.medoid],
@@ -1805,6 +1820,57 @@ struct Segment {
     /// wholesale - so the cache dies with its segment and can never serve a
     /// stale row. `None` when the budget is zero.
     row_cache: Option<std::sync::Mutex<RowSlotCache>>,
+    /// Semantic entry cache: query sketch -> the base rows where similar
+    /// queries landed, used as extra walk seeds so a repeated or similar
+    /// query starts near its answer instead of at the medoid. Extra seeds
+    /// only ADD candidates, so recall cannot drop; rows are segment-local
+    /// and the cache dies with its segment, so a fold can never leave a
+    /// stale row behind. `None` under `SKEG_ENTRY_CACHE=0`.
+    entry_cache: Option<std::sync::Mutex<EntrySlotCache>>,
+}
+
+/// Direct-mapped sketch -> seed-rows cache, 4096 slots, overwrite eviction.
+struct EntrySlotCache {
+    slots: Vec<Option<(u16, SmallVec<[VecId; 8]>)>>,
+}
+
+impl EntrySlotCache {
+    fn new() -> EntrySlotCache {
+        EntrySlotCache { slots: vec![None; 4096] }
+    }
+
+    fn get(&self, sketch: u16) -> Option<SmallVec<[VecId; 8]>> {
+        match &self.slots[sketch as usize % self.slots.len()] {
+            Some((s, rows)) if *s == sketch => Some(rows.clone()),
+            _ => None,
+        }
+    }
+
+    fn put(&mut self, sketch: u16, rows: SmallVec<[VecId; 8]>) {
+        let n = self.slots.len();
+        self.slots[sketch as usize % n] = Some((sketch, rows));
+    }
+}
+
+/// 16-bit sign sketch of a query, dimension-agnostic: every coordinate's
+/// sign folds (xor) into one of 16 bits, so two queries share a slot only
+/// when their broad sign structure matches. Identical queries always
+/// collide into the same slot; near-duplicates usually do.
+fn query_sketch(q: &[f32]) -> u16 {
+    let mut key = 0u16;
+    for (i, &x) in q.iter().enumerate() {
+        key ^= u16::from(x > 0.0) << (i & 15);
+    }
+    key
+}
+
+fn entry_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SKEG_ENTRY_CACHE").is_ok_and(|v| v == "0"))
+}
+
+fn new_entry_cache() -> Option<std::sync::Mutex<EntrySlotCache>> {
+    entry_cache_enabled().then(|| std::sync::Mutex::new(EntrySlotCache::new()))
 }
 
 /// Marker written (and fsynced) inside a run directory once every file of
@@ -2047,6 +2113,7 @@ fn open_segment(
             quant,
             vectors_file,
             row_cache: new_row_cache(dim),
+            entry_cache: new_entry_cache(),
         },
         dim,
         l_search,
@@ -3218,6 +3285,12 @@ impl DiskVamanaIndex {
         if k == 0 {
             return Ok(Vec::new());
         }
+        skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchHybrid);
+        skeg_telemetry::add_counter(
+            skeg_telemetry::Counter::VsearchHybridScored,
+            ids.len() as u64,
+        );
+        let phase_t0 = Instant::now();
         // Per-segment query code; proxy_rescore gives the asym-quality ordering.
         let base_code = self.base.quant.quantize_query(query);
         let run_codes: Vec<_> = self
@@ -3229,38 +3302,60 @@ impl DiskVamanaIndex {
         // RAM already, so they go straight to the finalist list.
         let mut cand: Vec<(i32, usize, VecId)> = Vec::new();
         let mut scored: Vec<(f32, u64)> = Vec::new();
-        let mut seen: AHashSet<u64> = AHashSet::new();
-        for &id in ids {
-            if self.tombstones.contains(&id) || !seen.insert(id) {
-                continue;
+        // Fast path for the folded steady state (no tombstones, no delta, no
+        // runs - exactly where a big filtered scan lands after consolidate):
+        // one hash lookup per id instead of four. The id set comes from
+        // Filter::evaluate sorted and unique, so the dedup set is only needed
+        // when newer locations could shadow (measured 212ns/id on the demo
+        // storm against a 40ns scoring kernel - the loop, not the math).
+        if self.tombstones.is_empty() && self.delta.is_empty() && self.runs.is_empty() {
+            cand.reserve(ids.len());
+            for &id in ids {
+                if let Some(&row) = self.base.id_to_main_row.get(&id) {
+                    let p = self.base.quant.proxy_rescore(row as usize, &base_code);
+                    cand.push((p, 0, row));
+                }
             }
-            if let Some(v) = self.delta.get(&id) {
-                scored.push((cosine_f32(query, v), id));
-                continue;
-            }
-            // Newest run wins, then base (matches consolidate precedence).
-            if let Some((ri, &row)) = self
-                .runs
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(ri, r)| r.id_to_main_row.get(&id).map(|row| (ri, row)))
-            {
-                let p = self.runs[ri]
-                    .quant
-                    .proxy_rescore(row as usize, &run_codes[ri]);
-                cand.push((p, ri + 1, row));
-            } else if let Some(&row) = self.base.id_to_main_row.get(&id) {
-                let p = self.base.quant.proxy_rescore(row as usize, &base_code);
-                cand.push((p, 0, row));
+        } else {
+            let mut seen: AHashSet<u64> = AHashSet::new();
+            for &id in ids {
+                if self.tombstones.contains(&id) || !seen.insert(id) {
+                    continue;
+                }
+                if let Some(v) = self.delta.get(&id) {
+                    scored.push((cosine_f32(query, v), id));
+                    continue;
+                }
+                // Newest run wins, then base (consolidate precedence).
+                if let Some((ri, &row)) = self
+                    .runs
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(ri, r)| r.id_to_main_row.get(&id).map(|row| (ri, row)))
+                {
+                    let p = self.runs[ri]
+                        .quant
+                        .proxy_rescore(row as usize, &run_codes[ri]);
+                    cand.push((p, ri + 1, row));
+                } else if let Some(&row) = self.base.id_to_main_row.get(&id) {
+                    let p = self.base.quant.proxy_rescore(row as usize, &base_code);
+                    cand.push((p, 0, row));
+                }
             }
         }
+        skeg_telemetry::add_counter(
+            skeg_telemetry::Counter::VsearchHybridScoreNanos,
+            phase_t0.elapsed().as_nanos() as u64,
+        );
+        let phase_t0 = Instant::now();
         // Keep the top `rerank` by proxy (higher = closer), then f32-rerank them.
         let take = rerank.max(k);
         if cand.len() > take {
             cand.select_nth_unstable_by(take, |a, b| b.0.cmp(&a.0));
             cand.truncate(take);
         }
+        let rerank_rows = cand.len() as u64;
         for (_p, seg_idx, row) in cand {
             let seg = if seg_idx == 0 {
                 &self.base
@@ -3270,6 +3365,11 @@ impl DiskVamanaIndex {
             let v = self.read_vector(seg, row)?;
             scored.push((cosine_f32(query, &v), seg.ids[row as usize]));
         }
+        skeg_telemetry::add_counter(
+            skeg_telemetry::Counter::VsearchHybridRerankNanos,
+            phase_t0.elapsed().as_nanos() as u64,
+        );
+        skeg_telemetry::add_counter(skeg_telemetry::Counter::VsearchHybridReads, rerank_rows);
         scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         scored.truncate(k);
         Ok(scored.into_iter().map(|(s, id)| (id, s)).collect())
@@ -3631,6 +3731,8 @@ impl DiskVamanaIndex {
         if filtered {
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchFiltered);
         }
+        let sketch = query_sketch(query);
+        skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchInner);
         let phase_t0 = Instant::now();
         let mut all_cand: Vec<(f32, usize, VecId)> = Vec::new();
         for (seg_idx, seg) in segs.iter().enumerate() {
@@ -3662,7 +3764,7 @@ impl DiskVamanaIndex {
             };
             let early = (!filtered && speed_enabled()).then_some(EarlyTerm {
                 k: rerank,
-                window: 5,
+                window: speed_window(),
             });
             let mut visited = VisitedBitset::new(seg.main_n as usize);
             let mut seen = VisitedBitset::new(seg.main_n as usize);
@@ -3674,6 +3776,21 @@ impl DiskVamanaIndex {
                     && !self.tombstones.contains(&id)
                 {
                     seed_rows.push(r);
+                }
+            }
+            // Semantic entry seeds (base segment only): where similar queries
+            // landed before. Extra seeds only add candidates.
+            if seg_idx == 0
+                && let Some(cache) = &seg.entry_cache
+            {
+                match cache.lock().expect("entry cache poisoned").get(sketch) {
+                    Some(rows) => {
+                        skeg_telemetry::tick_counter(skeg_telemetry::Counter::EntryCacheHits);
+                        seed_rows.extend(rows.iter().copied().filter(|&r| r < seg.main_n));
+                    }
+                    None => skeg_telemetry::tick_counter(
+                        skeg_telemetry::Counter::EntryCacheMisses,
+                    ),
                 }
             }
             // Prototype nav: exact f32 (read from disk) steers the walk when
@@ -3729,6 +3846,10 @@ impl DiskVamanaIndex {
             // budget below. Re-score the survivors with the asymmetric proxy
             // (in-RAM, no disk) so the reads land on the best candidates. Other
             // modes keep the walk's proxy value at zero extra cost.
+            skeg_telemetry::add_counter(
+                skeg_telemetry::Counter::VsearchWalkHops,
+                visited.count_set() as u64,
+            );
             let hybrid = code.is_tq1_hybrid();
             for (proxy, row) in cand {
                 let score = if hybrid {
@@ -3887,6 +4008,18 @@ impl DiskVamanaIndex {
         );
         scored.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
         scored.truncate(k);
+        // Remember where this query landed: its base-row winners become the
+        // walk seeds of the next query with the same sketch.
+        if let Some(cache) = &self.base.entry_cache {
+            let rows: SmallVec<[VecId; 8]> = scored
+                .iter()
+                .filter_map(|&(_, id)| self.base.id_to_main_row.get(&id).copied())
+                .take(8)
+                .collect();
+            if !rows.is_empty() {
+                cache.lock().expect("entry cache poisoned").put(sketch, rows);
+            }
+        }
         Ok(scored
             .into_iter()
             .map(|(s, id)| (id, s.into_inner()))
@@ -4732,17 +4865,29 @@ impl DiskVamanaIndex {
         k: usize,
         rerank: usize,
     ) -> io::Result<Vec<(u64, f32)>> {
-        /// Below this many matches, an exact scan of `s` is cheaper than the IVF
-        /// route (measured: at 5k, qscan 0.9ms vs routed 1.9ms; the route wins
-        /// from ~10k up, where qscan goes O(|S|)).
-        const SCAN_MAX: usize = 12_288;
+        /// Below this many matches, an exact scan of `s` is cheaper than the
+        /// IVF route. The compiled default was measured BEFORE the sdot
+        /// kernels made scanning 3,6x cheaper, and the demo's default filter
+        /// lands at ~12,3k ids per shard - exactly on this edge, so the
+        /// router never engaged and every filtered query paid the full scan.
+        /// `SKEG_HYBRID_SCAN_MAX` overrides while the crossover is
+        /// re-measured on current kernels.
+        fn scan_max() -> usize {
+            static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *V.get_or_init(|| {
+                std::env::var("SKEG_HYBRID_SCAN_MAX")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(12_288)
+            })
+        }
         /// Candidate budget the router narrows `s` down to before scoring.
         const SHORTLIST: usize = 4_096;
         if k == 0 || s.is_empty() {
             return Ok(Vec::new());
         }
         match &self.ivf {
-            Some(router) if s.len() > SCAN_MAX => {
+            Some(router) if s.len() > scan_max() => {
                 // Map external ids -> base rows (skip ids not in the base: delta
                 // ids fall through to a direct scan of the whole `s`).
                 let s_rows: Vec<u64> = s
@@ -6383,6 +6528,42 @@ mod tests {
             idx.search(qv, 1).unwrap()[0].0,
             x,
             "searchable after finish"
+        );
+    }
+
+    /// A repeated query must hit the semantic entry cache and return the
+    /// same results it returned cold.
+    #[test]
+    fn entry_cache_seeds_repeat_queries_without_changing_results() {
+        let dim = 32;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            tmp.path(),
+            dim,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
+        for (i, v) in random_vectors(3000, dim, 77).chunks_exact(dim).enumerate() {
+            idx.insert(i as u64, v).unwrap();
+        }
+        idx.consolidate().unwrap();
+        if !entry_cache_enabled() {
+            return; // the suite also runs with SKEG_ENTRY_CACHE=0
+        }
+        let q: Vec<f32> = random_vectors(1, dim, 78);
+        let hits0 =
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::EntryCacheHits);
+        let cold = idx.search(&q, 10).unwrap();
+        let warm = idx.search(&q, 10).unwrap();
+        assert_eq!(
+            cold.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            warm.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            "seeded results differ from cold results"
+        );
+        assert!(
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::EntryCacheHits) > hits0,
+            "the repeat query never hit the entry cache"
         );
     }
 
