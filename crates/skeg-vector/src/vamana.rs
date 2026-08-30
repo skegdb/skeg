@@ -1864,6 +1864,13 @@ fn query_sketch(q: &[f32]) -> u16 {
     key
 }
 
+/// `SKEG_IVF_SEEDS=1` seeds unfiltered walks from the query's nearest IVF
+/// cell. Off until the hop/recall gate clears it.
+fn ivf_seeds_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SKEG_IVF_SEEDS").is_ok_and(|v| v == "1"))
+}
+
 fn entry_cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("SKEG_ENTRY_CACHE").is_ok_and(|v| v == "0"))
@@ -3778,6 +3785,21 @@ impl DiskVamanaIndex {
                     seed_rows.push(r);
                 }
             }
+            // IVF cell seeds (base segment only, opt-in): a NOVEL query
+            // starts inside its own semantic cell instead of at the medoid -
+            // the complement of the entry cache, which only serves repeats.
+            // Extra seeds only add candidates.
+            if seg_idx == 0
+                && ivf_seeds_enabled()
+                && let Some(router) = &self.ivf
+            {
+                seed_rows.extend(
+                    router
+                        .query_cell_seeds(&normalized(query), 4)
+                        .into_iter()
+                        .filter(|&r| r < seg.main_n),
+                );
+            }
             // Semantic entry seeds (base segment only): where similar queries
             // landed before. Extra seeds only add candidates.
             if seg_idx == 0
@@ -4036,19 +4058,40 @@ impl DiskVamanaIndex {
         if n == 0 || count == 0 {
             return (Vec::new(), Vec::new());
         }
-        let stride = (n / count.max(1)).max(1);
-        let mut rows: Vec<u32> = (0..n).step_by(stride).take(count).map(|r| r as u32).collect();
-        let mut in_sample: AHashSet<u32> = rows.iter().copied().collect();
-        let mut edges: Vec<(u64, u64)> = Vec::new();
-        // Neighbours of seeds join the node set (one hop), so the picture
-        // shows real structure instead of isolated dots.
-        let seeds: Vec<u32> = rows.clone();
-        for &r in &seeds {
+        // CONNECTED patches instead of scattered stars: a stride sample with
+        // one hop kept ~0.1% of edges (both endpoints rarely sampled) and drew
+        // dust. A few seeds per call expand breadth-first until the budget is
+        // spent, so the local edge structure comes out whole.
+        let n_seeds = (count / 40).clamp(2, 16);
+        let stride = (n / n_seeds).max(1);
+        let mut rows: Vec<u32> = Vec::with_capacity(count);
+        let mut in_sample: AHashSet<u32> = AHashSet::new();
+        let mut queue: std::collections::VecDeque<u32> = (0..n)
+            .step_by(stride)
+            .take(n_seeds)
+            .map(|r| r as u32)
+            .collect();
+        for &s in &queue {
+            in_sample.insert(s);
+        }
+        while let Some(r) = queue.pop_front() {
+            rows.push(r);
+            if rows.len() + queue.len() >= count {
+                continue; // drain what is queued, expand no further
+            }
             for &nb in self.base.nodes[r as usize].slice() {
                 if in_sample.insert(nb) {
-                    rows.push(nb);
+                    queue.push_back(nb);
                 }
-                edges.push((self.base.ids[r as usize], self.base.ids[nb as usize]));
+            }
+        }
+        rows.extend(queue);
+        let mut edges: Vec<(u64, u64)> = Vec::new();
+        for &r in &rows {
+            for &nb in self.base.nodes[r as usize].slice() {
+                if in_sample.contains(&nb) {
+                    edges.push((self.base.ids[r as usize], self.base.ids[nb as usize]));
+                }
             }
         }
         let nodes = rows
