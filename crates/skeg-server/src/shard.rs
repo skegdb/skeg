@@ -10,7 +10,6 @@
 
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -323,6 +322,14 @@ impl VectorBackend {
         match self {
             VectorBackend::Flat(_) => 0,
             VectorBackend::Disk(i) => i.max_run_rows(),
+        }
+    }
+
+    /// `(physical, live, garbage)` rows in the runs.
+    fn run_contents(&self) -> (usize, usize, usize) {
+        match self {
+            VectorBackend::Flat(_) => (0, 0, 0),
+            VectorBackend::Disk(i) => i.run_contents(),
         }
     }
 
@@ -747,7 +754,15 @@ pub struct VindexRow {
     /// definition. Every P0 found today had the same shape - one rule
     /// implemented in two places, one of them wrong - so this number is not
     /// recomputed by its readers.
+    ///
+    /// AMPLIFICATION, not garbage: a run holding exactly the live set scores
+    /// 1.0, and so does one of the same size holding nothing but corpses.
+    /// Use `run_live`/`run_dead` to tell those apart.
     pub run_debt_ratio: f32,
+    /// Run rows that are still the newest live copy of their id.
+    pub run_live: u64,
+    /// Run rows a vacuum could reclaim: dead, tombstoned or superseded.
+    pub run_dead: u64,
     pub tombs: u64,
     pub base: u64,
 }
@@ -1402,6 +1417,23 @@ fn persist_registry(dir: &Path, vindexes: &RwLock<VindexSet>) {
 /// makes it the code most likely to be read during a memory or latency
 /// incident. Inlined, it appeared in traces as `run_shard::{{closure}}::{{closure}}`.
 async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle: bool) -> bool {
+    maintenance_tick_at(arc, vdir, shard_id, idle, FLUSH_ROWS).await
+}
+
+/// The tick with the flush threshold as a parameter.
+///
+/// The invariant worth protecting here is the LADDER'S CHOICE, not the work
+/// it schedules - and driving real maintenance past a 4096-row threshold
+/// twenty times takes half an hour, which is how the starvation test ended up
+/// too slow to run and therefore protecting nothing. With the threshold as an
+/// argument the same decision sequence is exercised in seconds.
+async fn maintenance_tick_at(
+    arc: &VectorEntry,
+    vdir: &Path,
+    shard_id: usize,
+    idle: bool,
+    flush_rows: usize,
+) -> bool {
     let (delta, runs, run_rows, tombs, base) = {
         let g = arc.read();
         (
@@ -1454,14 +1486,14 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
     // is due. Under sustained churn that gives the merge every other tick,
     // which is enough to keep the count flat - and it needs no threshold to
     // be guessed correctly.
-    let flush_due = delta >= FLUSH_ROWS;
+    let flush_due = delta >= flush_rows;
     // Count OR mass. The count alone left a single fat dirty run untouched
     // forever - measured at rest, three times the live count in runs with no
     // merge ever firing again, because one run is not "four runs" however
-    // much garbage it holds.
-    let debt = arc.read().backend.run_debt_ratio();
-    let merge_due =
-        runs >= RUNS_MERGE_TRIGGER || (runs >= 1 && debt >= skeg_vector::run_vacuum_debt());
+    // much garbage it holds. A lone run is only OFFERED here; whether it is
+    // dirty enough to rewrite is decided in `merge_runs_begin`, from the
+    // survivor set, where the number is exact.
+    let merge_due = runs >= RUNS_MERGE_TRIGGER || (runs >= 1 && tombs > 0);
     let starved = arc.read().flush_streak.load(Ordering::Relaxed) >= 1;
     if merge_due && (!flush_due || starved) {
         let d = vdir.to_path_buf();
@@ -1474,12 +1506,16 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
             |b, built| b.merge_runs_finish(built),
         )
         .await;
-        // Only a merge that actually RAN consumes the tick - now true, since
-        // a failure is no longer disguised as NotNeeded. A busy budget or a
-        // failed merge must not stop the flush: that would trade the
-        // starvation this clause removes for the one below it, and the delta
-        // - already over its threshold - would grow without bound.
-        if outcome == MaintenanceOutcome::Ran || outcome == MaintenanceOutcome::NotNeeded {
+        // ONLY a merge that actually ran consumes the tick.
+        //
+        // `NotNeeded` here means the exact check said there is nothing worth
+        // rewriting - a clean run offered by a coarse trigger - and treating
+        // that as work done left a run past the consolidate threshold sitting
+        // there tick after tick, because the ladder returned before reaching
+        // the rung that would have folded it. `BudgetBusy` and `Failed` must
+        // not stop the flush either: that would trade the starvation this
+        // clause removes for the one below it.
+        if outcome == MaintenanceOutcome::Ran {
             arc.read().flush_streak.store(0, Ordering::Relaxed);
             return false;
         }
@@ -2479,6 +2515,7 @@ async fn process(
                 .map(|(name, entry)| {
                     let vindex = entry.read();
                     let backend = &vindex.backend;
+                    let (_, run_live, run_dead) = backend.run_contents();
                     VindexRow {
                         name: name.clone(),
                         dim: backend.dim() as u32,
@@ -2490,6 +2527,8 @@ async fn process(
                         run_rows: backend.run_rows() as u64,
                         max_run_rows: backend.max_run_rows() as u64,
                         run_debt_ratio: backend.run_debt_ratio(),
+                        run_live: run_live as u64,
+                        run_dead: run_dead as u64,
                         tombs: backend.tombstone_count() as u64,
                         base: backend.main_len() as u64,
                     }
@@ -3152,76 +3191,6 @@ pub struct ShardSet {
 }
 
 impl ShardSet {
-    /// Open `n_shards` read-write shards, each storing into
-    /// How many shards this directory was WRITTEN with, or an error.
-    ///
-    /// Opening with the wrong count is silent and total: a set written with
-    /// eight shards, opened with one, serves exactly the rows that landed in
-    /// shard 0 - an eighth of the index - and answers every query with
-    /// complete confidence. Read-only serve mode hardcoded 1 and did exactly
-    /// that.
-    ///
-    /// So this is FAIL-CLOSED. A replica that cannot establish the layout
-    /// must refuse to start, not guess and serve a fraction:
-    /// - no `shard-N` directory at all -> `NotFound` (an empty directory is
-    ///   not a one-shard replica, and treating it as one is how "healthy"
-    ///   gets printed over nothing);
-    /// - a gap in the numbering (`shard-0`, `shard-2`) -> `InvalidData`.
-    ///   Deducing "the highest id plus one" here would serve around a hole,
-    ///   which is the very failure this function exists to prevent.
-    ///
-    /// A persistent manifest carrying a version and the shard count is the
-    /// real answer; this scan is the migration path for sets written before
-    /// one exists.
-    ///
-    /// # Errors
-    ///
-    /// `NotFound` when no shard directory exists, `InvalidData` when the
-    /// numbering is not contiguous from zero.
-    pub fn discover_shard_count(base_dir: &Path) -> std::io::Result<NonZeroUsize> {
-        let mut ids: Vec<usize> = Vec::new();
-        for e in std::fs::read_dir(base_dir)? {
-            // NOT `.flatten()`: swallowing an unreadable entry lets discovery
-            // conclude the layout simply HAS fewer shards, which is the exact
-            // failure this function exists to refuse. An I/O error is a
-            // refusal to start.
-            let e = e?;
-            let name = e.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if let Some(rest) = name.strip_prefix("shard-")
-                && let Ok(id) = rest.parse::<usize>()
-                && e.path().is_dir()
-            {
-                ids.push(id);
-            }
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        let Some(&highest) = ids.last() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!(
-                    "no shard-N directory under {}: refusing to serve an \
-                     unknown layout",
-                    base_dir.display()
-                ),
-            ));
-        };
-        if ids.len() != highest + 1 || ids[0] != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "shard directories under {} are not contiguous from 0 \
-                     (found {:?}): refusing to serve around a hole",
-                    base_dir.display(),
-                    ids
-                ),
-            ));
-        }
-        NonZeroUsize::new(highest + 1)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no shards"))
-    }
-
     /// `base_dir/shard-{id}/`.
     ///
     /// # Errors
@@ -3328,7 +3297,30 @@ impl ShardSet {
         mmap_tier: bool,
         mmap_graph: bool,
     ) -> std::io::Result<Self> {
-        assert!(n_shards >= 1, "n_shards must be >= 1");
+        // The store declares its own shape, and this is the ONE place that
+        // asks. A caller's `n_shards` is a request, not an authority: if the
+        // manifest disagrees, or the directories disagree with the manifest,
+        // the open refuses instead of picking a winner. Read-only opens never
+        // write - serve mode runs over copies an operator may have mounted
+        // read-only, and over stores older than the manifest itself.
+        //
+        // The request goes through the same bound as the file does. It reaches
+        // the same loop below - one OS thread and one channel per shard - so a
+        // caller asking for ten million is refused for the same reason a file
+        // declaring ten million is, and by the same code.
+        let mode = if read_only {
+            crate::layout_manifest::OpenMode::ReadOnly
+        } else {
+            crate::layout_manifest::OpenMode::ReadWrite {
+                requested_shards: crate::layout_manifest::ShardCount::checked(
+                    n_shards,
+                    "this open",
+                )?,
+            }
+        };
+        let n_shards = crate::layout_manifest::LayoutManifest::open_or_migrate(base_dir, mode)?
+            .shard_count()
+            .get();
         let mut senders = Vec::with_capacity(n_shards);
         let mut handles = Vec::with_capacity(n_shards);
         // Readiness barrier: each shard reports its startup outcome once recovery
@@ -3858,15 +3850,23 @@ impl ShardSet {
             };
             out.push(format!(
                 "shard={shard} live={} base={} delta={} runs={} run_rows={} \
-                 max_run_rows={} tombs={} run_debt_ratio={:.3}",
+                 run_live={} run_dead={} max_run_rows={} tombs={} \
+                 run_debt_ratio={:.3} run_garbage_ratio={:.3}",
                 r.n_vectors,
                 r.base,
                 r.delta,
                 r.runs,
                 r.run_rows,
+                r.run_live,
+                r.run_dead,
                 r.max_run_rows,
                 r.tombs,
                 r.run_debt_ratio,
+                if r.run_rows == 0 {
+                    0.0
+                } else {
+                    r.run_dead as f32 / r.run_rows as f32
+                },
             ));
         }
         Ok(out)
@@ -3898,6 +3898,7 @@ impl ShardSet {
         let (mut worst_debt, mut worst_debt_shard) = (0.0f32, 0usize);
         let (mut tot_runs, mut tot_delta, mut tot_run_rows, mut tot_live) =
             (0u64, 0u64, 0u64, 0u64);
+        let (mut tot_live_rows, mut tot_dead) = (0u64, 0u64);
         let mut max_run_rows = 0u64;
         let mut present: Vec<usize> = Vec::new();
         for shard in 0..self.inner.n {
@@ -3923,6 +3924,8 @@ impl ShardSet {
             tot_delta += row.delta;
             tot_run_rows += row.run_rows;
             tot_live += row.n_vectors;
+            tot_live_rows += row.run_live;
+            tot_dead += row.run_dead;
         }
         // An index absent everywhere is not healthy - it is missing. Saying
         // OK over nothing is exactly the class of lie this command exists to
@@ -3955,6 +3958,19 @@ impl ShardSet {
         out.push(format!(
             "run_debt_ratio {worst_debt:.3} shard {worst_debt_shard}"
         ));
+        // The number that says whether the debt is WASTE or simply the live
+        // set living in a run: amplification cannot tell those apart, and
+        // reading it as if it could shipped an infinite rewrite loop today.
+        out.push(format!(
+            "run_garbage_ratio {:.3}",
+            if tot_run_rows == 0 {
+                0.0
+            } else {
+                tot_dead as f32 / tot_run_rows as f32
+            }
+        ));
+        out.push(format!("run_live_total {tot_live_rows}"));
+        out.push(format!("run_dead_total {tot_dead}"));
         out.push(format!("worst_runs {worst_runs} shard {worst_shard}"));
         out.push(format!("max_run_rows {max_run_rows}"));
         out.push(format!("runs_total {tot_runs}"));
@@ -4296,6 +4312,8 @@ impl ShardSet {
                                 a.max_run_rows = a.max_run_rows.max(row.max_run_rows);
                                 // Worst shard, never an average: a threshold is per shard.
                                 a.run_debt_ratio = a.run_debt_ratio.max(row.run_debt_ratio);
+                                a.run_live = a.run_live.saturating_add(row.run_live);
+                                a.run_dead = a.run_dead.saturating_add(row.run_dead);
                                 a.run_rows = a.run_rows.saturating_add(row.run_rows);
                                 a.tombs = a.tombs.saturating_add(row.tombs);
                                 a.base = a.base.saturating_add(row.base);
@@ -6971,6 +6989,21 @@ mod tests {
 
     /// Deterministic 64-dim test vector.
     #[allow(clippy::cast_precision_loss)]
+    /// `tvec` at 16 dims: the same deterministic shape, a quarter of the
+    /// graph work, for tests whose subject is the maintenance path and not the
+    /// geometry.
+    fn tvec16(seed: u64) -> Vec<f32> {
+        let mut s = (seed << 1) | 1;
+        (0..16)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s % 1000) as f32 / 1000.0
+            })
+            .collect()
+    }
+
     fn tvec(seed: u64) -> Vec<f32> {
         let mut s = (seed << 1) | 1;
         (0..64)
@@ -7135,14 +7168,18 @@ mod tests {
                 shards.vset("sd", id, v, 0, None, None).await.unwrap();
             }
         }
+        let layout = crate::layout_manifest::LayoutManifest::open_or_migrate(
+            dir.path(),
+            crate::layout_manifest::OpenMode::ReadOnly,
+        )
+        .unwrap();
         assert_eq!(
-            ShardSet::discover_shard_count(dir.path()).unwrap().get(),
+            layout.shard_count().get(),
             8,
-            "an eight-shard set must be discovered as eight"
+            "an eight-shard set must report eight shards"
         );
-        // Reopening with the discovered count sees every row; the old
-        // hardcoded 1 would see roughly an eighth of them.
-        let n = ShardSet::discover_shard_count(dir.path()).unwrap().get();
+        // Reopening sees every row; the old hardcoded 1 would see an eighth.
+        let n = layout.shard_count().get();
         let re = ShardSet::open_mode_with_workers(
             dir.path(),
             n,
@@ -7159,9 +7196,18 @@ mod tests {
             .sum();
         assert_eq!(total, 800, "reopen lost rows: saw {total} of 800");
         // Fail-closed: an absent or holed layout is an ERROR, never a guess.
-        assert!(ShardSet::discover_shard_count(&dir.path().join("nope")).is_err());
+        assert!(
+            crate::layout_manifest::LayoutManifest::open_or_migrate(
+                &dir.path().join("nope"),
+                crate::layout_manifest::OpenMode::ReadOnly,
+            )
+            .is_err()
+        );
         std::fs::remove_dir_all(dir.path().join("shard-3")).unwrap();
-        let holed = ShardSet::discover_shard_count(dir.path());
+        let holed = crate::layout_manifest::LayoutManifest::open_or_migrate(
+            dir.path(),
+            crate::layout_manifest::OpenMode::ReadOnly,
+        );
         assert!(
             holed.is_err(),
             "a gap in the numbering must not be served around"
@@ -7243,14 +7289,42 @@ mod tests {
     /// the churn gate as 0 -> 33 runs over ten turnovers, with recall falling
     /// from 0.9925 to 0.7180 as the live set moved into short-beam run
     /// graphs.
+    /// Sustained writes must not starve the runs-merge. Every rung of the
+    /// ladder ends in `return`, so a permanently-hot flush used to hold the
+    /// tick forever while each flush quietly added another run - measured on
+    /// the churn gate as 0 -> 33 runs over ten turnovers, with recall falling
+    /// from 0.9925 to 0.7180 as the live set moved into short-beam run
+    /// graphs.
+    ///
+    /// Driven at a SMALL flush threshold. What matters is the sequence of
+    /// decisions the ladder makes when both rungs are due, not the size of
+    /// the work it schedules; at the production threshold the same test took
+    /// thirty-two minutes, which meant it sat `#[ignore]` and protected
+    /// nothing at all.
     #[tokio::test]
     async fn sustained_writes_do_not_starve_the_runs_merge() {
+        const SMALL_FLUSH: usize = 200;
+        const DIM: usize = 16;
+        // A cheap deterministic vector at the small dim this test uses: the
+        // ladder's decision does not depend on the geometry, and the full
+        // 64-dim `tvec` makes every round build a real graph.
+        fn small(seed: u64) -> Vec<f32> {
+            let mut s = (seed << 1) | 1;
+            (0..DIM)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s % 1000) as f32 / 1000.0
+                })
+                .collect()
+        }
         let dir = TempDir::new().unwrap();
         let vdir = dir.path().join("vindex-t");
         let mut idx = DiskVamanaIndex::create_empty_with_tier(
             &vdir,
-            64,
-            64,
+            DIM,
+            32,
             QuantKind::TurboQuant { bits: 2 },
         )
         .unwrap();
@@ -7259,20 +7333,20 @@ mod tests {
             VectorBackend::Disk(Box::new(idx)),
             4,
         )));
-        // The churn shape: the delta is refilled past the flush threshold
-        // before every tick, so the flush rung is permanently hot.
+        // The churn shape: refill the delta past the threshold before every
+        // tick, so the flush rung is permanently hot.
         let mut worst_runs = 0usize;
         let mut next_id = 0u64;
-        for _ in 0..20 {
+        for _ in 0..14 {
             {
                 let mut g = arc.write();
-                for _ in 0..(FLUSH_ROWS + 100) {
-                    let v = tvec(next_id + 1);
+                for _ in 0..(SMALL_FLUSH + 20) {
+                    let v = small(next_id + 1);
                     g.backend.insert(next_id, &v).unwrap();
                     next_id += 1;
                 }
             }
-            maintenance_tick(&arc, &vdir, 0, false).await;
+            maintenance_tick_at(&arc, &vdir, 0, false, SMALL_FLUSH).await;
             worst_runs = worst_runs.max(arc.read().backend.run_count());
         }
         // The bar is the ORDINARY trigger, not an emergency ceiling: the
@@ -8649,18 +8723,24 @@ mod tests {
         assert_eq!(found, probes.len(), "every even id is indexed+self-matches");
     }
 
-    // Same, but at a scale that triggers several geometric consolidates during
-    // the load (batched VMSET, like the bench), to catch a payload/consolidate
-    // or Relaxed-blob interaction that drops index entries. Slow (~80s); the fast
-    // variant above covers the common path, so this one is opt-in.
+    // Same, but across SEVERAL geometric consolidates during the load (batched
+    // VMSET, like the bench), to catch a payload/consolidate or Relaxed-blob
+    // interaction that drops index entries.
+    //
+    // What this needs is the folds, not the row count. The old version got
+    // them by WAITING: it wrote 20k rows at 64 dims and took eighty seconds,
+    // long enough for the background maintenance loop to fire a few times -
+    // which is why it cost eighty seconds, why it lived behind `--ignored`,
+    // and why it guarded nothing. The folds are driven explicitly here, so
+    // they are certain instead of merely likely, and the test is fast.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "slow (~80s); consolidate/payload regression guard"]
     async fn vmset_indexes_all_payloads_at_scale() {
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // f32, disk
-        let n: u64 = 20_000;
+        shards.vindex_create("idx", 16, 0, 1).await.unwrap(); // f32, disk
+        let n: u64 = 12_000;
         let mut id = 0u64;
+        let mut folds = 0u32;
         while id < n {
             let end = (id + 256).min(n);
             let items: Vec<_> = (id..end)
@@ -8670,17 +8750,43 @@ mod tests {
                     } else {
                         b"p=no".as_slice()
                     };
-                    (i, tvec(i), Some(Bytes::copy_from_slice(pl)))
+                    (i, tvec16(i), Some(Bytes::copy_from_slice(pl)))
                 })
                 .collect();
             shards.vmset("idx", items, 0, None).await.unwrap();
             id = end;
+            // Fold mid-load, several times, with writes still arriving after
+            // each one - that ordering is the whole point.
+            if id >= u64::from(folds + 1) * 3_000 {
+                shards.vindex_consolidate("idx").await.unwrap();
+                folds += 1;
+            }
         }
+        assert!(
+            folds >= 3,
+            "only {folds} folds: the interaction is untested"
+        );
+        // The premise: this load really did fold several times. Without it a
+        // future shrink would leave a test that never reaches the path it
+        // exists to cover, and still passes.
+        let based: u64 = shards
+            .vindex_list()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.name == "idx")
+            .map(|r| r.base)
+            .sum();
+        assert!(
+            based >= n / 2,
+            "the folds must reach the base, only {based} of {n} rows there"
+        );
+
         let probes: Vec<u64> = (0..n).step_by(400).collect(); // all even
         let mut found = 0;
         for &id in &probes {
             let got = shards
-                .vsearch("idx", tvec(id), 5, 0, 0, false, flt("p = yes"))
+                .vsearch("idx", tvec16(id), 5, 0, 0, false, flt("p = yes"))
                 .await
                 .unwrap();
             if ids_of(&got).contains(&id) {
