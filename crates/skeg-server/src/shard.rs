@@ -10,6 +10,7 @@
 
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,6 +113,22 @@ struct Vindex {
     /// tiering controller's LRU eviction ordering. Atomic so a stamp needs only
     /// a shared borrow (no write lock on the read path).
     last_access: AtomicU64,
+    /// One HEAVY maintenance job at a time for THIS vindex (consolidate,
+    /// runs-merge, delete-patch, ivf). The engine's comments assumed a single
+    /// outstanding job; nothing enforced it, so an explicit command could
+    /// overlap the automatic loop and two runs-merges could snapshot the same
+    /// runs. The flush is deliberately NOT gated: it is designed to coexist
+    /// (it preserves delta/flushing) and must never queue behind a heavy job
+    /// waiting on the global budget.
+    ///
+    /// An `Arc` so a caller can clone it under a brief read lock and then
+    /// acquire it holding NO lock at all.
+    heavy: Arc<tokio::sync::Semaphore>,
+    /// Consecutive maintenance ticks the flush has won while a merge was
+    /// also due. Fixed priority plus an early return means a permanently-hot
+    /// rung starves the ones below it forever; this is the aging that breaks
+    /// the tie.
+    flush_streak: AtomicU64,
 }
 
 impl Vindex {
@@ -122,6 +139,8 @@ impl Vindex {
             payload: PayloadIndex::default(),
             payload_loaded: true,
             last_access: AtomicU64::new(now_ms()),
+            heavy: Arc::new(tokio::sync::Semaphore::new(1)),
+            flush_streak: AtomicU64::new(0),
         }
     }
 
@@ -295,6 +314,15 @@ impl VectorBackend {
         match self {
             VectorBackend::Flat(_) => 0,
             VectorBackend::Disk(i) => i.run_rows(),
+        }
+    }
+
+    /// Rows in the LARGEST single run, not their sum: a merge can cut both
+    /// the count and the sum while leaving one enormous segment behind.
+    fn max_run_rows(&self) -> usize {
+        match self {
+            VectorBackend::Flat(_) => 0,
+            VectorBackend::Disk(i) => i.max_run_rows(),
         }
     }
 
@@ -490,7 +518,6 @@ const ERASE_CONCURRENCY: usize = 256;
 /// queue is full, more requests only add latency to each.
 const PAYLOAD_READ_CONCURRENCY: usize = 32;
 
-
 /// Route a key to a shard index.
 #[must_use]
 pub fn shard_for(key: &[u8], n_shards: usize) -> usize {
@@ -589,9 +616,16 @@ enum ShardReq {
     /// shards so callers can ask any one shard.
     VindexList,
     /// Integrity report for one vindex (the operator's fsck).
-    VindexCheck { name: String },
-    /// Does this vindex still want an IVF router? (contract probe)
-    WantsIvf { name: String },
+    VindexCheck {
+        name: String,
+    },
+    /// Does this vindex still want an IVF router? Contract probe: the only
+    /// caller is the test that pins "an explicit consolidate leaves the
+    /// index in the same state the maintenance ladder would".
+    #[cfg_attr(not(test), allow(dead_code))]
+    WantsIvf {
+        name: String,
+    },
     /// Fold a disk vindex's streaming delta into its graph on this shard.
     /// Write the vlog snapshot and a payload index per vindex, both stamped
     /// with the same log position. Normally the background task's job; exposed
@@ -697,6 +731,10 @@ pub struct VindexRow {
     pub delta: u64,
     pub runs: u64,
     pub run_rows: u64,
+    /// Rows in the LARGEST single run. Distinct from `run_rows`, which is
+    /// their sum: a merge can cut the count and the sum while leaving one
+    /// enormous segment behind, and only this number shows it.
+    pub max_run_rows: u64,
     pub tombs: u64,
     pub base: u64,
 }
@@ -721,7 +759,10 @@ fn load_routers(root: &Path) -> HashMap<String, Arc<crate::router::Router>> {
     };
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if let Some(name) = file.strip_prefix("router-").and_then(|s| s.strip_suffix(".bin")) {
+        if let Some(name) = file
+            .strip_prefix("router-")
+            .and_then(|s| s.strip_suffix(".bin"))
+        {
             match crate::router::Router::load(&entry.path()) {
                 Ok(r) => {
                     out.insert(name.to_owned(), Arc::new(r));
@@ -1074,7 +1115,9 @@ async fn snapshot_and_payload_indexes(
                 written.insert(scoped.clone(), stamp);
             }
             Err(e) => {
-                tracing::warn!("shard {shard_id}: writing payload index for '{scoped}' failed: {e}");
+                tracing::warn!(
+                    "shard {shard_id}: writing payload index for '{scoped}' failed: {e}"
+                );
             }
         }
     }
@@ -1375,7 +1418,54 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
     let heavy_dead = base >= DELETE_PATCH_MIN_BASE && tombs * 4 > base;
     let consolidate_due = run_rows >= base.max(IDLE_CONSOLIDATE_MIN) || heavy_dead;
 
-    if delta >= FLUSH_ROWS {
+    // Flush and merge ALTERNATE when both are due.
+    //
+    // Every rung of this ladder ends in `return`, so a rung that is
+    // permanently hot starves every rung below it. Under sustained write
+    // churn the delta is ALWAYS over the flush threshold, so the tick took
+    // the flush branch forever - and each flush adds a run. Measured on the
+    // churn gate: runs climbed 0 -> 33 over ten turnovers and never merged,
+    // and recall fell from 0.9925 to 0.7180 as more of the live set moved
+    // into run graphs, which the walk deliberately searches with a short
+    // beam. The store stayed correct throughout (0/120 stale reads) - this
+    // is starvation, not corruption.
+    //
+    // A ceiling alone was NOT enough, and the measurement said so: the run
+    // counts an operator reads are SUMMED across shards, so the "33 runs"
+    // that wrecked recall were four per shard - under any per-shard ceiling
+    // worth having, and already at the ordinary merge trigger. The rung was
+    // due every single tick and lost every single tick.
+    //
+    // So: the flush still wins the tick normally (cheapest rung, and it
+    // bounds the RAM delta), but it cannot win TWICE in a row while a merge
+    // is due. Under sustained churn that gives the merge every other tick,
+    // which is enough to keep the count flat - and it needs no threshold to
+    // be guessed correctly.
+    let flush_due = delta >= FLUSH_ROWS;
+    let merge_due = runs >= RUNS_MERGE_TRIGGER;
+    let starved = arc.read().flush_streak.load(Ordering::Relaxed) >= 1;
+    if merge_due && (!flush_due || starved) {
+        let d = vdir.to_path_buf();
+        let outcome = off_thread_maintenance(
+            arc,
+            "runs-merge",
+            shard_id,
+            |b| b.merge_runs_begin(),
+            move |job| job.build(&d),
+            |b, built| b.merge_runs_finish(built),
+        )
+        .await;
+        // Only a merge that actually RAN consumes the tick - now true, since
+        // a failure is no longer disguised as NotNeeded. A busy budget or a
+        // failed merge must not stop the flush: that would trade the
+        // starvation this clause removes for the one below it, and the delta
+        // - already over its threshold - would grow without bound.
+        if outcome == MaintenanceOutcome::Ran || outcome == MaintenanceOutcome::NotNeeded {
+            arc.read().flush_streak.store(0, Ordering::Relaxed);
+            return false;
+        }
+    }
+    if flush_due {
         let d = vdir.to_path_buf();
         off_thread_maintenance(
             arc,
@@ -1386,6 +1476,9 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
             |b, built| b.flush_finish(built),
         )
         .await;
+        if merge_due {
+            arc.read().flush_streak.fetch_add(1, Ordering::Relaxed);
+        }
         return false;
     }
     if base >= DELETE_PATCH_MIN_BASE
@@ -1437,7 +1530,7 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
             |b, built| b.consolidate_finish(built),
         )
         .await;
-        if ran && arc.read().backend.wants_ivf() {
+        if ran == MaintenanceOutcome::Ran && arc.read().backend.wants_ivf() {
             // Base changed: rebuild the IVF router off the request path AND off
             // the write lock. `begin` dups the fd, `build` runs k-means
             // off-thread, `finish` swaps under a short lock.
@@ -1451,10 +1544,10 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
             )
             .await;
         }
-        // `ran`, not `true`: with the fold budget a due consolidate can skip
+        // `Ran`, not `true`: with the fold budget a due consolidate can skip
         // its tick, and reporting it as done would reset the caller's idle
         // tracking over work that never happened. The retry is the next tick.
-        return ran;
+        return ran == MaintenanceOutcome::Ran;
     }
     false
 }
@@ -1506,6 +1599,27 @@ fn is_budgeted(label: &str) -> bool {
 /// implementation for both: it is the same dance.
 ///
 /// `Ok(false)` means there was nothing to do (begin returned None).
+/// What a maintenance attempt actually did. "Nothing to do" and "the budget
+/// was busy" used to be the same `false`, which is how a priority rung could
+/// consume a tick without doing anything AND without letting the rung below
+/// it run: starvation traded for starvation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaintenanceOutcome {
+    /// The job ran to completion.
+    Ran,
+    /// The backend had nothing to do.
+    NotNeeded,
+    /// The process-wide fold budget, or this vindex's heavy gate, was taken;
+    /// retry next tick. The caller MUST consider running a cheaper rung
+    /// instead of returning.
+    BudgetBusy,
+    /// The job ran and FAILED. Distinct from `NotNeeded`, which used to
+    /// swallow it: a failed merge reported as "nothing to do" hides a real
+    /// problem from every signal above it, and made the anti-starvation
+    /// comment ("only a merge that actually ran consumes the tick") untrue.
+    Failed,
+}
+
 async fn try_off_thread_maintenance<T, B>(
     arc: &VectorEntry,
     label: &str,
@@ -1513,17 +1627,74 @@ async fn try_off_thread_maintenance<T, B>(
     begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
     build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
     finish: impl FnOnce(&mut VectorBackend, B) -> std::io::Result<()>,
-) -> Result<bool, String>
+) -> Result<MaintenanceOutcome, String>
 where
     T: Send + 'static,
     B: Send + 'static,
 {
+    // The PER-VINDEX heavy gate comes FIRST, the global budget second.
+    //
+    // The other order wastes the scarcer resource: a second job on the same
+    // index would take a global permit and then park on the local gate,
+    // holding a machine-wide permit away from every OTHER index while doing
+    // nothing. Taking the local gate first means a permit is only ever held
+    // by a job that can proceed. Safe now that the flush is explicitly
+    // exempt from both.
+    //
+    // Cloned under a brief read lock and acquired holding nothing.
+    let heavy_sem = if is_budgeted(label) {
+        Some(Arc::clone(&arc.read().heavy))
+    } else {
+        None
+    };
+    let _heavy = match heavy_sem {
+        Some(s) if wait_for_budget => Some(
+            s.acquire_owned()
+                .await
+                .expect("per-vindex heavy semaphore is never closed"),
+        ),
+        Some(s) => match s.try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                // Another heavy job owns this vindex. Same contract as a busy
+                // global budget: do not consume the tick, let the flush run.
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+                return Ok(MaintenanceOutcome::BudgetBusy);
+            }
+        },
+        None => None,
+    };
+    // Then the global budget - still before the snapshot. `begin` is not free -
+    // a runs-merge dups file descriptors, builds the survivor map and bumps
+    // run_seq - and taking the permit afterwards meant throwing all of that
+    // away, descriptors and sequence gap included, whenever the budget
+    // happened to be busy.
+    //
+    // Waiting here holds NO lock, so reads and writes proceed normally.
+    let _permit = if is_budgeted(label) {
+        if wait_for_budget {
+            skeg_telemetry::incr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
+            let p = fold_budget().acquire().await;
+            skeg_telemetry::decr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
+            Some(p.expect("fold budget semaphore is never closed"))
+        } else {
+            match fold_budget().try_acquire() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+                    return Ok(MaintenanceOutcome::BudgetBusy);
+                }
+            }
+        }
+    } else {
+        None
+    };
     // Short lock: snapshot only, no O(live) reads and no graph build.
     let job = {
         let mut g = arc.write();
         match begin(&mut g.backend) {
             Ok(Some(j)) => j,
-            Ok(None) => return Ok(false),
+            Ok(None) => return Ok(MaintenanceOutcome::NotNeeded),
             Err(e) => return Err(format!("{label} begin failed: {e}")),
         }
     };
@@ -1538,26 +1709,6 @@ where
     // across 233k writes while folds_waiting read 6. If there is no permit
     // now, maintenance skips and retries next tick; the flush always gets its
     // turn.
-    let _permit = if is_budgeted(label) {
-        if wait_for_budget {
-            skeg_telemetry::incr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
-            let p = fold_budget().acquire().await;
-            skeg_telemetry::decr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
-            Some(p.expect("fold budget semaphore is never closed"))
-        } else {
-            match fold_budget().try_acquire() {
-                Ok(p) => Some(p),
-                Err(_) => {
-                    skeg_telemetry::tick_counter(
-                        skeg_telemetry::Counter::MaintenanceBudgetSkips,
-                    );
-                    return Ok(false);
-                }
-            }
-        }
-    } else {
-        None
-    };
     let built = match tokio::task::spawn_blocking(move || build(job)).await {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => return Err(format!("{label} build failed: {e}")),
@@ -1569,7 +1720,7 @@ where
             return Err(format!("{label} finish failed: {e}"));
         }
     }
-    Ok(true)
+    Ok(MaintenanceOutcome::Ran)
 }
 
 /// Which counter a maintenance label belongs to.
@@ -1594,22 +1745,26 @@ async fn off_thread_maintenance<T, B>(
     begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
     build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
     finish: impl FnOnce(&mut VectorBackend, B) -> std::io::Result<()>,
-) -> bool
+) -> MaintenanceOutcome
 where
     T: Send + 'static,
     B: Send + 'static,
 {
     match try_off_thread_maintenance(arc, label, false, begin, build, finish).await {
-        Ok(ran) => {
-            if ran && let Some(c) = maintenance_counter(label) {
+        Ok(outcome) => {
+            if outcome == MaintenanceOutcome::Ran
+                && let Some(c) = maintenance_counter(label)
+            {
                 skeg_telemetry::tick_counter(c);
             }
-            ran
+            outcome
         }
         Err(e) => {
-            // Automatic maintenance retries on the next tick.
+            // Automatic maintenance retries on the next tick - but the caller
+            // is told it FAILED, not that there was nothing to do.
             error!("shard {shard_id}: {e}");
-            false
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceFailures);
+            MaintenanceOutcome::Failed
         }
     }
 }
@@ -1925,7 +2080,11 @@ fn run_shard(
                         loop {
                             tokio::time::sleep(SNAPSHOT_INTERVAL).await;
                             snapshot_and_payload_indexes(
-                                &svlog, &svindexes, &sdir, shard_id, &mut written,
+                                &svlog,
+                                &svindexes,
+                                &sdir,
+                                shard_id,
+                                &mut written,
                             )
                             .await;
                         }
@@ -2310,6 +2469,7 @@ async fn process(
                         delta: backend.delta_len() as u64,
                         runs: backend.run_count() as u64,
                         run_rows: backend.run_rows() as u64,
+                        max_run_rows: backend.max_run_rows() as u64,
                         tombs: backend.tombstone_count() as u64,
                         base: backend.main_len() as u64,
                     }
@@ -2605,7 +2765,14 @@ async fn process(
                 }
             }
         }
-        ShardReq::CollectMoves { name, centroids, own, after, limit, tenant } => {
+        ShardReq::CollectMoves {
+            name,
+            centroids,
+            own,
+            after,
+            limit,
+            tenant,
+        } => {
             let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name).await;
             match entry {
                 None => ShardResp::Err(format!("vindex '{name}' not found")),
@@ -2643,9 +2810,7 @@ async fn process(
                         match vlog.tenant(tenant).get(&key).await {
                             Ok(b) => *payload = b,
                             Err(e) => {
-                                return ShardResp::Err(format!(
-                                    "reshard payload read failed: {e}"
-                                ));
+                                return ShardResp::Err(format!("reshard payload read failed: {e}"));
                             }
                         }
                     }
@@ -2653,7 +2818,14 @@ async fn process(
                 }
             }
         }
-        ShardReq::CollectBoundary { name, centroids, after, limit, tau, tenant } => {
+        ShardReq::CollectBoundary {
+            name,
+            centroids,
+            after,
+            limit,
+            tau,
+            tenant,
+        } => {
             let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name).await;
             match entry {
                 None => ShardResp::Err(format!("vindex '{name}' not found")),
@@ -2674,8 +2846,7 @@ async fn process(
                                     for j in 0..centroids.k {
                                         let c = &centroids.centroids
                                             [j * centroids.dim..(j + 1) * centroids.dim];
-                                        let s: f32 =
-                                            qn.iter().zip(c).map(|(a, b)| a * b).sum();
+                                        let s: f32 = qn.iter().zip(c).map(|(a, b)| a * b).sum();
                                         if s > best.0 {
                                             second = best;
                                             best = (s, j);
@@ -2689,9 +2860,7 @@ async fn process(
                                 }
                                 Ok(None) => {}
                                 Err(e) => {
-                                    return ShardResp::Err(format!(
-                                        "overlap read failed: {e}"
-                                    ));
+                                    return ShardResp::Err(format!("overlap read failed: {e}"));
                                 }
                             }
                             if out.len() >= limit {
@@ -2706,9 +2875,7 @@ async fn process(
                         match vlog.tenant(tenant).get(&key).await {
                             Ok(b) => *payload = b,
                             Err(e) => {
-                                return ShardResp::Err(format!(
-                                    "overlap payload read failed: {e}"
-                                ));
+                                return ShardResp::Err(format!("overlap payload read failed: {e}"));
                             }
                         }
                     }
@@ -2966,6 +3133,75 @@ pub struct ShardSet {
 
 impl ShardSet {
     /// Open `n_shards` read-write shards, each storing into
+    /// How many shards this directory was WRITTEN with, or an error.
+    ///
+    /// Opening with the wrong count is silent and total: a set written with
+    /// eight shards, opened with one, serves exactly the rows that landed in
+    /// shard 0 - an eighth of the index - and answers every query with
+    /// complete confidence. Read-only serve mode hardcoded 1 and did exactly
+    /// that.
+    ///
+    /// So this is FAIL-CLOSED. A replica that cannot establish the layout
+    /// must refuse to start, not guess and serve a fraction:
+    /// - no `shard-N` directory at all -> `NotFound` (an empty directory is
+    ///   not a one-shard replica, and treating it as one is how "healthy"
+    ///   gets printed over nothing);
+    /// - a gap in the numbering (`shard-0`, `shard-2`) -> `InvalidData`.
+    ///   Deducing "the highest id plus one" here would serve around a hole,
+    ///   which is the very failure this function exists to prevent.
+    ///
+    /// A persistent manifest carrying a version and the shard count is the
+    /// real answer; this scan is the migration path for sets written before
+    /// one exists.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` when no shard directory exists, `InvalidData` when the
+    /// numbering is not contiguous from zero.
+    pub fn discover_shard_count(base_dir: &Path) -> std::io::Result<NonZeroUsize> {
+        let mut ids: Vec<usize> = Vec::new();
+        for e in std::fs::read_dir(base_dir)? {
+            // NOT `.flatten()`: swallowing an unreadable entry lets discovery
+            // conclude the layout simply HAS fewer shards, which is the exact
+            // failure this function exists to refuse. An I/O error is a
+            // refusal to start.
+            let e = e?;
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(rest) = name.strip_prefix("shard-")
+                && let Ok(id) = rest.parse::<usize>()
+                && e.path().is_dir()
+            {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let Some(&highest) = ids.last() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "no shard-N directory under {}: refusing to serve an \
+                     unknown layout",
+                    base_dir.display()
+                ),
+            ));
+        };
+        if ids.len() != highest + 1 || ids[0] != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "shard directories under {} are not contiguous from 0 \
+                     (found {:?}): refusing to serve around a hole",
+                    base_dir.display(),
+                    ids
+                ),
+            ));
+        }
+        NonZeroUsize::new(highest + 1)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no shards"))
+    }
+
     /// `base_dir/shard-{id}/`.
     ///
     /// # Errors
@@ -3575,9 +3811,198 @@ impl ShardSet {
     /// shard. Best effort per shard: failures are logged, not returned, since
     /// the result is only ever an optimisation for the next open.
     pub async fn write_snapshot_and_payload_indexes(&self) {
-        let _ = self
-            .broadcast(|| ShardReq::SnapshotAndPayloadIndexes)
-            .await;
+        let _ = self.broadcast(|| ShardReq::SnapshotAndPayloadIndexes).await;
+    }
+
+    /// Per-SHARD LSM state for one vindex, one line per shard.
+    ///
+    /// `VINDEX.LIST` sums across shards, and that sum has already cost real
+    /// time: "33 runs" read as a crisis when it was four per shard - under
+    /// every per-shard threshold in the engine - and the fix aimed at it
+    /// could not fire. Aggregates hide exactly the quantity the thresholds
+    /// are written against.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is invalid or a shard is unavailable.
+    pub async fn vindex_per_shard(&self, name: &str) -> Result<Vec<String>, ShardError> {
+        validate_vindex_name(name)?;
+        let mut out = Vec::new();
+        for shard in 0..self.inner.n {
+            let ShardResp::VindexList(rows) = self.call(shard, ShardReq::VindexList).await? else {
+                return Err(ShardError::Unavailable);
+            };
+            let Some(r) = rows.iter().find(|r| r.name == name) else {
+                out.push(format!("shard={shard} absent=1"));
+                continue;
+            };
+            let live = r.n_vectors.max(1);
+            out.push(format!(
+                "shard={shard} live={} base={} delta={} runs={} run_rows={} tombs={} \
+                 run_debt_ratio={:.3}",
+                r.n_vectors,
+                r.base,
+                r.delta,
+                r.runs,
+                r.run_rows,
+                r.tombs,
+                r.run_rows as f32 / live as f32,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Operational health, per vindex: is maintenance keeping up?
+    ///
+    /// Deliberately separate from [`check`](Self::check), which certifies
+    /// INTEGRITY. The churn gate produced an index whose every structure was
+    /// intact - CHECK said OK on all ten rounds - while its recall fell from
+    /// 0.9925 to 0.7180 because the live set migrated into run segments. An
+    /// operator needs to see that coming, and no integrity check ever will.
+    ///
+    /// Graded on run DEBT, not on run count: one merged run holding most of
+    /// the index is a single run - healthy by any count - with the majority
+    /// of the corpus behind a short beam.
+    ///
+    /// `run_debt_ratio` is run rows over live rows. Run rows include stale,
+    /// shadowed and tombstoned copies, so it is physical debt and can exceed
+    /// 1.0; it is a conservative signal, not the live fraction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is invalid or a shard is unavailable.
+    pub async fn health(&self, name: &str) -> Result<Vec<String>, ShardError> {
+        validate_vindex_name(name)?;
+        let mut out = Vec::new();
+        let (mut worst_runs, mut worst_shard) = (0usize, 0usize);
+        let (mut worst_debt, mut worst_debt_shard) = (0.0f32, 0usize);
+        let (mut tot_runs, mut tot_delta, mut tot_run_rows, mut tot_live) =
+            (0u64, 0u64, 0u64, 0u64);
+        let mut max_run_rows = 0u64;
+        let mut present: Vec<usize> = Vec::new();
+        for shard in 0..self.inner.n {
+            let ShardResp::VindexList(rows) = self.call(shard, ShardReq::VindexList).await? else {
+                return Err(ShardError::Unavailable);
+            };
+            let Some(row) = rows.iter().find(|r| r.name == name) else {
+                continue;
+            };
+            present.push(shard);
+            let runs = usize::try_from(row.runs).unwrap_or(usize::MAX);
+            if runs > worst_runs {
+                worst_runs = runs;
+                worst_shard = shard;
+            }
+            let live = row.n_vectors.max(1);
+            let debt = row.run_rows as f32 / live as f32;
+            if debt > worst_debt {
+                worst_debt = debt;
+                worst_debt_shard = shard;
+            }
+            max_run_rows = max_run_rows.max(row.max_run_rows);
+            tot_runs += row.runs;
+            tot_delta += row.delta;
+            tot_run_rows += row.run_rows;
+            tot_live += row.n_vectors;
+        }
+        // An index absent everywhere is not healthy - it is missing. Saying
+        // OK over nothing is exactly the class of lie this command exists to
+        // stop telling.
+        if present.is_empty() {
+            return Err(ShardError::Storage(format!("no such vindex '{name}'")));
+        }
+        // ONE ordered state, worst-wins: MISSING > PARTIAL > CRITICAL >
+        // DEGRADED > OK. Reporting OK and then adding a PARTIAL line below it
+        // is the false green this command exists to prevent - a monitor reads
+        // `state` and nothing else.
+        let partial = present.len() != self.inner.n;
+        let state = if partial {
+            "PARTIAL"
+        } else if worst_debt >= 0.25 {
+            "CRITICAL"
+        } else if worst_debt >= 0.10 || worst_runs >= 4 {
+            "DEGRADED"
+        } else {
+            "OK"
+        };
+        out.push(format!("state {state}"));
+        if partial {
+            out.push(format!(
+                "present_on {} of {} shards",
+                present.len(),
+                self.inner.n
+            ));
+        }
+        out.push(format!(
+            "run_debt_ratio {worst_debt:.3} shard {worst_debt_shard}"
+        ));
+        out.push(format!("worst_runs {worst_runs} shard {worst_shard}"));
+        out.push(format!("max_run_rows {max_run_rows}"));
+        out.push(format!("runs_total {tot_runs}"));
+        out.push(format!("run_rows_total {tot_run_rows}"));
+        out.push(format!(
+            "delta_mass {:.3}",
+            tot_delta as f32 / tot_live.max(1) as f32
+        ));
+        out.push(format!("delta_rows_total {tot_delta}"));
+        out.push(format!("live_rows_total {tot_live}"));
+        // Process-wide, NOT per index: named so nobody reads them as this
+        // vindex's own.
+        out.push(format!(
+            "process_budget_skips_total {}",
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceBudgetSkips)
+        ));
+        out.push(format!(
+            "process_run_scan_fallback_total {}",
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::RunScanFallback)
+        ));
+        out.push(format!(
+            "process_maintenance_failures_total {}",
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceFailures)
+        ));
+        out.push(format!(
+            "reason {}",
+            match state {
+                "PARTIAL" =>
+                    "the index is missing on at least one shard: part of the corpus cannot be searched at all",
+                "CRITICAL" =>
+                    "run debt is a quarter of the live count or more: search scans run segments instead of walking them, and maintenance is behind",
+                "DEGRADED" => "runs are accumulating: a merge is due",
+                _ => "maintenance is keeping up",
+            }
+        ));
+        Ok(out)
+    }
+
+    /// Which shard each id lives on: `(primary, replica)` per id, in the
+    /// order given. Diagnostic, and the enabling piece for a benchmark that
+    /// must SHOW its placement instead of claiming to be representative: a
+    /// uniformly-placed corpus and a semantically-resharded one need
+    /// completely different per-shard budgets, and only the second is what
+    /// production looks like.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is invalid or a shard is unavailable.
+    pub async fn owners_of(
+        &self,
+        name: &str,
+        ids: &[u64],
+    ) -> Result<Vec<(u8, Option<u8>)>, ShardError> {
+        validate_vindex_name(name)?;
+        self.ensure_owner_map(name).await?;
+        let map = self.inner.owners.read();
+        let owned = map.get(name);
+        Ok(ids
+            .iter()
+            .map(|&id| {
+                owned.and_then(|m| m.get(&id).copied()).unwrap_or_else(|| {
+                    // Unrouted vindex: placement is computable from the id.
+                    #[allow(clippy::cast_possible_truncation)] // n <= 255 shards
+                    (shard_for(&id.to_le_bytes(), self.inner.n) as u8, None)
+                })
+            })
+            .collect())
     }
 
     /// Integrity report for `name` across every shard, plus the coordinator's
@@ -3658,7 +4083,9 @@ impl ShardSet {
                     })
                     .count();
                 if bad > 0 {
-                    out.push(format!("owner map: {bad} entries name a shard out of range"));
+                    out.push(format!(
+                        "owner map: {bad} entries name a shard out of range"
+                    ));
                 }
             }
         }
@@ -3846,6 +4273,8 @@ impl ShardSet {
                                 a.n_vectors = a.n_vectors.saturating_add(row.n_vectors);
                                 a.delta = a.delta.saturating_add(row.delta);
                                 a.runs = a.runs.saturating_add(row.runs);
+                                // The largest run is a MAX across shards, never a sum.
+                                a.max_run_rows = a.max_run_rows.max(row.max_run_rows);
                                 a.run_rows = a.run_rows.saturating_add(row.run_rows);
                                 a.tombs = a.tombs.saturating_add(row.tombs);
                                 a.base = a.base.saturating_add(row.base);
@@ -3897,16 +4326,25 @@ impl ShardSet {
             }
             self.ensure_owner_map(name).await?;
             let owner = router.assign(&vector);
-            let old = self.inner.owners.read().get(name).and_then(|m| m.get(&id).copied());
+            let old = self
+                .inner
+                .owners
+                .read()
+                .get(name)
+                .and_then(|m| m.get(&id).copied());
             if let Some((old_primary, old_replica)) = old {
                 for s in std::iter::once(old_primary).chain(old_replica) {
                     if usize::from(s) != owner {
-                        match self.call(usize::from(s), ShardReq::Vdel {
-                            name: name.to_owned(),
-                            id,
-                            tenant,
-                        })
-                        .await?
+                        match self
+                            .call(
+                                usize::from(s),
+                                ShardReq::Vdel {
+                                    name: name.to_owned(),
+                                    id,
+                                    tenant,
+                                },
+                            )
+                            .await?
                         {
                             ShardResp::Existed(_) => {}
                             ShardResp::Err(e) => return Err(ShardError::Storage(e)),
@@ -4068,15 +4506,8 @@ impl ShardSet {
             )));
         }
         let k = self.inner.n;
-        let centroids =
-            skeg_vector::balanced_kmeans(&data, n, dim, k, lambda, iters, 0x5eed_5eed);
-        let epoch = self
-            .inner
-            .routers
-            .read()
-            .get(name)
-            .map_or(0, |r| r.epoch)
-            + 1;
+        let centroids = skeg_vector::balanced_kmeans(&data, n, dim, k, lambda, iters, 0x5eed_5eed);
+        let epoch = self.inner.routers.read().get(name).map_or(0, |r| r.epoch) + 1;
         let router = crate::router::Router {
             k,
             dim,
@@ -4155,12 +4586,16 @@ impl ShardSet {
                     }
                     // Swallowing this Vdel's response would count the row moved
                     // while its stale source copy survives (review finding).
-                    match self.call(source, ShardReq::Vdel {
-                        name: name.to_owned(),
-                        id,
-                        tenant,
-                    })
-                    .await?
+                    match self
+                        .call(
+                            source,
+                            ShardReq::Vdel {
+                                name: name.to_owned(),
+                                id,
+                                tenant,
+                            },
+                        )
+                        .await?
                     {
                         ShardResp::Existed(_) => {}
                         ShardResp::Err(e) => return Err(ShardError::Storage(e)),
@@ -4198,12 +4633,7 @@ impl ShardSet {
     /// # Errors
     ///
     /// Index or router missing, a shard unavailable, or a batch failing.
-    pub async fn overlap(
-        &self,
-        name: &str,
-        tau: f32,
-        tenant: u128,
-    ) -> Result<u64, ShardError> {
+    pub async fn overlap(&self, name: &str, tau: f32, tenant: u128) -> Result<u64, ShardError> {
         const BATCH: usize = 512;
         let Some(router) = self.router(name) else {
             return Err(ShardError::Storage(format!(
@@ -4281,7 +4711,10 @@ impl ShardSet {
         for name in names {
             let mut map: OwnerMap = ahash::AHashMap::new();
             for shard in 0..self.inner.n {
-                match self.call(shard, ShardReq::LiveIds { name: name.clone() }).await? {
+                match self
+                    .call(shard, ShardReq::LiveIds { name: name.clone() })
+                    .await?
+                {
                     ShardResp::Ids(ids) => {
                         for id in ids {
                             // First sighting is the primary, a second the
@@ -4407,12 +4840,16 @@ impl ShardSet {
         if let Some(rep) = replica {
             // A failed replica delete must not report success and drop the map
             // entry: that would leave a resurrectable ghost (review finding).
-            match self.call(usize::from(rep), ShardReq::Vdel {
-                name: name.to_owned(),
-                id,
-                tenant,
-            })
-            .await?
+            match self
+                .call(
+                    usize::from(rep),
+                    ShardReq::Vdel {
+                        name: name.to_owned(),
+                        id,
+                        tenant,
+                    },
+                )
+                .await?
             {
                 ShardResp::Existed(_) => {}
                 ShardResp::Err(e) => return Err(ShardError::Storage(e)),
@@ -4945,10 +5382,21 @@ mod tests {
                 .unwrap();
         let before = skeg_telemetry::counter_value(skeg_telemetry::Counter::PayloadIndexRebuilds);
         let hits = shards
-            .vsearch("idx", vec![1.0; 4], 4, 32, 0, false, Some(crate::payload::parse_filter("n EXISTS").unwrap()))
+            .vsearch(
+                "idx",
+                vec![1.0; 4],
+                4,
+                32,
+                0,
+                false,
+                Some(crate::payload::parse_filter("n EXISTS").unwrap()),
+            )
             .await
             .unwrap();
-        assert!(!hits.is_empty(), "the filter must find the reloaded payloads");
+        assert!(
+            !hits.is_empty(),
+            "the filter must find the reloaded payloads"
+        );
         assert_eq!(
             skeg_telemetry::counter_value(skeg_telemetry::Counter::PayloadIndexRebuilds) - before,
             0,
@@ -4981,7 +5429,14 @@ mod tests {
             shards.vindex_create("idx", 4, 0, 1).await.unwrap();
             for id in 0..8u64 {
                 shards
-                    .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, Some(Bytes::from("t=old")))
+                    .vset(
+                        "idx",
+                        id,
+                        vec![id as f32 + 1.0; 4],
+                        0,
+                        None,
+                        Some(Bytes::from("t=old")),
+                    )
                     .await
                     .unwrap();
             }
@@ -5000,13 +5455,27 @@ mod tests {
             ShardSet::open_mode_with_workers(dir.path(), 1, false, skeg_vector::QuantKind::Int8, 1)
                 .unwrap();
         let old = shards
-            .vsearch("idx", vec![1.0; 4], 8, 32, 0, false,
-                     Some(crate::payload::parse_filter("t = old").unwrap()))
+            .vsearch(
+                "idx",
+                vec![1.0; 4],
+                8,
+                32,
+                0,
+                false,
+                Some(crate::payload::parse_filter("t = old").unwrap()),
+            )
             .await
             .unwrap();
         let new = shards
-            .vsearch("idx", vec![1.0; 4], 8, 32, 0, false,
-                     Some(crate::payload::parse_filter("t = new").unwrap()))
+            .vsearch(
+                "idx",
+                vec![1.0; 4],
+                8,
+                32,
+                0,
+                false,
+                Some(crate::payload::parse_filter("t = new").unwrap()),
+            )
             .await
             .unwrap();
         assert!(
@@ -5052,8 +5521,14 @@ mod tests {
             shards.vindex_create(&scoped, 4, 0, 1).await.unwrap();
             for id in 0..6u64 {
                 shards
-                    .vset(&scoped, id, vec![id as f32 + 1.0; 4], T, None,
-                          Some(Bytes::from("lic=mit")))
+                    .vset(
+                        &scoped,
+                        id,
+                        vec![id as f32 + 1.0; 4],
+                        T,
+                        None,
+                        Some(Bytes::from("lic=mit")),
+                    )
                     .await
                     .unwrap();
             }
@@ -5063,8 +5538,15 @@ mod tests {
             ShardSet::open_mode_with_workers(dir.path(), 1, false, skeg_vector::QuantKind::Int8, 1)
                 .unwrap();
         let hits = shards
-            .vsearch(&scoped, vec![1.0; 4], 6, 32, T, false,
-                     Some(crate::payload::parse_filter("lic = mit").unwrap()))
+            .vsearch(
+                &scoped,
+                vec![1.0; 4],
+                6,
+                32,
+                T,
+                false,
+                Some(crate::payload::parse_filter("lic = mit").unwrap()),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -5101,7 +5583,14 @@ mod tests {
             shards.vindex_create("idx", 4, 0, 1).await.unwrap();
             for id in 0..6u64 {
                 shards
-                    .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, Some(Bytes::from("t=old")))
+                    .vset(
+                        "idx",
+                        id,
+                        vec![id as f32 + 1.0; 4],
+                        0,
+                        None,
+                        Some(Bytes::from("t=old")),
+                    )
                     .await
                     .unwrap();
             }
@@ -5132,7 +5621,10 @@ mod tests {
             .vsearch("idx", vec![1.0; 4], 6, 32, 0, false, filt("t = old"))
             .await
             .unwrap();
-        assert!(!old.iter().any(|(id, _, _)| *id == 2), "id 2 came back as t=old");
+        assert!(
+            !old.iter().any(|(id, _, _)| *id == 2),
+            "id 2 came back as t=old"
+        );
         assert_eq!(old.len(), 5);
     }
 
@@ -5146,7 +5638,14 @@ mod tests {
             shards.vindex_create("idx", 4, 0, 1).await.unwrap();
             for id in 0..4u64 {
                 shards
-                    .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, Some(Bytes::from("gen=one")))
+                    .vset(
+                        "idx",
+                        id,
+                        vec![id as f32 + 1.0; 4],
+                        0,
+                        None,
+                        Some(Bytes::from("gen=one")),
+                    )
                     .await
                     .unwrap();
             }
@@ -5155,7 +5654,14 @@ mod tests {
             shards.vindex_create("idx", 4, 0, 1).await.unwrap();
             for id in 0..4u64 {
                 shards
-                    .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, Some(Bytes::from("gen=two")))
+                    .vset(
+                        "idx",
+                        id,
+                        vec![id as f32 + 1.0; 4],
+                        0,
+                        None,
+                        Some(Bytes::from("gen=two")),
+                    )
                     .await
                     .unwrap();
             }
@@ -5170,7 +5676,11 @@ mod tests {
             .vsearch("idx", vec![1.0; 4], 8, 32, 0, false, filt("gen = two"))
             .await
             .unwrap();
-        assert!(one.is_empty(), "the dropped generation came back: {} hits", one.len());
+        assert!(
+            one.is_empty(),
+            "the dropped generation came back: {} hits",
+            one.len()
+        );
         assert_eq!(two.len(), 4, "the live generation is incomplete");
     }
 
@@ -5183,7 +5693,14 @@ mod tests {
             shards.vindex_create("idx", 4, 0, 1).await.unwrap();
             for id in 0..5u64 {
                 shards
-                    .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, Some(Bytes::from("k=v")))
+                    .vset(
+                        "idx",
+                        id,
+                        vec![id as f32 + 1.0; 4],
+                        0,
+                        None,
+                        Some(Bytes::from("k=v")),
+                    )
                     .await
                     .unwrap();
             }
@@ -5196,7 +5713,10 @@ mod tests {
             .vsearch("idx", vec![1.0; 4], 8, 32, 0, false, filt("k = v"))
             .await
             .unwrap();
-        assert!(!hits.iter().any(|(id, _, _)| *id == 3), "the deleted id came back");
+        assert!(
+            !hits.iter().any(|(id, _, _)| *id == 3),
+            "the deleted id came back"
+        );
         assert_eq!(hits.len(), 4);
     }
 
@@ -5209,7 +5729,10 @@ mod tests {
         let shards = open_one(dir.path()).await;
         shards.set(b"a", b"1", Durability::Kernel).await.unwrap();
         shards.set(b"b", b"2", Durability::Kernel).await.unwrap();
-        assert_eq!(shards.get(b"a").await.unwrap().as_deref(), Some(b"1".as_slice()));
+        assert_eq!(
+            shards.get(b"a").await.unwrap().as_deref(),
+            Some(b"1".as_slice())
+        );
         shards.set(b"a", b"3", Durability::Kernel).await.unwrap();
         assert_eq!(
             shards.get(b"a").await.unwrap().as_deref(),
@@ -5217,8 +5740,15 @@ mod tests {
             "an overwrite must be visible through the cache"
         );
         assert!(shards.del(b"a", Durability::Kernel).await.unwrap());
-        assert_eq!(shards.get(b"a").await.unwrap(), None, "a deleted key must stay deleted");
-        assert_eq!(shards.get(b"b").await.unwrap().as_deref(), Some(b"2".as_slice()));
+        assert_eq!(
+            shards.get(b"a").await.unwrap(),
+            None,
+            "a deleted key must stay deleted"
+        );
+        assert_eq!(
+            shards.get(b"b").await.unwrap().as_deref(),
+            Some(b"2".as_slice())
+        );
         assert_eq!(shards.get(b"missing").await.unwrap(), None);
     }
 
@@ -5232,7 +5762,14 @@ mod tests {
         for id in 0..40u64 {
             let tag = if id % 2 == 0 { "p=even" } else { "p=odd" };
             shards
-                .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, Some(Bytes::from(tag)))
+                .vset(
+                    "idx",
+                    id,
+                    vec![id as f32 + 1.0; 4],
+                    0,
+                    None,
+                    Some(Bytes::from(tag)),
+                )
                 .await
                 .unwrap();
         }
@@ -5246,7 +5783,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(before.len(), 20, "half the vectors are even");
-        assert_eq!(after.len(), before.len(), "consolidate changed what the filter matches");
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "consolidate changed what the filter matches"
+        );
     }
 
     /// The fold budget gates heavy builds and never gates a flush.
@@ -5299,7 +5840,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(ran, "the flush must run with the budget exhausted");
+        assert_eq!(
+            ran,
+            MaintenanceOutcome::Ran,
+            "the flush must run with the budget exhausted"
+        );
 
         // A consolidate must park until a permit frees.
         let arc2 = arc.clone();
@@ -5322,7 +5867,11 @@ mod tests {
         );
         drop(held);
         let ran = fold.await.unwrap().unwrap();
-        assert!(ran, "the parked consolidate must complete once a permit frees");
+        assert_eq!(
+            ran,
+            MaintenanceOutcome::Ran,
+            "the parked consolidate must complete once a permit frees"
+        );
     }
 
     #[tokio::test]
@@ -6491,7 +7040,10 @@ mod tests {
         shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // disk
         // Enough vectors that the rebuild is measurably slower than a search.
         for id in 0u64..4000 {
-            shards.vset("idx", id, tvec(id + 1), 0, None, None).await.unwrap();
+            shards
+                .vset("idx", id, tvec(id + 1), 0, None, None)
+                .await
+                .unwrap();
         }
 
         let reader = {
@@ -6500,7 +7052,9 @@ mod tests {
                 let mut worst = std::time::Duration::ZERO;
                 for i in 0..40u64 {
                     let t = std::time::Instant::now();
-                    s.vsearch("idx", tvec(i * 7 + 1), 5, 0, 0, false, None).await.unwrap();
+                    s.vsearch("idx", tvec(i * 7 + 1), 5, 0, 0, false, None)
+                        .await
+                        .unwrap();
                     worst = worst.max(t.elapsed());
                     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 }
@@ -6520,7 +7074,10 @@ mod tests {
         );
 
         // and the result must stay correct
-        let hits = shards.vsearch("idx", tvec(90), 5, 0, 0, false, None).await.unwrap();
+        let hits = shards
+            .vsearch("idx", tvec(90), 5, 0, 0, false, None)
+            .await
+            .unwrap();
         assert_eq!(hits[0].0, 89, "nearest neighbour still found");
     }
 
@@ -6534,6 +7091,179 @@ mod tests {
     /// return value is what resets idle tracking, so a wrong one silently
     /// breaks the idle fold. Nothing else exercises this function: the idle
     /// loop that calls it runs on a timer.
+    /// A set written with N shards must be DISCOVERED as N. Read-only serve
+    /// mode hardcoded 1 and served an eighth of an eight-shard index without
+    /// an error, a warning, or a hint - answering every query confidently
+    /// with 12% of the data.
+    #[tokio::test]
+    async fn shard_count_is_discovered_from_disk_not_assumed() {
+        let dir = TempDir::new().unwrap();
+        {
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                8,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap();
+            shards.vindex_create("sd", 8, 4, 1).await.unwrap();
+            for id in 0..800u64 {
+                let mut v = vec![0.05f32; 8];
+                v[(id % 4) as usize] = 1.0;
+                shards.vset("sd", id, v, 0, None, None).await.unwrap();
+            }
+        }
+        assert_eq!(
+            ShardSet::discover_shard_count(dir.path()).unwrap().get(),
+            8,
+            "an eight-shard set must be discovered as eight"
+        );
+        // Reopening with the discovered count sees every row; the old
+        // hardcoded 1 would see roughly an eighth of them.
+        let n = ShardSet::discover_shard_count(dir.path()).unwrap().get();
+        let re = ShardSet::open_mode_with_workers(
+            dir.path(),
+            n,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        let rows = re.vindex_list().await.unwrap();
+        let total: u64 = rows
+            .iter()
+            .filter(|r| r.name == "sd")
+            .map(|r| r.n_vectors)
+            .sum();
+        assert_eq!(total, 800, "reopen lost rows: saw {total} of 800");
+        // Fail-closed: an absent or holed layout is an ERROR, never a guess.
+        assert!(ShardSet::discover_shard_count(&dir.path().join("nope")).is_err());
+        std::fs::remove_dir_all(dir.path().join("shard-3")).unwrap();
+        let holed = ShardSet::discover_shard_count(dir.path());
+        assert!(
+            holed.is_err(),
+            "a gap in the numbering must not be served around"
+        );
+    }
+
+    /// Two heavy jobs must not run on the same vindex at once. The engine's
+    /// comments assumed it; nothing enforced it, so an explicit command could
+    /// overlap the automatic loop on the same runs.
+    #[tokio::test]
+    async fn one_heavy_job_per_vindex() {
+        let dir = TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-t");
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            &vdir,
+            64,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
+        idx.set_auto_flush(false);
+        for id in 0u64..4000 {
+            idx.insert(id, &tvec(id + 1)).unwrap();
+        }
+        idx.consolidate().unwrap();
+        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+            VectorBackend::Disk(Box::new(idx)),
+            4,
+        )));
+        // Hold the vindex's heavy gate, as an in-flight job would.
+        // Clone the handle, DROP the read lock, then acquire: exactly the
+        // discipline the production path follows.
+        let gate = Arc::clone(&arc.read().heavy);
+        let held = gate.acquire_owned().await.unwrap();
+        let d = vdir.clone();
+        let outcome = off_thread_maintenance(
+            &arc,
+            "consolidate",
+            0,
+            |b| b.consolidate_begin(),
+            move |job| job.build(&d),
+            |b, built| b.consolidate_finish(built),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            MaintenanceOutcome::BudgetBusy,
+            "a second heavy job started while one was in flight"
+        );
+        // A flush is NOT gated: it must still run alongside.
+        {
+            let mut g = arc.write();
+            for id in 100_000u64..(100_000 + FLUSH_ROWS as u64 + 50) {
+                let v = tvec(id);
+                g.backend.insert(id, &v).unwrap();
+            }
+        }
+        let d = vdir.clone();
+        let flushed = off_thread_maintenance(
+            &arc,
+            "flush",
+            0,
+            |b| b.flush_begin(),
+            move |job| job.build(&d),
+            |b, built| b.flush_finish(built),
+        )
+        .await;
+        assert_eq!(
+            flushed,
+            MaintenanceOutcome::Ran,
+            "the flush queued behind a heavy job it is meant to coexist with"
+        );
+        drop(held);
+    }
+
+    /// Sustained writes must not starve the runs-merge. Every rung of the
+    /// ladder ends in `return`, so a permanently-hot flush used to hold the
+    /// tick forever while each flush quietly added another run - measured on
+    /// the churn gate as 0 -> 33 runs over ten turnovers, with recall falling
+    /// from 0.9925 to 0.7180 as the live set moved into short-beam run
+    /// graphs.
+    #[tokio::test]
+    async fn sustained_writes_do_not_starve_the_runs_merge() {
+        let dir = TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-t");
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            &vdir,
+            64,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
+        idx.set_auto_flush(false);
+        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+            VectorBackend::Disk(Box::new(idx)),
+            4,
+        )));
+        // The churn shape: the delta is refilled past the flush threshold
+        // before every tick, so the flush rung is permanently hot.
+        let mut worst_runs = 0usize;
+        let mut next_id = 0u64;
+        for _ in 0..20 {
+            {
+                let mut g = arc.write();
+                for _ in 0..(FLUSH_ROWS + 100) {
+                    let v = tvec(next_id + 1);
+                    g.backend.insert(next_id, &v).unwrap();
+                    next_id += 1;
+                }
+            }
+            maintenance_tick(&arc, &vdir, 0, false).await;
+            worst_runs = worst_runs.max(arc.read().backend.run_count());
+        }
+        // The bar is the ORDINARY trigger, not an emergency ceiling: the
+        // damage measured on the churn gate happened at four runs per shard,
+        // which is the trigger itself. A fix that only acts at a higher
+        // ceiling would pass a test and fail the workload.
+        assert!(
+            worst_runs <= RUNS_MERGE_TRIGGER + 2,
+            "runs reached {worst_runs}: the flush starved the merge again"
+        );
+    }
+
     #[tokio::test]
     async fn maintenance_tick_prefers_flush_then_consolidate() {
         let dir = TempDir::new().unwrap();
@@ -6586,7 +7316,10 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(folded, "a run grown past the geometric threshold must consolidate");
+        assert!(
+            folded,
+            "a run grown past the geometric threshold must consolidate"
+        );
         assert_eq!(arc.read().backend.run_count(), 0, "runs did not fold");
 
         // Nothing left to do: quiet tick, no consolidate reported.
@@ -6734,7 +7467,10 @@ mod tests {
             v
         };
         for id in 0..400u64 {
-            shards.vset("rs", id, vec_for(id), 0, None, None).await.unwrap();
+            shards
+                .vset("rs", id, vec_for(id), 0, None, None)
+                .await
+                .unwrap();
         }
         let moved = shards.reshard("rs", 0.25, 10, 0).await.expect("reshard");
         assert!(moved > 0, "an interleaved layout must move rows");
@@ -6758,7 +7494,10 @@ mod tests {
         assert!(shards.vget("rs", 42).await.unwrap().is_none());
         // Overwrite an id with a vector of the OTHER cluster: it must follow
         // its semantics to the other shard and stay unique.
-        shards.vset("rs", 7, vec_for(0), 0, None, None).await.unwrap();
+        shards
+            .vset("rs", 7, vec_for(0), 0, None, None)
+            .await
+            .unwrap();
         assert_eq!(shards.vget("rs", 7).await.unwrap().unwrap(), vec_for(0));
 
         // Search still finds the right cluster.
@@ -6777,7 +7516,10 @@ mod tests {
         let re = open();
         for id in 0..400u64 {
             if id == 42 {
-                assert!(re.vget("rs", id).await.unwrap().is_none(), "delete survives");
+                assert!(
+                    re.vget("rs", id).await.unwrap().is_none(),
+                    "delete survives"
+                );
             } else if id == 7 {
                 assert_eq!(re.vget("rs", 7).await.unwrap().unwrap(), vec_for(0));
             } else {
@@ -6836,17 +7578,31 @@ mod tests {
         let mut live = Vec::new();
         for shard in 0..4usize {
             if let ShardResp::Vector(Some(_)) = shards
-                .call(shard, ShardReq::Vget { name: "rc".into(), id: 7 })
+                .call(
+                    shard,
+                    ShardReq::Vget {
+                        name: "rc".into(),
+                        id: 7,
+                    },
+                )
                 .await
                 .unwrap()
             {
                 live.push(shard);
             }
         }
-        assert!(live.len() <= 1, "id 7 has {} live copies: {live:?}", live.len());
+        assert!(
+            live.len() <= 1,
+            "id 7 has {} live copies: {live:?}",
+            live.len()
+        );
         // vget (map-routed) agrees with the shards.
         let via_map = shards.vget("rc", 7).await.unwrap().is_some();
-        assert_eq!(via_map, !live.is_empty(), "map disagrees with shards on id 7");
+        assert_eq!(
+            via_map,
+            !live.is_empty(),
+            "map disagrees with shards on id 7"
+        );
     }
 
     /// Targeted overlap: boundary rows (small margin between their two
@@ -6878,10 +7634,16 @@ mod tests {
             v
         };
         for id in 0..300u64 {
-            shards.vset("ov", id, cluster((id % 2) as usize), 0, None, None).await.unwrap();
+            shards
+                .vset("ov", id, cluster((id % 2) as usize), 0, None, None)
+                .await
+                .unwrap();
         }
         for id in 300..340u64 {
-            shards.vset("ov", id, boundary(id), 0, None, None).await.unwrap();
+            shards
+                .vset("ov", id, boundary(id), 0, None, None)
+                .await
+                .unwrap();
         }
         shards.reshard("ov", 0.25, 10, 0).await.unwrap();
         // Tau comes from the trained router's own geometry: between the
@@ -6940,7 +7702,10 @@ mod tests {
             "a deleted id must not survive as a replica ghost"
         );
         // Overwrite lands one logical copy (replica of the old value gone).
-        shards.vset("ov", 321, cluster(0), 0, None, None).await.unwrap();
+        shards
+            .vset("ov", 321, cluster(0), 0, None, None)
+            .await
+            .unwrap();
         assert_eq!(shards.vget("ov", 321).await.unwrap().unwrap(), cluster(0));
     }
 
@@ -6966,7 +7731,10 @@ mod tests {
             v
         };
         for id in 0..800u64 {
-            shards.vset("pr", id, vec_for(id), 0, None, None).await.unwrap();
+            shards
+                .vset("pr", id, vec_for(id), 0, None, None)
+                .await
+                .unwrap();
         }
         shards.reshard("pr", 0.25, 10, 0).await.unwrap();
         for probe_q in 0..4u64 {
@@ -7018,13 +7786,104 @@ mod tests {
             shards.vset("iv", id, v, 0, None, None).await.unwrap();
         }
         shards.vindex_consolidate("iv").await.unwrap();
-        let wants = match shards.call(0, ShardReq::WantsIvf { name: "iv".into() }).await {
+        let wants = match shards
+            .call(0, ShardReq::WantsIvf { name: "iv".into() })
+            .await
+        {
             Ok(ShardResp::Count(n)) => n == 1,
             _ => false,
         };
         assert!(
             !wants,
             "after an explicit consolidate no index should still WANT a router"
+        );
+    }
+
+    /// owners_of answers for a routed index from the map, and for an
+    /// unrouted one from the id itself - so a benchmark can always report
+    /// its placement, resharded or not.
+    #[tokio::test]
+    async fn owners_of_reports_placement_routed_and_unrouted() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            4,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        shards.vindex_create("ow", 8, 4, 1).await.unwrap();
+        for id in 0..400u64 {
+            let mut v = vec![0.05f32; 8];
+            v[(id % 4) as usize] = 1.0;
+            shards.vset("ow", id, v, 0, None, None).await.unwrap();
+        }
+        let probe: Vec<u64> = (0..40).collect();
+
+        // Unrouted: every id resolves, and to a shard in range.
+        let before = shards.owners_of("ow", &probe).await.unwrap();
+        assert_eq!(before.len(), probe.len());
+        assert!(before.iter().all(|&(p, _)| (p as usize) < 4));
+
+        shards.reshard("ow", 0.25, 10, 0).await.unwrap();
+        let after = shards.owners_of("ow", &probe).await.unwrap();
+        assert_eq!(after.len(), probe.len());
+        assert!(
+            after
+                .iter()
+                .all(|&(p, r)| (p as usize) < 4 && r.is_none_or(|s| (s as usize) < 4))
+        );
+        // The whole point: a semantic reshard MOVES rows, so the placement a
+        // benchmark reports must change with it.
+        assert_ne!(before, after, "reshard left every id on its hash shard");
+    }
+
+    /// HEALTH must never print OK over an index that is missing on some
+    /// shards. A monitor reads `state` and nothing else, so an OK with a
+    /// caveat below it is the false green this command exists to prevent.
+    #[tokio::test]
+    async fn health_state_is_partial_when_the_index_is_incomplete() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            4,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        shards.vindex_create("hp", 8, 4, 1).await.unwrap();
+        for id in 0..200u64 {
+            let mut v = vec![0.05f32; 8];
+            v[(id % 4) as usize] = 1.0;
+            shards.vset("hp", id, v, 0, None, None).await.unwrap();
+        }
+        let ok = shards.health("hp").await.unwrap();
+        assert!(
+            ok.iter().any(|l| l == "state OK"),
+            "a complete quiet index should read OK: {ok:?}"
+        );
+
+        // Drop the index on ONE shard only, as a partial failure would.
+        shards
+            .call(
+                2,
+                ShardReq::VindexDrop {
+                    name: "hp".into(),
+                    tenant: 0,
+                },
+            )
+            .await
+            .expect("drop on one shard");
+        let partial = shards.health("hp").await.unwrap();
+        assert!(
+            partial.iter().any(|l| l == "state PARTIAL"),
+            "an index missing on a shard must not read OK: {partial:?}"
+        );
+        assert!(
+            partial.iter().any(|l| l.starts_with("present_on 3 of 4")),
+            "the report must say where it is missing: {partial:?}"
         );
     }
 
@@ -7057,7 +7916,10 @@ mod tests {
         assert!(after.is_empty(), "resharded index reported: {after:?}");
 
         // An unknown index is an error, not a clean bill of health.
-        assert!(shards.check("nope").await.is_err(), "unknown index reported healthy");
+        assert!(
+            shards.check("nope").await.is_err(),
+            "unknown index reported healthy"
+        );
     }
 
     /// Dropping a resharded vindex removes its router sidecar, its in-RAM
@@ -7085,7 +7947,10 @@ mod tests {
         assert!(sidecar.exists(), "sidecar written");
 
         shards.vindex_drop("dr", 0).await.unwrap();
-        assert!(shards.router("dr").is_none(), "router still loaded after drop");
+        assert!(
+            shards.router("dr").is_none(),
+            "router still loaded after drop"
+        );
         assert!(!sidecar.exists(), "sidecar survived the drop");
         assert!(
             shards.inner.owners.read().get("dr").is_none(),
@@ -7094,7 +7959,10 @@ mod tests {
 
         // Recreate the same name: no inherited routing.
         shards.vindex_create("dr", 8, 4, 1).await.unwrap();
-        assert!(shards.router("dr").is_none(), "recreated index inherited a router");
+        assert!(
+            shards.router("dr").is_none(),
+            "recreated index inherited a router"
+        );
     }
 
     /// Training the router samples every shard, writes the sidecar, and a
@@ -7134,13 +8002,20 @@ mod tests {
         .unwrap();
         let r2 = re.router("rt").expect("router reloaded at open");
         assert_eq!(r2.epoch, r1.epoch);
-        assert_eq!(r2.centroids, r1.centroids, "centroids must reload bit-exact");
+        assert_eq!(
+            r2.centroids, r1.centroids,
+            "centroids must reload bit-exact"
+        );
         // The two natural clusters land on different owners.
         let mut a = vec![0.05f32; 8];
         a[0] = 1.0;
         let mut b = vec![0.05f32; 8];
         b[1] = 1.0;
-        assert_ne!(r2.assign(&a), r2.assign(&b), "distinct clusters share an owner");
+        assert_ne!(
+            r2.assign(&a),
+            r2.assign(&b),
+            "distinct clusters share an owner"
+        );
     }
 
     /// VGET returns the stored vector for a live id across every location
@@ -7158,7 +8033,10 @@ mod tests {
         .unwrap();
         shards.vindex_create("vg", 8, 4, 1).await.unwrap();
         let v: Vec<f32> = (0..8).map(|i| i as f32 / 10.0).collect();
-        shards.vset("vg", 7, v.clone(), 0, None, None).await.unwrap();
+        shards
+            .vset("vg", 7, v.clone(), 0, None, None)
+            .await
+            .unwrap();
         let got = shards.vget("vg", 7).await.unwrap().expect("id 7 stored");
         assert_eq!(got, v, "roundtrip must be bit-exact");
         assert!(
@@ -7216,6 +8094,7 @@ mod tests {
                 |b, built| b.merge_runs_finish(built),
             )
             .await
+                == MaintenanceOutcome::Ran
             {
                 ran = true;
                 break;
@@ -7249,6 +8128,7 @@ mod tests {
                 |b, built| b.delete_patch_finish(built),
             )
             .await
+                == MaintenanceOutcome::Ran
             {
                 ran = true;
                 break;
