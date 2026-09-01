@@ -2582,6 +2582,7 @@ pub struct ConsolidateJob {
     dim: usize,
     tier: QuantKind,
     run_seq_high: u64,
+    wal_epoch: u64,
     wal_offset: u64,
     /// `Some` when this fold will keep the base edges and insert only the new
     /// rows; `None` for the from-scratch rebuild.
@@ -2597,6 +2598,7 @@ pub struct ConsolidateBuilt {
     base: Segment,
     tmp: PathBuf,
     run_seq_high: u64,
+    wal_epoch: u64,
     wal_offset: u64,
     /// Which route built this: `true` when the base edges were reused. Read by
     /// the correctness tests so they cannot silently pass against the wrong
@@ -2657,6 +2659,7 @@ impl ConsolidateJob {
             dim,
             tier,
             run_seq_high,
+            wal_epoch,
             wal_offset,
             patch,
         } = self;
@@ -2745,6 +2748,7 @@ impl ConsolidateJob {
             base,
             tmp,
             run_seq_high,
+            wal_epoch,
             wal_offset,
             patched: was_patched,
         };
@@ -3245,6 +3249,14 @@ pub struct DiskVamanaIndex {
     /// during the build; `flush_finish` clears it once the run is spliced in.
     /// Empty except during an off-thread flush.
     flushing: AHashMap<u64, Vec<f32>>,
+    /// Bumped every time the WAL is REPLACED rather than appended to.
+    ///
+    /// A background fold captures a byte offset into the WAL at `begin` and
+    /// slices the suffix at `finish`. A flush that completes in between calls
+    /// `compact_wal`, which rewrites the file from scratch - so that offset
+    /// then indexes into a different file, and the slice is meaningless. This
+    /// counter is how `finish` can tell.
+    wal_epoch: u64,
     /// When true (default), `insert` flushes the delta into a run inline once it
     /// fills. A server turns this off and flushes off-thread instead.
     auto_flush: bool,
@@ -3440,6 +3452,7 @@ impl DiskVamanaIndex {
             dir: dir.to_path_buf(),
             delta: AHashMap::new(),
             flushing: AHashMap::new(),
+            wal_epoch: 0,
             auto_flush: true,
             tombstones: AHashSet::new(),
             live_count,
@@ -3520,11 +3533,30 @@ impl DiskVamanaIndex {
         l_search: usize,
         tier: QuantKind,
     ) -> io::Result<DiskVamanaIndex> {
-        assert!(dim > 0, "dim must be positive");
-        assert!(
-            matches!(tier, QuantKind::Int8 | QuantKind::TurboQuant { .. }),
-            "RW disk tier must be int8 or turboquant; pq/f32/binary are not incrementally rebuildable here"
-        );
+        if dim == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dim must be positive",
+            ));
+        }
+        if !matches!(tier, QuantKind::Int8 | QuantKind::TurboQuant { .. }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RW disk tier must be int8 or turboquant; pq/f32/binary are not \
+                 incrementally rebuildable here",
+            ));
+        }
+        // The tier has to be able to PACK this dimension. `QuantKind` already
+        // answers that with a `Result` and a message naming the divisor, two
+        // hundred lines away in the same crate - but nothing on this path asked
+        // it, so an unpackable dim reached a deeper `assert_eq!` instead. Under
+        // `panic = "abort"` that is the process, not an error.
+        //
+        // The RESP surface validates before it gets here, so this is not
+        // reachable from a client. Benches, bulk loads and any embedded use of
+        // the library are, and an assertion is not an answer for them either.
+        tier.validate_dim(dim)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         std::fs::create_dir_all(dir)?;
         write_tier(dir, tier)?;
         // The base starts in generation slot g0; CURRENT points at it. A
@@ -3619,7 +3651,15 @@ impl DiskVamanaIndex {
     /// Bytes held in RAM: graph + ids + int8 tier + the (small) f32 delta.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        let delta_bytes: usize = self.delta.values().map(|v| v.len() * 4 + 24).sum();
+        // BOTH buffers. `flush_begin` does `flushing = take(&mut delta)`, so
+        // counting only `delta` makes this number DROP at the exact moment the
+        // process is holding the most: the staging copy is still resident, is
+        // still searched, and is not freed until `flush_finish`. An operator
+        // watching for a memory problem saw it go down when it went up, and a
+        // budget derived from it would admit against memory already committed.
+        let vec_bytes =
+            |m: &AHashMap<u64, Vec<f32>>| -> usize { m.values().map(|v| v.len() * 4 + 24).sum() };
+        let delta_bytes = vec_bytes(&self.delta) + vec_bytes(&self.flushing);
         let seg_bytes = |s: &Segment| {
             s.nodes.len() * std::mem::size_of::<Node>()
                 + s.ids.len() * std::mem::size_of::<u64>()
@@ -4814,8 +4854,15 @@ impl DiskVamanaIndex {
     /// left runs listed beside a base that had just folded them in - the same
     /// rows in two layers, with run precedence putting the pre-fold copies on
     /// top.
-    fn discard_runs(&mut self) -> io::Result<Option<io::Error>> {
-        let seqs: Vec<u64> = (0..self.run_seq).collect();
+    /// Drop the runs numbered below `upto`.
+    ///
+    /// Bounded, not "everything": a fold folds the runs that existed at
+    /// `begin`, and a flush completing during its build creates a NEWER one
+    /// whose rows the fold never saw. Discarding to `self.run_seq` deleted
+    /// that run too, and its rows were then in no layer at all - not the new
+    /// base, not a run, not the WAL the fold was about to rewrite.
+    fn discard_runs_upto(&mut self, upto: u64) -> io::Result<Option<io::Error>> {
+        let seqs: Vec<u64> = (0..upto).collect();
         // Markers first, and all of them, before anything is unlinked.
         let mut marker_error = None;
         for &seq in &seqs {
@@ -4825,8 +4872,21 @@ impl DiskVamanaIndex {
                 marker_error = Some(e);
             }
         }
-        self.runs.clear();
-        self.run_dirs.clear();
+        // Only the discarded ones leave the layer set. `runs` and `run_dirs`
+        // are parallel, so they are filtered TOGETHER - written as a zip
+        // rather than two `retain`s driven by a shared external iterator,
+        // which worked but relied on `retain` visiting in order to keep the
+        // two vectors aligned. A run paired with another run's sequence
+        // number is not a bug anyone would find quickly.
+        let kept: Vec<(Segment, u64)> = std::mem::take(&mut self.runs)
+            .into_iter()
+            .zip(std::mem::take(&mut self.run_dirs))
+            .filter(|(_, seq)| *seq >= upto)
+            .collect();
+        for (run, seq) in kept {
+            self.runs.push(run);
+            self.run_dirs.push(seq);
+        }
         if let Some(e) = marker_error {
             return Err(e);
         }
@@ -4895,7 +4955,7 @@ impl DiskVamanaIndex {
         }
     }
 
-    pub fn consolidate(&mut self) -> io::Result<()> {
+    pub fn consolidate(&mut self) -> FinishResult {
         let dim = self.dim;
         // Collect the surviving (id, location) refs only - ~24 B each, not the
         // full 2 GB of vectors. Precedence (newest wins): delta > runs (newest
@@ -4925,7 +4985,8 @@ impl DiskVamanaIndex {
         }
         self.append_persisted_survivors(&mut seen, &mut survivors);
         if survivors.is_empty() {
-            return Ok(());
+            // Nothing to fold, so nothing committed and nothing left behind.
+            return Ok(FinishOutcome::Committed);
         }
         // Rebuild in id order so a query's near-neighbours land at nearby
         // vectors.bin rows and the re-rank's f32 reads stay cache-local. Without
@@ -4961,12 +5022,90 @@ impl DiskVamanaIndex {
         let t = std::time::Instant::now();
         let rebuilt = build_disk_graph(tier, vectors, ids, dim, &disk_build_config());
         let build_ms = t.elapsed().as_millis();
-        rebuilt.save(&dir)?;
+        // Build the new generation BESIDE the live one, then publish it with a
+        // single rename - the same protocol the background fold uses, and the
+        // reason the generation slots exist.
+        //
+        // This used to be `rebuilt.save(&dir)`, which resolves to the slot
+        // CURRENT names and overwrites it in place: graph.vmn first, then
+        // vectors.bin. A failure between the two left a base whose graph was
+        // the new one and whose vectors were the old, with no earlier
+        // generation to fall back to - and the index then refused to open at
+        // all, with "graph.vmn and vectors.bin disagree on n/dim". Everything
+        // in the store, gone until someone repaired it by hand.
+        // Through the SAME guard the background build uses, not a raw
+        // remove-then-create pair. Two reasons, both found by attacking this
+        // change rather than the code it replaced: an earlier commit
+        // introduced this guard precisely so a build that dies part-way leaves
+        // no half-written sidecar behind, and writing the pair out again here
+        // reintroduced that in a second place; and both paths name the same
+        // `consolidating` directory, so the raw `remove_dir_all` could have
+        // deleted a directory a background build was writing into.
+        let staging = BuildDirGuard::prepare(dir.join("consolidating"))?;
+        let staging_path = dir.join("consolidating");
+        // `save` resolves through `base_dir`, and a staging directory has no
+        // CURRENT of its own, so this writes straight into it.
+        rebuilt.save(&staging_path)?;
+        // THE COMMIT: one atomic rename publishes the whole generation.
+        //
+        // The guard is deliberately NOT preserved. A successful install has
+        // renamed the directory away, and the guard treats `NotFound` as
+        // nothing to do; a failed one leaves it, and the guard removes it.
+        // Preserving before the install - which is how this was first written
+        // - would have left a half-built generation behind on exactly the
+        // failure the guard exists for.
+        //
+        // Nothing below may leave this function early, for the same reason
+        // `consolidate_finish` may not: the in-memory state has to be brought
+        // in line with what was published, or the process serves a base the
+        // store no longer has.
+        install_base_generation(&dir, &staging_path)?;
+        drop(staging);
         let save_ms = t.elapsed().as_millis();
-        self.discard_runs()?;
-        // The delta + runs are now folded into the graph: the WAL must start
-        // empty so the reopen below does not replay stale records.
-        write_framed_wal(&dir.join(DELTA_LOG_FILE), &[])?;
+
+        // Post-commit, and the same three rules as the background path.
+        //
+        // This used to be three `?` in a row, which was wrong in a way the
+        // background path had already been fixed for: `discard_runs` clears
+        // `runs` and `run_dirs` BEFORE it can fail, so returning here left the
+        // old base in memory with no runs beside it - the live process serving
+        // fewer rows than it holds, until a restart.
+        let mut cleanup_error: Option<io::Error> = None;
+        // Takes either shape: a plain `io::Result` from a cleanup step, and a
+        // `FinishResult` from one that has its own commit boundary. Both end
+        // up in the same place, because from here everything is post-commit.
+        let mut note = |r: io::Result<()>| {
+            if let Err(e) = r
+                && cleanup_error.is_none()
+            {
+                cleanup_error = Some(e);
+            }
+        };
+        let runs_retired = match self.discard_runs_upto(self.run_seq) {
+            Ok(dir_error) => {
+                if let Some(e) = dir_error {
+                    note(Err(e));
+                }
+                true
+            }
+            Err(e) => {
+                note(Err(e));
+                false
+            }
+        };
+        // The delta and runs are folded into the graph, so the WAL must start
+        // empty or the reopen replays stale records - but ONLY once every run
+        // is durably retired. A surviving marker means a reopen brings that
+        // run back, and the WAL is the only thing still masking what this fold
+        // deleted. Through `replace_wal`, so a failure leaves the previous WAL
+        // whole instead of truncating it in place.
+        if runs_retired {
+            note(match self.replace_wal(&[]) {
+                Ok(FinishOutcome::Committed) => Ok(()),
+                Ok(FinishOutcome::CommittedCleanupFailed(e)) | Err(e) => Err(e),
+            });
+        }
+        // ALWAYS: this is what realigns memory with the published base.
         *self = DiskVamanaIndex::open_with_tier(&dir, tier)?;
         if timing {
             let reopen_ms = t.elapsed().as_millis() - save_ms;
@@ -4976,7 +5115,10 @@ impl DiskVamanaIndex {
                 save_ms - build_ms,
             );
         }
-        Ok(())
+        Ok(match cleanup_error {
+            Some(e) => FinishOutcome::CommittedCleanupFailed(e),
+            None => FinishOutcome::Committed,
+        })
     }
 
     /// Begin a background consolidate: the short, exclusive phase.
@@ -5049,6 +5191,7 @@ impl DiskVamanaIndex {
             dim: self.dim,
             tier: self.tier,
             run_seq_high: self.run_seq,
+            wal_epoch: self.wal_epoch,
             wal_offset,
             patch,
         }))
@@ -5082,9 +5225,25 @@ impl DiskVamanaIndex {
         // reopen truncates.
         let wal_path = dir.join(DELTA_LOG_FILE);
         let wal = std::fs::read(&wal_path)?;
-        let suffix_start = usize::try_from(built.wal_offset).unwrap_or(wal.len());
-        let suffix = wal.get(suffix_start..).unwrap_or(&[]).to_vec();
-        let suffix_ops = decode_wal_payload(self.wal_format, &suffix, self.dim)?;
+        // If the WAL was REPLACED while this fold was building - a flush
+        // completing in between calls `compact_wal` - the offset captured at
+        // `begin` indexes into a file that no longer exists, and slicing at it
+        // silently yields either garbage or nothing. The whole current WAL is
+        // then the right suffix: a compaction leaves exactly the tombstones
+        // and the live delta, which is what still has to be replayed on top of
+        // the new base.
+        let wal_replaced = built.wal_epoch != self.wal_epoch;
+        let suffix_ops = if wal_replaced {
+            // A whole file, header included, so it needs the decoder that
+            // reads the header. Handing it to the PAYLOAD decoder made the
+            // magic itself parse as an opcode: "unknown vector WAL operation
+            // 83", which is the 'S' of SKEG.
+            decode_wal(&wal, self.dim)?.1
+        } else {
+            let suffix_start = usize::try_from(built.wal_offset).unwrap_or(wal.len());
+            let suffix = wal.get(suffix_start..).unwrap_or(&[]);
+            decode_wal_payload(self.wal_format, suffix, self.dim)?
+        };
         // Swap in the built base, drop every run dir (pre-begin runs are folded
         // into the new base; post-begin runs replay from the WAL suffix).
         // Atomic base swap: the whole new generation (graph + vectors + tier
@@ -5101,6 +5260,9 @@ impl DiskVamanaIndex {
         // goes wrong, or this process keeps serving from a base the store no
         // longer has. Failures are collected and reported instead.
         let mut cleanup_error: Option<io::Error> = None;
+        // Takes either shape: a plain `io::Result` from a cleanup step, and a
+        // `FinishResult` from one that has its own commit boundary. Both end
+        // up in the same place, because from here everything is post-commit.
         let mut note = |r: io::Result<()>| {
             if let Err(e) = r
                 && cleanup_error.is_none()
@@ -5115,7 +5277,7 @@ impl DiskVamanaIndex {
         // reopen: `open` reopens exactly the run directories carrying one.
         // A directory left behind is garbage; a marker left behind is a live
         // layer holding pre-fold rows.
-        let runs_retired = match self.discard_runs() {
+        let runs_retired = match self.discard_runs_upto(built.run_seq_high) {
             Ok(dir_error) => {
                 if let Some(e) = dir_error {
                     note(Err(e));
@@ -5147,7 +5309,10 @@ impl DiskVamanaIndex {
             // ordering exists to close: the old WAL was the only remaining
             // record of what the fold deleted, and half of it is worse than
             // either version of it.
-            note(self.replace_wal(&suffix_ops));
+            note(match self.replace_wal(&suffix_ops) {
+                Ok(FinishOutcome::Committed) => Ok(()),
+                Ok(FinishOutcome::CommittedCleanupFailed(e)) | Err(e) => Err(e),
+            });
         }
         // Surgical swap: install the prebuilt base (tier already built
         // off-thread) and reconstruct the in-RAM state the way `open` would,
@@ -5163,7 +5328,27 @@ impl DiskVamanaIndex {
         self.base = built.base;
         self.delta.clear();
         self.tombstones.clear();
-        self.live_count = self.base.main_n as usize;
+        // Base PLUS whatever runs survived the bounded discard. It used to be
+        // the base alone, which was right only while every run was thrown
+        // away: a run minted after `begin` now stays, and counting the base
+        // alone reported a live set thousands of rows short of what the index
+        // actually held.
+        //
+        // The union is only computed when a run actually survived. `finish`
+        // holds the write lock and is documented as SHORT, so an O(live) hash
+        // build here is a stall every reader pays - and in the ordinary case,
+        // where the fold took every run, the answer is just the base.
+        self.live_count = if self.runs.is_empty() {
+            self.base.main_n as usize
+        } else {
+            // Union, not sum: a run row can shadow a base row and it is still
+            // one live id.
+            let mut live: AHashSet<u64> = self.base.id_to_main_row.keys().copied().collect();
+            for run in &self.runs {
+                live.extend(run.id_to_main_row.keys().copied());
+            }
+            live.len()
+        };
         self.wal_format = DeltaWalFormat::FramedV2;
         *self.tq1 = Default::default();
         self.ivf = None;
@@ -5491,7 +5676,22 @@ impl DiskVamanaIndex {
         //
         // Every directory is attempted: stopping at the first failure would
         // leave more garbage for no reason.
+        // MARKERS FIRST, then the directories - the same order the fold uses,
+        // and for the same reason. `open` rebuilds the layer set from the
+        // directories that carry a `run.ok`, so a directory that will not
+        // unlink is only garbage if its marker is gone. Left marked, it comes
+        // back as a live layer holding rows the merged run already contains,
+        // and a later compaction can drop the tombstone that was masking the
+        // ones it dropped.
         let mut cleanup_error = None;
+        let mut marker_error = None;
+        for &seq in &built.old_dirs {
+            if let Err(e) = self.retire_run(seq)
+                && marker_error.is_none()
+            {
+                marker_error = Some(e);
+            }
+        }
         for seq in built.old_dirs {
             let d = self.dir.join(format!("run-{seq}"));
             if d.exists()
@@ -5501,6 +5701,9 @@ impl DiskVamanaIndex {
                 cleanup_error = Some(e);
             }
         }
+        // A surviving MARKER is the one worth reporting first: a leftover
+        // directory is reclaimable, a leftover layer is not.
+        let cleanup_error = marker_error.or(cleanup_error);
         Ok(match cleanup_error {
             Some(e) => FinishOutcome::CommittedCleanupFailed(e),
             None => FinishOutcome::Committed,
@@ -5563,13 +5766,17 @@ impl DiskVamanaIndex {
         // durable run marker makes the same rows recoverable even if the WAL
         // rename reached disk before reporting a later sync error. Once this
         // succeeds, the remaining splice is infallible and is the commit.
-        self.compact_wal()?;
+        // `Err` here is pre-commit and aborts the flush; a cleanup outcome is
+        // NOT - the WAL was replaced, only its directory entry is not durable
+        // yet - so it is carried through to this function's own outcome rather
+        // than discarded by a `?`.
+        let wal = self.compact_wal()?;
         self.runs.push(built.run);
         self.run_dirs.push(seq);
         self.flushing.clear();
-        // The splice above is the commit and cannot fail, so there is no
-        // post-commit step here to report on.
-        Ok(FinishOutcome::Committed)
+        // The splice above is the commit and cannot fail, so the only thing
+        // left to report is whatever the WAL replacement left behind.
+        Ok(wal)
     }
 
     /// Abort an off-thread flush whose build never produced an installable
@@ -5636,7 +5843,7 @@ impl DiskVamanaIndex {
     /// Rewrite the WAL to exactly the recoverable in-RAM state: one delete per
     /// live tombstone, one insert per delta row. Written to a temp file and
     /// renamed, then the append handle is reopened on the new inode.
-    fn compact_wal(&mut self) -> io::Result<()> {
+    fn compact_wal(&mut self) -> FinishResult {
         let mut ops: Vec<DeltaWalOp> = Vec::with_capacity(self.tombstones.len() + self.delta.len());
         for &id in &self.tombstones {
             ops.push(DeltaWalOp::Delete { id });
@@ -5666,17 +5873,34 @@ impl DiskVamanaIndex {
     /// would swallow later appends. The old handle is dropped only once the
     /// new one is in hand, so a failure at any step leaves the previous WAL
     /// and the previous handle both intact.
-    fn replace_wal(&mut self, ops: &[DeltaWalOp]) -> io::Result<()> {
+    fn replace_wal(&mut self, ops: &[DeltaWalOp]) -> FinishResult {
         let path = self.dir.join(DELTA_LOG_FILE);
         let tmp = self.dir.join("delta.log.compact");
         write_framed_wal(&tmp, ops)?;
         let new_log = std::fs::OpenOptions::new().append(true).open(&tmp)?;
         new_log.sync_all()?;
+        // THE COMMIT: from here `delta.log` names the new inode.
         std::fs::rename(&tmp, &path)?;
-        File::open(&self.dir)?.sync_all()?; // the rename's directory entry
+        // The handle goes in IMMEDIATELY, before anything else that can fail.
+        //
+        // The directory fsync used to come first, with a `?`. A failure there
+        // returned an error after the rename had already happened, so the path
+        // named the new inode while this process kept appending to the old one
+        // - now unlinked. Those writes were acknowledged and invisible to every
+        // reopen. And the epoch did not move, so a fold building at that moment
+        // compared its offset against a file that had been replaced under it.
         self.delta_log = new_log;
         self.wal_format = DeltaWalFormat::FramedV2;
-        Ok(())
+        // The file is a new one: every recorded offset into the old is void.
+        self.wal_epoch = self.wal_epoch.wrapping_add(1);
+        // Post-commit: making the rename itself durable. A failure here means
+        // a crash could lose the rename, and the OLD WAL comes back - whose
+        // rows are still covered, by the run marker for a flush and by the
+        // published base for a fold. Durability warning, not a lost write.
+        Ok(match File::open(&self.dir).and_then(|d| d.sync_all()) {
+            Ok(()) => FinishOutcome::Committed,
+            Err(e) => FinishOutcome::CommittedCleanupFailed(e),
+        })
     }
 
     /// Snapshot for a background delete-patch of the base graph (short,
@@ -6199,7 +6423,7 @@ mod tests {
         for id in 0u64..200 {
             idx.insert(id, &vec_for(id)).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         assert!(
             idx.get(0).unwrap().is_some(),
             "base did not survive its fold"
@@ -6211,7 +6435,7 @@ mod tests {
             idx.insert(id, &vec_for(id)).unwrap();
         }
         let job = idx.flush_begin().unwrap().expect("delta is non-empty");
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         // Every id must still be retrievable. Before the fix the fold missed
         // them, the WAL was truncated, and the reopen dropped the staging map.
         for id in 0u64..400 {
@@ -6719,7 +6943,7 @@ mod tests {
         for id in 0..n {
             tq.insert(id as u64, row(&vectors, id as u32, dim)).unwrap();
         }
-        tq.consolidate().unwrap();
+        tq.consolidate().unwrap().expect_clean();
         // tier.kind persisted: a fresh `open` (no explicit tier) rebuilds tq2.
         drop(tq);
         let tq = DiskVamanaIndex::open(tmp.path()).unwrap();
@@ -6753,7 +6977,7 @@ mod tests {
         for id in 0..n {
             i8.insert(id as u64, row(&vectors, id as u32, dim)).unwrap();
         }
-        i8.consolidate().unwrap();
+        i8.consolidate().unwrap().expect_clean();
         assert!(
             tq.resident_bytes() < i8.resident_bytes(),
             "tq2 RAM {} should be < int8 RAM {}",
@@ -6923,7 +7147,7 @@ mod tests {
         let before = disk.len();
         assert_eq!(before, n + 50 - 30);
 
-        disk.consolidate().unwrap();
+        disk.consolidate().unwrap().expect_clean();
         assert_eq!(disk.len(), before, "consolidation preserves the live count");
         assert_eq!(disk.delta_len(), 0, "delta is empty after consolidation");
 
@@ -7104,7 +7328,7 @@ mod tests {
 
         let mut reopened = DiskVamanaIndex::open(tmp.path()).unwrap();
         assert_eq!(reopened.get(7).unwrap(), Some(vec![1.0; 4]));
-        reopened.consolidate().unwrap();
+        reopened.consolidate().unwrap().expect_clean();
         assert!(
             std::fs::read(wal_path)
                 .unwrap()
@@ -7148,7 +7372,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
         let vectors = fill_past_flush(&mut disk, n, dim);
-        disk.consolidate().unwrap();
+        disk.consolidate().unwrap().expect_clean();
 
         assert!(disk.runs.is_empty(), "consolidate clears the runs");
         assert_eq!(
@@ -7212,7 +7436,7 @@ mod tests {
             disk.insert(9000 + j, &random_vectors(1, dim, 100 + j))
                 .unwrap();
         }
-        disk.consolidate().unwrap();
+        disk.consolidate().unwrap().expect_clean();
         // Consolidation leaves only the V2 header.
         let wal = std::fs::read(tmp.path().join("delta.log")).unwrap();
         assert_eq!(
@@ -7317,7 +7541,7 @@ mod tests {
         };
         let t_inline = tempfile::TempDir::new().unwrap();
         let mut inline = mk(t_inline.path());
-        inline.consolidate().unwrap();
+        inline.consolidate().unwrap().expect_clean();
 
         let t_bg = tempfile::TempDir::new().unwrap();
         let mut bg = mk(t_bg.path());
@@ -7514,7 +7738,7 @@ mod tests {
         for (i, v) in vecs.chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
-        idx.consolidate().unwrap(); // land every vector in the base
+        idx.consolidate().unwrap().expect_clean(); // land every vector in the base
         let base_before = idx.main_len();
         assert_eq!(base_before, n, "all rows in base");
 
@@ -7570,7 +7794,7 @@ mod tests {
         for (i, v) in vecs.chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         for id in (0..n as u64).step_by(5) {
             idx.delete(id).unwrap(); // dead-at-begin base rows
         }
@@ -7635,7 +7859,7 @@ mod tests {
         for (i, v) in base.chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         let more = random_vectors(300, dim, 8);
         for (i, v) in more.chunks_exact(dim).enumerate() {
             idx.insert(500 + i as u64, v).unwrap();
@@ -7840,6 +8064,216 @@ mod tests {
         assert_eq!(re.len(), live + 1);
     }
 
+    /// The reported resident bytes must not DROP when a flush starts.
+    ///
+    /// `flush_begin` does `flushing = take(&mut delta)`, so a figure counting
+    /// only `delta` fell to nothing at the moment the process was holding the
+    /// most - the staging copy is still resident and still searched until
+    /// `flush_finish`. An operator watching for a memory problem saw the
+    /// number go down as the memory went up, and a budget derived from it
+    /// would admit against memory already committed.
+    #[test]
+    fn resident_bytes_counts_the_flush_staging_buffer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), 256, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..512u64 {
+            idx.insert(id, &[id as f32; 256]).unwrap();
+        }
+        let with_delta = idx.resident_bytes();
+        // 512 vectors of 256 f32 is a megabyte of payload; the figure has to
+        // be in that neighbourhood, or it is not measuring the delta at all.
+        assert!(
+            with_delta > 512 * 256 * 4,
+            "the delta itself must be counted: {with_delta}"
+        );
+
+        // Between begin and finish the rows live in `flushing`, not `delta`.
+        let job = idx.flush_begin().unwrap().unwrap();
+        let staged = idx.resident_bytes();
+        assert!(
+            staged >= with_delta,
+            "resident bytes fell from {with_delta} to {staged} while the rows \
+             were merely moved into the staging buffer"
+        );
+
+        let built = job.build(tmp.path()).unwrap();
+        idx.flush_finish(built).unwrap().expect_clean();
+        assert!(
+            idx.resident_bytes() < staged,
+            "and it must come back down once the run replaces the staging"
+        );
+    }
+
+    /// ADVERSARIAL: a flush that completes DURING a fold's build.
+    ///
+    /// `flush` is deliberately exempt from the per-vindex heavy gate - it must
+    /// never be starved by a fold - and a fold holds no lock while it builds.
+    /// So this interleaving is reachable whenever an explicit
+    /// SKEG.VINDEX.CONSOLIDATE overlaps the maintenance loop's flush:
+    ///
+    ///     consolidate_begin   captures survivors, run set, and a WAL OFFSET
+    ///     (build, no lock)
+    ///     flush_finish        compact_wal REWRITES the WAL from scratch
+    ///     consolidate_finish  slices the new WAL at the old offset, and
+    ///                         discards every run up to the current run_seq -
+    ///                         including the one the flush just created
+    ///
+    /// The flushed rows would then be in no layer at all: not in the new base
+    /// (the fold never saw them), not in a run (deleted), not in the WAL
+    /// (compacted away, and the offset no longer means anything).
+    #[test]
+    fn a_flush_completing_during_a_fold_does_not_lose_its_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), 16, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+
+        // A base worth folding.
+        for id in 0..256u64 {
+            idx.insert(id, &[id as f32; 16]).unwrap();
+        }
+        let built = idx
+            .flush_begin()
+            .unwrap()
+            .unwrap()
+            .build(tmp.path())
+            .unwrap();
+        idx.flush_finish(built).unwrap().expect_clean();
+
+        // The fold starts.
+        let job = idx.consolidate_begin().unwrap().unwrap();
+
+        // While it builds, new rows arrive AND a flush completes.
+        let late: Vec<u64> = (1000..1100).collect();
+        for &id in &late {
+            idx.insert(id, &[id as f32; 16]).unwrap();
+        }
+        let fbuilt = idx
+            .flush_begin()
+            .unwrap()
+            .unwrap()
+            .build(tmp.path())
+            .unwrap();
+        idx.flush_finish(fbuilt).unwrap().expect_clean();
+
+        // The fold finishes.
+        let b = job.build(tmp.path()).unwrap();
+        let _ = idx.consolidate_finish(b).unwrap();
+
+        for &id in &late {
+            assert!(
+                idx.get(id).unwrap().is_some(),
+                "id {id} was flushed during the fold and is now in no layer"
+            );
+        }
+        drop(idx);
+        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+        for &id in &late {
+            assert!(
+                re.get(id).unwrap().is_some(),
+                "id {id} survived the process but not the reopen"
+            );
+        }
+    }
+
+    /// After the WAL is replaced, appends must reach the file `delta.log`
+    /// NAMES - even when the directory fsync that follows the rename fails.
+    ///
+    /// `replace_wal` renamed, then fsynced the directory with `?`, and only
+    /// then installed the new handle. So a failing fsync returned an error
+    /// with the rename already done: `delta.log` named the new inode while
+    /// the process kept appending to the old one, now unlinked. Those writes
+    /// are acknowledged and invisible to every reopen. The epoch did not move
+    /// either, so a fold building at that moment would compare offsets against
+    /// a file that had been replaced under it.
+    ///
+    /// The failpoint: a directory with no READ permission still allows rename
+    /// (write and execute), but `File::open` on it fails - which is exactly
+    /// the fsync call and nothing else on this path.
+    #[test]
+    fn appends_after_a_wal_replacement_reach_the_named_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), 16, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..64u64 {
+            idx.insert(id, &[id as f32; 16]).unwrap();
+        }
+
+        let saved = std::fs::metadata(tmp.path()).unwrap().permissions();
+        std::fs::set_permissions(tmp.path(), PermissionsExt::from_mode(0o333)).unwrap();
+        // A flush compacts the WAL, which is a replacement.
+        let flushed = idx.flush_begin().unwrap().and_then(|j| {
+            let b = j.build(tmp.path()).ok()?;
+            Some(idx.flush_finish(b))
+        });
+        std::fs::set_permissions(tmp.path(), saved).unwrap();
+        let _ = flushed;
+
+        // Whatever that reported, the index is still open and accepting
+        // writes. Those writes have to land in the file the directory names.
+        for id in 900..920u64 {
+            idx.insert(id, &[id as f32; 16]).unwrap();
+        }
+        drop(idx);
+
+        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+        for id in 900..920u64 {
+            assert!(
+                re.get(id).unwrap().is_some(),
+                "id {id} was acknowledged after a WAL replacement and is not \
+                 in the file delta.log names"
+            );
+        }
+    }
+
+    /// The INLINE fold must obey the same rules as the background one.
+    ///
+    /// `consolidate()` and `consolidate_finish()` publish the same thing and
+    /// were fixed apart: the background path got the post-commit ordering
+    /// while the inline path kept three `?` in a row. `discard_runs` clears
+    /// `runs` and `run_dirs` before it can fail, so returning early left the
+    /// OLD base in memory with no runs beside it - a live process serving
+    /// fewer rows than it holds, until a restart.
+    #[test]
+    fn the_inline_fold_realigns_memory_even_when_cleanup_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let (mut idx, doomed, live) = folded_fixture(tmp.path(), tier);
+
+        let run = tmp.path().join("run-0");
+        let saved = std::fs::metadata(&run).unwrap().permissions();
+        std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
+        let outcome = idx.consolidate().unwrap();
+        std::fs::set_permissions(&run, saved).unwrap();
+        assert!(
+            outcome.cleanup_error().is_some(),
+            "the fixture must actually fail the cleanup"
+        );
+
+        // The LIVE process, before any restart: it must serve the folded base.
+        assert_eq!(
+            idx.len(),
+            live,
+            "the inline fold left the process serving a stale base"
+        );
+        for &id in &doomed {
+            assert!(idx.get(id).unwrap().is_none(), "id {id} came back live");
+        }
+
+        // And across the boundary.
+        drop(idx);
+        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+        assert_eq!(re.len(), live);
+        for &id in &doomed {
+            assert!(re.get(id).unwrap().is_none(), "id {id} came back on reopen");
+        }
+    }
+
     /// A fold whose DIRECTORY removal fails must still stop the run from being
     /// a layer after a restart.
     ///
@@ -7956,7 +8390,7 @@ mod tests {
         for (i, v) in vecs.chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         // A run too, so the run checks have something to look at.
         for (i, v) in random_vectors(100, dim, 62).chunks_exact(dim).enumerate() {
             idx.insert(9000 + i as u64, v).unwrap();
@@ -8297,7 +8731,7 @@ mod tests {
         for (i, v) in a.chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
 
         let b = random_vectors(400, dim, 72);
         for (i, v) in b.chunks_exact(dim).enumerate() {
@@ -8342,7 +8776,7 @@ mod tests {
         for (i, v) in old.chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         assert_eq!(
             idx.run_count(),
             0,
@@ -8491,7 +8925,7 @@ mod tests {
         for (id, v) in vecs.chunks_exact(dim).enumerate() {
             idx.insert(id as u64, v).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         let base_before = idx.main_len();
         assert!(base_before >= 300);
         drop(idx);
@@ -8533,7 +8967,7 @@ mod tests {
         for (i, v) in random_vectors(3000, dim, 77).chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         if !entry_cache_enabled() {
             return; // the suite also runs with SKEG_ENTRY_CACHE=0
         }
@@ -8573,7 +9007,7 @@ mod tests {
         for (i, v) in base.chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         // Two flushed runs plus a small live delta.
         for batch in 0..2u64 {
             let more = random_vectors(200, dim, 22 + batch);
@@ -8628,7 +9062,7 @@ mod tests {
         for (i, v) in base.chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         let more = random_vectors(300, dim, 10);
         for (i, v) in more.chunks_exact(dim).enumerate() {
             idx.insert(500 + i as u64, v).unwrap();
@@ -8677,7 +9111,7 @@ mod tests {
         for (i, v) in base.chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
-        idx.consolidate().unwrap();
+        idx.consolidate().unwrap().expect_clean();
         let more = random_vectors(300, dim, 12);
         for (i, v) in more.chunks_exact(dim).enumerate() {
             idx.insert(400 + i as u64, v).unwrap();
