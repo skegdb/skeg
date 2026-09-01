@@ -17,7 +17,7 @@ pub use affinity::{QosClass, current_thread_qos, pin_current_thread_to_performan
 pub use aligned::AlignedBytes;
 pub use durability::{DURABILITY_MODEL, DurabilityModel, resolve_durability_model};
 pub use file::{
-    BUFFER_ALIGNMENT, MappedFile, PlatformFile, SMALL_FILE_MAX, advise_sequential_file,
+    BUFFER_ALIGNMENT, MappedFile, PlatformFile, advise_sequential_file, read_bounded,
     read_small_bytes, read_small_file, sync_dir,
 };
 pub use lock::{DirLock, LOCK_FILE};
@@ -35,7 +35,7 @@ pub use uring::{BatchReader, BlockingBatchReader, best_batch_reader};
 /// inside a container that only gets a fraction of the host. Falls back to
 /// `std::thread::available_parallelism()` when no quota is set (or on
 /// error, or on other platforms).
-pub use cgroup::MemoryStatus;
+pub use cgroup::{Headroom, MemoryStatus};
 
 /// What this process may use, and what it is using.
 ///
@@ -51,7 +51,13 @@ pub use cgroup::MemoryStatus;
 pub fn memory_status() -> MemoryStatus {
     #[cfg(target_os = "linux")]
     {
-        let mut m = cgroup::memory_status_at(std::path::Path::new("/sys/fs/cgroup"));
+        // From the process's OWN cgroup, not the mount root. Under systemd a
+        // service lives at /system.slice/<name>.service and the root reports
+        // `max`, so reading the root makes the budget a decoration.
+        let mut m = cgroup::memory_status_rooted(
+            std::path::Path::new("/proc/self/cgroup"),
+            std::path::Path::new("/sys/fs/cgroup"),
+        );
         if m.current_bytes.is_none() {
             m.current_bytes = Some(rss_bytes());
         }
@@ -62,6 +68,12 @@ pub fn memory_status() -> MemoryStatus {
         MemoryStatus {
             limit_bytes: None,
             current_bytes: Some(rss_bytes()),
+            // No cgroup accounting on this platform, so the room left is
+            // UNKNOWN - not unlimited. RSS is a signal, not an accounting, and
+            // a budget must not be derived from it. The caller decides what an
+            // unknown budget means; this must not decide it for them by
+            // reporting a number that looks safe.
+            available: cgroup::Headroom::Unknown,
         }
     }
 }

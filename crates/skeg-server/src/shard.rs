@@ -667,6 +667,18 @@ enum ShardReq {
         tenant: u128,
         /// Tenant's max vectors, if any. `None` skips quota enforcement.
         limit: Option<u64>,
+        /// True when this write moves or replicates a row the tenant ALREADY
+        /// owns, so it must not consume a quota slot.
+        ///
+        /// The quota counts a tenant's LOGICAL cardinality, and a per-shard
+        /// check cannot see that: a shard decides `was_new` from its own
+        /// contents, so a row arriving from elsewhere looks new every time.
+        /// Two opposite bugs came from it. A cross-shard overwrite took a slot
+        /// for a row the tenant already had, and was refused at exactly the
+        /// limit. And a reshard move wrote with no limit (no increment) while
+        /// its delete credited one back, leaking the counter downward once per
+        /// moved row - so a tenant ended up counted below its own contents.
+        internal: bool,
         /// Optional opaque payload blob stored alongside the vector. `None`
         /// leaves the write path byte-identical to a payload-less VSET.
         payload: Option<Bytes>,
@@ -717,6 +729,11 @@ enum ShardReq {
         id: u64,
         /// Owning tenant, so its vector quota is credited on a real delete.
         tenant: u128,
+        /// True when this removes a copy the tenant still owns elsewhere: the
+        /// far side of an internal write, or a replica whose primary has
+        /// already been credited. The row is not leaving the tenant, so
+        /// crediting again would drop the counter for a row that still exists.
+        internal: bool,
     },
     Vsearch {
         name: String,
@@ -1266,7 +1283,28 @@ async fn attach_payloads(
 const VINDEX_REGISTRY: &str = "vindexes.registry";
 const VINDEX_REGISTRY_V2_MAGIC: [u8; 4] = *b"SVI2";
 
-#[derive(Clone)]
+/// The most vindexes one shard will hold.
+///
+/// A bound on the catalogue, not a capacity plan. It exists so the registry
+/// has a size the reader can state up front, and so a shard cannot be talked
+/// into an unbounded one.
+const MAX_VINDEXES_PER_SHARD: usize = 1024;
+
+/// The widest a single registry record can be: a 2-byte name length, a name
+/// at the 255-byte cap `validate_vindex_name` enforces, a 4-byte dim and a
+/// 1-byte tier.
+const MAX_REGISTRY_RECORD: usize = 2 + 255 + 4 + 1;
+
+/// What the registry may weigh: magic, count, and every record at its widest.
+///
+/// Derived from the two numbers above rather than picked, because the reader
+/// and the writer MUST agree. They did not: the reader used the 4 KiB sidecar
+/// bound while the writer had none, so sixteen indexes with maximum-length
+/// names (8 + 16 x 262 = 4,200 bytes) wrote successfully and then refused to
+/// be read back on the next open. A limit only one side knows is not a limit.
+const MAX_REGISTRY_BYTES: u64 = (8 + MAX_VINDEXES_PER_SHARD * MAX_REGISTRY_RECORD) as u64;
+
+#[derive(Clone, Debug)]
 struct RegistryEntry {
     name: String,
     dim: usize,
@@ -1279,64 +1317,169 @@ struct RegistryEntry {
 /// `[u16 nlen][name][u32 dim][u8 kind]` per disk-backed VINDEX.
 #[allow(clippy::cast_possible_truncation)] // index names are short, dims fit u32
 fn write_registry(dir: &Path, entries: &[(&str, usize, u8)]) -> std::io::Result<()> {
+    let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    // Refuse BEFORE publishing. The reader enforces the same bound, and a file
+    // the writer is willing to produce but the reader will not accept is the
+    // worst of both worlds: the write succeeds and the next open fails.
+    if entries.len() > MAX_VINDEXES_PER_SHARD {
+        return Err(bad(format!(
+            "{} vindexes exceeds the {MAX_VINDEXES_PER_SHARD} a shard holds",
+            entries.len()
+        )));
+    }
     let mut buf = Vec::new();
     buf.extend_from_slice(&VINDEX_REGISTRY_V2_MAGIC);
-    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    let count =
+        u32::try_from(entries.len()).map_err(|_| bad("entry count overflows u32".to_owned()))?;
+    buf.extend_from_slice(&count.to_le_bytes());
     for (name, dim, kind) in entries {
-        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        // Checked, not `as`: a silent truncation writes a length that does not
+        // match the bytes beside it, and the reader then walks off into the
+        // next record.
+        let nlen = u16::try_from(name.len())
+            .map_err(|_| bad(format!("vindex name is {} bytes, too long", name.len())))?;
+        let dim32 =
+            u32::try_from(*dim).map_err(|_| bad(format!("dim {dim} overflows its field")))?;
+        buf.extend_from_slice(&nlen.to_le_bytes());
         buf.extend_from_slice(name.as_bytes());
-        buf.extend_from_slice(&(*dim as u32).to_le_bytes());
+        buf.extend_from_slice(&dim32.to_le_bytes());
         buf.push(*kind);
     }
+    if buf.len() as u64 > MAX_REGISTRY_BYTES {
+        return Err(bad(format!(
+            "registry would be {} bytes, over the {MAX_REGISTRY_BYTES} the \
+             reader accepts",
+            buf.len()
+        )));
+    }
+    // Durable publish, the same discipline as the layout manifest and the
+    // generation pointer: write, fsync the file, rename, fsync the directory.
+    // A rename whose directory entry has not reached the disk can vanish on
+    // reboot, taking the registry - and therefore every index it lists - with
+    // it, while the vindex directories sit there unreferenced.
     let tmp = dir.join(format!("{VINDEX_REGISTRY}.tmp"));
-    std::fs::write(&tmp, &buf)?;
-    std::fs::rename(&tmp, dir.join(VINDEX_REGISTRY))
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&buf)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(VINDEX_REGISTRY))?;
+    skeg_platform::sync_dir(dir)
 }
 
-/// Read the registry. Missing or truncated registries yield whatever parsed
-/// cleanly. The old `[u32 count]` format is accepted with no tier metadata.
-fn read_registry(dir: &Path) -> Vec<RegistryEntry> {
-    let Ok(bytes) = std::fs::read(dir.join(VINDEX_REGISTRY)) else {
-        return Vec::new();
+/// Read the registry of on-disk vindexes.
+///
+/// An ABSENT registry is an empty store - the ordinary state of a fresh data
+/// directory. Everything else that does not parse exactly is an error.
+///
+/// It used to return "whatever parsed cleanly", which means indexes silently
+/// DISAPPEAR: three of seven entries read back as three indexes, with full
+/// confidence and no warning. That is the serve-mode failure in a different
+/// costume - partial data accepted as complete - and the fix is the same one:
+/// refuse rather than guess.
+///
+/// `kind: None` still means the old `[u32 count]` format, which recorded no
+/// tier and legitimately takes the caller's default. A V2 entry naming a wire
+/// kind this build does not know is NOT that: it opens the index with the
+/// process default quantiser, computing every distance against codes it
+/// cannot interpret. Absent and unreadable are different states and only one
+/// of them has a safe default.
+fn read_registry(dir: &Path) -> std::io::Result<Vec<RegistryEntry>> {
+    let path = dir.join(VINDEX_REGISTRY);
+    let bytes = match skeg_platform::read_bounded(&path, MAX_REGISTRY_BYTES) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
+    let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+
     let (mut pos, versioned) = if bytes.starts_with(&VINDEX_REGISTRY_V2_MAGIC) {
         (4usize, true)
     } else {
         (0usize, false)
     };
     if bytes.len() < pos + 4 {
-        return Vec::new();
+        return Err(bad(format!(
+            "{} is {} bytes: too short to hold an entry count",
+            path.display(),
+            bytes.len()
+        )));
     }
     let count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-    // A corrupt count must not drive a huge reservation (review P1): every
-    // entry is at least a 2-byte length prefix, so it cannot exceed
-    // bytes.len()/2. The loop still bounds-checks each entry.
+    // A corrupt count must not drive a huge reservation: every entry is at
+    // least a 2-byte length prefix, so it cannot exceed bytes.len()/2. The
+    // loop bounds-checks each entry regardless.
     let mut out = Vec::with_capacity(count.min(bytes.len() / 2));
     pos += 4;
-    for _ in 0..count {
+    for i in 0..count {
+        let short = || {
+            bad(format!(
+                "{} claims {count} entries but runs out during entry {i}: \
+                 refusing to report a truncated registry as a complete one",
+                path.display()
+            ))
+        };
         if pos + 2 > bytes.len() {
-            break;
+            return Err(short());
         }
         let nlen = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
         pos += 2;
         let tail = 4 + usize::from(versioned);
         if pos + nlen + tail > bytes.len() {
-            break;
+            return Err(short());
         }
-        let name = String::from_utf8_lossy(&bytes[pos..pos + nlen]).into_owned();
+        // NOT `from_utf8_lossy`: replacing corrupt bytes with U+FFFD produces a
+        // name that no longer matches the directory on disk, so the index
+        // quietly cannot be reopened.
+        let name = std::str::from_utf8(&bytes[pos..pos + nlen])
+            .map_err(|e| {
+                bad(format!(
+                    "{} entry {i} has a name that is not UTF-8: {e}",
+                    path.display()
+                ))
+            })?
+            .to_owned();
+        // Valid UTF-8 is not a valid NAME. This string is joined onto the data
+        // directory to build a path, and it arrives from a file: `x/../../elsewhere`
+        // is perfectly good UTF-8. The protocol already refuses such names on
+        // the way in, so the registry refuses them on the way out - one rule,
+        // both directions.
+        validate_vindex_name(&name).map_err(|e| {
+            bad(format!(
+                "{} entry {i} has a name this build will not use as a path: {e:?}",
+                path.display()
+            ))
+        })?;
         pos += nlen;
         let dim = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
-        let kind = versioned
-            .then(|| {
-                let kind = bytes[pos];
-                pos += 1;
-                kind
-            })
-            .filter(|kind| QuantKind::from_wire(*kind).is_some());
+        let kind = if versioned {
+            let k = bytes[pos];
+            pos += 1;
+            if QuantKind::from_wire(k).is_none() {
+                return Err(bad(format!(
+                    "{} entry {i} ({name}) names tier byte {k}, which this \
+                     build does not know: refusing to open it with a different \
+                     quantiser",
+                    path.display()
+                )));
+            }
+            Some(k)
+        } else {
+            None
+        };
         out.push(RegistryEntry { name, dim, kind });
     }
-    out
+    if pos != bytes.len() {
+        return Err(bad(format!(
+            "{} has {} bytes after its {count} entries: either the count or \
+             the file is wrong",
+            path.display(),
+            bytes.len() - pos
+        )));
+    }
+    Ok(out)
 }
 
 /// Rewrite the registry (best-effort).
@@ -1344,14 +1487,49 @@ fn read_registry(dir: &Path) -> Vec<RegistryEntry> {
 /// The registry tracks every on-disk vindex (the `vindex-<name>/` dirs), NOT
 /// only the resident ones. An evicted vindex is gone from the map but its dir
 /// stays; rebuilding the registry purely from the map would drop it and break
-/// lazy reopen + restart recovery. So: start from the existing registry, fold in
-/// the resident disk vindexes, then keep only entries whose dir still exists
-/// (VINDEX.DROP removes the dir). This covers all three writers without touching
-/// their call sites: create adds (dir + map), evict keeps (dir, not in map),
-/// drop prunes (no dir).
-fn persist_registry(dir: &Path, vindexes: &RwLock<VindexSet>) {
+/// lazy reopen + restart recovery. So: start from the existing registry, fold
+/// in the resident disk vindexes, then keep only entries whose dir still
+/// exists: create adds (dir + map), evict keeps (dir, not in map).
+///
+/// A DROP is NOT inferred from the filesystem. It used to be - "drop prunes
+/// (no dir)" - and that only worked while the directory was deleted BEFORE
+/// the publish. Committing first inverted it: at publish time the directory
+/// is still there, so the entry survived, the commit republished the index it
+/// was meant to remove, and the following delete left the registry naming
+/// something gone. The next start then refused to open, which is precisely
+/// the failure commit-first exists to prevent.
+///
+/// So a removal is stated, not deduced.
+fn persist_registry(dir: &Path, vindexes: &RwLock<VindexSet>) -> std::io::Result<()> {
+    persist_registry_removing(dir, vindexes, None)
+}
+
+/// [`persist_registry`], with `removing` naming an entry that must be dropped
+/// whether or not its directory is still on disk.
+fn persist_registry_removing(
+    dir: &Path,
+    vindexes: &RwLock<VindexSet>,
+    removing: Option<&str>,
+) -> std::io::Result<()> {
     use std::collections::BTreeMap;
-    let mut by_name: BTreeMap<String, (usize, u8)> = read_registry(dir)
+    // A registry that will not parse must NOT be rewritten from the resident
+    // map alone. The map holds only what is currently open, so the rewrite
+    // would drop every evicted vindex - turning an unreadable file into a
+    // permanently and silently smaller store. Leave the file for repair and
+    // say so; the next successful read picks the work back up.
+    let existing = match read_registry(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::error!(
+                dir = %dir.display(),
+                error = %e,
+                "refusing to rewrite an unreadable vindex registry: rebuilding \
+                 it from the resident set would drop every evicted index"
+            );
+            return Err(e);
+        }
+    };
+    let mut by_name: BTreeMap<String, (usize, u8)> = existing
         .into_iter()
         .map(|entry| (entry.name, (entry.dim, entry.kind.unwrap_or(1))))
         .collect();
@@ -1364,14 +1542,19 @@ fn persist_registry(dir: &Path, vindexes: &RwLock<VindexSet>) {
             }
         }
     }
+    // The explicit removal first: the resident-map fold above cannot express
+    // it (the index is already out of the map, so it simply is not re-added),
+    // and the directory test below cannot either (the directory is still
+    // there, deleted only after this commit lands).
+    if let Some(gone) = removing {
+        by_name.remove(gone);
+    }
     by_name.retain(|name, _| dir.join(format!("vindex-{name}")).exists());
     let entries: Vec<(&str, usize, u8)> = by_name
         .iter()
         .map(|(name, (dim, kind))| (name.as_str(), *dim, *kind))
         .collect();
-    if let Err(e) = write_registry(dir, &entries) {
-        error!("vindex registry write failed: {e}");
-    }
+    write_registry(dir, &entries)
 }
 
 /// Reopen the disk-backed VINDEXes recorded in the registry, with the given
@@ -1420,6 +1603,125 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
     maintenance_tick_at(arc, vdir, shard_id, idle, FLUSH_ROWS).await
 }
 
+/// The LSM state one tick decides from, read once under one lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LsmState {
+    delta: usize,
+    runs: usize,
+    run_rows: usize,
+    tombs: usize,
+    base: usize,
+    /// Consecutive ticks a due merge has lost to the flush.
+    flush_streak: u64,
+}
+
+/// One rung of the maintenance ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rung {
+    RunsMerge,
+    Flush,
+    DeletePatch,
+    Consolidate,
+}
+
+impl LsmState {
+    /// Count OR mass. The count alone left a single fat dirty run untouched
+    /// forever - one run is not "four runs" however much garbage it holds. A
+    /// lone run is only OFFERED; whether it is dirty enough to rewrite is
+    /// decided in `merge_runs_begin`, from the survivor set, where the number
+    /// is exact.
+    fn merge_due(&self) -> bool {
+        self.runs >= RUNS_MERGE_TRIGGER || (self.runs >= 1 && self.tombs > 0)
+    }
+
+    /// Past roughly a quarter of the base dead, delete-patch is in its
+    /// measured losing regime (0.3x at 40%), so a heavy-dead base goes
+    /// straight to the full fold. Without this arm nothing would ever reclaim
+    /// a heavily-tombstoned base: the geometric trigger only watches runs.
+    fn heavy_dead(&self) -> bool {
+        self.base >= DELETE_PATCH_MIN_BASE && self.tombs * 4 > self.base
+    }
+
+    fn consolidate_due(&self) -> bool {
+        self.run_rows >= self.base.max(IDLE_CONSOLIDATE_MIN) || self.heavy_dead()
+    }
+
+    fn delete_patch_due(&self) -> bool {
+        self.base >= DELETE_PATCH_MIN_BASE
+            && self.tombs >= self.base / DELETE_PATCH_DEAD_DIVISOR
+            && self.tombs * 4 <= self.base
+    }
+}
+
+/// The rungs due this tick, in the order to attempt them. PURE: no I/O, no
+/// lock, no clock.
+///
+/// Separated from the doing for two reasons, both paid for.
+///
+/// The decision is what the tests care about, and testing it through real
+/// maintenance walks ONE trajectory through the state space at the cost of a
+/// graph build per step. Against a function the space itself can be swept.
+///
+/// And a list cannot repeat itself by accident. The ladder used to reach
+/// `runs-merge` from two places: once as the anti-starvation attempt, and
+/// again further down where `runs >= RUNS_MERGE_TRIGGER` was still true. The
+/// second was reachable ONLY as a duplicate - `runs >= RUNS_MERGE_TRIGGER`
+/// implies `merge_due`, and getting past the flush rung requires `!flush_due`,
+/// which is exactly when the first attempt already fired. So it re-ran an
+/// operation that had just declined, and that refusal costs a full survivor
+/// set - one hash insert per row of every run - under the write lock.
+///
+/// Cheap first, expensive last. The fold rebuilds the whole base and costs
+/// O(live); the other three are proportional to what changed. Checking the
+/// fold first meant that whenever it was due the cheap paths never got a turn,
+/// which is why the project's own note says the delete-patch plus runs-merge
+/// cycle was never closed as a replacement for it.
+fn ladder_plan(s: &LsmState, flush_rows: usize) -> Vec<Rung> {
+    let mut plan = Vec::with_capacity(2);
+    let flush_due = s.delta >= flush_rows;
+    let merge_due = s.merge_due();
+
+    // Flush and merge ALTERNATE when both are due.
+    //
+    // Every rung ends the tick, so a permanently hot rung starves every rung
+    // below it. Under sustained write churn the delta is ALWAYS over the flush
+    // threshold, so the tick took the flush branch forever - and each flush
+    // adds a run. Measured on the churn gate: runs climbed 0 -> 33 over ten
+    // turnovers and never merged, and recall fell 0.9925 -> 0.7180 alongside.
+    //
+    // The MECHANISM of that fall was never isolated, and this comment used to
+    // assert one: that run graphs are walked with a short beam. Two P0s found
+    // later explain it at least as well - unfiltered search scored candidates
+    // against SUPERSEDED vectors, so a shortlist drawn from many runs was
+    // contaminated by stale copies. Run debt certainly exposed the defect;
+    // calling it the cause is a claim nobody measured. What the gate does show
+    // is the correlation and that the fix holds, and the store stayed correct
+    // throughout (0/120 stale) - starvation, not corruption.
+    //
+    // A ceiling alone was NOT enough, and the measurement said so: run counts
+    // an operator reads are SUMMED across shards, so the "33 runs" were four
+    // per shard - under any per-shard ceiling worth having, and already at the
+    // ordinary merge trigger. The rung was due every tick and lost every tick.
+    //
+    // So the flush still wins normally, but it cannot win TWICE in a row while
+    // a merge is due. Under sustained churn that gives the merge every other
+    // tick, which keeps the count flat, and needs no threshold guessed right.
+    let starved = s.flush_streak >= 1;
+    if merge_due && (!flush_due || starved) {
+        plan.push(Rung::RunsMerge);
+    }
+    if flush_due {
+        plan.push(Rung::Flush);
+    }
+    if s.delete_patch_due() {
+        plan.push(Rung::DeletePatch);
+    }
+    if s.consolidate_due() {
+        plan.push(Rung::Consolidate);
+    }
+    plan
+}
+
 /// The tick with the flush threshold as a parameter.
 ///
 /// The invariant worth protecting here is the LADDER'S CHOICE, not the work
@@ -1434,175 +1736,112 @@ async fn maintenance_tick_at(
     idle: bool,
     flush_rows: usize,
 ) -> bool {
-    let (delta, runs, run_rows, tombs, base) = {
+    let state = {
         let g = arc.read();
-        (
-            g.backend.delta_len(),
-            g.backend.run_count(),
-            g.backend.run_rows(),
-            g.backend.tombstone_count(),
-            g.backend.main_len(),
-        )
+        LsmState {
+            delta: g.backend.delta_len(),
+            runs: g.backend.run_count(),
+            run_rows: g.backend.run_rows(),
+            tombs: g.backend.tombstone_count(),
+            base: g.backend.main_len(),
+            flush_streak: g.flush_streak.load(Ordering::Relaxed),
+        }
     };
-    // Cheap first, expensive last. The fold rebuilds the whole base and costs
-    // O(live); the other three are proportional to what changed. Checking the
-    // fold first meant that whenever it was due the cheap paths never got a
-    // turn, which is why the project's own note says the delete-patch plus
-    // runs-merge cycle was never closed as a replacement for it.
-    //
-    // The fold stays as the fallback for the regime the verdicts measured it
-    // winning in: above roughly a quarter of the base dead, delete-patch loses
-    // (0,3x at 40%), and when the runs really have grown to base size there is
-    // nothing left to reuse.
-    // Heavy-dead goes straight to the full fold: past roughly a quarter of
-    // the base dead, delete-patch is in its measured losing regime (0,3x at
-    // 40% in the L3 verdict), and it fired at 61% during the demo repair
-    // before this guard existed. Without this arm nothing else would ever
-    // reclaim a heavily-tombstoned base, since the geometric trigger only
-    // watches run growth.
-    let heavy_dead = base >= DELETE_PATCH_MIN_BASE && tombs * 4 > base;
-    let consolidate_due = run_rows >= base.max(IDLE_CONSOLIDATE_MIN) || heavy_dead;
+    let merge_due = state.merge_due();
 
-    // Flush and merge ALTERNATE when both are due.
-    //
-    // Every rung of this ladder ends in `return`, so a rung that is
-    // permanently hot starves every rung below it. Under sustained write
-    // churn the delta is ALWAYS over the flush threshold, so the tick took
-    // the flush branch forever - and each flush adds a run. Measured on the
-    // churn gate: runs climbed 0 -> 33 over ten turnovers and never merged,
-    // and recall fell from 0.9925 to 0.7180 as more of the live set moved
-    // into run graphs, which the walk deliberately searches with a short
-    // beam. The store stayed correct throughout (0/120 stale reads) - this
-    // is starvation, not corruption.
-    //
-    // A ceiling alone was NOT enough, and the measurement said so: the run
-    // counts an operator reads are SUMMED across shards, so the "33 runs"
-    // that wrecked recall were four per shard - under any per-shard ceiling
-    // worth having, and already at the ordinary merge trigger. The rung was
-    // due every single tick and lost every single tick.
-    //
-    // So: the flush still wins the tick normally (cheapest rung, and it
-    // bounds the RAM delta), but it cannot win TWICE in a row while a merge
-    // is due. Under sustained churn that gives the merge every other tick,
-    // which is enough to keep the count flat - and it needs no threshold to
-    // be guessed correctly.
-    let flush_due = delta >= flush_rows;
-    // Count OR mass. The count alone left a single fat dirty run untouched
-    // forever - measured at rest, three times the live count in runs with no
-    // merge ever firing again, because one run is not "four runs" however
-    // much garbage it holds. A lone run is only OFFERED here; whether it is
-    // dirty enough to rewrite is decided in `merge_runs_begin`, from the
-    // survivor set, where the number is exact.
-    let merge_due = runs >= RUNS_MERGE_TRIGGER || (runs >= 1 && tombs > 0);
-    let starved = arc.read().flush_streak.load(Ordering::Relaxed) >= 1;
-    if merge_due && (!flush_due || starved) {
+    for rung in ladder_plan(&state, flush_rows) {
         let d = vdir.to_path_buf();
-        let outcome = off_thread_maintenance(
-            arc,
-            "runs-merge",
-            shard_id,
-            |b| b.merge_runs_begin(),
-            move |job| job.build(&d),
-            |b, built| b.merge_runs_finish(built),
-        )
-        .await;
-        // ONLY a merge that actually ran consumes the tick.
-        //
-        // `NotNeeded` here means the exact check said there is nothing worth
-        // rewriting - a clean run offered by a coarse trigger - and treating
-        // that as work done left a run past the consolidate threshold sitting
-        // there tick after tick, because the ladder returned before reaching
-        // the rung that would have folded it. `BudgetBusy` and `Failed` must
-        // not stop the flush either: that would trade the starvation this
-        // clause removes for the one below it.
-        if outcome == MaintenanceOutcome::Ran {
-            arc.read().flush_streak.store(0, Ordering::Relaxed);
-            return false;
+        match rung {
+            Rung::RunsMerge => {
+                let outcome = off_thread_maintenance(
+                    arc,
+                    "runs-merge",
+                    shard_id,
+                    |b| b.merge_runs_begin(),
+                    move |job| job.build(&d),
+                    |b, built| b.merge_runs_finish(built),
+                )
+                .await;
+                // ONLY a merge that actually ran consumes the tick.
+                //
+                // `NotNeeded` means the exact check said there is nothing worth
+                // rewriting - a clean run offered by a coarse trigger - and
+                // treating that as work done left a run past the consolidate
+                // threshold sitting there tick after tick. `BudgetBusy` and
+                // `Failed` must not stop the flush either: that would trade the
+                // starvation this removes for the one below it.
+                if outcome == MaintenanceOutcome::Ran {
+                    arc.read().flush_streak.store(0, Ordering::Relaxed);
+                    return false;
+                }
+            }
+            Rung::Flush => {
+                off_thread_maintenance(
+                    arc,
+                    "flush",
+                    shard_id,
+                    |b| b.flush_begin(),
+                    move |job| job.build(&d),
+                    |b, built| b.flush_finish(built),
+                )
+                .await;
+                if merge_due {
+                    arc.read().flush_streak.fetch_add(1, Ordering::Relaxed);
+                }
+                return false;
+            }
+            Rung::DeletePatch => {
+                off_thread_maintenance(
+                    arc,
+                    "delete-patch",
+                    shard_id,
+                    |b| b.delete_patch_begin(),
+                    move |job| job.build(&d),
+                    |b, built| b.delete_patch_finish(built),
+                )
+                .await;
+                return false;
+            }
+            Rung::Consolidate => {
+                // The pace depends on WHY we are folding, and the engine knows
+                // which. Triggered by quiet there is no traffic to protect and
+                // finishing sooner is better; triggered by churn there are live
+                // queries and every core taken is one they do not get.
+                let pace = if idle {
+                    skeg_vector::ConsolidatePace::Idle
+                } else {
+                    skeg_vector::ConsolidatePace::Serving
+                };
+                let ran = off_thread_maintenance(
+                    arc,
+                    "consolidate",
+                    shard_id,
+                    |b| b.consolidate_begin(),
+                    move |job| job.build_with_threads(&d, pace),
+                    |b, built| b.consolidate_finish(built),
+                )
+                .await;
+                if ran == MaintenanceOutcome::Ran && arc.read().backend.wants_ivf() {
+                    // Base changed: rebuild the IVF router off the request path
+                    // AND off the write lock. `begin` dups the fd, `build` runs
+                    // k-means off-thread, `finish` swaps under a short lock.
+                    off_thread_maintenance(
+                        arc,
+                        "ivf",
+                        shard_id,
+                        |b| b.ivf_begin(),
+                        |job| job.build(),
+                        |b, built| b.ivf_finish(built),
+                    )
+                    .await;
+                }
+                // `Ran`, not `true`: with the fold budget a due consolidate can
+                // skip its tick, and reporting it as done would reset the
+                // caller's idle tracking over work that never happened. The
+                // retry is the next tick.
+                return ran == MaintenanceOutcome::Ran;
+            }
         }
-    }
-    if flush_due {
-        let d = vdir.to_path_buf();
-        off_thread_maintenance(
-            arc,
-            "flush",
-            shard_id,
-            |b| b.flush_begin(),
-            move |job| job.build(&d),
-            |b, built| b.flush_finish(built),
-        )
-        .await;
-        if merge_due {
-            arc.read().flush_streak.fetch_add(1, Ordering::Relaxed);
-        }
-        return false;
-    }
-    if base >= DELETE_PATCH_MIN_BASE
-        && tombs >= base / DELETE_PATCH_DEAD_DIVISOR
-        && tombs * 4 <= base
-    {
-        let d = vdir.to_path_buf();
-        off_thread_maintenance(
-            arc,
-            "delete-patch",
-            shard_id,
-            |b| b.delete_patch_begin(),
-            move |job| job.build(&d),
-            |b, built| b.delete_patch_finish(built),
-        )
-        .await;
-        return false;
-    }
-    if runs >= RUNS_MERGE_TRIGGER {
-        let d = vdir.to_path_buf();
-        off_thread_maintenance(
-            arc,
-            "runs-merge",
-            shard_id,
-            |b| b.merge_runs_begin(),
-            move |job| job.build(&d),
-            |b, built| b.merge_runs_finish(built),
-        )
-        .await;
-        return false;
-    }
-    if consolidate_due {
-        let d = vdir.to_path_buf();
-        // The pace depends on WHY we are folding, and the engine knows which.
-        // Triggered by quiet there is no traffic to protect and finishing
-        // sooner is better; triggered by churn there are live queries and every
-        // core taken is one they do not get.
-        let pace = if idle {
-            skeg_vector::ConsolidatePace::Idle
-        } else {
-            skeg_vector::ConsolidatePace::Serving
-        };
-        let ran = off_thread_maintenance(
-            arc,
-            "consolidate",
-            shard_id,
-            |b| b.consolidate_begin(),
-            move |job| job.build_with_threads(&d, pace),
-            |b, built| b.consolidate_finish(built),
-        )
-        .await;
-        if ran == MaintenanceOutcome::Ran && arc.read().backend.wants_ivf() {
-            // Base changed: rebuild the IVF router off the request path AND off
-            // the write lock. `begin` dups the fd, `build` runs k-means
-            // off-thread, `finish` swaps under a short lock.
-            off_thread_maintenance(
-                arc,
-                "ivf",
-                shard_id,
-                |b| b.ivf_begin(),
-                |job| job.build(),
-                |b, built| b.ivf_finish(built),
-            )
-            .await;
-        }
-        // `Ran`, not `true`: with the fold budget a due consolidate can skip
-        // its tick, and reporting it as done would reset the caller's idle
-        // tracking over work that never happened. The retry is the next tick.
-        return ran == MaintenanceOutcome::Ran;
     }
     false
 }
@@ -1832,7 +2071,10 @@ fn recover_vindexes(
     mmap_graph: bool,
 ) -> std::io::Result<VindexSet> {
     let mut set = VindexSet::new();
-    for entry in read_registry(dir) {
+    // Fail-closed: a registry that will not parse refuses the shard open. The
+    // alternative is opening a store with an unknown number of its indexes
+    // missing, which is precisely how serve mode served an eighth of one.
+    for entry in read_registry(dir)? {
         let open_tier = entry.kind.and_then(QuantKind::from_wire).unwrap_or(tier);
         let kind = entry
             .kind
@@ -1902,9 +2144,22 @@ async fn get_or_reopen(
     }
     // Miss. Only disk-backed indexes survive in the registry and can be
     // reopened; a flat (in-RAM) index that is gone is gone.
-    let registry = read_registry(dir)
-        .into_iter()
-        .find(|entry| entry.name == name)?;
+    // The registry parsed at open, so a failure HERE means the file changed
+    // under a live shard. Log it: returning None would report the index as
+    // absent, which is indistinguishable from a name that never existed.
+    let registry = match read_registry(dir) {
+        Ok(entries) => entries.into_iter().find(|entry| entry.name == name)?,
+        Err(e) => {
+            tracing::error!(
+                dir = %dir.display(),
+                index = name,
+                error = %e,
+                "vindex registry became unreadable while the shard was open: \
+                 cannot reopen this index"
+            );
+            return None;
+        }
+    };
     let open_tier = registry.kind.and_then(QuantKind::from_wire).unwrap_or(tier);
     let kind = registry
         .kind
@@ -2335,21 +2590,55 @@ async fn drop_vindex(
             guard.backend.live_ids(),
         )
     };
+    if was_disk {
+        // COMMIT FIRST, then delete, and change NOTHING the client can observe
+        // until the commit lands. The registry is the commit record, so the
+        // order decides both what a crash means and what a failure means.
+        //
+        // It used to delete the directory and then rewrite the registry. A
+        // crash between the two left the registry naming a directory that no
+        // longer exists, and recovery opens every entry it lists - so the next
+        // start failed outright, on a shard whose data was intact. This way a
+        // crash after the commit leaves a directory nobody references, which
+        // is reclaimable garbage rather than a store that will not open.
+        //
+        // The `arc` is still held and the quota untouched, so a failed commit
+        // can be undone. Doing that work first made a refused DROP incoherent:
+        // the index was gone from this process, still listed in the registry -
+        // so it came back on the next open or lazy reopen - and its quota had
+        // already been returned to the tenant.
+        //
+        // The rewrite drops the entry because the index is out of the resident
+        // map; putting it back is what makes the rollback complete.
+        if let Err(e) = persist_registry_removing(dir, vindexes, Some(name)) {
+            vindexes.write().insert(name.to_owned(), arc);
+            return Err(format!("vindex registry not updated: {e}"));
+        }
+    }
+    // Past this point the drop is COMMITTED: the catalogue no longer lists it.
     drop(arc);
     quota.sub(tenant, fragment);
     if was_disk {
-        // A failed directory removal must not let DROP report success: the
-        // index would reappear at the next open (review P1). NotFound is fine
-        // (already gone / never flushed).
+        // Cleanup, after the fact. A failure here is NOT a failed drop - the
+        // commit record is already published, so the index will not come back
+        // at the next open, and telling the client otherwise invites a retry
+        // of an operation that has already happened. What is left is an
+        // orphan directory: reclaimable, protected from being overwritten by
+        // a same-named create, and owed an ORPHAN line in HEALTH.
         let vdir = dir.join(format!("vindex-{name}"));
         match std::fs::remove_dir_all(&vdir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(format!("vindex dir {} not removed: {e}", vdir.display()));
+                tracing::error!(
+                    dir = %vdir.display(),
+                    error = %e,
+                    "vindex dropped from the registry but its directory could \
+                     not be removed: it is now an orphan and must be reclaimed \
+                     by hand"
+                );
             }
         }
-        persist_registry(dir, vindexes);
     }
     // Drop the index's payload blobs. Without this a recreated index reusing
     // the same name and id would resurface a stale blob under the same
@@ -2437,34 +2726,58 @@ async fn process(
             disk,
         } => {
             use std::collections::hash_map::Entry;
+            // Kept for the rollback below: `name` is moved into `entry`.
+            let created_name = name.clone();
             let result = match vindexes.write().entry(name) {
                 Entry::Occupied(e) => Err(format!("vindex '{}' already exists", e.key())),
                 Entry::Vacant(e) => {
                     if disk {
                         let vdir = dir.join(format!("vindex-{}", e.key()));
-                        // The disk tier is int8 by default; TurboQuant gives
-                        // sub-int8 RAM on the live write path (it needs no trained
-                        // codebook). f32/binary are flat-only -> fall back to int8.
-                        let tier = match kind {
-                            QuantKind::TurboQuant { .. } => kind,
-                            _ => QuantKind::Int8,
-                        };
-                        let kind = tier.to_wire().expect("disk tier has a VINDEX wire kind");
-                        match DiskVamanaIndex::create_empty_with_tier(
-                            &vdir,
-                            dim,
-                            VAMANA_L_SEARCH,
-                            tier,
-                        ) {
-                            Ok(mut idx) => {
-                                idx.set_auto_flush(false); // flushed off-thread by the loop
-                                e.insert(Arc::new(RwLock::new(Vindex::new(
-                                    VectorBackend::Disk(Box::new(idx)),
-                                    kind,
-                                ))));
-                                Ok(true)
+                        // An UNCOMMITTED directory is not free space.
+                        //
+                        // `create_empty_with_tier` calls `create_dir_all`, which
+                        // succeeds on an existing directory, and then writes
+                        // graph, vectors, CURRENT and the WAL over whatever is
+                        // there. So a create naming an orphan silently destroys
+                        // it - and an orphan can be a fully built index whose
+                        // registry entry was lost, not just a dead create.
+                        //
+                        // "Not in the registry" means "not committed". It does
+                        // not mean "reusable". Refuse and name the path: the
+                        // operator decides whether that data is worth keeping.
+                        if vdir.exists() {
+                            Err(format!(
+                                "vindex '{}' is not in the registry but {} \
+                                 exists: refusing to overwrite an unregistered \
+                                 index. Remove that directory to reuse the name.",
+                                e.key(),
+                                vdir.display()
+                            ))
+                        } else {
+                            // The disk tier is int8 by default; TurboQuant gives
+                            // sub-int8 RAM on the live write path (it needs no trained
+                            // codebook). f32/binary are flat-only -> fall back to int8.
+                            let tier = match kind {
+                                QuantKind::TurboQuant { .. } => kind,
+                                _ => QuantKind::Int8,
+                            };
+                            let kind = tier.to_wire().expect("disk tier has a VINDEX wire kind");
+                            match DiskVamanaIndex::create_empty_with_tier(
+                                &vdir,
+                                dim,
+                                VAMANA_L_SEARCH,
+                                tier,
+                            ) {
+                                Ok(mut idx) => {
+                                    idx.set_auto_flush(false); // flushed off-thread by the loop
+                                    e.insert(Arc::new(RwLock::new(Vindex::new(
+                                        VectorBackend::Disk(Box::new(idx)),
+                                        kind,
+                                    ))));
+                                    Ok(true)
+                                }
+                                Err(err) => Err(format!("vindex disk create failed: {err}")),
                             }
-                            Err(err) => Err(format!("vindex disk create failed: {err}")),
                         }
                     } else {
                         e.insert(Arc::new(RwLock::new(Vindex::new(
@@ -2476,11 +2789,21 @@ async fn process(
                 }
             };
             match result {
+                // The registry is the COMMIT RECORD. A create that cannot
+                // publish one has not happened, and must not be acknowledged:
+                // otherwise a directory on disk represents a confirmed
+                // operation that no catalogue knows about, and "not in the
+                // registry" stops meaning "not committed".
+                //
+                // The in-memory entry is rolled back too. Leaving it would
+                // serve an index this open can see and the next one cannot.
                 Ok(created_disk) => {
-                    if created_disk {
-                        persist_registry(dir, vindexes);
+                    if created_disk && let Err(e) = persist_registry(dir, vindexes) {
+                        vindexes.write().remove(&created_name);
+                        ShardResp::Err(format!("vindex registry not updated: {e}"))
+                    } else {
+                        ShardResp::Done
                     }
-                    ShardResp::Done
                 }
                 Err(e) => ShardResp::Err(e),
             }
@@ -2710,6 +3033,7 @@ async fn process(
             vector,
             tenant,
             limit,
+            internal,
             payload,
         } => {
             // Outer read to look up the entry; clone the Arc and drop the
@@ -2735,7 +3059,9 @@ async fn process(
                             // before the insert (race-free under this write
                             // lock) so an over-limit insert is rejected without
                             // storing; an overwrite never touches the quota.
-                            let was_new = !idx.backend.contains(id);
+                            // `internal` first: a moved or replicated row is
+                            // new to THIS shard and not to the tenant.
+                            let was_new = !internal && !idx.backend.contains(id);
                             if was_new
                                 && let Some(max) = limit
                                 && quota.try_add(tenant, 1, max).is_err()
@@ -2967,7 +3293,12 @@ async fn process(
                 }
             }
         }
-        ShardReq::Vdel { name, id, tenant } => {
+        ShardReq::Vdel {
+            name,
+            id,
+            tenant,
+            internal,
+        } => {
             let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name).await;
             match entry {
                 None => ShardResp::Err(format!("vindex '{name}' not found")),
@@ -2985,7 +3316,9 @@ async fn process(
                     match result {
                         Ok(existed) => {
                             if existed {
-                                quota.sub(tenant, 1);
+                                if !internal {
+                                    quota.sub(tenant, 1);
+                                }
                                 // Reclaim the payload blob, if any. Harmless when
                                 // the id never had one (del returns false).
                                 let key = payload_key(tenant, &name, id);
@@ -3877,8 +4210,9 @@ impl ShardSet {
     /// Deliberately separate from [`check`](Self::check), which certifies
     /// INTEGRITY. The churn gate produced an index whose every structure was
     /// intact - CHECK said OK on all ten rounds - while its recall fell from
-    /// 0.9925 to 0.7180 because the live set migrated into run segments. An
-    /// operator needs to see that coming, and no integrity check ever will.
+    /// 0.9925 to 0.7180 as the live set migrated into run segments. WHY it
+    /// fell was never isolated - see `ladder_plan` - but an operator needs to
+    /// see run debt climbing either way, and no integrity check ever will.
     ///
     /// Graded on run DEBT, not on run count: one merged run holding most of
     /// the index is a single run - healthy by any count - with the majority
@@ -4344,10 +4678,24 @@ impl ShardSet {
         payload: Option<Bytes>,
     ) -> Result<(), ShardError> {
         // Semantic placement when a router exists: the vector picks its owner
-        // shard, and an overwrite whose OLD copy lives elsewhere deletes it
-        // first (vset-then-vdel order would duplicate under a same-id race;
-        // delete-then-set keeps overwrite atomic per shard and the search
-        // dedup covers the crash window either way).
+        // shard, and an overwrite whose old copy lives elsewhere has to remove
+        // it.
+        //
+        // WRITE THE NEW COPY FIRST, then move the reader, then delete the old.
+        //
+        // It used to delete first, on the reasoning that set-then-delete would
+        // duplicate under a same-id race. That race is now impossible: the
+        // stripe lock below serialises the whole span for this id. What
+        // delete-first cost instead was durability - a VSET that failed for
+        // ANY reason (quota, WAL I/O, a missing index, an unavailable shard)
+        // returned an error with the previously acknowledged version already
+        // deleted. A refused write that destroys the value it was overwriting
+        // is worse than either outcome a client can plan for. Reproduced
+        // deterministically in tests/semantic_overwrite.rs.
+        //
+        // `reshard` already writes then deletes, for exactly this reason: a
+        // duplicate is recoverable (the search path dedups, and the owner map
+        // says which copy is live) and a hole is not.
         if let Some(router) = self.router(name) {
             // Serialise the whole read-delete-set-record span against a
             // concurrent routed vset/vdel on the SAME id (review finding).
@@ -4371,6 +4719,38 @@ impl ShardSet {
                 .read()
                 .get(name)
                 .and_then(|m| m.get(&id).copied());
+            let req = ShardReq::Vset {
+                name: name.to_owned(),
+                id,
+                vector,
+                tenant,
+                limit,
+                // An overwrite of a row the tenant already owns changes no
+                // cardinality, wherever the old copy happened to live.
+                internal: old.is_some(),
+                payload,
+            };
+            match self.call(owner, req).await? {
+                // Nothing has been removed yet, so a refusal here leaves the
+                // committed version exactly where it was.
+                ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                ShardResp::Done => {}
+                _ => return Err(ShardError::Unavailable),
+            }
+            // THE COMMIT POINT: reads route through this map, so the new copy
+            // becomes the live one here, before the old one is touched.
+            self.inner
+                .owners
+                .write()
+                .entry(name.to_owned())
+                .or_default()
+                .insert(id, (owner as u8, None));
+            // Cleanup, after the fact. A failure here leaves a stale duplicate
+            // on a shard the map no longer points at: search dedups it and the
+            // next overwrite of this id removes it. Reporting an error would
+            // tell the client a write failed that is committed and readable -
+            // the same mistake as failing a DROP whose registry entry is
+            // already published.
             if let Some((old_primary, old_replica)) = old {
                 for s in std::iter::once(old_primary).chain(old_replica) {
                     if usize::from(s) != owner {
@@ -4381,38 +4761,38 @@ impl ShardSet {
                                     name: name.to_owned(),
                                     id,
                                     tenant,
+                                    // The row moved; it did not leave.
+                                    internal: true,
                                 },
                             )
-                            .await?
+                            .await
                         {
-                            ShardResp::Existed(_) => {}
-                            ShardResp::Err(e) => return Err(ShardError::Storage(e)),
-                            _ => return Err(ShardError::Unavailable),
+                            Ok(ShardResp::Existed(_)) => {}
+                            Ok(ShardResp::Err(e)) => {
+                                tracing::error!(
+                                    index = name,
+                                    id,
+                                    shard = usize::from(s),
+                                    error = %e,
+                                    "overwrite committed on shard {owner} but the \
+                                     old copy was not removed"
+                                );
+                            }
+                            Ok(_) | Err(_) => {
+                                tracing::error!(
+                                    index = name,
+                                    id,
+                                    shard = usize::from(s),
+                                    "overwrite committed on shard {owner} but the \
+                                     old copy could not be removed: shard \
+                                     unavailable"
+                                );
+                            }
                         }
                     }
                 }
             }
-            let req = ShardReq::Vset {
-                name: name.to_owned(),
-                id,
-                vector,
-                tenant,
-                limit,
-                payload,
-            };
-            return match self.call(owner, req).await? {
-                ShardResp::Done => {
-                    self.inner
-                        .owners
-                        .write()
-                        .entry(name.to_owned())
-                        .or_default()
-                        .insert(id, (owner as u8, None));
-                    Ok(())
-                }
-                ShardResp::Err(e) => Err(ShardError::Storage(e)),
-                _ => Err(ShardError::Unavailable),
-            };
+            return Ok(());
         }
         let shard = shard_for(&id.to_le_bytes(), self.inner.n);
         let req = ShardReq::Vset {
@@ -4421,6 +4801,9 @@ impl ShardSet {
             vector,
             tenant,
             limit,
+            // Hash placement never moves a row, so the shard's own `was_new`
+            // is the whole truth here.
+            internal: false,
             payload,
         };
         match self.call(shard, req).await? {
@@ -4615,6 +4998,8 @@ impl ShardSet {
                             vector,
                             tenant,
                             limit: None,
+                            // A reshard move: the row arrives, it is not new.
+                            internal: true,
                             payload,
                         };
                         match self.call(usize::from(owner), req).await? {
@@ -4632,6 +5017,10 @@ impl ShardSet {
                                 name: name.to_owned(),
                                 id,
                                 tenant,
+                                // Same move, far side. Crediting here while the
+                                // destination does not charge is what leaked
+                                // the counter downward once per moved row.
+                                internal: true,
                             },
                         )
                         .await?
@@ -4716,6 +5105,9 @@ impl ShardSet {
                         vector,
                         tenant,
                         limit: None,
+                        // A boundary replica: a second physical copy of one
+                        // logical row.
+                        internal: true,
                         payload,
                     };
                     match self.call(usize::from(second), req).await? {
@@ -4862,6 +5254,9 @@ impl ShardSet {
             name: name.to_owned(),
             id,
             tenant,
+            // The row really is leaving the tenant: this is the one delete
+            // that credits the quota.
+            internal: false,
         };
         let existed = match self.call(shard, req).await? {
             ShardResp::Existed(b) => b,
@@ -4886,6 +5281,10 @@ impl ShardSet {
                         name: name.to_owned(),
                         id,
                         tenant,
+                        // The primary's delete above already credited this row.
+                        // Crediting again would drop the counter by two for one
+                        // logical row.
+                        internal: true,
                     },
                 )
                 .await?
@@ -5002,34 +5401,83 @@ impl ShardSet {
                 .send(ShardMsg { req, reply: tx })
                 .await
                 .map_err(|_| ShardError::Unavailable)?;
-            pending.push(rx);
+            pending.push((shard, rx));
         }
-        let mut merged: Vec<(u64, f32, Option<Bytes>)> = Vec::new();
+        // Hits carry the shard that produced them, so the dedup below can
+        // prefer the COMMITTED copy rather than the best-scoring one.
+        let mut merged: Vec<(u64, f32, Option<Bytes>, usize)> = Vec::new();
         let mut first_err = None;
-        for rx in pending {
+        for (shard, rx) in pending {
             match rx.await.map_err(|_| ShardError::Unavailable)? {
-                ShardResp::Vsearch(hits) => merged.extend(hits),
+                ShardResp::Vsearch(hits) => {
+                    merged.extend(hits.into_iter().map(|(id, s, p)| (id, s, p, shard)));
+                }
                 ShardResp::Err(e) => {
                     first_err.get_or_insert(e);
                 }
                 _ => return Err(ShardError::Unavailable),
             }
         }
-        // Every shard erroring with no hits means the index is missing or the
-        // query dim is wrong - surface that rather than an empty result.
-        if merged.is_empty()
-            && let Some(e) = first_err
-        {
+        // FAIL-CLOSED: any shard failing fails the search.
+        //
+        // It used to surface an error only when the merged set came back
+        // EMPTY, so a shard that failed while others returned hits produced a
+        // shorter top-k that looks exactly like a complete one. The client
+        // cannot tell the difference - not from the shape of the answer, not
+        // from the scores, not from the count, since k is a maximum and a
+        // genuine query can legitimately return fewer. An incomplete top-k is
+        // not a slightly worse answer; it is a wrong answer that cannot be
+        // recognised as one, and it silently corrupts anything built on top:
+        // a RAG context missing its best passage, a dedup that misses the
+        // duplicate, a recommendation that omits the obvious.
+        //
+        // Consistency over availability, deliberately. A best-effort mode is
+        // a reasonable thing to want, but it has to be an explicit contract
+        // that says so in the response - at minimum a partial flag and which
+        // shards failed - not a silent default.
+        if let Some(e) = first_err {
             return Err(ShardError::Storage(e));
         }
-        merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-        // Dedup by id, best score first: a mid-reshard crash can leave the
-        // same id on two shards (the move is vset-then-vdel, so a crash
-        // duplicates, never loses), and boundary overlap will do it on
-        // purpose. One id, one hit.
+        // Dedup by id, preferring the copy the OWNER MAP calls live.
+        //
+        // Best-score-wins was not enough. A duplicate exists on purpose
+        // (boundary overlap) and by accident (a crash mid-move, or a cleanup
+        // that failed after an overwrite committed on the new shard), and in
+        // the accidental case the two copies hold DIFFERENT vectors: the old
+        // one and the new one. A query resembling the old vector then scores
+        // the stale copy higher, and best-score-wins hands back the value the
+        // write replaced - with a confident score. That is the same shape as
+        // the stale-vector P0s: a wrong answer that looks certain.
+        //
+        // The owner map is what VGET routes by, so preferring it also makes
+        // search and point reads agree, which they otherwise would not.
+        let owner_of: Option<std::collections::HashMap<u64, u8>> = {
+            let owners = self.inner.owners.read();
+            owners.get(name).map(|m| {
+                merged
+                    .iter()
+                    .filter_map(|&(id, _, _, _)| m.get(&id).map(|&(p, _)| (id, p)))
+                    .collect()
+            })
+        };
+        merged.sort_unstable_by(|a, b| {
+            let live = |h: &(u64, f32, Option<Bytes>, usize)| {
+                owner_of
+                    .as_ref()
+                    .and_then(|m| m.get(&h.0))
+                    .is_some_and(|&p| usize::from(p) == h.3)
+            };
+            // Live copy first for the same id; then by score, as before.
+            live(b).cmp(&live(a)).then_with(|| b.1.total_cmp(&a.1))
+        });
         let mut seen = ahash::AHashSet::new();
-        merged.retain(|&(id, _, _)| seen.insert(id));
+        merged.retain(|&(id, _, _, _)| seen.insert(id));
+        // Scores decide the ranking, so restore that order once one hit per
+        // id survives: the pass above only chose WHICH copy of an id to keep.
+        merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         merged.truncate(k);
+        let merged: Vec<(u64, f32, Option<Bytes>)> =
+            merged.into_iter().map(|(id, s, p, _)| (id, s, p)).collect();
         // Shard 0 by convention: a scattered op belongs to no single shard.
         skeg_telemetry::record_op(skeg_telemetry::Op::VSearch, 0, started.elapsed());
         Ok(merged)
@@ -6116,8 +6564,21 @@ mod tests {
         }
     }
 
+    /// A V2 entry naming a wire kind this build does not know is an ERROR.
+    ///
+    /// This test used to assert the opposite - "unknown kind falls back to
+    /// legacy tier selection" - and pinned the dangerous behaviour as the
+    /// desired one. The fallback runs through `kind.and_then(from_wire)
+    /// .unwrap_or(tier)`, so an unreadable byte opens the index with the
+    /// PROCESS DEFAULT quantiser: no crash, no warning, every distance
+    /// computed against codes it cannot interpret. It is the same defect
+    /// `read_tier` had for the on-disk tier sidecar, in its second home.
+    ///
+    /// `None` still means "V1 format, no tier recorded", which is a real state
+    /// and legitimately takes the default. Absent and unreadable are different
+    /// things and only one of them has a safe default.
     #[test]
-    fn registry_v2_ignores_unknown_kind() {
+    fn registry_v2_refuses_an_unknown_kind() {
         let dir = TempDir::new().unwrap();
         let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
         bytes.extend_from_slice(&1u32.to_le_bytes());
@@ -6127,13 +6588,196 @@ mod tests {
         bytes.push(99); // not a supported VINDEX wire kind
         fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
 
-        let entries = read_registry(dir.path());
+        let err = read_registry(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("99"), "must name the byte: {err}");
+    }
+
+    #[test]
+    fn a_v1_registry_still_has_no_kind_and_that_is_fine() {
+        // The old `[u32 count]` format records no tier. That is absence, not
+        // corruption, and it keeps taking the caller's default.
+        let dir = TempDir::new().unwrap();
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(b"idx");
+        bytes.extend_from_slice(&64u32.to_le_bytes());
+        fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
+
+        let entries = read_registry(dir.path()).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "idx");
+        assert_eq!(entries[0].kind, None);
+    }
+
+    #[test]
+    fn an_absent_registry_is_an_empty_store() {
+        let dir = TempDir::new().unwrap();
+        assert!(read_registry(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_truncated_registry_refuses_instead_of_returning_what_it_got() {
+        // "Whatever parsed cleanly" means indexes silently DISAPPEAR: three of
+        // seven entries read back as three indexes, with full confidence and
+        // no warning. That is the serve-mode failure in a different costume -
+        // partial data accepted as complete.
+        let dir = TempDir::new().unwrap();
+        let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // claims two
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(b"one");
+        bytes.extend_from_slice(&64u32.to_le_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&3u16.to_le_bytes()); // second entry, cut off
+        fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
+
+        let err = read_registry(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains('2'), "must name the count: {err}");
+    }
+
+    #[test]
+    fn trailing_bytes_after_the_last_entry_refuse() {
+        // A count that under-reports leaves data nobody reads. Either the
+        // writer or the file is wrong; both are worth stopping for.
+        let dir = TempDir::new().unwrap();
+        let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(b"one");
+        bytes.extend_from_slice(&64u32.to_le_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(b"leftover");
+        fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
         assert_eq!(
-            entries[0].kind, None,
-            "unknown kind falls back to legacy tier selection"
+            read_registry(dir.path()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn an_invalid_name_refuses_instead_of_being_mangled() {
+        // `from_utf8_lossy` turns corrupt bytes into U+FFFD and carries on, so
+        // the name in the registry stops matching the directory on disk - and
+        // the index quietly cannot be reopened.
+        let dir = TempDir::new().unwrap();
+        let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
+        bytes.extend_from_slice(&64u32.to_le_bytes());
+        bytes.push(1);
+        fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
+        assert_eq!(
+            read_registry(dir.path()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn an_enormous_registry_refuses_without_reading_it_all() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(VINDEX_REGISTRY), vec![0u8; 8 * 1024 * 1024]).unwrap();
+        assert_eq!(
+            read_registry(dir.path()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn a_registry_name_that_would_escape_the_data_directory_refuses() {
+        // Valid UTF-8 is not a valid name. This string is joined onto the data
+        // directory to build a path, and it comes from a file.
+        let dir = TempDir::new().unwrap();
+        for evil in ["x/../../target", "..", "a/b", "", "n\u{0}m"] {
+            let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&(evil.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(evil.as_bytes());
+            bytes.extend_from_slice(&64u32.to_le_bytes());
+            bytes.push(2);
+            fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
+            assert_eq!(
+                read_registry(dir.path()).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData,
+                "must refuse {evil:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sixteen_maximum_length_names_survive_a_round_trip() {
+        // The exact shape that broke: the reader used the 4 KiB SIDECAR bound
+        // on a file that grows with the number of indexes, while the writer had
+        // no bound at all. `validate_vindex_name` allows 255 bytes, so
+        // 8 + 16 x (2 + 255 + 4 + 1) = 4,200 - the sixteenth index wrote
+        // successfully and the next open refused to read the catalogue back.
+        let dir = TempDir::new().unwrap();
+        let names: Vec<String> = (0..16)
+            .map(|i| format!("{i:02}{}", "n".repeat(253)))
+            .collect();
+        assert!(names.iter().all(|n| n.len() == 255));
+        let entries: Vec<(&str, usize, u8)> =
+            names.iter().map(|n| (n.as_str(), 1024usize, 2u8)).collect();
+
+        write_registry(dir.path(), &entries).unwrap();
+        let size = fs::metadata(dir.path().join(VINDEX_REGISTRY))
+            .unwrap()
+            .len();
+        assert!(size > 4096, "the case only bites over 4 KiB, got {size}");
+
+        let back = read_registry(dir.path()).unwrap();
+        assert_eq!(back.len(), 16);
+        assert_eq!(back[15].name, names[15]);
+    }
+
+    #[test]
+    fn a_registry_over_the_shard_limit_refuses_to_be_written() {
+        // Refused at write time, not discovered at read time. What the writer
+        // is willing to publish and what the reader will accept have to be one
+        // number.
+        let dir = TempDir::new().unwrap();
+        let names: Vec<String> = (0..=MAX_VINDEXES_PER_SHARD)
+            .map(|i| format!("n{i}"))
+            .collect();
+        let entries: Vec<(&str, usize, u8)> =
+            names.iter().map(|n| (n.as_str(), 8usize, 2u8)).collect();
+        let err = write_registry(dir.path(), &entries).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            !dir.path().join(VINDEX_REGISTRY).exists(),
+            "a refused write must not leave a file behind"
+        );
+    }
+
+    #[test]
+    fn the_writer_never_produces_what_the_reader_rejects() {
+        // The two bounds are one number, checked here rather than trusted.
+        let dir = TempDir::new().unwrap();
+        let names: Vec<String> = (0..MAX_VINDEXES_PER_SHARD)
+            .map(|i| format!("{i:04}{}", "x".repeat(251)))
+            .collect();
+        let entries: Vec<(&str, usize, u8)> =
+            names.iter().map(|n| (n.as_str(), 1024usize, 2u8)).collect();
+        write_registry(dir.path(), &entries).expect("the largest legal catalogue must write");
+        assert_eq!(
+            read_registry(dir.path()).expect("and must read back").len(),
+            MAX_VINDEXES_PER_SHARD
+        );
+    }
+
+    #[test]
+    fn the_registry_round_trips_every_entry_it_was_given() {
+        let dir = TempDir::new().unwrap();
+        let entries = [("alpha", 64usize, 1u8), ("beta", 1024, 2), ("gamma", 8, 4)];
+        write_registry(dir.path(), &entries).unwrap();
+        let back = read_registry(dir.path()).unwrap();
+        assert_eq!(back.len(), 3);
+        for (i, (name, dim, kind)) in entries.iter().enumerate() {
+            assert_eq!(&back[i].name, name);
+            assert_eq!(back[i].dim, *dim);
+            assert_eq!(back[i].kind, Some(*kind));
+        }
     }
 
     #[tokio::test]
@@ -7283,18 +7927,161 @@ mod tests {
         drop(held);
     }
 
+    // ---- the ladder's decision, as a decision ----
+    //
+    // What matters about the ladder is WHICH rung it picks and in what order,
+    // not the work the rung then schedules. Driving real maintenance to assert
+    // that took half an hour before the threshold became an argument, and even
+    // now it walks one trajectory through the state space. `ladder_plan` is
+    // pure, so the space itself can be covered.
+
+    fn st(delta: usize, runs: usize, run_rows: usize, tombs: usize, base: usize) -> LsmState {
+        LsmState {
+            delta,
+            runs,
+            run_rows,
+            tombs,
+            base,
+            flush_streak: 0,
+        }
+    }
+
+    #[test]
+    fn a_quiet_index_schedules_nothing() {
+        assert!(ladder_plan(&st(0, 0, 0, 0, 10_000), 4096).is_empty());
+    }
+
+    #[test]
+    fn a_full_delta_flushes() {
+        assert_eq!(
+            ladder_plan(&st(5000, 0, 0, 0, 10_000), 4096),
+            vec![Rung::Flush]
+        );
+    }
+
+    #[test]
+    fn the_flush_wins_the_tick_when_both_are_due() {
+        // The flush is the cheapest rung and it bounds the RAM delta, so it
+        // goes first - once.
+        let plan = ladder_plan(&st(5000, 4, 4000, 0, 10_000), 4096);
+        assert_eq!(plan.first(), Some(&Rung::Flush));
+    }
+
+    #[test]
+    fn the_merge_goes_first_once_the_flush_has_already_won_a_tick() {
+        // The anti-starvation rule: a permanently hot flush cannot hold the
+        // tick forever while runs pile up. Measured cost of getting this
+        // wrong: 0 -> 33 runs over ten turnovers, with recall falling
+        // 0.9925 -> 0.7180 alongside (mechanism never isolated - see
+        // `ladder_plan`).
+        let mut s = st(5000, 4, 4000, 0, 10_000);
+        s.flush_streak = 1;
+        assert_eq!(ladder_plan(&s, 4096).first(), Some(&Rung::RunsMerge));
+    }
+
+    #[test]
+    fn a_declined_merge_falls_through_to_the_flush() {
+        // `NotNeeded` means the exact check found nothing worth rewriting.
+        // The tick must not be consumed by a refusal - the flush is still due.
+        let mut s = st(5000, 4, 4000, 0, 10_000);
+        s.flush_streak = 1;
+        assert_eq!(ladder_plan(&s, 4096), vec![Rung::RunsMerge, Rung::Flush]);
+    }
+
+    #[test]
+    fn the_merge_is_never_planned_twice() {
+        // It used to be. With a due merge and a quiet delta the ladder tried
+        // the merge, took the refusal, fell past a flush that was not due, and
+        // reached a SECOND runs-merge rung where `runs >= RUNS_MERGE_TRIGGER`
+        // was still true - attempting the identical operation for the identical
+        // refusal. That refusal is not cheap: `merge_runs_begin` builds the
+        // whole survivor set, one hash insert per row of every run, before it
+        // can decide there is nothing to do, holding the write lock readers
+        // contend for.
+        //
+        // Swept, not spot-checked: no reachable state may plan it twice.
+        for delta in [0, 100, 4095, 4096, 100_000] {
+            for runs in 0..8 {
+                for tombs in [0, 1, 5000, 60_000] {
+                    for base in [0, 4096, 100_000] {
+                        for streak in [0u64, 1, 7] {
+                            let mut s = st(delta, runs, runs * 4096, tombs, base);
+                            s.flush_streak = streak;
+                            let plan = ladder_plan(&s, 4096);
+                            let n = plan.iter().filter(|r| **r == Rung::RunsMerge).count();
+                            assert!(n <= 1, "{s:?} plans {n} merges: {plan:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_plan_is_free_of_repeats() {
+        // The same argument as above, for every rung: a plan is an ordered set
+        // of things to try, and trying one twice in a tick is always waste.
+        for delta in [0, 4096, 50_000] {
+            for runs in 0..6 {
+                for tombs in [0, 100, 30_000, 90_000] {
+                    for base in [0, 4096, 100_000] {
+                        let s = st(delta, runs, runs * 4096, tombs, base);
+                        let plan = ladder_plan(&s, 4096);
+                        let mut seen = plan.clone();
+                        seen.sort_by_key(|r| format!("{r:?}"));
+                        seen.dedup();
+                        assert_eq!(seen.len(), plan.len(), "{s:?} repeats a rung: {plan:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_heavily_tombstoned_base_goes_to_the_fold_not_the_patch() {
+        // Past roughly a quarter dead, delete-patch is in its measured losing
+        // regime (0.3x at 40%). It fired at 61% during the demo repair before
+        // this guard existed.
+        let s = st(0, 0, 0, 70_000, 100_000);
+        let plan = ladder_plan(&s, 4096);
+        assert!(plan.contains(&Rung::Consolidate), "{plan:?}");
+        assert!(!plan.contains(&Rung::DeletePatch), "{plan:?}");
+    }
+
+    #[test]
+    fn a_lightly_tombstoned_base_takes_the_patch() {
+        // The regime where reuse wins - the L3 verdict measured 10.6x at 1%
+        // dead and 4.5x at 3%, and the trigger sits at base/16 (6.25%), well
+        // inside it, with the 25% ceiling above.
+        //
+        // Both edges pinned, because the first version of this test asserted
+        // the patch at 6% and failed: 6% is BELOW the trigger, not above it.
+        assert_eq!(
+            ladder_plan(&st(0, 0, 0, 10_000, 100_000), 4096),
+            vec![Rung::DeletePatch]
+        );
+        assert!(
+            ladder_plan(&st(0, 0, 0, 6_000, 100_000), 4096).is_empty(),
+            "6% dead is under the base/16 trigger: nothing is due"
+        );
+    }
+
+    #[test]
+    fn a_lone_dirty_run_is_still_offered_to_the_merge() {
+        // Count OR mass: one run is not "four runs" however much garbage it
+        // holds, and a lone fat dirty run sat untouched forever. Whether it is
+        // dirty enough to rewrite is decided from the survivor set, not here.
+        let s = st(0, 1, 4096, 10, 100_000);
+        assert_eq!(ladder_plan(&s, 4096).first(), Some(&Rung::RunsMerge));
+    }
+
     /// Sustained writes must not starve the runs-merge. Every rung of the
     /// ladder ends in `return`, so a permanently-hot flush used to hold the
     /// tick forever while each flush quietly added another run - measured on
     /// the churn gate as 0 -> 33 runs over ten turnovers, with recall falling
-    /// from 0.9925 to 0.7180 as the live set moved into short-beam run
-    /// graphs.
-    /// Sustained writes must not starve the runs-merge. Every rung of the
-    /// ladder ends in `return`, so a permanently-hot flush used to hold the
-    /// tick forever while each flush quietly added another run - measured on
-    /// the churn gate as 0 -> 33 runs over ten turnovers, with recall falling
-    /// from 0.9925 to 0.7180 as the live set moved into short-beam run
-    /// graphs.
+    /// from 0.9925 to 0.7180 alongside. (The MECHANISM of that fall was never
+    /// isolated; two stale-vector P0s found later explain it at least as well
+    /// as the short beam this used to assert. See `ladder_plan`.)
     ///
     /// Driven at a SMALL flush threshold. What matters is the sequence of
     /// decisions the ladder makes when both rungs are due, not the size of

@@ -119,10 +119,41 @@ pub(crate) fn cpu_quota(root: &Path) -> Option<usize> {
 /// two "unlimited" spellings yields `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MemoryStatus {
-    /// The hard limit this process will be killed for crossing.
+    /// The tightest hard limit on this process's cgroup chain.
     pub limit_bytes: Option<u64>,
-    /// Current charged usage, as the kernel accounts it.
+    /// Usage charged to the cgroup that set `limit_bytes`.
     pub current_bytes: Option<u64>,
+    /// What this process may still allocate before the FIRST cgroup on its
+    /// chain is saturated.
+    pub available: Headroom,
+}
+
+/// How much room is left, and - when the answer is no number - WHY.
+///
+/// The distinction is the whole point. `Option<u64>` collapsed two opposite
+/// situations into `None`: a process with no cgroup limit at all, and a
+/// process that is limited but whose usage could not be read. Treating both
+/// as "no limit" means an unreadable `memory.current` silently switches the
+/// governor off, which is the placebo it was built to stop - re-entering
+/// through a different door.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Headroom {
+    /// `min(limit - current)` over the whole hierarchy.
+    ///
+    /// The minimum, because every cgroup from the process's own to the root
+    /// applies at once and the one that runs out first is the one with the
+    /// least room - not the one with the smallest limit. A leaf at 256 MiB
+    /// holding 10 MiB has 246 MiB free, but inside a parent at 512 MiB that
+    /// siblings have filled to 500 MiB, twelve more megabytes end it.
+    Known(u64),
+    /// No cgroup on the chain sets a memory limit: nothing to be killed for.
+    Unlimited,
+    /// A limit exists and the room left could not be computed - usage
+    /// unreadable, or no cgroup accounting on this platform at all. NOT a
+    /// synonym for `Unlimited`, and the caller has to decide what to do about
+    /// it rather than being handed a number that looks safe.
+    #[default]
+    Unknown,
 }
 
 /// cgroup v1 spells "unlimited" as PAGE_SIZE-rounded `i64::MAX` rather than a
@@ -145,6 +176,181 @@ fn parse_mem_usage(s: &str) -> Option<u64> {
     s.trim().parse().ok()
 }
 
+/// The cgroup path this process actually belongs to, relative to the cgroup
+/// mount, parsed from `/proc/self/cgroup`.
+///
+/// This is the piece that makes the difference between a memory budget and a
+/// decoration. Under systemd a service is not at the cgroup root - the file
+/// reads `0::/system.slice/skeg.service` - and the limit that will kill the
+/// process lives THERE, while the root's `memory.max` says `max`. A governor
+/// reading only the root reports "no limit" and admits everything right up to
+/// the OOM kill.
+///
+/// v2 lines look like `0::/path`; v1 lists one line per controller and only
+/// the `memory` one is relevant. Returns `None` when the file is absent
+/// (not Linux, /proc not mounted) or names nothing usable - the caller then
+/// reads the root, which is the honest guess.
+fn self_cgroup_path(proc_self_cgroup: &Path) -> Option<Membership> {
+    let text = read(proc_self_cgroup.to_path_buf())?;
+    let mut v1: Option<&str> = None;
+    let mut v2: Option<String> = None;
+    for line in text.lines() {
+        let mut f = line.splitn(3, ':');
+        let (_hier, controllers, path) = (f.next()?, f.next()?, f.next());
+        let Some(path) = path else { continue };
+        if controllers.is_empty() {
+            // v2 unified line. Remembered, not returned: on a HYBRID host both
+            // hierarchies are mounted, and the v2 line can exist while the
+            // memory controller lives in v1. Returning here would hide the
+            // only limit there is.
+            v2 = sanitise_cgroup_path(path);
+            continue;
+        }
+        if controllers.split(',').any(|c| c == "memory") {
+            v1 = Some(path);
+        }
+    }
+    // v1 first when both are present: on a hybrid host the memory controller
+    // is the one in v1, and it is the limit that applies.
+    v1.and_then(sanitise_cgroup_path)
+        .map(Membership::V1)
+        .or(v2.map(Membership::V2))
+}
+
+/// Which hierarchy the process belongs to, and where in it.
+///
+/// The two are not interchangeable on disk: under v2 the path hangs directly
+/// off the mount, while under v1 the CONTROLLER is part of the path
+/// (`/sys/fs/cgroup/memory/<path>`) and the files are named differently.
+/// Treating them as one layout reads a v1 limit from a directory that does
+/// not exist, and reports "unlimited" for a capped process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Membership {
+    V2(String),
+    V1(String),
+}
+
+/// Accept only a plain absolute cgroup path. The value comes from a FILE, and
+/// joining `..` onto the cgroup mount would read arbitrary files as if they
+/// were limits. Anything suspicious yields `None`, and the caller falls back
+/// to the root.
+fn sanitise_cgroup_path(path: &str) -> Option<String> {
+    let p = path.trim();
+    let p = p.strip_prefix('/')?;
+    if p.is_empty() {
+        return None; // the root itself; nothing to descend into
+    }
+    if p.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+        return None;
+    }
+    Some(p.to_string())
+}
+
+/// v2 files, read from one directory.
+fn v2_at(dir: &Path) -> MemoryStatus {
+    MemoryStatus {
+        limit_bytes: read(dir.join("memory.max")).and_then(|s| parse_mem_limit(&s)),
+        current_bytes: read(dir.join("memory.current")).and_then(|s| parse_mem_usage(&s)),
+        // One directory cannot know the chain's headroom.
+        available: Headroom::Unknown,
+    }
+}
+
+/// v1 files, read from one directory (already including the controller).
+fn v1_at(dir: &Path) -> MemoryStatus {
+    MemoryStatus {
+        limit_bytes: read(dir.join("memory.limit_in_bytes")).and_then(|s| parse_mem_limit(&s)),
+        current_bytes: read(dir.join("memory.usage_in_bytes")).and_then(|s| parse_mem_usage(&s)),
+        available: Headroom::Unknown,
+    }
+}
+
+/// Memory limit and usage for the process's OWN cgroup.
+///
+/// Reads membership from `proc_self_cgroup`, then walks from the process's own
+/// directory up to the hierarchy root, taking the first limit it finds.
+/// Climbing is deliberate: a nested cgroup often sets nothing itself and is
+/// capped by an ancestor, and the limit that matters is the tightest one that
+/// applies - reading only the leaf reports "unlimited" for a process capped
+/// one level up.
+///
+/// Usage comes from the same directory as the limit, so the two numbers
+/// describe one accounting domain rather than two.
+pub(crate) fn memory_status_rooted(proc_self_cgroup: &Path, mount: &Path) -> MemoryStatus {
+    let (mut dir, top, read_at): (_, _, fn(&Path) -> MemoryStatus) =
+        match self_cgroup_path(proc_self_cgroup) {
+            Some(Membership::V2(rel)) => (mount.join(rel), mount.to_path_buf(), v2_at),
+            Some(Membership::V1(rel)) => {
+                let top = mount.join("memory");
+                (top.join(rel), top, v1_at)
+            }
+            // No membership to read: not Linux, /proc absent, or a path this
+            // build will not follow. The mount root is the honest guess.
+            None => return memory_status_at(mount),
+        };
+    // Walk the WHOLE chain and keep two things: the tightest limit (for
+    // reporting) and the least headroom (for deciding).
+    //
+    // Every cgroup from the process's own up to the root applies at once, so
+    // what runs out first is the one with the least `limit - current`. That is
+    // not the one with the smallest limit: a leaf at 256 MiB holding 10 MiB
+    // has 246 MiB free, but inside a parent at 512 MiB already holding
+    // 500 MiB - siblings' memory - twelve more megabytes end the process.
+    //
+    // A limit whose usage cannot be read makes the headroom UNKNOWN, and
+    // unknown must not be substituted with zero (rejects everything) or with
+    // the limit (invents room that may not exist).
+    let mut tightest: Option<(u64, MemoryStatus)> = None;
+    let mut headroom: Option<u64> = None;
+    let mut saw_limit = false;
+    let mut headroom_unknown = false;
+    loop {
+        let m = read_at(&dir);
+        if let Some(limit) = m.limit_bytes {
+            saw_limit = true;
+            if tightest.as_ref().is_none_or(|(b, _)| limit < *b) {
+                tightest = Some((limit, m));
+            }
+            match m.current_bytes {
+                Some(cur) => {
+                    let free = limit.saturating_sub(cur);
+                    headroom = Some(headroom.map_or(free, |h: u64| h.min(free)));
+                }
+                None => headroom_unknown = true,
+            }
+        }
+        if dir == top {
+            break;
+        }
+        match dir.parent() {
+            Some(p) if p.starts_with(&top) => dir = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    let available = match (saw_limit, headroom_unknown, headroom) {
+        // A limit exists and every level's usage was readable.
+        (true, false, Some(h)) => Headroom::Known(h),
+        // A limit exists but at least one level's usage was not: the number
+        // cannot be computed, and must not be invented in either direction.
+        (true, _, _) => Headroom::Unknown,
+        // Nothing on the chain caps this process.
+        (false, _, _) => Headroom::Unlimited,
+    };
+    match tightest {
+        Some((_, m)) => MemoryStatus { available, ..m },
+        // Nothing in the chain sets a limit. Report usage from the process's
+        // own cgroup, which is the one that describes it.
+        None => MemoryStatus {
+            available,
+            ..read_at(&match self_cgroup_path(proc_self_cgroup) {
+                Some(Membership::V2(rel)) => mount.join(rel),
+                Some(Membership::V1(rel)) => mount.join("memory").join(rel),
+                None => mount.to_path_buf(),
+            })
+        },
+    }
+}
+
 /// Memory limit and usage for the cgroup rooted at `root`, v2 first then v1.
 ///
 /// v2 wins when both exist: a host running v2 with v1 compatibility files
@@ -163,6 +369,8 @@ pub(crate) fn memory_status_at(root: &Path) -> MemoryStatus {
     MemoryStatus {
         limit_bytes: limit,
         current_bytes: current,
+        // One directory is not a chain; `memory_status_rooted` computes this.
+        available: Headroom::Unknown,
     }
 }
 
@@ -282,6 +490,287 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         write(dir.path(), "cpu.max", "150000 100000"); // 1.5 vCPU
         assert_eq!(cpu_quota(dir.path()), Some(1));
+    }
+
+    // ---- where the process actually lives ----
+
+    #[test]
+    fn v2_membership_comes_from_proc_self_cgroup() {
+        // Under systemd a service is NOT at the cgroup root. `/proc/self/cgroup`
+        // reads `0::/system.slice/skeg.service`, and the limit lives there -
+        // the root's `memory.max` is `max`. Reading only the root reports "no
+        // limit" for a process that has one, which makes a memory governor a
+        // placebo: it admits everything right up to the OOM kill.
+        let dir = tempfile::TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "proc/self/cgroup",
+            "0::/system.slice/skeg.service\n",
+        );
+        write(dir.path(), "sys/fs/cgroup/memory.max", "max\n");
+        write(
+            dir.path(),
+            "sys/fs/cgroup/system.slice/skeg.service/memory.max",
+            "268435456\n",
+        );
+        write(
+            dir.path(),
+            "sys/fs/cgroup/system.slice/skeg.service/memory.current",
+            "1000\n",
+        );
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(
+            m.limit_bytes,
+            Some(268_435_456),
+            "must read the LEAF, not the root"
+        );
+        assert_eq!(m.current_bytes, Some(1000));
+    }
+
+    #[test]
+    fn a_process_at_the_v2_root_reads_the_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write(dir.path(), "proc/self/cgroup", "0::/\n");
+        write(dir.path(), "sys/fs/cgroup/memory.max", "123\n");
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(m.limit_bytes, Some(123));
+    }
+
+    #[test]
+    fn what_runs_out_first_is_the_least_headroom_not_the_lowest_limit() {
+        // The counterexample that the "smallest limit" rule gets wrong.
+        //
+        //   leaf   256 MiB limit, 10 MiB used  -> 246 MiB of headroom
+        //   parent 512 MiB limit, 500 MiB used ->  12 MiB of headroom
+        //
+        // The smallest LIMIT is the leaf, and reading it promises 246 MiB.
+        // But the parent is shared with sibling processes that have already
+        // taken 500 MiB of it, so twelve more megabytes saturate it and this
+        // process is killed. What a budget needs is the least headroom on the
+        // chain, not the lowest number on it.
+        let dir = tempfile::TempDir::new().unwrap();
+        write(dir.path(), "proc/self/cgroup", "0::/parent/leaf\n");
+        write(dir.path(), "sys/fs/cgroup/parent/memory.max", "536870912\n");
+        write(
+            dir.path(),
+            "sys/fs/cgroup/parent/memory.current",
+            "524288000\n",
+        );
+        write(
+            dir.path(),
+            "sys/fs/cgroup/parent/leaf/memory.max",
+            "268435456\n",
+        );
+        write(
+            dir.path(),
+            "sys/fs/cgroup/parent/leaf/memory.current",
+            "10485760\n",
+        );
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(
+            m.available,
+            Headroom::Known(12 * 1024 * 1024),
+            "the parent has 12 MiB left; the leaf's 246 MiB is unreachable"
+        );
+    }
+
+    #[test]
+    fn a_limit_whose_usage_cannot_be_read_yields_no_headroom_at_all() {
+        // A limit with unknown usage cannot produce a safe number. Falling
+        // back to zero would reject everything; falling back to RSS, or to the
+        // limit itself, would invent headroom that may not exist. `None` says
+        // what is true: this build does not know.
+        let dir = tempfile::TempDir::new().unwrap();
+        write(dir.path(), "proc/self/cgroup", "0::/a\n");
+        write(dir.path(), "sys/fs/cgroup/a/memory.max", "268435456\n");
+        // no memory.current
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(m.limit_bytes, Some(268_435_456), "the limit is still known");
+        assert_eq!(
+            m.available,
+            Headroom::Unknown,
+            "a limit with unreadable usage is UNKNOWN, never unlimited: \
+             treating it as unlimited switches a governor off in silence"
+        );
+    }
+
+    #[test]
+    fn no_limit_anywhere_means_no_headroom_figure_either() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write(dir.path(), "proc/self/cgroup", "0::/a\n");
+        write(dir.path(), "sys/fs/cgroup/a/memory.current", "999\n");
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(m.limit_bytes, None);
+        assert_eq!(
+            m.available,
+            Headroom::Unlimited,
+            "no limit anywhere is Unlimited, which is a different thing from \
+             Unknown and must not be confused with it"
+        );
+    }
+
+    #[test]
+    fn a_cgroup_already_over_its_limit_has_no_headroom_not_negative() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write(dir.path(), "proc/self/cgroup", "0::/a\n");
+        write(dir.path(), "sys/fs/cgroup/a/memory.max", "1000\n");
+        write(dir.path(), "sys/fs/cgroup/a/memory.current", "1500\n");
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(m.available, Headroom::Known(0));
+    }
+
+    #[test]
+    fn the_effective_limit_is_the_tightest_in_the_chain_not_the_nearest() {
+        // Every cgroup from the process's own up to the root applies at once,
+        // so the one that kills the process is the tightest - and it is not
+        // always the nearest. A leaf at 1 GiB inside a parent at 256 MiB is a
+        // 256 MiB process; reporting the leaf claims four times the memory it
+        // has, which is worse than reporting none: a governor then admits work
+        // right up to the kill.
+        let dir = tempfile::TempDir::new().unwrap();
+        write(dir.path(), "proc/self/cgroup", "0::/a/b\n");
+        write(dir.path(), "sys/fs/cgroup/a/memory.max", "268435456\n"); // 256 MiB
+        write(dir.path(), "sys/fs/cgroup/a/memory.current", "1\n");
+        write(dir.path(), "sys/fs/cgroup/a/b/memory.max", "1073741824\n"); // 1 GiB
+        write(dir.path(), "sys/fs/cgroup/a/b/memory.current", "999\n");
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(m.limit_bytes, Some(268_435_456), "must take the tightest");
+        assert_eq!(
+            m.current_bytes,
+            Some(1),
+            "usage must come from the cgroup that set the limit, not another"
+        );
+    }
+
+    #[test]
+    fn a_hybrid_host_does_not_let_the_v2_line_hide_the_v1_limit() {
+        // Both hierarchies mounted: the v2 unified line exists but carries no
+        // memory controller, while the real limit sits in v1. Returning on the
+        // first v2 line hides the only limit there is.
+        let dir = tempfile::TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "proc/self/cgroup",
+            "0::/user.slice\n9:memory:/docker/abc\n",
+        );
+        write(
+            dir.path(),
+            "sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes",
+            "268435456\n",
+        );
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(m.limit_bytes, Some(268_435_456));
+    }
+
+    #[test]
+    fn a_chain_with_no_limit_anywhere_reports_none_and_the_leafs_usage() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write(dir.path(), "proc/self/cgroup", "0::/a/b\n");
+        write(dir.path(), "sys/fs/cgroup/a/b/memory.current", "4242\n");
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(m.limit_bytes, None);
+        assert_eq!(m.current_bytes, Some(4242));
+    }
+
+    #[test]
+    fn a_leaf_without_its_own_limit_climbs_to_the_nearest_ancestor_that_has_one() {
+        // A nested cgroup often sets nothing itself; the limit that will kill
+        // the process is the tightest one above it. Reading only the leaf
+        // reports "unlimited" for a process that is capped one level up.
+        let dir = tempfile::TempDir::new().unwrap();
+        write(dir.path(), "proc/self/cgroup", "0::/a/b/c\n");
+        write(dir.path(), "sys/fs/cgroup/a/memory.max", "999\n");
+        write(dir.path(), "sys/fs/cgroup/a/b/memory.max", "max\n");
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(m.limit_bytes, Some(999));
+    }
+
+    #[test]
+    fn v1_membership_uses_the_memory_controller_line() {
+        // v1 lists one line per controller; only the `memory` one matters here.
+        let dir = tempfile::TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "proc/self/cgroup",
+            "12:cpu,cpuacct:/other\n9:memory:/docker/abc\n3:devices:/x\n",
+        );
+        write(
+            dir.path(),
+            "sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes",
+            "536870912\n",
+        );
+        write(
+            dir.path(),
+            "sys/fs/cgroup/memory/docker/abc/memory.usage_in_bytes",
+            "77\n",
+        );
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(m.limit_bytes, Some(536_870_912));
+        assert_eq!(m.current_bytes, Some(77));
+    }
+
+    #[test]
+    fn a_missing_proc_file_falls_back_to_the_root() {
+        // Not Linux, or /proc not mounted. The root is the honest guess, and
+        // "no limit found" is reported as None rather than invented.
+        let dir = tempfile::TempDir::new().unwrap();
+        write(dir.path(), "sys/fs/cgroup/memory.max", "42\n");
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(m.limit_bytes, Some(42));
+    }
+
+    #[test]
+    fn a_malformed_proc_file_does_not_escape_the_cgroup_root() {
+        // The path comes from a file. `..` in it must not walk out of
+        // /sys/fs/cgroup and read arbitrary files as if they were limits.
+        let dir = tempfile::TempDir::new().unwrap();
+        write(dir.path(), "proc/self/cgroup", "0::/../../../../etc\n");
+        write(dir.path(), "sys/fs/cgroup/memory.max", "7\n");
+        let m = memory_status_rooted(
+            &dir.path().join("proc/self/cgroup"),
+            &dir.path().join("sys/fs/cgroup"),
+        );
+        assert_eq!(
+            m.limit_bytes,
+            Some(7),
+            "must fall back to the root, not climb out"
+        );
     }
 
     // ---- memory ----
