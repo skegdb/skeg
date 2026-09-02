@@ -1035,6 +1035,34 @@ async fn skeg_vset(
 /// `SKEG.VMSET name (id vector payload)+` - bulk insert. Items fan out
 /// concurrently so the durable payload-blob writes batch in the group committer.
 /// Returns the number of items inserted.
+/// Items one VMSET may carry.
+///
+/// A RESP array may declare `MAX_AGGREGATE_LEN` (1,048,576) elements and VMSET
+/// reads them as triples, so one command could carry ~349,525 items - each
+/// re-parsed into a `Vec<f32>`, which at 1024 dimensions is 1.4 GB materialised
+/// before anything can refuse it. The batch is built first and fanned out
+/// after, so memory admission never sees it: it is upstream of the governor,
+/// not something the governor forgot to check.
+///
+/// 4096 because it is the number this engine already thinks in (`FLUSH_ROWS`)
+/// and because the batches actually in use here are 128 to 200, so the cap
+/// leaves twenty times the room anyone was using. A client with more to send
+/// splits it, which is what it was already doing.
+const MAX_VMSET_ITEMS: usize = 4096;
+
+/// Vector bytes one VMSET may carry, summed across its items.
+///
+/// The item cap alone does not bound the size: 4096 bulks of `MAX_BULK_LEN`
+/// each is 2 TB on paper. The sum of the argument LENGTHS is knowable before a
+/// single f32 is copied, which is the point - it bounds the copy, not the
+/// frame. (The frame itself arriving at all is a parser-level question and is
+/// recorded as one; it is not VMSET's to answer.)
+///
+/// 64 MiB: at 1024 dimensions the item cap already keeps a batch under 16 MiB,
+/// so this only ever fires on dimensions far larger than anything measured -
+/// which is exactly when it should.
+const MAX_VMSET_BYTES: usize = 64 * 1024 * 1024;
+
 async fn skeg_vmset(
     args: &[Bytes],
     shards: &ShardSet,
@@ -1045,6 +1073,24 @@ async fn skeg_vmset(
         return Frame::Error(
             "ERR wrong number of arguments for 'SKEG.VMSET'; want name (id vector payload)+".into(),
         );
+    }
+    // Counted BEFORE the triples are walked. Checking after would mean the
+    // allocation this cap exists to prevent had already happened.
+    let n_items = (args.len() - 1) / 3;
+    if n_items > MAX_VMSET_ITEMS {
+        return Frame::Error(format!(
+            "ERR SKEG.VMSET takes at most {MAX_VMSET_ITEMS} items, got {n_items}; send it in \
+             smaller batches"
+        ));
+    }
+    // Lengths, not contents: no copy has happened yet, and this is what stops
+    // one from happening.
+    let vector_bytes: usize = args[1..].iter().skip(1).step_by(3).map(Bytes::len).sum();
+    if vector_bytes > MAX_VMSET_BYTES {
+        return Frame::Error(format!(
+            "ERR SKEG.VMSET takes at most {MAX_VMSET_BYTES} vector bytes, got {vector_bytes}; \
+             send it in smaller batches"
+        ));
     }
     let raw_name = match parse_utf8_arg(&args[0], "name") {
         Ok(s) => s,
@@ -1691,6 +1737,35 @@ async fn skeg_stats(shards: &ShardSet) -> Frame {
             // Descriptors: one per vlog segment and per vindex segment file,
             // so an operator needs to see headroom BEFORE "too many open
             // files" turns into a failed open.
+            // The memory budget, reported rather than only enforced. A gate
+            // that watched a 256 MiB container survive could not tell whether
+            // the engine had SEEN the limit or got lucky, because nothing
+            // said. Three states, never one number pretending to cover them:
+            // a ceiling with room left, no ceiling at all, and a ceiling whose
+            // room could not be read - which is a refusal, not a licence.
+            let g = shards.memory();
+            let memory = match g.budget() {
+                crate::memory::Budget::Room(usable) => format!(
+                    "# TYPE skeg_memory_budget_state gauge\n\
+                     skeg_memory_budget_state{{state=\"known\"}} 1\n\
+                     # TYPE skeg_memory_headroom_bytes gauge\n\
+                     skeg_memory_headroom_bytes {usable}\n"
+                ),
+                crate::memory::Budget::Unlimited => "# TYPE skeg_memory_budget_state gauge\n\
+                     skeg_memory_budget_state{state=\"unlimited\"} 1\n"
+                    .to_owned(),
+                crate::memory::Budget::Unreadable => "# TYPE skeg_memory_budget_state gauge\n\
+                     skeg_memory_budget_state{state=\"unknown\"} 1\n"
+                    .to_owned(),
+            };
+            let memory = format!(
+                "{memory}# TYPE skeg_memory_reserved_bytes gauge\n\
+                 skeg_memory_reserved_bytes {}\n\
+                 # TYPE skeg_memory_reserve_bytes gauge\n\
+                 skeg_memory_reserve_bytes {}\n",
+                g.reserved_bytes(),
+                g.reserve_bytes(),
+            );
             let (fd_soft, _fd_hard) = skeg_platform::fd_limit();
             let fd_open = skeg_platform::open_fd_count();
             let process = format!(
@@ -1707,7 +1782,7 @@ async fn skeg_stats(shards: &ShardSet) -> Frame {
                 )),
             );
             let body = format!(
-                "{cache_line}\n\n{process}\n{}",
+                "{cache_line}\n\n{process}{memory}\n{}",
                 skeg_telemetry::stats::dump_text()
             );
             Frame::Bulk(Bytes::from(body))
@@ -1716,8 +1791,25 @@ async fn skeg_stats(shards: &ShardSet) -> Frame {
     }
 }
 
+/// Error codes a shard may already carry, which must reach the client intact.
+///
+/// The first word of a RESP error IS the code - `ERR`, `WRONGTYPE`, `LOADING` -
+/// and that is what a client routes on. Prefixing `ERR` in front of a code the
+/// engine chose turns a condition the caller should RETRY into a generic
+/// failure it should not, which is the whole difference between backpressure
+/// and an error.
+const SHARD_ERROR_CODES: &[&str] = &["BACKPRESSURE "];
+
 fn shard_error(e: &crate::shard::ShardError) -> Frame {
     warn!("shard error: {e}");
+    // The payload, not the Display: `Storage` renders as "storage error: ..."
+    // and a code buried behind that prose is not a code. Checked against the
+    // variant so the test cannot pass on a formatting assumption.
+    if let crate::shard::ShardError::Storage(msg) = e
+        && SHARD_ERROR_CODES.iter().any(|c| msg.starts_with(c))
+    {
+        return Frame::Error(msg.clone());
+    }
     Frame::Error(format!("ERR {e}"))
 }
 
@@ -1967,6 +2059,126 @@ async fn incr_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: u128) ->
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn a_vmset_over_the_cap_is_refused_before_its_vectors_are_parsed() {
+        // A RESP array may declare 1,048,576 elements, and VMSET reads them as
+        // triples, so ONE command can carry ~349,525 items - each re-parsed
+        // into a Vec<f32>. At 1024 dimensions that is 1.4 GB materialised
+        // before admission sees anything, because the batch is built first and
+        // fanned out after. The governor cannot refuse what it is never shown.
+        //
+        // The vectors here are deliberately INVALID. That is the discriminating
+        // part: if the cap were checked after parsing, the answer would be a
+        // parse error, and the test would pass while the batch had already been
+        // walked.
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = crate::shard::ShardSet::open(dir.path(), 1).unwrap();
+        let mut args = vec![Bytes::from_static(b"v")];
+        for id in 0..(MAX_VMSET_ITEMS + 1) {
+            args.push(Bytes::from(id.to_string()));
+            // Three bytes: not a multiple of four, so `parse_vector` refuses
+            // it. The first version of this used "not a vector", which is
+            // TWELVE bytes and parses cleanly as three floats - so the batch
+            // was walked without complaint and the test proved nothing.
+            args.push(Bytes::from_static(b"abc"));
+            args.push(Bytes::new());
+        }
+        let Frame::Error(msg) = skeg_vmset(&args, &shards, TenantId::ZERO, None).await else {
+            panic!("an oversized batch must be refused");
+        };
+        assert!(
+            msg.contains(&MAX_VMSET_ITEMS.to_string()),
+            "the refusal must name the cap: {msg}"
+        );
+        assert!(
+            !msg.contains("multiple of 4"),
+            "refused by parsing a vector, which means the batch was walked: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vmset_under_the_item_cap_can_still_be_too_large() {
+        // The item cap does not bound size: 4096 bulks of MAX_BULK_LEN each is
+        // 2 TB on paper. Two items are enough to show the byte cap is a
+        // separate gate, and they are well under the item cap so only the byte
+        // one can refuse them.
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = crate::shard::ShardSet::open(dir.path(), 1).unwrap();
+        let big = Bytes::from(vec![0u8; MAX_VMSET_BYTES / 2 + 8]);
+        let args = vec![
+            Bytes::from_static(b"v"),
+            Bytes::from_static(b"0"),
+            big.clone(),
+            Bytes::new(),
+            Bytes::from_static(b"1"),
+            big,
+            Bytes::new(),
+        ];
+        let Frame::Error(msg) = skeg_vmset(&args, &shards, TenantId::ZERO, None).await else {
+            panic!("an oversized batch must be refused");
+        };
+        assert!(
+            msg.contains("vector bytes"),
+            "refused for some other reason: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_reports_the_memory_budget() {
+        // A ceiling that is enforced and not readable leaves an operator to
+        // find out from the refusals. The container gate says so directly: it
+        // asks whether the engine SEES the limit, and a store that survives
+        // without reporting one survived without knowing.
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = crate::shard::ShardSet::open(dir.path(), 1).unwrap();
+        let Frame::Bulk(body) = skeg_stats(&shards).await else {
+            panic!("a bulk summary");
+        };
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        for line in [
+            "skeg_memory_budget_state",
+            "skeg_memory_reserved_bytes",
+            "skeg_memory_reserve_bytes",
+        ] {
+            assert!(text.contains(line), "STATS says nothing about {line}");
+        }
+        // The state is named, not encoded as a number a reader has to decode.
+        assert!(
+            text.contains("state=\"known\"")
+                || text.contains("state=\"unlimited\"")
+                || text.contains("state=\"unknown\""),
+            "the budget state is not one of the three: {text}"
+        );
+    }
+
+    #[test]
+    fn a_retryable_code_reaches_the_client_as_the_code() {
+        // ERR in front of BACKPRESSURE tells a client not to retry something
+        // it should retry.
+        let f = shard_error(&crate::shard::ShardError::Storage(
+            "BACKPRESSURE out of memory budget: reserved=1 requested=2 usable=1".to_owned(),
+        ));
+        let Frame::Error(s) = f else {
+            panic!("an error frame");
+        };
+        assert!(s.starts_with("BACKPRESSURE "), "the code was buried: {s}");
+    }
+
+    #[test]
+    fn an_ordinary_error_still_gets_the_generic_code() {
+        let f = shard_error(&crate::shard::ShardError::Storage(
+            "vindex 'x' not found".to_owned(),
+        ));
+        let Frame::Error(s) = f else {
+            panic!("an error frame");
+        };
+        assert!(
+            s.starts_with("ERR "),
+            "an error with no code of its own must get the generic one: {s}"
+        );
+        assert!(s.contains("vindex 'x' not found"), "{s}");
+    }
     use super::{
         AUTH_FAIL_MAX, Command, TenantId, auth_clear, auth_is_blocked, auth_record_failure,
         is_pipelineable, scope_vindex_or_reject,
