@@ -1373,6 +1373,7 @@ name = "repo-audit"
 version = "0.0.0"
 dependencies = [
  "regex",
+ "skeg-tenant",
 ]
 
 [[package]]

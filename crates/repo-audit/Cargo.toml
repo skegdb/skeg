@@ -14,3 +14,8 @@ workspace = true
 
 [dev-dependencies]
 regex = "1"
+# For `examples/artifact_auth.rs`, which regenerates the smoke credentials in
+# `scripts/fixtures/artifact-auth.hex`. It lives here, not in skeg-tenant:
+# that crate is published, and an example added to it makes the release
+# version gate refuse a candidate whose library code never changed.
+skeg-tenant = { path = "../skeg-tenant" }
