@@ -175,7 +175,7 @@ class Server:
 
     def stop(self, require_success=True):
         if self.container:
-            name, self.container = self.container, None
+            name = self.container
             try:
                 run("docker", "stop", "--time", "60", name)
                 status = int(run("docker", "inspect", "--format", "{{.State.ExitCode}}", name))
@@ -183,6 +183,7 @@ class Server:
                     assert status == 0, container_logs(name)
             finally:
                 run("docker", "rm", "--force", name)
+                self.container = None
         if self.process:
             child, self.process = self.process, None
             try:
@@ -195,6 +196,25 @@ class Server:
                     os.killpg(child.pid, signal.SIGKILL)
                     child.wait(timeout=10)
                 self.log.close()
+
+    def reclaim_fixture(self):
+        """Return stopped OCI fixture files to the host user, not the server.
+
+        Linux preserves UID 1000 and mode 0600 on bind-mounted engine files;
+        Docker Desktop can hide that ownership mismatch. The server always
+        runs as the image's declared non-root user. A separate, networkless
+        helper only changes ownership of our disposable data/auth mounts.
+        """
+        assert self.container is None and self.process is None, "stop before reclaim"
+        if not self.image:
+            return
+        args = ["docker", "run", "--rm", "--network", "none", "--read-only",
+                "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "CHOWN",
+                "--cap-add", "DAC_OVERRIDE", "--entrypoint", "chown"]
+        for directory in ("data", "auth"):
+            args += ["--mount", f"type=bind,src={self.root / directory},dst=/{directory}"]
+        # -h and the default recursive -P do not follow fixture symlinks.
+        run(*args, self.image, "-hR", f"{os.getuid()}:{os.getgid()}", "/data", "/auth")
 
 
 def exercise(server):
@@ -217,6 +237,7 @@ def exercise(server):
     server.start()
     check_reads(server, vectors, readonly=False)
     server.stop()
+    server.reclaim_fixture()
     before = inventory(server.root)
     # OCI gets real read-only bind mounts. For a native tarball also remove
     # write permission; the inventory assertion remains mandatory on both.
@@ -323,8 +344,10 @@ def main():
                 raise
             finally:
                 server.stop(require_success=False)
+                server.reclaim_fixture()
             evidence["status"] = "passed"
     except Exception as error:
+        evidence["status"] = "failed"
         evidence["error"] = str(error)
         raise
     finally:

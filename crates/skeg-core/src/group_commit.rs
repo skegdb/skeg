@@ -518,10 +518,17 @@ mod tests {
     ///
     /// Idempotent across tests: every `#[tokio::test]` here calls
     /// `force_per_file()` first so test ordering does not matter.
-    fn force_per_file() {
+    /// Pin the process-wide durability model to `PerFile` for the duration of
+    /// the returned guard. Every caller writes the same value, so they share
+    /// the lock; `test_facade_dispatches_on_durability_model`, which switches
+    /// the model, takes it exclusively. Holding the guard is what keeps a
+    /// parallel run from pulling the per-file code path out from under a test.
+    async fn force_per_file() -> tokio::sync::RwLockReadGuard<'static, ()> {
+        let guard = crate::failpoint::DURABILITY_MODEL_LOCK.read().await;
         skeg_platform::durability::set_durability_model_for_tests(
             skeg_platform::DurabilityModel::PerFile,
         );
+        guard
     }
 
     fn make_file(dir: &TempDir) -> Arc<PlatformFile> {
@@ -586,7 +593,7 @@ mod tests {
     /// having issued no sync at all confirms a barrier that did not happen.
     #[tokio::test]
     async fn an_explicit_flush_syncs_what_a_relaxed_batch_left_unsynced() {
-        force_per_file();
+        let _model = force_per_file().await;
         let dir = TempDir::new().unwrap();
         let file = make_file(&dir);
 
@@ -610,7 +617,7 @@ mod tests {
     /// over bytes that are still only in the page cache.
     #[tokio::test]
     async fn an_explicit_flush_over_an_empty_batch_still_syncs_earlier_relaxed_bytes() {
-        force_per_file();
+        let _model = force_per_file().await;
         let dir = TempDir::new().unwrap();
         let file = make_file(&dir);
         let gc = GroupCommitter::start(file.clone(), 0).await;
@@ -637,7 +644,7 @@ mod tests {
     /// about it - the same contract as a batch sync failure.
     #[tokio::test]
     async fn a_barrier_that_could_not_sync_reports_the_failure() {
-        force_per_file();
+        let _model = force_per_file().await;
         let _counter = counter_guard().await;
         let before = flush_failures();
         let dir = TempDir::new().unwrap();
@@ -672,7 +679,7 @@ mod tests {
     /// `Ok(())` here.
     #[tokio::test]
     async fn a_flush_over_a_batch_whose_write_failed_reports_the_failure() {
-        force_per_file();
+        let _model = force_per_file().await;
         let _counter = counter_guard().await;
         let before = flush_failures();
         let dir = TempDir::new().unwrap();
@@ -721,7 +728,7 @@ mod tests {
     /// write succeeds and the sync does not.
     #[tokio::test]
     async fn a_flush_over_a_batch_whose_sync_failed_reports_the_failure() {
-        force_per_file();
+        let _model = force_per_file().await;
         let _counter = counter_guard().await;
         let before = flush_failures();
         let dir = TempDir::new().unwrap();
@@ -785,7 +792,7 @@ mod tests {
     /// trace. Silence is indistinguishable from success.
     #[tokio::test]
     async fn the_last_flush_on_the_way_down_is_counted_not_discarded() {
-        force_per_file();
+        let _model = force_per_file().await;
         let _counter = counter_guard().await;
         let before = flush_failures();
         let dir = TempDir::new().unwrap();
@@ -823,7 +830,7 @@ mod tests {
     /// answers `Err` would pass every test above.
     #[tokio::test]
     async fn a_flush_that_landed_still_answers_ok() {
-        force_per_file();
+        let _model = force_per_file().await;
         let _counter = counter_guard().await;
         let before = flush_failures();
         let dir = TempDir::new().unwrap();
@@ -850,7 +857,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_group_commit_single_write() {
-        force_per_file();
+        let _model = force_per_file().await;
         let dir = TempDir::new().unwrap();
         let file = make_file(&dir);
         let gc = GroupCommitter::start(file.clone(), 0).await;
@@ -868,7 +875,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_group_commit_batch_of_n() {
-        force_per_file();
+        let _model = force_per_file().await;
         let dir = TempDir::new().unwrap();
         let file = make_file(&dir);
         let gc = GroupCommitter::start(file.clone(), 0).await;
@@ -911,7 +918,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_group_commit_timer_flush() {
-        force_per_file();
+        let _model = force_per_file().await;
         let dir = TempDir::new().unwrap();
         let file = make_file(&dir);
         let gc = GroupCommitter::start(file.clone(), 0).await;
@@ -943,7 +950,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_group_commit_explicit_flush() {
-        force_per_file();
+        let _model = force_per_file().await;
         let dir = TempDir::new().unwrap();
         let file = make_file(&dir);
         let gc = GroupCommitter::start(file.clone(), 0).await;
@@ -965,7 +972,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_group_commit_sequential_offsets() {
-        force_per_file();
+        let _model = force_per_file().await;
         let dir = TempDir::new().unwrap();
         let file = make_file(&dir);
         let gc = GroupCommitter::start(file.clone(), 0).await;
@@ -981,7 +988,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_durability_relaxed_no_sync() {
-        force_per_file();
+        let _model = force_per_file().await;
         let dir = TempDir::new().unwrap();
         let file = make_file(&dir);
         let gc = GroupCommitter::start(file.clone(), 0).await;
@@ -998,7 +1005,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_durability_kernel_syncs() {
-        force_per_file();
+        let _model = force_per_file().await;
         let dir = TempDir::new().unwrap();
         let file = make_file(&dir);
         let gc = GroupCommitter::start(file.clone(), 0).await;
@@ -1009,7 +1016,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_durability_batch_takes_max() {
-        force_per_file();
+        let _model = force_per_file().await;
         let dir = TempDir::new().unwrap();
         let file = make_file(&dir);
         let gc = GroupCommitter::start(file.clone(), 0).await;
@@ -1045,7 +1052,9 @@ mod tests {
     /// rewire is caught if it accidentally regresses the `PerFile` codepath.
     #[tokio::test]
     async fn test_facade_dispatches_on_durability_model() {
-        force_per_file();
+        // Exclusive: this is the one test that moves the model, and every test
+        // pinned to `PerFile` must be out of the way while it does.
+        let _model = crate::failpoint::DURABILITY_MODEL_LOCK.write().await;
         use skeg_platform::{DurabilityModel, durability};
 
         for model in [DurabilityModel::PerFile, DurabilityModel::DeviceGlobal] {
@@ -1063,6 +1072,8 @@ mod tests {
             assert_eq!(sz, 64, "model {model:?}: padded size mismatch");
         }
 
-        durability::reset_durability_model_cache_for_tests();
+        // Leave the model where the shared-guard tests expect it, rather than
+        // resetting the cache and making the next reader re-resolve from env.
+        durability::set_durability_model_for_tests(DurabilityModel::PerFile);
     }
 }

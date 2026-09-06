@@ -974,6 +974,11 @@ pub enum ShardError {
 // ── Channel protocol ──────────────────────────────────────────────────────────
 
 enum ShardReq {
+    /// Observe readiness without loading anything or using process-global telemetry.
+    #[cfg(test)]
+    PayloadLoaded {
+        name: String,
+    },
     /// `(key, tenant)`: tenant `0` is the unscoped default.
     Get(Bytes, u128),
     /// `(key, value, durability, tenant, disk_limit)`.
@@ -3813,6 +3818,8 @@ fn is_mutation(req: &ShardReq) -> bool {
 fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
     use skeg_telemetry::Op;
     match req {
+        #[cfg(test)]
+        ShardReq::PayloadLoaded { .. } => None,
         ShardReq::Get(..) | ShardReq::MgetBatch(..) | ShardReq::MgetBounded(..) => Some(Op::Get),
         // The size probe is not an operation a client asked for: it is the
         // first half of the `MgetBounded` that follows it, and counting both
@@ -4461,6 +4468,14 @@ async fn process(
                     }
                 }
                 Err(e) => ShardResp::Err(e),
+            }
+        }
+        #[cfg(test)]
+        ShardReq::PayloadLoaded { name } => {
+            let vs = vindexes.read();
+            match vs.get(&name) {
+                Some(entry) => ShardResp::Count(u64::from(entry.read().payload_loaded)),
+                None => ShardResp::Err(format!("missing index: {name}")),
             }
         }
         ShardReq::WantsIvf { name } => {
@@ -10047,7 +10062,22 @@ mod tests {
         let shards =
             ShardSet::open_mode_with_workers(dir.path(), 2, false, skeg_vector::QuantKind::Int8, 1)
                 .unwrap();
-        let before = skeg_telemetry::counter_value(skeg_telemetry::Counter::PayloadIndexRebuilds);
+        // Deterministically simulate an unrelated shard rebuilding in parallel.
+        skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadIndexRebuilds);
+        // Check every shard before the first search can lazily repair readiness.
+        for shard in 0..2 {
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                shards.call(shard, ShardReq::PayloadLoaded { name: "idx".into() }),
+            )
+            .await
+            .expect("payload readiness probe timed out")
+            .unwrap();
+            assert!(
+                matches!(response, ShardResp::Count(1)),
+                "shard {shard} must load the payload index at open, before serving"
+            );
+        }
         let hits = shards
             .vsearch(
                 "idx",
@@ -10063,12 +10093,6 @@ mod tests {
         assert!(
             !hits.is_empty(),
             "the filter must find the reloaded payloads"
-        );
-        assert_eq!(
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::PayloadIndexRebuilds) - before,
-            0,
-            "the first filtered search rebuilt the payload index: that cost belongs \
-             at open, not on whoever queries first"
         );
     }
 

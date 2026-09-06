@@ -152,7 +152,9 @@ def main():
             finally:
                 stop.set()
                 server.stop(require_success=False)
+                server.reclaim_fixture()
     except Exception as error:
+        proof["status"] = "failed"
         proof["error"] = str(error)
         raise
     finally:

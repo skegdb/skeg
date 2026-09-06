@@ -86,11 +86,10 @@ pub fn memory_status() -> MemoryStatus {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 mod platform_headroom_tests {
     use super::*;
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_platform_without_cgroups_reports_no_ceiling_not_an_unreadable_one() {
         // `Unknown` is fail-closed for its callers, so reporting it where no

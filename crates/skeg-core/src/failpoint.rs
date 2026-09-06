@@ -102,6 +102,18 @@ pub fn file_key(file: &PlatformFile) -> u64 {
 #[cfg(any(test, feature = "failpoints"))]
 pub static FLUSH_FAILURE_COUNTER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The durability model is a process-wide cache, so a test that switches it
+/// changes the code path under every other test running beside it. Tests that
+/// depend on `PerFile` take this for read - they all write the same value, so
+/// they do not conflict with each other - and a test that switches the model
+/// takes it for write.
+///
+/// Without it, `a_barrier_that_could_not_sync_reports_the_failure` fails in a
+/// parallel run with "the sync failpoint never fired": its per-file commit
+/// path was never taken, because a concurrent test had moved the model.
+#[cfg(any(test, feature = "failpoints"))]
+pub static DURABILITY_MODEL_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 #[cfg(any(test, feature = "failpoints"))]
 mod state {
     use super::CommitFailpoint;
