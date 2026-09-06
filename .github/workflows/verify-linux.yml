@@ -1,0 +1,54 @@
+name: Verify (Linux)
+
+# Qualification evidence on a real Linux host, on demand, publishing nothing.
+#
+# The release and docker-publish workflows already run the maintenance memory
+# gate, but only as part of a run that ends in a publish. This workflow exists
+# so the same evidence can be produced for a candidate SHA on its own: it has
+# no publish step, no registry credentials and read-only contents permission,
+# so it cannot move a public tag even if something in it misbehaves.
+#
+# macOS cannot answer this question. `scripts/check-maintenance-cgroup.py`
+# refuses a non-Linux host by design, and Docker Desktop is development
+# evidence only: the audit trail requires a real cgroup on a Linux kernel.
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Also run the workspace suite (serial) before the memory gate.'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: exact ecosystem candidate
+        run: bash scripts/checkout-ecosystem.sh
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: record the identity of what is being qualified
+        run: |
+          mkdir -p evidence
+          {
+            echo "source_sha=$(git rev-parse HEAD)"
+            echo "runner_os=$(uname -srm)"
+            echo "cgroup_version=$(stat -fc %T /sys/fs/cgroup)"
+            echo "docker=$(docker --version)"
+          } | tee evidence/host.txt
+      - name: cargo test (serial)
+        if: ${{ inputs.suite }}
+        run: cargo test --workspace --release --locked -- --test-threads=1
+      - name: maintenance memory gate (real cgroups, 256/512 MiB)
+        run: bash scripts/check-maintenance-cgroup.sh
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        if: always()
+        with:
+          name: evidence-verify-linux
+          path: evidence
