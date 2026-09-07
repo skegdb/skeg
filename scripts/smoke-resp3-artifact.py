@@ -325,7 +325,13 @@ def main():
                 image = metadata["Id"]
                 if args.require_clean:
                     assert "@sha256:" in args.image, "published OCI smoke requires a digest reference"
-                    assert metadata["Config"].get("Labels", {}).get("org.opencontainers.image.revision") == args.source_sha
+                    revision = metadata["Config"].get("Labels", {}).get(
+                        "org.opencontainers.image.revision"
+                    )
+                    assert revision == args.source_sha, (
+                        "OCI source revision mismatch: "
+                        f"expected {args.source_sha}, got {revision!r}"
+                    )
                 evidence.update(image_id=image, oci_digests=metadata.get("RepoDigests", []))
                 evidence["executable_sha256"] = run("docker", "run", "--rm", "--entrypoint",
                     "sha256sum", image, "/usr/local/bin/skeg-resp3").split()[0]
