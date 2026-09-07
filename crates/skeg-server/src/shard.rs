@@ -755,6 +755,15 @@ impl VectorBackend {
         }
     }
 
+    /// Recoverable mutation records since the last WAL rewrite. Unlike delta
+    /// cardinality, this grows under repeated updates to a bounded id set.
+    fn wal_records(&self) -> usize {
+        match self {
+            VectorBackend::Flat(_) => 0,
+            VectorBackend::Disk(i) => i.wal_records(),
+        }
+    }
+
     /// Heap this index holds: for the disk backend the delta plus any flush
     /// staging, which a flush gives back; for the flat backend everything,
     /// which nothing gives back.
@@ -2483,6 +2492,7 @@ async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle:
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LsmState {
     delta: usize,
+    wal_records: usize,
     runs: usize,
     run_rows: usize,
     tombs: usize,
@@ -2554,7 +2564,10 @@ impl LsmState {
 /// cycle was never closed as a replacement for it.
 fn ladder_plan(s: &LsmState, flush_rows: usize) -> Vec<Rung> {
     let mut plan = Vec::with_capacity(2);
-    let flush_due = s.delta >= flush_rows;
+    // Cardinality bounds query cost; WAL record count bounds recovery and
+    // disk cost. Repeatedly overwriting fewer than `flush_rows` ids grows the
+    // latter without changing the former, so either kind of debt must flush.
+    let flush_due = s.delta >= flush_rows || (s.delta > 0 && s.wal_records >= flush_rows);
     let merge_due = s.merge_due();
 
     // Flush and merge ALTERNATE when both are due.
@@ -2616,6 +2629,7 @@ async fn maintenance_tick_at(
         let g = arc.read();
         LsmState {
             delta: g.backend.delta_len(),
+            wal_records: g.backend.wal_records(),
             runs: g.backend.run_count(),
             run_rows: g.backend.run_rows(),
             tombs: g.backend.tombstone_count(),
@@ -14457,6 +14471,7 @@ mod tests {
     fn st(delta: usize, runs: usize, run_rows: usize, tombs: usize, base: usize) -> LsmState {
         LsmState {
             delta,
+            wal_records: delta,
             runs,
             run_rows,
             tombs,
@@ -14476,6 +14491,13 @@ mod tests {
             ladder_plan(&st(5000, 0, 0, 0, 10_000), 4096),
             vec![Rung::Flush]
         );
+    }
+
+    #[test]
+    fn wal_pressure_without_a_delta_does_not_plan_an_impossible_flush() {
+        let mut s = st(0, 0, 0, 0, 10_000);
+        s.wal_records = 5000;
+        assert!(!ladder_plan(&s, 4096).contains(&Rung::Flush));
     }
 
     #[test]
@@ -14667,6 +14689,73 @@ mod tests {
         );
     }
 
+    /// A bounded key set can receive an unbounded number of updates.  The
+    /// mutable-map cardinality then stops changing even though every update
+    /// appends another full vector to `delta.log`.  Maintenance must be driven
+    /// by that write debt as well as by the number of distinct rows.
+    #[tokio::test]
+    async fn bounded_cardinality_updates_are_flushed_by_wal_pressure() {
+        const SMALL_FLUSH: usize = 20;
+        const IDS: u64 = 10;
+        const DIM: usize = 16;
+
+        let dir = TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-t");
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            &vdir,
+            DIM,
+            32,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
+        idx.set_auto_flush(false);
+        for mutation in 0u64..(SMALL_FLUSH as u64 * 2) {
+            let id = mutation % IDS;
+            idx.insert(id, &[mutation as f32; DIM]).unwrap();
+        }
+        assert_eq!(idx.delta_len(), IDS as usize, "setup is not bounded");
+        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+            VectorBackend::Disk(Box::new(idx)),
+            4,
+        )));
+
+        maintenance_tick_at(&arc, &vdir, 0, false, SMALL_FLUSH).await;
+
+        assert_eq!(arc.read().backend.delta_len(), 0, "write debt was ignored");
+        assert_eq!(
+            arc.read().backend.run_count(),
+            1,
+            "flush did not publish a run"
+        );
+        assert_eq!(
+            arc.read().backend.wal_records(),
+            0,
+            "flush did not compact the superseded WAL records"
+        );
+
+        // The bound is cyclic, not a one-shot cleanup: another wave over the
+        // same ids must trip the same trigger and leave no append-only debt.
+        {
+            let mut index = arc.write();
+            for mutation in 0u64..(SMALL_FLUSH as u64 * 2) {
+                let id = mutation % IDS;
+                index
+                    .backend
+                    .insert(
+                        id,
+                        &[(mutation + 100) as f32; DIM],
+                        VectorVersion::LEGACY,
+                        PayloadRef::Unchanged,
+                    )
+                    .unwrap();
+            }
+        }
+        maintenance_tick_at(&arc, &vdir, 0, false, SMALL_FLUSH).await;
+        assert_eq!(arc.read().backend.delta_len(), 0);
+        assert_eq!(arc.read().backend.wal_records(), 0);
+        assert_eq!(arc.read().backend.run_count(), 2);
+    }
+
     #[tokio::test]
     async fn maintenance_tick_prefers_flush_then_consolidate() {
         let dir = TempDir::new().unwrap();
@@ -14719,6 +14808,7 @@ mod tests {
             let g = arc.read();
             LsmState {
                 delta: g.backend.delta_len(),
+                wal_records: g.backend.wal_records(),
                 runs: g.backend.run_count(),
                 run_rows: g.backend.run_rows(),
                 tombs: g.backend.tombstone_count(),

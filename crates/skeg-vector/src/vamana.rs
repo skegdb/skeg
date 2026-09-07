@@ -3610,6 +3610,10 @@ pub struct DiskVamanaIndex {
     /// Append-only log of delta mutations, replayed on `open` so streaming
     /// inserts/deletes survive a restart. `consolidate` truncates it.
     delta_log: File,
+    /// Records currently represented by `delta_log`, including superseded
+    /// updates to the same id. Delta cardinality alone cannot measure this:
+    /// a bounded key set can keep appending forever without growing `delta`.
+    wal_records: usize,
     /// Encoding used by `delta_log`.
     wal_format: DeltaWalFormat,
     /// Online tq1 proxy controller, `None` unless enabled via
@@ -3907,6 +3911,7 @@ impl DiskVamanaIndex {
             std::fs::read(&log_path).unwrap_or_default()
         };
         let (wal_format, wal_ops) = decode_wal(&wal, dim)?;
+        let wal_records = wal_ops.len();
         let delta_log = if read_only {
             std::fs::OpenOptions::new().read(true).open(&log_path)?
         } else {
@@ -3936,6 +3941,7 @@ impl DiskVamanaIndex {
             tombstones: AHashMap::new(),
             live_count,
             delta_log,
+            wal_records,
             wal_format,
             tq1: Box::default(),
             ivf: None,
@@ -4163,6 +4169,16 @@ impl DiskVamanaIndex {
     #[must_use]
     pub fn delta_len(&self) -> usize {
         self.delta.len()
+    }
+
+    /// Number of mutation records in the recoverable delta WAL.
+    ///
+    /// Unlike [`Self::delta_len`], this grows when the same bounded set of ids
+    /// is overwritten repeatedly. Server maintenance uses it to prevent an
+    /// update-heavy workload from growing the WAL without bound.
+    #[must_use]
+    pub fn wal_records(&self) -> usize {
+        self.wal_records
     }
 
     /// Number of vectors in the consolidated main graph.
@@ -4530,6 +4546,7 @@ impl DiskVamanaIndex {
             Err(io::Error::other("failpoint: delta WAL append refused"))
         );
         self.delta_log.write_all(&rec)?;
+        self.wal_records = self.wal_records.saturating_add(1);
         self.replay_wal_ops(vec![op]);
         // Keep the brute-forced L0 small: once it fills, fold it into a navigable
         // run so search stays sub-linear. INLINE (synchronous) - fine for direct
@@ -4621,6 +4638,7 @@ impl DiskVamanaIndex {
         let op = DeltaWalOp::Delete { id, version };
         let rec = encode_wal_record(self.wal_format, &op);
         self.delta_log.write_all(&rec)?;
+        self.wal_records = self.wal_records.saturating_add(1);
         Ok(self.apply_delete(id, version))
     }
 
@@ -6774,6 +6792,7 @@ impl DiskVamanaIndex {
         // reopen. And the epoch did not move, so a fold building at that moment
         // compared its offset against a file that had been replaced under it.
         self.delta_log = new_log;
+        self.wal_records = ops.len();
         // THE PROMOTION POINT. `write_framed_wal` above produced a V3 file, so
         // from here this index appends versioned records - and a store that
         // opened as V1 or V2 is upgraded by the first thing that rewrites its
@@ -8307,11 +8326,13 @@ mod tests {
             let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
             let v = fill_past_flush(&mut disk, n, dim);
             assert!(!disk.runs.is_empty(), "flushed before drop");
+            assert_eq!(disk.wal_records(), n);
             v
         }; // dropped: in-RAM runs gone, only the WAL + stale run dirs on disk
 
         let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
         assert_eq!(disk.len(), n, "WAL replay restores every flushed vector");
+        assert_eq!(disk.wal_records(), n);
         let q = &vectors[100 * dim..101 * dim];
         assert_eq!(
             disk.search(q, 1).unwrap()[0].0,
@@ -8341,7 +8362,9 @@ mod tests {
             disk.insert(9000 + j, &random_vectors(1, dim, 100 + j))
                 .unwrap();
         }
+        assert_eq!(disk.wal_records(), 20);
         disk.consolidate().unwrap().expect_clean();
+        assert_eq!(disk.wal_records(), 0);
         // Consolidation leaves only the V3 header.
         let wal = std::fs::read(tmp.path().join("delta.log")).unwrap();
         assert_eq!(
@@ -8351,6 +8374,7 @@ mod tests {
         let reopened = DiskVamanaIndex::open(tmp.path()).unwrap();
         assert_eq!(reopened.len(), n + 20);
         assert_eq!(reopened.delta_len(), 0, "reopen replays an empty WAL");
+        assert_eq!(reopened.wal_records(), 0);
     }
 
     #[test]

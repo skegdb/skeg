@@ -18,9 +18,10 @@
 //!   - `flag` : present on id % 3 == 0 (for EXISTS).
 //!
 //! Then a list of filter expressions is parsed, evaluated against the real
-//! payload index, served by the same planner the server uses (exact below the
-//! crossover, filtered walk above), and scored against the exact top-k over the
-//! matching subset. Reports |S|, path, mean recall@10, mean latency per filter.
+//! payload index, served by the production hybrid method (quantized scan or
+//! IVF shortlist plus f32 rerank), and scored against exact filtered top-k.
+//! This isolates the int8 disk planner, not the RESP transport. Each nonempty
+//! filter must reach mean recall@10 >= 0.95; printing a low recall is not a pass.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -29,9 +30,9 @@ use std::time::{Duration, Instant};
 use skeg_server::payload::{PayloadIndex, parse_fields, parse_filter};
 use skeg_vector::{DiskVamanaIndex, VamanaConfig, VamanaIndex};
 
-const FILTER_EXACT_MAX: usize = 2_048;
 const DIM: usize = 1024;
 const K: usize = 10;
+const MIN_RECALL: f64 = 0.95;
 
 fn load_npy(path: &Path) -> (Vec<f32>, usize, usize) {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -89,29 +90,13 @@ fn cat_labels(corpus: &[f32], n: usize) -> Vec<u32> {
         .collect()
 }
 
-fn seeds_of(s: &BTreeSet<u64>) -> Vec<u64> {
-    const SEEDS: usize = 32;
-    let step = (s.len() / SEEDS).max(1);
-    s.iter().copied().step_by(step).take(SEEDS).collect()
-}
-
-/// The server planner: exact over `s` below the crossover, filtered walk above.
+/// Call the production method; do not duplicate a crossover/legacy walk here.
 fn planner_search(disk: &DiskVamanaIndex, q: &[f32], s: &BTreeSet<u64>) -> (Vec<u64>, Duration) {
     let ids: Vec<u64> = s.iter().copied().collect();
     let t = Instant::now();
-    let hits = if s.len() > FILTER_EXACT_MAX {
-        disk.search_filtered(
-            q,
-            K,
-            0,
-            &|id| s.contains(&id),
-            &seeds_of(s),
-            s.len() as f32 / disk.len() as f32,
-        )
-        .unwrap()
-    } else {
-        disk.score_ids(q, &ids, K).unwrap()
-    };
+    let hits = disk
+        .search_filtered_hybrid(q, &ids, K, (K * 8).max(64))
+        .unwrap();
     (hits.into_iter().map(|(id, _)| id).collect(), t.elapsed())
 }
 
@@ -128,10 +113,8 @@ fn exact_over(corpus: &[f32], q: &[f32], s: &BTreeSet<u64>) -> Vec<u64> {
 #[test]
 #[ignore = "needs SKEG_CORPUS/SKEG_QUERIES with real embeddings"]
 fn filter_grammar_stress_on_real_embeddings() {
-    let Ok(corpus_path) = std::env::var("SKEG_CORPUS") else {
-        eprintln!("set SKEG_CORPUS+SKEG_QUERIES; skipping");
-        return;
-    };
+    let corpus_path = std::env::var("SKEG_CORPUS")
+        .expect("explicit quality gate requires SKEG_CORPUS and SKEG_QUERIES");
     let queries_path = std::env::var("SKEG_QUERIES").expect("set SKEG_QUERIES too");
     let q_cap: usize = std::env::var("SKEG_BENCH_QUERIES")
         .ok()
@@ -142,6 +125,7 @@ fn filter_grammar_stress_on_real_embeddings() {
     let (queries, nq, _) = load_npy(Path::new(&queries_path));
     assert_eq!(cols, DIM);
     let q_used = nq.min(q_cap);
+    assert!(q_used > 0, "quality gate requires query samples");
     println!("corpus={n} queries={q_used} dim={DIM}");
 
     // Build the vector index.
@@ -150,9 +134,17 @@ fn filter_grammar_stress_on_real_embeddings() {
     let index = VamanaIndex::build(corpus.clone(), ids, DIM, &VamanaConfig::default());
     let tmp = tempfile::TempDir::new().unwrap();
     index.save(tmp.path()).unwrap();
-    let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+    let mut disk = DiskVamanaIndex::open(tmp.path()).unwrap();
     drop(index);
-    println!("index built+opened in {:?}", t0.elapsed());
+    let build_ivf = disk.wants_ivf();
+    if build_ivf {
+        disk.build_ivf(0, 8).unwrap().expect_clean();
+        assert!(!disk.wants_ivf(), "router must be installed");
+    }
+    println!(
+        "index built+opened in {:?}, tier=int8 ivf_built={build_ivf}",
+        t0.elapsed()
+    );
 
     // Synthesise payloads + build the real payload index.
     let cats = cat_labels(&corpus, n);
@@ -199,6 +191,10 @@ fn filter_grammar_stress_on_real_embeddings() {
             recall / q_used as f64,
             lat / q_used as u32,
         );
+        assert!(
+            recall / q_used as f64 >= MIN_RECALL,
+            "plain recall below gate"
+        );
     }
 
     let filters = [
@@ -223,11 +219,6 @@ fn filter_grammar_stress_on_real_embeddings() {
             println!("{expr:42} |S|=      0  (empty)");
             continue;
         }
-        let path = if s.len() > FILTER_EXACT_MAX {
-            "walk "
-        } else {
-            "exact"
-        };
         let (mut recall, mut lat) = (0.0f64, Duration::ZERO);
         for qi in 0..q_used {
             let q = row(&queries, qi);
@@ -242,10 +233,15 @@ fn filter_grammar_stress_on_real_embeddings() {
             recall += hit as f64 / want.len().max(1) as f64;
         }
         println!(
-            "{expr:42} |S|={:7} path={path} recall@10={:.3} lat/q={:?}",
+            "{expr:42} |S|={:7} path=hybrid recall@10={:.3} lat/q={:?}",
             s.len(),
             recall / q_used as f64,
             lat / q_used as u32,
+        );
+        assert!(
+            recall / q_used as f64 >= MIN_RECALL,
+            "{expr}: planner recall {} below {MIN_RECALL}",
+            recall / q_used as f64,
         );
     }
 }
