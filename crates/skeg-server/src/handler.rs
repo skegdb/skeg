@@ -681,6 +681,15 @@ mod tests {
     /// tenant 0 with the client's raw name - so this is the door where a
     /// crafted scope prefix used to walk straight in.
     async fn native_roundtrip(shards: &ShardSet, request: Bytes) -> Frame {
+        native_roundtrip_held(shards, request).await.0
+    }
+
+    /// As above, plus the bytes the connection's budget still holds when the
+    /// dispatch returns. That number is local to this budget - no concurrent
+    /// test can move it - which is what makes "the store was never read" a
+    /// deterministic assertion rather than a threshold over a process-wide
+    /// counter.
+    async fn native_roundtrip_held(shards: &ShardSet, request: Bytes) -> (Frame, u64) {
         let mut parser = FrameParser::new();
         let mut buf = BytesMut::from(&request[..]);
         let frame = parser
@@ -713,12 +722,14 @@ mod tests {
         )
         .await
         .expect("a response");
+        let held = budget.held_bytes();
         let mut parser = FrameParser::new();
         let mut buf = BytesMut::from(&response[..]);
-        parser
+        let frame = parser
             .feed(&mut buf)
             .expect("the response must parse")
-            .expect("one whole frame")
+            .expect("one whole frame");
+        (frame, held)
     }
 
     /// A memory source that reports no ceiling, so the governor never refuses.
@@ -779,23 +790,21 @@ mod tests {
             shards.set(k, &value, Durability::Relaxed).await.unwrap();
         }
         let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-        let before = skeg_telemetry::counter_value(skeg_telemetry::Counter::KvReadBytesFetched);
-        let frame = native_roundtrip(&shards, skeg_proto::encode_mget(9, &refs)).await;
+        let (frame, held) = native_roundtrip_held(&shards, skeg_proto::encode_mget(9, &refs)).await;
         let msg = err_message(&frame);
         assert!(
             msg.contains("reply bytes in one frame"),
             "20 MiB of values must be refused as one frame: {msg}"
         );
-        // `KvReadBytesFetched` is process-wide, so a concurrent test reading
-        // its own small values moves it too. What distinguishes "refused
-        // before the fetch" from "fetched then refused" is not zero, it is
-        // scale: this reply would have pulled twenty values of a megabyte
-        // each, so a single one of them is already proof the fetch ran.
-        let fetched =
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::KvReadBytesFetched) - before;
+        // The reply is reserved against the connection's budget immediately
+        // before the values are fetched, so a fetch that ran leaves its
+        // reservation here. Reading it from THIS budget rather than from a
+        // process-wide counter is what makes the assertion deterministic: a
+        // concurrent test reading a megabyte of its own cannot reach it.
         assert!(
-            fetched < value.len() as u64,
-            "the store was read: {fetched} bytes fetched, one value is {}",
+            held < value.len() as u64,
+            "the reply was reserved and the store read: {held} bytes held, \
+             one value is {}",
             value.len()
         );
     }
