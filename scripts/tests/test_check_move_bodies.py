@@ -1,8 +1,9 @@
 """The move checker must catch every way a "pure move" can lie: a method
 deleted, a body edited, homonyms across impls, a method added, a brace hidden
 in a literal or comment, a revision that does not exist reading as empty, a
-path absent on both sides, a file with no methods to compare, and a block
-comment spanning lines, which it cannot parse."""
+path absent on both sides, a file with no methods to compare, a block
+comment spanning lines, which it cannot parse - and a doc block that did
+not travel with its method."""
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -167,6 +168,82 @@ impl Gamma {
         )
         changed, lost, new = checker.compare(checker.method_bodies(BEFORE), checker.method_bodies(rewrapped))
         self.assertEqual((changed, lost, new), ([], [], []))
+
+    def test_a_comma_inside_a_string_literal_is_a_change(self):
+        # The earlier normalisation collapsed whitespace across the whole body,
+        # so "a, b" and "a,b" hashed the same. Literals are byte-exact now.
+        before = BEFORE.replace("        1\n", '        let _ = "a, b";\n        1\n')
+        after = before.replace('"a, b"', '"a,b"')
+        changed, _, _ = checker.compare(checker.method_bodies(before), checker.method_bodies(after))
+        self.assertEqual(changed, [("Alpha", "shared")])
+
+    def test_a_trailing_comma_in_the_body_is_a_change(self):
+        # (1,) is a one-tuple and (1) is a scalar; dropping ",)" globally hid
+        # exactly that. Only the signature's own trailing comma may go.
+        before = BEFORE.replace("        1\n", "        let _ = (1,);\n        1\n")
+        after = before.replace("(1,)", "(1)")
+        changed, _, _ = checker.compare(checker.method_bodies(before), checker.method_bodies(after))
+        self.assertEqual(changed, [("Alpha", "shared")])
+
+    def test_a_tuple_type_inside_the_parameter_list_keeps_its_comma(self):
+        # The one trailing comma the normaliser drops is at depth zero of the
+        # parameter list. A one-tuple parameter type sits at depth one, and
+        # its comma is a type, not formatting.
+        before = BEFORE.replace("    fn only_here(&self) -> u32 {", "    fn only_here(&self, t: (u32,)) -> u32 {")
+        after = before.replace("(u32,)", "(u32)")
+        changed, _, _ = checker.compare(checker.method_bodies(before), checker.method_bodies(after))
+        self.assertEqual(changed, [("Alpha", "only_here")])
+
+    # ── the doc block above each method travels with it, unchanged ──────────
+
+    DOCUMENTED = """\
+impl Alpha {
+    /// Shared does one thing.
+    pub fn shared(&self) -> u32 {
+        1
+    }
+
+    /// Only-here does another.
+    ///
+    /// # Errors
+    ///
+    /// It cannot, actually.
+    fn only_here(&self) -> u32 {
+        2
+    }
+}
+"""
+
+    def test_a_doc_block_that_lands_on_the_next_method_is_reported(self):
+        # The vindex cut's failure shape: the extractor's span carried a
+        # method's doc onto the method after it. The body check passes; the
+        # doc check must not.
+        moved = self.DOCUMENTED.replace("    /// Shared does one thing.\n", "").replace(
+            "    /// Only-here does another.\n",
+            "    /// Shared does one thing.\n    /// Only-here does another.\n",
+        )
+        docs = checker.compare_docs(checker.method_docs(self.DOCUMENTED), checker.method_docs(moved))
+        self.assertEqual(docs, [("Alpha", "only_here"), ("Alpha", "shared")])
+
+    def test_a_deleted_doc_block_is_reported(self):
+        gone = self.DOCUMENTED.replace("    /// Shared does one thing.\n", "")
+        docs = checker.compare_docs(checker.method_docs(self.DOCUMENTED), checker.method_docs(gone))
+        self.assertEqual(docs, [("Alpha", "shared")])
+
+    def test_two_doc_blocks_swapped_are_both_reported(self):
+        swapped = (self.DOCUMENTED
+                   .replace("    /// Shared does one thing.\n", "    /// TEMP\n")
+                   .replace("    /// Only-here does another.\n", "    /// Shared does one thing.\n")
+                   .replace("    /// TEMP\n", "    /// Only-here does another.\n"))
+        docs = checker.compare_docs(checker.method_docs(self.DOCUMENTED), checker.method_docs(swapped))
+        self.assertEqual(docs, [("Alpha", "only_here"), ("Alpha", "shared")])
+
+    def test_a_moved_doc_fails_the_run_even_with_identical_bodies(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.rs"
+            repo = self._repo_with(path, self.DOCUMENTED)
+            path.write_text(self.DOCUMENTED.replace("    /// Shared does one thing.\n", ""))
+            self.assertEqual(self._run(repo, ["HEAD", "WT", str(path)]), 1)
 
     def _repo_with(self, path, content):
         repo = path.parent

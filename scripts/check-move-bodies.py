@@ -11,17 +11,22 @@ Perimeter, stated so a reviewer can reproduce the number:
     brace, with blank lines and `//` comments dropped
   - the visibility on the signature line is stripped before hashing: a move
     is allowed to widen `fn` to `pub(super) fn`, and only that
-  - formatting is normalised: whitespace collapses to one space, spaces
-    around brackets and commas are removed, and a trailing comma before a
-    closing bracket is dropped - so a signature rustfmt re-wraps after a
-    widening is the same body, while any change to the tokens is not
+  - only the signature's parameter list is normalised - whitespace collapsed
+    and one trailing comma at depth zero dropped, which is what rustfmt does
+    when a widening pushes the line past 100 columns and it re-wraps the
+    arguments. The return type, the body and every literal in it are
+    compared byte-exact after the per-line trim: "a, b" is not "a,b" and
+    (1,) is not (1)
 
 Usage:
   check-move-bodies.py BEFORE_REV AFTER_REV FILE...
     AFTER_REV may be `WT` for the working tree.
 
 Exit 0 when every method present before is present after with the same body
-and nothing was added; exit 1 on any changed, lost or new method (pass
+and the same doc block above it, and nothing was added; exit 1 on any
+changed, lost or new method, or on a doc block that changed - moved onto
+another method, edited, or dropped; a deliberate doc edit in a move commit
+shows here and is for the reviewer to read (pass
 --allow-new when additions are intended); exit 2 when a revision does not
 resolve, when a path is absent from both revisions, when a path holds no
 method in the perimeter on either side, or when a file uses block comments -
@@ -111,6 +116,37 @@ def brace_delta(line):
     return stripped.count("{") - stripped.count("}"), "{" in stripped
 
 
+def canonical_signature(text):
+    """Normalise ONLY the parameter list of the signature - the part rustfmt
+    re-wraps when a widening pushes the line past 100 columns - and leave
+    everything else byte-exact. Inside the outermost parentheses of the
+    signature, whitespace collapses and one trailing comma at depth zero is
+    dropped, because rustfmt adds exactly that when it breaks the list. The
+    return type, the body, and any literal in it are untouched: "a, b" is not
+    "a,b", and (1,) is not (1)."""
+    head_end = text.find("{")
+    open_at = text.find("(")
+    if head_end < 0 or open_at < 0 or open_at > head_end:
+        return text
+    depth = 0
+    close_at = -1
+    for i in range(open_at, head_end):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                close_at = i
+                break
+    if close_at < 0:
+        return text
+    params = re.sub(r"\s+", " ", text[open_at + 1 : close_at]).strip()
+    if params.endswith(","):
+        params = params[:-1].rstrip()
+    rest = re.sub(r"\s+", " ", text[close_at + 1 : head_end]).strip()
+    return f"{text[:open_at]}({params}) {rest}".rstrip() + text[head_end:]
+
+
 def method_bodies(source):
     """Map (impl type, method name) -> digest of the normalised body."""
     for line in source.split("\n"):
@@ -155,17 +191,51 @@ def method_bodies(source):
         body = [text.strip() for text in lines[index : end + 1]]
         body = [text for text in body if text and not text.startswith("//")]
         body[0] = VISIBILITY.sub("", body[0], count=1)
-        # Formatting is normalised before hashing, so a signature rustfmt
-        # re-wraps - which widening to pub(super) does once the line crosses
-        # 100 columns - is not reported as a changed body. Whitespace collapses
-        # to one space, spaces around brackets and commas go, and the trailing
-        # comma rustfmt adds to a broken argument list goes with them. Tokens
-        # stay separated, so `a b` and `ab` still differ.
-        normalised = re.sub(r"\s+", " ", " ".join(body))
-        normalised = re.sub(r"\s*([(),<>\[\]])\s*", r"\1", normalised)
-        normalised = normalised.replace(",)", ")").replace(",>", ">").replace(",]", "]")
+        normalised = canonical_signature("\n".join(body))
         out[(impl_type, method.group(1))] = hashlib.sha256(normalised.encode()).hexdigest()
     return out
+
+
+def method_docs(source):
+    """Map (impl type, method name) -> the `///` block directly above it.
+
+    A move must carry each method's own doc with it. The extractor takes a
+    method's span up to the next item, and the vindex cut showed what that
+    can do at the seam: a contract landing above the wrong function, Errors
+    section included, on a function that returns (). The body check cannot
+    see that; this can."""
+    lines = source.split("\n")
+    out = {}
+    impl_type = None
+    impl_depth = 0
+    impl_opened = False
+    for index, line in enumerate(lines):
+        if impl_type is None:
+            header = IMPL.match(line)
+            if not header:
+                continue
+            impl_type, impl_depth, impl_opened = header.group(1), 0, False
+        delta, opens = brace_delta(line)
+        impl_depth += delta
+        if opens:
+            impl_opened = True
+        if impl_opened and impl_depth <= 0:
+            impl_type = None
+            continue
+        method = METHOD.match(line)
+        if not method:
+            continue
+        start = index
+        while start > 0 and lines[start - 1].strip().startswith(("///", "#[")):
+            start -= 1
+        block = tuple(text.strip() for text in lines[start:index] if text.strip().startswith("///"))
+        out[(impl_type, method.group(1))] = block
+    return out
+
+
+def compare_docs(before, after):
+    """Methods present on both sides whose doc block differs."""
+    return sorted(key for key in before if key in after and before[key] != after[key])
 
 
 def compare(before, after):
@@ -183,6 +253,7 @@ def main(argv):
         return 2
     before_rev, after_rev, files = argv[1], argv[2], argv[3:]
     before, after = {}, {}
+    docs_before, docs_after = {}, {}
     try:
         for path in files:
             texts = (read(before_rev, path), read(after_rev, path))
@@ -196,6 +267,8 @@ def main(argv):
                                     "there is nothing this checker can certify about it")
             before.update(found_before)
             after.update(found_after)
+            docs_before.update(method_docs(texts[0] or ""))
+            docs_after.update(method_docs(texts[1] or ""))
     except (RevisionError, UnsupportedSource) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -204,7 +277,9 @@ def main(argv):
     print(f"methods before: {len(before)}  identical after: {identical}")
     for label, keys in (("changed", changed), ("lost", lost), ("new", new)):
         print(f"{label}: " + (", ".join(f"{impl}::{name}" for impl, name in keys) if keys else "none"))
-    if changed or lost:
+    docs_moved = compare_docs(docs_before, docs_after)
+    print("doc changed: " + (", ".join(f"{impl}::{name}" for impl, name in docs_moved) if docs_moved else "none"))
+    if changed or lost or docs_moved:
         return 1
     if new and not allow_new:
         print("error: a pure move adds no methods; pass --allow-new if that is intended", file=sys.stderr)

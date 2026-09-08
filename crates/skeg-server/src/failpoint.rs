@@ -24,16 +24,16 @@
 //! There are two ways to arm a point, and which one a site can use is decided
 //! by the thread it runs on.
 //!
-//! - [`arm`] is PER THREAD, so a test that arms a point cannot fail a test
+//! - `arm` is PER THREAD, so a test that arms a point cannot fail a test
 //!   running beside it. It only reaches sites that run on the caller's own
 //!   thread: the coordinator half of `ShardSet` does, a shard worker does not
 //!   (`run_shard` spawns the request onto its own runtime thread).
-//! - [`arm_at`] is process-wide but SCOPED TO A KEY - the vindex name - so a
+//! - `arm_at` is process-wide but SCOPED TO A KEY - the vindex name - so a
 //!   site inside a shard worker is reachable while two tests naming different
 //!   indexes still cannot see each other. Every test in this repo builds its
 //!   own index under its own name, so that is the whole isolation rule - and
 //!   it is a rule about NAMES, which nothing but convention keeps unique.
-//!   [`arm_at`] therefore refuses to arm a point that is already armed for the
+//!   `arm_at` therefore refuses to arm a point that is already armed for the
 //!   same key: two tests in one binary sharing a name would otherwise fail
 //!   each other at random, which is the failure mode a per-thread mask exists
 //!   to avoid and this one has to catch instead.
