@@ -2,7 +2,7 @@
 deleted, a body edited, homonyms across impls, a method added, a brace hidden
 in a literal or comment, a revision that does not exist reading as empty, a
 path absent on both sides, a file with no methods to compare, and a block
-comment it cannot parse."""
+comment spanning lines, which it cannot parse."""
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -120,11 +120,18 @@ impl Gamma {
             repo = self._repo_with(path, BEFORE)
             self.assertEqual(self._run(repo, ["HEAD", "WT", "no-such-file.rs"]), 2)
 
-    def test_a_file_with_a_block_comment_is_refused_not_misread(self):
-        # A brace inside /* */ would close the impl early and hide every later
-        # method; refusing the file is the only honest answer until that is
-        # handled.
-        with_block = BEFORE.replace("    fn only_here(", "    /* a } here */\n    fn only_here(")
+    def test_a_single_line_block_comment_does_not_hide_later_methods(self):
+        # `{ /* nothing to do */ }` is idiomatic and appears in shard/mod.rs;
+        # the brace inside it must not count as structure.
+        inline = BEFORE.replace("        1\n", "        { /* a } here */ }\n        1\n")
+        bodies = checker.method_bodies(inline)
+        self.assertEqual(sorted(name for _, name in bodies), ["only_here", "shared", "shared"])
+
+    def test_a_multi_line_block_comment_is_refused_not_misread(self):
+        # A brace inside a /* that closes on a later line would close the impl
+        # early and hide every later method; refusing the file is the only
+        # honest answer until that is handled.
+        with_block = BEFORE.replace("    fn only_here(", "    /* a }\n       here */\n    fn only_here(")
         with self.assertRaises(checker.UnsupportedSource):
             checker.method_bodies(with_block)
         with TemporaryDirectory() as tmp:

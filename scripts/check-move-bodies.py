@@ -67,12 +67,17 @@ STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 CHAR = re.compile(r"'(?:[^'\\]|\\.)'")
 
 
+BLOCK_ONE_LINE = re.compile(r"/\*.*?\*/")
+
+
 def code_only(line):
-    """The line with string and char literals blanked and any `//` comment
-    removed, so a brace inside either does not count as structure. Block
-    comments are not handled: this codebase does not use them for code."""
+    """The line with string and char literals blanked, any `/* ... */` that
+    opens and closes on this same line removed, and any `//` comment removed,
+    so a brace inside any of them does not count as structure. A block comment
+    spanning lines is not handled here; `method_bodies` refuses the file."""
     line = STRING.sub('""', line)
     line = CHAR.sub("' '", line)
+    line = BLOCK_ONE_LINE.sub(" ", line)
     return line.split("//", 1)[0]
 
 
@@ -83,8 +88,10 @@ def brace_delta(line):
 
 def method_bodies(source):
     """Map (impl type, method name) -> digest of the normalised body."""
-    if "/*" in source:
-        raise UnsupportedSource("block comments are not handled; this checker only understands // comments")
+    for line in source.split("\n"):
+        if "/*" in code_only(line):
+            raise UnsupportedSource("a block comment spanning lines is not handled; "
+                                    "this checker reads // comments and single-line /* */ only")
     lines = source.split("\n")
     out = {}
     impl_type = None
