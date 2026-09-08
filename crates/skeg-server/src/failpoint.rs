@@ -309,7 +309,7 @@ mod armed_at_state {
     ///
     /// # Panics
     ///
-    /// If `fp` is ALREADY armed for `key`; see [`KeyedRegistry::arm`].
+    /// If `fp` is ALREADY armed for `key`; see `KeyedRegistry::arm`.
     pub fn arm_at(fp: WriteFailpoint, key: &str) {
         WRITE.arm(fp.bit(), key, &fp);
     }
@@ -400,7 +400,7 @@ mod ingress_at_state {
     ///
     /// # Panics
     ///
-    /// If `fp` is ALREADY armed for `key`; see [`KeyedRegistry::arm`].
+    /// If `fp` is ALREADY armed for `key`; see `KeyedRegistry::arm`.
     pub fn arm_ingress_at(fp: IngressFailpoint, key: &str) {
         INGRESS.arm(fp.bit(), key, &fp);
     }
@@ -480,7 +480,7 @@ mod admission_at_state {
     ///
     /// # Panics
     ///
-    /// If `fp` is ALREADY armed for `key`; see [`KeyedRegistry::arm`].
+    /// If `fp` is ALREADY armed for `key`; see `KeyedRegistry::arm`.
     pub fn arm_admission_at(fp: AdmissionFailpoint, key: &str) {
         ADMISSION.arm(fp.bit(), key, &fp);
     }
@@ -532,6 +532,27 @@ pub enum PlacementFailpoint {
     /// immediately before the wholesale `owners.insert(name, map)`. Every
     /// shard has been scanned; nothing is published yet.
     OwnerMapPublish,
+}
+
+/// Gates on the read path. A gate is not a refusal: the site PARKS there
+/// until a test releases it, which is how a shard that never answers is
+/// produced on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchFailpoint {
+    /// The shard worker, after it has resolved the vindex and before it
+    /// answers a `Vsearch`: the caller is waiting on this reply with a pool
+    /// permit in hand.
+    ShardHoldsTheReply,
+}
+
+impl SearchFailpoint {
+    /// One bit per variant, for the keyed gate.
+    #[cfg(any(test, feature = "failpoints"))]
+    const fn bit(self) -> u64 {
+        match self {
+            SearchFailpoint::ShardHoldsTheReply => 1 << 0,
+        }
+    }
 }
 
 impl PlacementFailpoint {
@@ -756,7 +777,7 @@ mod placement_gate_state {
     ///
     /// # Panics
     ///
-    /// If `fp` is ALREADY armed for `key`; see [`KeyedGate::arm`].
+    /// If `fp` is ALREADY armed for `key`; see `KeyedGate::arm`.
     pub fn arm_gate_at(fp: PlacementFailpoint, key: &str) {
         PLACEMENT.arm(fp.bit(), key, &fp);
     }
@@ -766,7 +787,7 @@ mod placement_gate_state {
     ///
     /// # Panics
     ///
-    /// If the gate is armed and never released; see [`KeyedGate::enter`].
+    /// If the gate is armed and never released; see `KeyedGate::enter`.
     pub async fn gate_at(fp: PlacementFailpoint, key: &str) {
         PLACEMENT.enter(fp.bit(), key, &fp).await;
     }
@@ -798,6 +819,59 @@ pub use placement_gate_state::{
     arm_gate_at, fired_gate_at, gate_at, release_gate_at, wait_reached,
 };
 
+#[cfg(any(test, feature = "failpoints"))]
+mod search_gate_state {
+    use super::SearchFailpoint;
+    use super::gate_state::KeyedGate;
+
+    static SEARCH: KeyedGate = KeyedGate::new();
+
+    /// Park the next task that reaches `fp` for the vindex named `key`, until
+    /// [`release_search_gate_at`].
+    ///
+    /// # Panics
+    ///
+    /// If `fp` is ALREADY armed for `key`; see `KeyedGate::arm`.
+    pub fn arm_search_gate_at(fp: SearchFailpoint, key: &str) {
+        SEARCH.arm(fp.bit(), key, &fp);
+    }
+
+    /// Enter `fp` for `key`: park if armed, return immediately if not.
+    ///
+    /// # Panics
+    ///
+    /// If the gate is armed and never released; see `KeyedGate::enter`.
+    pub async fn search_gate_at(fp: SearchFailpoint, key: &str) {
+        SEARCH.enter(fp.bit(), key, &fp).await;
+    }
+
+    /// Wait until the site guarded by `fp` for `key` is parked in the gate.
+    ///
+    /// # Panics
+    ///
+    /// If `fp` was never armed for `key`, or the site is not reached in time.
+    pub async fn wait_search_reached(fp: SearchFailpoint, key: &str) {
+        SEARCH.wait_reached(fp.bit(), key, &fp).await;
+    }
+
+    /// Let the parked site go on, and disarm it.
+    pub fn release_search_gate_at(fp: SearchFailpoint, key: &str) {
+        SEARCH.release(fp.bit(), key);
+    }
+
+    /// Did `fp` fire for `key` since it was armed?
+    #[must_use]
+    pub fn fired_search_gate_at(fp: SearchFailpoint, key: &str) -> bool {
+        SEARCH.fired(fp.bit(), key)
+    }
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+pub use search_gate_state::{
+    arm_search_gate_at, fired_search_gate_at, release_search_gate_at, search_gate_at,
+    wait_search_reached,
+};
+
 /// PARK at `$fp` for `$key` while the gate is armed.
 ///
 /// Expands to an `.await`, so the site must be in an async fn. In a build
@@ -822,10 +896,31 @@ macro_rules! gate_at {
     }};
 }
 
+/// Park at the search gate `$fp` for `$key` if it is armed. The production
+/// expansion below carries no branch and no await, like [`gate_at!`].
+#[macro_export]
+#[cfg(any(test, feature = "failpoints"))]
+macro_rules! search_gate_at {
+    ($fp:expr, $key:expr) => {
+        $crate::failpoint::search_gate_at($fp, $key).await
+    };
+}
+
+/// The disabled expansion: still names the variant, so a renamed point fails
+/// to compile instead of quietly never parking.
+#[macro_export]
+#[cfg(not(any(test, feature = "failpoints")))]
+macro_rules! search_gate_at {
+    ($fp:expr, $key:expr) => {{
+        let _: $crate::failpoint::SearchFailpoint = $fp;
+        let _ = &$key;
+    }};
+}
+
 /// Is `$fp` armed for `$key`, as a boolean?
 ///
-/// The admission family's form, shaped like [`fp_ingress!`] rather than
-/// [`fp_at!`]: an admission site turns the hit into the SAME typed refusal
+/// The admission family's form, shaped like [`fp_ingress!`](crate::fp_ingress) rather than
+/// [`fp_at!`](crate::fp_at): an admission site turns the hit into the SAME typed refusal
 /// the real condition produces, so the value - not a `return` - is what the
 /// caller needs.
 #[macro_export]
@@ -850,7 +945,7 @@ macro_rules! fp_admission {
 
 /// Is `$fp` armed for `$key`, as a boolean?
 ///
-/// The ingress family's form. Unlike [`fp_at!`] it does not `return`: an
+/// The ingress family's form. Unlike [`fp_at!`](crate::fp_at) it does not `return`: an
 /// ingress site has to turn the hit into its own typed refusal, which is the
 /// value the caller then handles.
 #[macro_export]
@@ -921,7 +1016,7 @@ macro_rules! fp_at {
     }};
 }
 
-/// [`fp_at!`] as a VALUE rather than a `return`, for a post-commit site that
+/// [`fp_at!`](crate::fp_at) as a VALUE rather than a `return`, for a post-commit site that
 /// has to carry on rather than leave.
 #[macro_export]
 #[cfg(any(test, feature = "failpoints"))]

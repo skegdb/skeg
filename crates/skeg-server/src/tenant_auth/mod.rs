@@ -1,6 +1,6 @@
 //! The authenticated multi-tenant profile of the RESP3 server.
 //!
-//! Implements [`TenantBackend`](crate::TenantBackend) on top of the
+//! Implements [`crate::TenantBackend`] on top of the
 //! `skeg-tenant` primitives (auth store, tenant ids, argon2 password
 //! hashing), plus a persisted per-tenant quota store an admin writes via
 //! `SKEG.QUOTA.SET`.

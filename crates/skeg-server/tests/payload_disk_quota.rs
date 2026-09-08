@@ -300,11 +300,13 @@ async fn a_failpoint_at_payload_prepare_leaves_the_disk_counter_untouched() {
 }
 
 /// W2: the blob staged, but the WAL commit that would have published it
-/// failed. The blob is an orphan - physically present, no live row names it -
-/// and stays charged (the documented margin) until the next open's
-/// reclamation collects it and the counter comes back to where it was.
+/// failed. No row names the blob, so the failing write retracts it before it
+/// answers: the counter is back where it started immediately, not at the
+/// next open. It used to stay charged until then - "the documented margin" -
+/// and `repeated_failures_at_vector_commit_do_not_turn_into_a_quota_refusal`
+/// below is what that margin cost when the failure recurred.
 #[tokio::test]
-async fn a_failpoint_at_vector_commit_leaves_an_orphan_reclaimed_at_the_next_open() {
+async fn a_failpoint_at_vector_commit_retracts_the_staged_blob_at_once() {
     const T: u128 = 0x116;
     let dir = tempfile::TempDir::new().unwrap();
     let name = scoped_name(T, "dqw2");
@@ -332,20 +334,90 @@ async fn a_failpoint_at_vector_commit_leaves_an_orphan_reclaimed_at_the_next_ope
             "the failpoint never fired, so this test proved nothing"
         );
         assert!(outcome.is_err(), "an uncommitted write must be reported");
-        assert!(
-            shards.tenant_disk_bytes(T) > before,
-            "the staged-but-uncommitted blob is a physical byte on disk \
-             until the next open reclaims it - that is the margin, not a \
-             leak"
+        assert_eq!(
+            shards.tenant_disk_bytes(T),
+            before,
+            "the staged blob has no row naming it and must be retracted by \
+             the failing write itself, not left charged for the next open"
         );
     }
 
+    // And the retraction must not be double-counted by open's reclamation:
+    // the counter lands on the same number from a rebuild as from the live
+    // path.
     let shards = open(dir.path());
     assert_eq!(
         shards.tenant_disk_bytes(T),
         before,
-        "the orphaned blob must be reclaimed at open and the counter must \
-         land back exactly where it started"
+        "a reopen must find nothing to reclaim and nothing to refund twice"
+    );
+}
+
+/// W2, repeated. One orphan is the documented margin. What the margin does
+/// not say is what happens when the failure recurs without a reopen in
+/// between - a slow disk that times the commit out for a minute, a WAL that
+/// refuses for an interval. If every attempt leaves a charged orphan, a
+/// tenant reaches its disk limit on orphans alone, and its next HEALTHY write
+/// is refused for quota. A transient error has become a persistent refusal
+/// that only a restart clears.
+#[tokio::test]
+async fn repeated_failures_at_vector_commit_do_not_turn_into_a_quota_refusal() {
+    const T: u128 = 0x118;
+    let dir = tempfile::TempDir::new().unwrap();
+    let name = scoped_name(T, "dqw2r");
+    let shards = open(dir.path());
+    create_scoped(&shards, &name).await;
+
+    // Room for a few blobs, not for a storm of them.
+    let blob_bytes = 4096usize;
+    let limit = (blob_bytes * 4) as u64;
+    let attempts = 8;
+
+    arm_at(WriteFailpoint::VectorCommit, &name);
+    // Distinct ids: a writer that keeps failing is inserting different rows,
+    // and each one stages its own blob under its own key.
+    for attempt in 0..attempts {
+        let id = 100 + attempt as u64;
+        let outcome = shards
+            .vset_with_disk_limit(
+                &name,
+                id,
+                vec_for(id),
+                T,
+                None,
+                Some(limit),
+                Some(blob(blob_bytes, 2)),
+            )
+            .await;
+        assert!(
+            outcome.is_err(),
+            "attempt {attempt} must not be acknowledged"
+        );
+    }
+    disarm_at(WriteFailpoint::VectorCommit, &name);
+    assert!(
+        fired_at(WriteFailpoint::VectorCommit, &name),
+        "the failpoint never fired, so this test proved nothing"
+    );
+
+    // The disk has come back. The first healthy write must land: the tenant
+    // has no live rows, so nothing but orphans could be standing in its way.
+    let outcome = shards
+        .vset_with_disk_limit(
+            &name,
+            1,
+            vec_for(1),
+            T,
+            None,
+            Some(limit),
+            Some(blob(blob_bytes, 2)),
+        )
+        .await;
+    assert!(
+        outcome.is_ok(),
+        "a failure that recurred {attempts} times turned into a persistent quota \
+         refusal for a tenant with no live rows: {outcome:?} (charged {} of {limit})",
+        shards.tenant_disk_bytes(T)
     );
 }
 

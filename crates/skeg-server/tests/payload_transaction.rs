@@ -476,11 +476,13 @@ async fn vdel_error_at_blob_delete_still_reports_the_delete() {
 
 // ── The blob a failed commit staged is garbage, and must be collected ────────
 
-/// A commit that never happened leaves a staged blob no row names. It is not
-/// wrong - nothing reads it - but nothing removes it either, so it is disk a
-/// store pays for for ever. The open that follows is where it goes.
+/// A commit that never happened stages a blob no row names. The failing
+/// write retracts it before answering - eight failures leave eight times
+/// nothing, not eight orphans charged until the next open - and the open
+/// that follows finds nothing to collect. That it used to find eight is what
+/// `tests/payload_disk_quota.rs` shows the cost of.
 #[tokio::test]
-async fn a_blob_left_by_a_failed_commit_is_reclaimed_at_the_next_open() {
+async fn a_failed_commit_retracts_its_blob_and_leaves_nothing_for_the_next_open() {
     let dir = tempfile::TempDir::new().unwrap();
     let name = "or";
     {
@@ -507,9 +509,9 @@ async fn a_blob_left_by_a_failed_commit_is_reclaimed_at_the_next_open() {
             .await
             .expect("blob count");
         assert_eq!(
-            held, 8,
-            "fixture: the staged blobs must actually be on disk, or the \
-             reclamation below has nothing to prove"
+            held, 0,
+            "a failed commit must retract the blob it staged, not leave it \
+             on disk for the next open"
         );
     }
     let shards = open(dir.path());
@@ -519,7 +521,8 @@ async fn a_blob_left_by_a_failed_commit_is_reclaimed_at_the_next_open() {
             .await
             .expect("blob count"),
         0,
-        "blobs no row names survived the open that was supposed to reclaim them"
+        "an open after retracted failures must find nothing to reclaim and \
+         nothing to double-count"
     );
 }
 

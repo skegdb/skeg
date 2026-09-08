@@ -518,10 +518,14 @@ pub enum Counter {
     ShutdownFailures = 64,
     /// Shutdowns that had to abort connection tasks after their drain deadline.
     ShutdownConnectionTimeouts = 65,
+    /// Searches that failed closed because one shard did not answer within
+    /// the VSEARCH deadline. Non-zero means a worker is stuck or a channel is
+    /// not draining; the search did not return partial hits.
+    VsearchDeadlineExpired = 66,
 }
 
 impl Counter {
-    pub const COUNT: usize = 66;
+    pub const COUNT: usize = 67;
     pub const ALL: [Counter; Self::COUNT] = [
         Counter::CacheHits,
         Counter::CacheMisses,
@@ -589,6 +593,7 @@ impl Counter {
         Counter::ShutdownCompleted,
         Counter::ShutdownFailures,
         Counter::ShutdownConnectionTimeouts,
+        Counter::VsearchDeadlineExpired,
     ];
 
     #[inline]
@@ -660,6 +665,7 @@ impl Counter {
             Counter::ShutdownCompleted => "skeg_shutdown_completed_total",
             Counter::ShutdownFailures => "skeg_shutdown_failures_total",
             Counter::ShutdownConnectionTimeouts => "skeg_shutdown_connection_timeouts_total",
+            Counter::VsearchDeadlineExpired => "skeg_vsearch_deadline_expired_total",
         }
     }
 }

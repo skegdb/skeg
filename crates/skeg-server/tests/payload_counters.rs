@@ -101,8 +101,9 @@ async fn every_commit_window_is_counted() {
             "a step after the commit point did not run and said nothing"
         );
 
-        // And one commit that never landed, which leaves its staged blob for
-        // the open below.
+        // And one commit that never landed. Its staged blob is retracted by
+        // the failing write itself, so it leaves nothing for the open below -
+        // the counter of staged blobs still sees it, the reclaim does not.
         arm_at(WriteFailpoint::VectorCommit, name);
         assert!(
             shards
@@ -115,12 +116,12 @@ async fn every_commit_window_is_counted() {
         assert_eq!(counter_value(Counter::PayloadBlobsReclaimedAtOpen), 0);
     }
 
-    // The blob of the failed commit, and the one the post-commit cleanup did
-    // not reclaim.
+    // Only the blob the post-commit cleanup did not reclaim: the failed
+    // commit retracted its own.
     let _shards = ShardSet::open(dir.path(), 1).unwrap();
     assert_eq!(
         counter_value(Counter::PayloadBlobsReclaimedAtOpen),
-        2,
+        1,
         "the open collected a different number of blobs than the windows above left"
     );
 }

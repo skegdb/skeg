@@ -593,6 +593,27 @@ impl ShardSet {
             }
             _ => (0..self.inner.n).collect(),
         };
+        // One deadline for the whole search - the sends AND the replies. The
+        // send is not free: a shard's mailbox holds SHARD_INBOX_CAPACITY
+        // requests and its worker admits MAX_INFLIGHT_PER_SHARD, and when
+        // both are full `send().await` parks the caller until the worker
+        // drains. A worker that never drains therefore holds the search here,
+        // before any reply is awaited - measured: with the worker parked and
+        // the mailbox saturated, hundreds of searches sat inside send long
+        // after a reply-only deadline had passed. The pool permit above is
+        // RAII, so every early return in this function gives it back.
+        //
+        // The duration is read once and carried: the error names the bound
+        // this search actually ran under, not whatever a later
+        // set_vsearch_deadline may have stored.
+        let allowed = self.vsearch_deadline();
+        let deadline = tokio::time::Instant::from_std(started + allowed);
+        let expired = |shard: usize, at: &str| {
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchDeadlineExpired);
+            ShardError::Storage(format!(
+                "shard {shard} did not {at} the search within {allowed:?}"
+            ))
+        };
         let mut pending = Vec::with_capacity(targets.len());
         for &shard in &targets {
             let sender = self.sender(shard)?;
@@ -606,10 +627,11 @@ impl ShardSet {
                 want_payload,
                 filter: filter.clone(),
             };
-            sender
-                .send(ShardMsg { req, reply: tx })
-                .await
-                .map_err(|_| ShardError::Unavailable)?;
+            match tokio::time::timeout_at(deadline, sender.send(ShardMsg { req, reply: tx })).await
+            {
+                Ok(sent) => sent.map_err(|_| ShardError::Unavailable)?,
+                Err(_) => return Err(expired(shard, "accept")),
+            }
             pending.push((shard, rx));
         }
         // Hits carry the shard that produced them, so the dedup below can
@@ -617,8 +639,15 @@ impl ShardSet {
         // (id, cosine, payload, answering shard, version)
         let mut merged: Vec<(u64, f32, Option<Bytes>, usize, u64)> = Vec::new();
         let mut first_err = None;
+        // Same deadline on the replies. Fail closed on expiry, for the reason
+        // written below the loop: a top-k missing one shard is a wrong answer
+        // that cannot be recognised as one.
         for (shard, rx) in pending {
-            match rx.await.map_err(|_| ShardError::Unavailable)? {
+            let reply = match tokio::time::timeout_at(deadline, rx).await {
+                Ok(reply) => reply.map_err(|_| ShardError::Unavailable)?,
+                Err(_) => return Err(expired(shard, "answer")),
+            };
+            match reply {
                 ShardResp::Vsearch(hits) => {
                     merged.extend(hits.into_iter().map(|(id, s, p, v)| (id, s, p, shard, v)));
                 }

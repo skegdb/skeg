@@ -237,7 +237,7 @@ impl Server {
     /// `data_dir` is a directory produced by `skeg-tool build`. `tier` is the
     /// tier-1 quantisation built for the served index: `QuantKind::Int8` or
     /// `QuantKind::Pq { m, k }` (smaller footprint). `workers > 0` enables
-    /// the VSEARCH dispatch pool described in [`bind_with_shards`].
+    /// the VSEARCH dispatch pool described in [`Server::bind_with_shards`].
     ///
     /// # Errors
     ///
@@ -252,7 +252,7 @@ impl Server {
         Self::bind_serve_full(addr, data_dir, tier, workers, false).await
     }
 
-    /// Full-knob serve mode: like [`bind_serve`] plus the opt-in
+    /// Full-knob serve mode: like [`Server::bind_serve`] plus the opt-in
     /// `mmap_tier` flag that swaps the TurboQuant codes for a
     /// memory-mapped view of `tier.cache.bin` at open.
     ///

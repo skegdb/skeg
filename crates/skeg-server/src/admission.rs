@@ -11,12 +11,12 @@
 //! - the shard worker wrote the same word at the front of a different string
 //!   for the memory governor, and wrote nothing at all for the quota;
 //! - the native handler mapped every one of them to
-//!   [`ErrCode::Internal`][skeg_proto::ErrCode::Internal], which tells a
+//!   [`skeg_proto::ErrCode::Internal`], which tells a
 //!   client to give up, and left the word to arrive as prose at byte 16.
 //!
 //! So the classification lives here, once. [`AdmissionError::retryability`]
 //! is THE decision; the RESP3 code word and the native
-//! [`ErrCode`][skeg_proto::ErrCode] are both derived from it, which is why
+//! [`skeg_proto::ErrCode`] are both derived from it, which is why
 //! the two wires cannot drift: making them disagree means editing one
 //! function whose own test loops over every variant.
 //!
