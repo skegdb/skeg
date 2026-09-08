@@ -786,10 +786,17 @@ mod tests {
             msg.contains("reply bytes in one frame"),
             "20 MiB of values must be refused as one frame: {msg}"
         );
-        assert_eq!(
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::KvReadBytesFetched) - before,
-            0,
-            "the store must not have been read"
+        // `KvReadBytesFetched` is process-wide, so a concurrent test reading
+        // its own small values moves it too. What distinguishes "refused
+        // before the fetch" from "fetched then refused" is not zero, it is
+        // scale: this reply would have pulled twenty values of a megabyte
+        // each, so a single one of them is already proof the fetch ran.
+        let fetched =
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::KvReadBytesFetched) - before;
+        assert!(
+            fetched < value.len() as u64,
+            "the store was read: {fetched} bytes fetched, one value is {}",
+            value.len()
         );
     }
 

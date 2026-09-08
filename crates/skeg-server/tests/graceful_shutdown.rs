@@ -3,14 +3,21 @@ use std::time::Duration;
 
 use skeg_core::Durability;
 use skeg_server::Server;
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 #[cfg(unix)]
 async fn wait_listening(addr: std::net::SocketAddr) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if TcpStream::connect(addr).await.is_ok() {
-                return;
+            if let Ok(mut stream) = TcpStream::connect(addr).await
+                && stream.write_all(b"*1\r\n$4\r\nPING\r\n").await.is_ok()
+            {
+                let mut reply = [0; 7];
+                if stream.read_exact(&mut reply).await.is_ok() && reply == *b"+PONG\r\n" {
+                    return;
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

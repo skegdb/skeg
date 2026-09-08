@@ -224,7 +224,7 @@ fn main() {
                 let base = (t as usize - 1) * n;
                 let name = vindex_name(t);
                 shards
-                    .vindex_create(&name, dim as u32, kind, 0)
+                    .vindex_create_scoped(&name, dim as u32, kind, 0)
                     .await
                     .unwrap();
                 for r in 0..n {

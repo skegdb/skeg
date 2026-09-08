@@ -183,6 +183,12 @@ impl Server {
     /// of the `bind*` constructors. Builder-style for clarity at the
     /// call site. When set, the RESP3 handler honours `HELLO 3 AUTH`
     /// and scopes KV / vector ops by tenant id.
+    ///
+    /// The backend binds this server to the RESP3 wire. The native protocol
+    /// has no authentication step and does not scope keys, so [`Server::run`]
+    /// and the other native entry points refuse a server carrying a backend
+    /// rather than serve every tenant's keys unscoped. Use
+    /// [`Server::run_resp3`].
     #[must_use]
     pub fn with_tenant_backend(mut self, backend: Arc<dyn TenantBackend>) -> Self {
         self.tenant_backend = Some(backend);
@@ -414,6 +420,23 @@ impl Server {
             max_connections,
             tenant_backend,
         } = self;
+        // The backend authenticates and scopes keys inside the RESP3 handler;
+        // the native branch of the dispatch below drops it. Serving the native
+        // wire with one mounted hands every tenant's keys to an unauthenticated
+        // client, while the startup log below reports `tenant = true` and tells
+        // the operator the opposite. Refuse the combination rather than honour
+        // half of it. Here is as early as the wire is known: `bind` has already
+        // opened the listener and the store, but the process-wide descriptor
+        // limit is still untouched and the accept loop has not started, so the
+        // refusal serves nothing and leaves no global state behind.
+        if matches!(protocol, WireProtocol::Native) && tenant_backend.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a tenant backend is mounted, but the native wire cannot \
+                 authenticate or scope keys: serve RESP3 with run_resp3(), or \
+                 build the server without with_tenant_backend()",
+            ));
+        }
         let fds = raise_descriptor_limit();
         info!(
             addr = ?listener.local_addr()?,

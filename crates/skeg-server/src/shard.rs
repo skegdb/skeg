@@ -2851,6 +2851,33 @@ where
     T: Send + 'static,
     B: Send + 'static,
 {
+    try_off_thread_maintenance_with_abort_and_budget(
+        arc,
+        label,
+        wait_for_budget,
+        begin,
+        build,
+        finish,
+        abort,
+        fold_budget(),
+    )
+    .await
+}
+
+async fn try_off_thread_maintenance_with_abort_and_budget<T, B>(
+    arc: &VectorEntry,
+    label: &str,
+    wait_for_budget: bool,
+    begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
+    build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
+    finish: impl FnOnce(&mut VectorBackend, B) -> skeg_vector::FinishResult,
+    abort: impl FnOnce(&mut VectorBackend),
+    fold_budget: &'static tokio::sync::Semaphore,
+) -> Result<MaintenanceOutcome, String>
+where
+    T: Send + 'static,
+    B: Send + 'static,
+{
     let mut abort = Some(abort);
     // The PER-VINDEX heavy gate comes FIRST, the global budget second.
     //
@@ -2894,11 +2921,11 @@ where
     let fold = if is_budgeted(label) {
         if wait_for_budget {
             skeg_telemetry::incr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
-            let p = fold_budget().acquire().await;
+            let p = fold_budget.acquire().await;
             skeg_telemetry::decr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
             Some(p.expect("fold budget semaphore is never closed"))
         } else {
-            match fold_budget().try_acquire() {
+            match fold_budget.try_acquire() {
                 Ok(p) => Some(p),
                 Err(_) => {
                     skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
@@ -9817,106 +9844,6 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// A relocation carries the version it READ, and a shard can already hold
-    /// a newer copy of that row: the owner map is derived state and is allowed
-    /// to be behind, so a move can arrive at a destination that has moved on.
-    ///
-    /// The engine refuses the stale vector on its own. What it cannot refuse
-    /// is everything hanging off it - the payload was indexed and written to
-    /// the vLog whether or not the vector was stored, so the row that stood
-    /// ended up described by the payload of the value it had replaced. A wrong
-    /// answer with the right vector attached to it.
-    #[tokio::test]
-    async fn a_stale_internal_write_stores_neither_its_vector_nor_its_payload() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 1).unwrap();
-        shards.vindex_create("p", 4, 0, 1).await.unwrap();
-        let newer = vec![1.0f32, 0.0, 0.0, 0.0];
-        let older = vec![0.0f32, 1.0, 0.0, 0.0];
-        let put = |vector: Vec<f32>, version: u64, blob: &'static str| ShardReq::Vset {
-            name: "p".to_owned(),
-            id: 7,
-            vector,
-            tenant: 0,
-            limit: None,
-            disk_limit: None,
-            effect: crate::quota::QuotaEffect::Move,
-            version: Some(version),
-            payload: Some(Bytes::from_static(blob.as_bytes())),
-        };
-        assert!(matches!(
-            shards
-                .call(0, put(newer.clone(), 9, "{\"tag\":\"new\"}"))
-                .await
-                .unwrap(),
-            ShardResp::Done
-        ));
-        // The straggler: the same row as some earlier read saw it.
-        assert!(matches!(
-            shards
-                .call(0, put(older, 4, "{\"tag\":\"old\"}"))
-                .await
-                .unwrap(),
-            ShardResp::Done,
-        ));
-
-        assert_eq!(
-            shards.vget("p", 7).await.unwrap().unwrap(),
-            newer,
-            "the newer vector must stand"
-        );
-        let hits = shards
-            .vsearch("p", newer, 1, 0, 0, true, None)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        let blob = hits[0].2.clone().expect("the payload comes back");
-        assert_eq!(
-            &blob[..],
-            b"{\"tag\":\"new\"}",
-            "the stale copy's payload replaced the live row's"
-        );
-    }
-
-    /// The client-reachable half of the same defect: `SKEG.VDEL` on a flat
-    /// vindex with an id nobody ever inserted. Every routed delete carries a
-    /// real version, so this used to allocate a dead row per call - unbounded
-    /// growth from one command, and the reported RAM counted live rows only,
-    /// so nothing anywhere showed it.
-    #[tokio::test]
-    async fn deleting_unknown_ids_on_a_flat_vindex_does_not_grow_the_reported_ram() {
-        const DIM: u32 = 256;
-        const N: u64 = 5_000;
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 1).unwrap();
-        // backend byte 0 = flat.
-        shards.vindex_create("f", DIM, 0, 0).await.unwrap();
-        shards
-            .vset("f", 1, vec![1.0; DIM as usize], 0, None, None)
-            .await
-            .unwrap();
-        let reported = |stats: &[IndexStat]| -> usize {
-            stats
-                .iter()
-                .filter(|s| s.index == "f")
-                .map(|s| s.resident_bytes)
-                .sum()
-        };
-        let before = reported(&shards.control_handle().open_indices().await);
-
-        for id in 0..N {
-            assert!(!shards.vdel("f", 1_000_000 + id, 0).await.unwrap());
-        }
-        let after = reported(&shards.control_handle().open_indices().await);
-        assert!(
-            after - before < N as usize * 32,
-            "{N} deletes of ids the index never held grew it by {} bytes \
-             (a dead row each would be {})",
-            after - before,
-            N as usize * DIM as usize * 4
-        );
-    }
-
     #[test]
     fn validate_vindex_name_blocks_path_traversal() {
         // The traversal vectors the native protocol could previously reach.
@@ -9995,273 +9922,6 @@ mod tests {
         }
     }
 
-    /// One client search must move the vsearch counter by one, not by the
-    /// shard count.
-    ///
-    /// vsearch is the only op that scatters to every shard, and the counter was
-    /// ticked inside each shard worker: a single search on an 8-shard server
-    /// reported 8 operations, and the latency histogram measured per-shard work
-    /// instead of what the client waited for. Both numbers are read as query
-    /// traffic and query latency, so both were wrong by the shard count.
-    #[tokio::test]
-    async fn one_search_counts_as_one_operation_not_one_per_shard() {
-        const SHARDS: usize = 4;
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open_mode_with_workers(
-            dir.path(),
-            SHARDS,
-            false,
-            skeg_vector::QuantKind::Int8,
-            1,
-        )
-        .unwrap();
-        shards.vindex_create("idx", 4, 0, 0).await.unwrap();
-        for id in 0..8u64 {
-            shards
-                .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, None)
-                .await
-                .unwrap();
-        }
-
-        let before = skeg_telemetry::op_total(skeg_telemetry::Op::VSearch);
-        for _ in 0..3 {
-            shards
-                .vsearch("idx", vec![1.0; 4], 2, 16, 0, false, None)
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            skeg_telemetry::op_total(skeg_telemetry::Op::VSearch) - before,
-            3,
-            "3 searches on {SHARDS} shards must count as 3 operations"
-        );
-    }
-
-    /// A reopened index must serve a filtered search without rebuilding its
-    /// payload index first.
-    ///
-    /// The rebuild reads every live id's payload from the vlog, one await per
-    /// record, and it was deferred to the first filtered search. On a 223k
-    /// corpus that first search took 5.2 seconds against 6 ms for every one
-    /// after it: the whole cost of reopening landed on whichever user arrived
-    /// first. It belongs at open, where the readiness barrier already waits.
-    #[tokio::test]
-    async fn reopen_loads_the_payload_index_before_serving() {
-        let dir = TempDir::new().unwrap();
-        {
-            let shards = ShardSet::open_mode_with_workers(
-                dir.path(),
-                2,
-                false,
-                skeg_vector::QuantKind::Int8,
-                1,
-            )
-            .unwrap();
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
-            for id in 0..16u64 {
-                shards
-                    .vset(
-                        "idx",
-                        id,
-                        vec![id as f32 + 1.0; 4],
-                        0,
-                        None,
-                        Some(Bytes::from(format!("n={id}"))),
-                    )
-                    .await
-                    .unwrap();
-            }
-        }
-
-        let shards =
-            ShardSet::open_mode_with_workers(dir.path(), 2, false, skeg_vector::QuantKind::Int8, 1)
-                .unwrap();
-        // Deterministically simulate an unrelated shard rebuilding in parallel.
-        skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadIndexRebuilds);
-        // Check every shard before the first search can lazily repair readiness.
-        for shard in 0..2 {
-            let response = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                shards.call(shard, ShardReq::PayloadLoaded { name: "idx".into() }),
-            )
-            .await
-            .expect("payload readiness probe timed out")
-            .unwrap();
-            assert!(
-                matches!(response, ShardResp::Count(1)),
-                "shard {shard} must load the payload index at open, before serving"
-            );
-        }
-        let hits = shards
-            .vsearch(
-                "idx",
-                vec![1.0; 4],
-                4,
-                32,
-                0,
-                false,
-                Some(crate::payload::parse_filter("n EXISTS").unwrap()),
-            )
-            .await
-            .unwrap();
-        assert!(
-            !hits.is_empty(),
-            "the filter must find the reloaded payloads"
-        );
-    }
-
-    /// A payload overwritten after the cache was stamped must never be served
-    /// from the cache.
-    ///
-    /// This is the failure the whole design is built around. The payload blobs
-    /// live in the vlog and keep changing after the cache file is written, so a
-    /// cache trusted on age alone would answer filtered searches from values
-    /// that no longer exist: results silently missing, no error anywhere. The
-    /// cache is therefore stamped with the vlog snapshot position and an id
-    /// whose key appears in the replayed tail is refused.
-    #[tokio::test]
-    async fn a_payload_changed_after_the_snapshot_is_not_served_from_the_cache() {
-        let dir = TempDir::new().unwrap();
-        {
-            let shards = ShardSet::open_mode_with_workers(
-                dir.path(),
-                1,
-                false,
-                skeg_vector::QuantKind::Int8,
-                1,
-            )
-            .unwrap();
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
-            for id in 0..8u64 {
-                shards
-                    .vset(
-                        "idx",
-                        id,
-                        vec![id as f32 + 1.0; 4],
-                        0,
-                        None,
-                        Some(Bytes::from("t=old")),
-                    )
-                    .await
-                    .unwrap();
-            }
-            shards.write_snapshot_and_payload_indexes().await;
-            // After the stamp: this id's payload changes, the cache still says
-            // "t=old" for it.
-            shards
-                .vset("idx", 3, vec![4.0; 4], 0, None, Some(Bytes::from("t=new")))
-                .await
-                .unwrap();
-        }
-
-        let cached_before =
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::PayloadIndexFromDisk);
-        let shards =
-            ShardSet::open_mode_with_workers(dir.path(), 1, false, skeg_vector::QuantKind::Int8, 1)
-                .unwrap();
-        let old = shards
-            .vsearch(
-                "idx",
-                vec![1.0; 4],
-                8,
-                32,
-                0,
-                false,
-                Some(crate::payload::parse_filter("t = old").unwrap()),
-            )
-            .await
-            .unwrap();
-        let new = shards
-            .vsearch(
-                "idx",
-                vec![1.0; 4],
-                8,
-                32,
-                0,
-                false,
-                Some(crate::payload::parse_filter("t = new").unwrap()),
-            )
-            .await
-            .unwrap();
-        assert!(
-            new.iter().any(|(id, _, _)| *id == 3),
-            "id 3 was rewritten to t=new and the filter misses it: the cache served a dead value"
-        );
-        assert!(
-            !old.iter().any(|(id, _, _)| *id == 3),
-            "id 3 still reads t=old: the cache overrode what the log says"
-        );
-        assert_eq!(old.len(), 7, "the other seven must stay t=old");
-        // Without this the test would also pass with the cache never read: green,
-        // and proving nothing.
-        assert!(
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::PayloadIndexFromDisk)
-                - cached_before
-                >= 7,
-            "the cache was never read: this test is not proving what it claims"
-        );
-    }
-
-    /// A tenant's filtered search must still work after a restart.
-    ///
-    /// Payload keys are built from the tenant-scoped vindex name. Warming with
-    /// the bare name builds different keys, finds nothing, and still marks the
-    /// index loaded, so every filtered search for that tenant comes back empty
-    /// with no error anywhere. Tenant 0 makes scoped and bare identical, so a
-    /// single-tenant test cannot see it.
-    #[tokio::test]
-    async fn a_tenant_filtered_search_survives_a_restart() {
-        const T: u128 = 0x2b;
-        let dir = TempDir::new().unwrap();
-        let scoped = scope_key(T, "idx");
-        {
-            let shards = ShardSet::open_mode_with_workers(
-                dir.path(),
-                1,
-                false,
-                skeg_vector::QuantKind::Int8,
-                1,
-            )
-            .unwrap();
-            shards.vindex_create_scoped(&scoped, 4, 0, 1).await.unwrap();
-            for id in 0..6u64 {
-                shards
-                    .vset(
-                        &scoped,
-                        id,
-                        vec![id as f32 + 1.0; 4],
-                        T,
-                        None,
-                        Some(Bytes::from("lic=mit")),
-                    )
-                    .await
-                    .unwrap();
-            }
-        }
-
-        let shards =
-            ShardSet::open_mode_with_workers(dir.path(), 1, false, skeg_vector::QuantKind::Int8, 1)
-                .unwrap();
-        let hits = shards
-            .vsearch(
-                &scoped,
-                vec![1.0; 4],
-                6,
-                32,
-                T,
-                false,
-                Some(crate::payload::parse_filter("lic = mit").unwrap()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            hits.len(),
-            6,
-            "the tenant's filtered search came back with {} of 6 payloads after a restart",
-            hits.len()
-        );
-    }
-
     /// Helper: a one-shard set over `dir` with a disk-backed vindex.
     async fn open_one(dir: &std::path::Path) -> ShardSet {
         ShardSet::open_mode_with_workers(dir, 1, false, skeg_vector::QuantKind::Int8, 1).unwrap()
@@ -10269,160 +9929,6 @@ mod tests {
 
     fn filt(s: &str) -> Option<Filter> {
         Some(crate::payload::parse_filter(s).unwrap())
-    }
-
-    /// A vindex evicted and reopened while the server runs must reflect writes
-    /// that landed after the store opened.
-    ///
-    /// The persisted payload cache is only safe during the open-time warm,
-    /// where the log tail describes every change since the stamp. A vindex
-    /// reopened hours later has no such record: writes since then are invisible
-    /// to that tail, so trusting the cache would serve values that were
-    /// overwritten. This is the case that says the cache must stay out of the
-    /// lazy reopen path.
-    #[tokio::test]
-    async fn an_evicted_vindex_reopens_with_writes_that_came_after_open() {
-        let dir = TempDir::new().unwrap();
-        {
-            let shards = open_one(dir.path()).await;
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
-            for id in 0..6u64 {
-                shards
-                    .vset(
-                        "idx",
-                        id,
-                        vec![id as f32 + 1.0; 4],
-                        0,
-                        None,
-                        Some(Bytes::from("t=old")),
-                    )
-                    .await
-                    .unwrap();
-            }
-            shards.write_snapshot_and_payload_indexes().await;
-        }
-
-        let shards = open_one(dir.path()).await;
-        // Warm has run and the cache says every id is t=old. Now change one and
-        // force the vindex through the evict/reopen path.
-        shards
-            .vset("idx", 2, vec![3.0; 4], 0, None, Some(Bytes::from("t=new")))
-            .await
-            .unwrap();
-        assert!(
-            shards.control_handle().evict(0, "idx").await.unwrap(),
-            "the vindex should have been evicted"
-        );
-
-        let new = shards
-            .vsearch("idx", vec![1.0; 4], 6, 32, 0, false, filt("t = new"))
-            .await
-            .unwrap();
-        assert!(
-            new.iter().any(|(id, _, _)| *id == 2),
-            "id 2 was rewritten before the evict and the reopen lost it"
-        );
-        let old = shards
-            .vsearch("idx", vec![1.0; 4], 6, 32, 0, false, filt("t = old"))
-            .await
-            .unwrap();
-        assert!(
-            !old.iter().any(|(id, _, _)| *id == 2),
-            "id 2 came back as t=old"
-        );
-        assert_eq!(old.len(), 5);
-    }
-
-    /// Dropping a vindex and creating another with the same name must not
-    /// resurrect the old payloads through the cache file.
-    #[tokio::test]
-    async fn a_dropped_name_reused_does_not_resurrect_old_payloads() {
-        let dir = TempDir::new().unwrap();
-        {
-            let shards = open_one(dir.path()).await;
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
-            for id in 0..4u64 {
-                shards
-                    .vset(
-                        "idx",
-                        id,
-                        vec![id as f32 + 1.0; 4],
-                        0,
-                        None,
-                        Some(Bytes::from("gen=one")),
-                    )
-                    .await
-                    .unwrap();
-            }
-            shards.write_snapshot_and_payload_indexes().await;
-            shards.vindex_drop("idx", 0).await.unwrap();
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
-            for id in 0..4u64 {
-                shards
-                    .vset(
-                        "idx",
-                        id,
-                        vec![id as f32 + 1.0; 4],
-                        0,
-                        None,
-                        Some(Bytes::from("gen=two")),
-                    )
-                    .await
-                    .unwrap();
-            }
-        }
-
-        let shards = open_one(dir.path()).await;
-        let one = shards
-            .vsearch("idx", vec![1.0; 4], 8, 32, 0, false, filt("gen = one"))
-            .await
-            .unwrap_or_default();
-        let two = shards
-            .vsearch("idx", vec![1.0; 4], 8, 32, 0, false, filt("gen = two"))
-            .await
-            .unwrap();
-        assert!(
-            one.is_empty(),
-            "the dropped generation came back: {} hits",
-            one.len()
-        );
-        assert_eq!(two.len(), 4, "the live generation is incomplete");
-    }
-
-    /// A deleted vector must not come back through the payload cache.
-    #[tokio::test]
-    async fn a_deleted_vector_stays_deleted_across_a_restart() {
-        let dir = TempDir::new().unwrap();
-        {
-            let shards = open_one(dir.path()).await;
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
-            for id in 0..5u64 {
-                shards
-                    .vset(
-                        "idx",
-                        id,
-                        vec![id as f32 + 1.0; 4],
-                        0,
-                        None,
-                        Some(Bytes::from("k=v")),
-                    )
-                    .await
-                    .unwrap();
-            }
-            shards.write_snapshot_and_payload_indexes().await;
-            assert!(shards.vdel("idx", 3, 0).await.unwrap());
-        }
-
-        let shards = open_one(dir.path()).await;
-        let hits = shards
-            .vsearch("idx", vec![1.0; 4], 8, 32, 0, false, filt("k = v"))
-            .await
-            .unwrap();
-        assert!(
-            !hits.iter().any(|(id, _, _)| *id == 3),
-            "the deleted id came back"
-        );
-        assert_eq!(hits.len(), 4);
     }
 
     /// Plain KV must behave the same as before the uncached read path existed:
@@ -10457,721 +9963,6 @@ mod tests {
         assert_eq!(shards.get(b"missing").await.unwrap(), None);
     }
 
-    /// Consolidating rebuilds the graph; the payload index must survive it and
-    /// keep answering filters over the same ids.
-    #[tokio::test]
-    async fn consolidate_keeps_the_payload_index_answering() {
-        let dir = TempDir::new().unwrap();
-        let shards = open_one(dir.path()).await;
-        shards.vindex_create("idx", 4, 0, 1).await.unwrap();
-        for id in 0..40u64 {
-            let tag = if id % 2 == 0 { "p=even" } else { "p=odd" };
-            shards
-                .vset(
-                    "idx",
-                    id,
-                    vec![id as f32 + 1.0; 4],
-                    0,
-                    None,
-                    Some(Bytes::from(tag)),
-                )
-                .await
-                .unwrap();
-        }
-        let before = shards
-            .vsearch("idx", vec![1.0; 4], 40, 64, 0, false, filt("p = even"))
-            .await
-            .unwrap();
-        shards.vindex_consolidate("idx").await.unwrap();
-        let after = shards
-            .vsearch("idx", vec![1.0; 4], 40, 64, 0, false, filt("p = even"))
-            .await
-            .unwrap();
-        assert_eq!(before.len(), 20, "half the vectors are even");
-        assert_eq!(
-            after.len(),
-            before.len(),
-            "consolidate changed what the filter matches"
-        );
-    }
-
-    /// The fold budget gates heavy builds and never gates a flush.
-    ///
-    /// This is the guard against the measured incident: an explicit
-    /// consolidate broadcasts to every shard, and eight capped folds still
-    /// took 947% of a 10-core machine. With the budget exhausted a
-    /// consolidate must park; a flush must not, because gating the ingest
-    /// path behind a parked fold would stall writes.
-    #[tokio::test]
-    async fn fold_budget_parks_heavy_builds_and_exempts_the_flush() {
-        assert!(is_budgeted("consolidate"));
-        assert!(is_budgeted("runs-merge"));
-        assert!(is_budgeted("delete-patch"));
-        assert!(!is_budgeted("flush"));
-
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-b");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            64,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.set_auto_flush(false);
-        for id in 0u64..(FLUSH_ROWS as u64 + 64) {
-            idx.insert(id, &tvec(id + 1)).unwrap();
-        }
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-
-        // Exhaust the budget.
-        let held = fold_budget()
-            .acquire_many(fold_budget().available_permits() as u32)
-            .await
-            .unwrap();
-
-        // A flush must complete regardless.
-        let d = vdir.clone();
-        let ran = try_off_thread_maintenance(
-            &arc,
-            "flush",
-            true,
-            |b| b.flush_begin(),
-            move |job| job.build(&d),
-            |b, built| b.flush_finish(built),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            ran,
-            MaintenanceOutcome::Ran,
-            "the flush must run with the budget exhausted"
-        );
-
-        // A consolidate must park until a permit frees.
-        let arc2 = arc.clone();
-        let d2 = vdir.clone();
-        let fold = tokio::spawn(async move {
-            try_off_thread_maintenance(
-                &arc2,
-                "consolidate",
-                true,
-                |b| b.consolidate_begin(),
-                move |job| job.build(&d2),
-                |b, built| b.consolidate_finish(built),
-            )
-            .await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(
-            !fold.is_finished(),
-            "the consolidate ran past an exhausted fold budget"
-        );
-        drop(held);
-        let ran = fold.await.unwrap().unwrap();
-        assert_eq!(
-            ran,
-            MaintenanceOutcome::Ran,
-            "the parked consolidate must complete once a permit frees"
-        );
-    }
-
-    #[tokio::test]
-    async fn maintenance_reserves_bytes_before_begin_and_releases_on_refusal() {
-        #[derive(Debug)]
-        struct FixedMemory(u64);
-        impl crate::memory::MemorySource for FixedMemory {
-            fn headroom(&self) -> crate::memory::Headroom {
-                crate::memory::Headroom::Known(self.0)
-            }
-        }
-
-        let governor = Arc::new(
-            crate::memory::MemoryGovernor::new(Arc::new(FixedMemory(1024)), None, Some(0)).unwrap(),
-        );
-        let dir = TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty(dir.path(), 4, 64).unwrap();
-        idx.set_auto_flush(false);
-        idx.insert(1, &[1.0; 4]).unwrap();
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new_with_governor(
-            VectorBackend::Disk(Box::new(idx)),
-            1,
-            Arc::clone(&governor),
-        )));
-        let began = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mark = Arc::clone(&began);
-        let outcome = off_thread_maintenance(
-            &arc,
-            "consolidate",
-            0,
-            move |_| {
-                mark.store(true, Ordering::Release);
-                Ok(Some(()))
-            },
-            |_| Ok(()),
-            |_, ()| Ok(skeg_vector::FinishOutcome::Committed),
-        )
-        .await;
-
-        assert_eq!(outcome, MaintenanceOutcome::BudgetBusy);
-        assert!(
-            !began.load(Ordering::Acquire),
-            "begin allocated before admission"
-        );
-        assert_eq!(governor.reserved_bytes(), 0, "a refusal leaked a permit");
-    }
-
-    #[tokio::test]
-    async fn maintenance_byte_permit_survives_cancellation_and_is_raii_on_failure() {
-        #[derive(Debug)]
-        struct FixedMemory(u64);
-        impl crate::memory::MemorySource for FixedMemory {
-            fn headroom(&self) -> crate::memory::Headroom {
-                crate::memory::Headroom::Known(self.0)
-            }
-        }
-        let governor = Arc::new(
-            crate::memory::MemoryGovernor::new(
-                Arc::new(FixedMemory(256 * 1024 * 1024)),
-                None,
-                Some(0),
-            )
-            .unwrap(),
-        );
-        let dir = TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty(dir.path(), 4, 64).unwrap();
-        idx.set_auto_flush(false);
-        idx.insert(1, &[1.0; 4]).unwrap();
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new_with_governor(
-            VectorBackend::Disk(Box::new(idx)),
-            1,
-            Arc::clone(&governor),
-        )));
-
-        let in_build = Arc::clone(&governor);
-        let failed = try_off_thread_maintenance(
-            &arc,
-            "consolidate",
-            true,
-            |_| Ok(Some(())),
-            move |_| -> std::io::Result<()> {
-                assert!(
-                    in_build.reserved_bytes() > 0,
-                    "build ran without its byte permit"
-                );
-                Err(std::io::Error::other("injected failure"))
-            },
-            |_, ()| Ok(skeg_vector::FinishOutcome::Committed),
-        )
-        .await;
-        assert!(failed.unwrap_err().contains("injected failure"));
-        assert_eq!(
-            governor.reserved_bytes(),
-            0,
-            "failure leaked the byte permit"
-        );
-
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let task_arc = Arc::clone(&arc);
-        let task = tokio::spawn(async move {
-            try_off_thread_maintenance(
-                &task_arc,
-                "consolidate",
-                true,
-                |_| Ok(Some(())),
-                move |_| {
-                    started_tx.send(()).unwrap();
-                    release_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .map_err(std::io::Error::other)?;
-                    Ok(())
-                },
-                |_, ()| Ok(skeg_vector::FinishOutcome::Committed),
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(5), started_rx)
-            .await
-            .expect("blocking build start deadline")
-            .expect("blocking build started");
-        task.abort();
-        let _ = task.await;
-        assert!(
-            governor.reserved_bytes() > 0,
-            "aborting the async waiter released a permit while spawn_blocking still ran"
-        );
-        release_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while governor.reserved_bytes() != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("blocking task released its byte permit");
-    }
-
-    #[tokio::test]
-    async fn byte_busy_merge_does_not_consume_the_flush_turn() {
-        #[derive(Debug)]
-        struct FixedMemory(u64);
-        impl crate::memory::MemorySource for FixedMemory {
-            fn headroom(&self) -> crate::memory::Headroom {
-                crate::memory::Headroom::Known(self.0)
-            }
-        }
-
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-byte-ladder");
-        let mut idx = DiskVamanaIndex::create_empty(&vdir, 4, 64).unwrap();
-        idx.set_auto_flush(false);
-        for run in 0..RUNS_MERGE_TRIGGER {
-            for row in 0..64_u64 {
-                let id = run as u64 * 64 + row;
-                idx.insert(id, &[id as f32; 4]).unwrap();
-            }
-            let job = idx.flush_begin().unwrap().unwrap();
-            let built = job.build(&vdir).unwrap();
-            idx.flush_finish(built).unwrap().expect_clean();
-        }
-        idx.insert(99_999, &[1.0; 4]).unwrap();
-        let merge = idx.maintenance_working_set_bytes(MaintenanceKind::RunsMerge);
-        let flush = idx.maintenance_working_set_bytes(MaintenanceKind::Flush);
-        assert!(merge > flush, "test shape must separate the two estimates");
-        let governor = Arc::new(
-            crate::memory::MemoryGovernor::new(
-                Arc::new(FixedMemory(flush + (merge - flush) / 2)),
-                None,
-                Some(0),
-            )
-            .unwrap(),
-        );
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new_with_governor(
-            VectorBackend::Disk(Box::new(idx)),
-            1,
-            Arc::clone(&governor),
-        )));
-
-        maintenance_tick_at(&arc, &vdir, 0, false, 1).await;
-
-        let g = arc.read();
-        assert_eq!(
-            g.backend.delta_len(),
-            0,
-            "flush never got its lower-rung turn"
-        );
-        assert_eq!(g.backend.run_count(), RUNS_MERGE_TRIGGER + 1);
-        assert_eq!(governor.reserved_bytes(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_failed_flush_build_does_not_block_every_later_flush() {
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-failed-flush");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            16,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.set_auto_flush(false);
-        for id in 0u64..64 {
-            idx.insert(id, &[id as f32; 16]).unwrap();
-        }
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-
-        let failed = try_off_thread_maintenance_with_abort(
-            &arc,
-            "flush",
-            true,
-            |b| b.flush_begin(),
-            |_job| -> std::io::Result<FlushBuilt> {
-                Err(std::io::Error::other("injected build failure"))
-            },
-            |b, built| b.flush_finish(built),
-            VectorBackend::flush_abort,
-        )
-        .await;
-        assert!(
-            failed.unwrap_err().contains("injected build failure"),
-            "the injected failure must reach the caller"
-        );
-
-        let retry = arc.write().backend.flush_begin().unwrap();
-        assert!(
-            retry.is_some(),
-            "a build failure must return the staged delta so the next tick can retry"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_flush_finish_is_precommit_and_retryable() {
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-failed-finish");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            16,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.set_auto_flush(false);
-        for id in 0u64..64 {
-            idx.insert(id, &[id as f32; 16]).unwrap();
-        }
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-
-        // `compact_wal` creates this path as a file. A directory is an
-        // inexpensive deterministic I/O failure after the run build, inside
-        // finish, with no environment-specific failpoint machinery.
-        std::fs::create_dir(vdir.join("delta.log.compact")).unwrap();
-        let build_dir = vdir.clone();
-        let failed = try_off_thread_maintenance_with_abort(
-            &arc,
-            "flush",
-            true,
-            |b| b.flush_begin(),
-            move |job| job.build(&build_dir),
-            |b, built| b.flush_finish(built),
-            VectorBackend::flush_abort,
-        )
-        .await;
-        assert!(
-            failed.unwrap_err().contains("finish failed"),
-            "the injected finish failure must reach the caller"
-        );
-
-        let retry = arc.write().backend.flush_begin().unwrap();
-        assert!(
-            retry.is_some(),
-            "a pre-commit finish failure must restore staging for a retry"
-        );
-    }
-
-    /// A merge that COMMITS and then cannot unlink what it replaced is a
-    /// merge that happened.
-    ///
-    /// `merge_runs_finish` marks the merged run durable and splices it in -
-    /// that is the commit - and only then removes the old run directories.
-    /// Those removals used to use `?`, so a failure returned an error, the
-    /// caller ran the abort callback, and the ladder counted a failure: all
-    /// of it over a merge that was already serving queries.
-    ///
-    /// The failpoint is targeted at the post-commit step alone: an old run
-    /// directory with no write permission cannot have its contents unlinked,
-    /// while everything before the commit touches other paths entirely.
-    #[tokio::test]
-    async fn a_merge_that_cannot_unlink_its_old_runs_still_counts_as_done() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-m");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            16,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.set_auto_flush(false);
-        // Two runs, so there is a merge to do and an old directory to remove.
-        for round in 0..2u64 {
-            for id in 0..64u64 {
-                idx.insert(round * 1000 + id, &[id as f32; 16]).unwrap();
-            }
-            let built = idx.flush_begin().unwrap().unwrap().build(&vdir).unwrap();
-            idx.flush_finish(built).unwrap().expect_clean();
-        }
-        assert_eq!(
-            idx.run_count(),
-            2,
-            "the fixture must give the merge something"
-        );
-        let live_before = idx.len();
-
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-
-        let old_run = vdir.join("run-0");
-        assert!(
-            old_run.exists(),
-            "the fixture must have an old run to unlink"
-        );
-        let saved = std::fs::metadata(&old_run).unwrap().permissions();
-        std::fs::set_permissions(&old_run, PermissionsExt::from_mode(0o555)).unwrap();
-
-        let build_dir = vdir.clone();
-        let outcome = off_thread_maintenance(
-            &arc,
-            "runs-merge",
-            0,
-            |b| b.merge_runs_begin(),
-            move |job| job.build(&build_dir),
-            |b, built| b.merge_runs_finish(built),
-        )
-        .await;
-        std::fs::set_permissions(&old_run, saved).unwrap();
-
-        assert_eq!(
-            outcome,
-            MaintenanceOutcome::Ran,
-            "a committed merge whose cleanup failed is not a failed merge"
-        );
-        let g = arc.read();
-        assert_eq!(
-            g.backend.run_count(),
-            1,
-            "and the merge really did take effect"
-        );
-        assert_eq!(g.backend.len(), live_before, "with every row still live");
-    }
-
-    /// The same rule for the fold, whose commit is the atomic CURRENT flip.
-    ///
-    /// Everything after `install_base_generation` used `?`, so a run directory
-    /// that would not unlink turned a published generation into a reported
-    /// failure - and `discard_runs` returned early, leaving those runs still
-    /// listed in memory beside a base that had just folded them in.
-    #[tokio::test]
-    async fn a_fold_that_cannot_unlink_its_runs_still_counts_as_done() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-c");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            16,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.set_auto_flush(false);
-        for id in 0..128u64 {
-            idx.insert(id, &[id as f32; 16]).unwrap();
-        }
-        let built = idx.flush_begin().unwrap().unwrap().build(&vdir).unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-        assert_eq!(idx.run_count(), 1);
-        let live_before = idx.len();
-
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-
-        let run = vdir.join("run-0");
-        let saved = std::fs::metadata(&run).unwrap().permissions();
-        std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
-
-        let build_dir = vdir.clone();
-        let outcome = off_thread_maintenance(
-            &arc,
-            "consolidate",
-            0,
-            |b| b.consolidate_begin(),
-            move |job| job.build(&build_dir),
-            |b, built| b.consolidate_finish(built),
-        )
-        .await;
-        std::fs::set_permissions(&run, saved).unwrap();
-
-        assert_eq!(
-            outcome,
-            MaintenanceOutcome::Ran,
-            "a published generation whose cleanup failed is not a failed fold"
-        );
-        let g = arc.read();
-        assert_eq!(
-            g.backend.run_count(),
-            0,
-            "the run must be gone from the layer set even though its directory \
-             would not unlink: leaving it listed puts the pre-fold rows on top \
-             of the base that just folded them in"
-        );
-        assert_eq!(g.backend.len(), live_before, "with every row still live");
-    }
-
-    #[tokio::test]
-    async fn vsearch_pool_rejects_before_scattering_when_saturated() {
-        let dir = TempDir::new().unwrap();
-        let shards =
-            ShardSet::open_mode_with_workers(dir.path(), 2, false, skeg_vector::QuantKind::Int8, 1)
-                .unwrap();
-        let permit = shards
-            .inner
-            .vsearch_admission
-            .as_ref()
-            .unwrap()
-            .clone()
-            .try_acquire_owned()
-            .unwrap();
-
-        let err = shards
-            .vsearch("idx", vec![0.0; 4], 1, 0, 0, false, None)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ShardError::Busy));
-        drop(permit);
-    }
-
-    #[tokio::test]
-    async fn worker_pool_returns_complete_results_for_concurrent_scatter() {
-        let dir = TempDir::new().unwrap();
-        let shards =
-            ShardSet::open_mode_with_workers(dir.path(), 2, false, skeg_vector::QuantKind::Int8, 2)
-                .unwrap();
-        shards.vindex_create("idx", 4, 0, 0).await.unwrap();
-        for id in 0..8 {
-            shards
-                .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, None)
-                .await
-                .unwrap();
-        }
-
-        let left = shards.vsearch("idx", vec![1.0; 4], 8, 0, 0, false, None);
-        let right = shards.vsearch("idx", vec![1.0; 4], 8, 0, 0, false, None);
-        let (left, right) = tokio::join!(left, right);
-        assert_eq!(left.unwrap().len(), 8);
-        assert_eq!(right.unwrap().len(), 8);
-    }
-
-    #[tokio::test]
-    async fn worker_pool_matches_inline_vsearch_results() {
-        let inline_dir = TempDir::new().unwrap();
-        let pool_dir = TempDir::new().unwrap();
-        let inline = ShardSet::open_mode_with_workers(
-            inline_dir.path(),
-            2,
-            false,
-            skeg_vector::QuantKind::Int8,
-            0,
-        )
-        .unwrap();
-        let pooled = ShardSet::open_mode_with_workers(
-            pool_dir.path(),
-            2,
-            false,
-            skeg_vector::QuantKind::Int8,
-            2,
-        )
-        .unwrap();
-
-        for shards in [&inline, &pooled] {
-            shards.vindex_create("idx", 4, 0, 0).await.unwrap();
-            for id in 0..8 {
-                shards
-                    .vset(
-                        "idx",
-                        id,
-                        vec![id as f32 + 1.0, 1.0, 0.0, 0.0],
-                        0,
-                        None,
-                        None,
-                    )
-                    .await
-                    .unwrap();
-            }
-        }
-
-        let query = vec![1.0, 0.0, 0.0, 0.0];
-        let inline_ids: Vec<_> = inline
-            .vsearch("idx", query.clone(), 8, 0, 0, false, None)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|hit| hit.0)
-            .collect();
-        let pooled_ids: Vec<_> = pooled
-            .vsearch("idx", query, 8, 0, 0, false, None)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|hit| hit.0)
-            .collect();
-
-        assert_eq!(pooled_ids, inline_ids);
-    }
-
-    /// The plain-query equivalence above misses the two branches where the
-    /// pooled and inline routes used to be written separately: the payload
-    /// index rebuild that a filter triggers, and the payload fetch. Those are
-    /// exactly where a fix applied to one route and not the other would hide,
-    /// because a dev run has `workers == 0` and production does not.
-    #[tokio::test]
-    async fn worker_pool_matches_inline_vsearch_with_filter_and_payload() {
-        let inline_dir = TempDir::new().unwrap();
-        let pool_dir = TempDir::new().unwrap();
-        let inline = ShardSet::open_mode_with_workers(
-            inline_dir.path(),
-            2,
-            false,
-            skeg_vector::QuantKind::Int8,
-            0,
-        )
-        .unwrap();
-        let pooled = ShardSet::open_mode_with_workers(
-            pool_dir.path(),
-            2,
-            false,
-            skeg_vector::QuantKind::Int8,
-            2,
-        )
-        .unwrap();
-
-        for shards in [&inline, &pooled] {
-            shards.vindex_create("idx", 4, 0, 0).await.unwrap();
-            for id in 0..8u64 {
-                let colour = if id % 2 == 0 { "red" } else { "blue" };
-                // `parse_fields` reads whitespace-separated `key=value`, not JSON.
-                let payload = Bytes::from(format!("colour={colour} id={id}"));
-                shards
-                    .vset(
-                        "idx",
-                        id,
-                        vec![id as f32 + 1.0, 1.0, 0.0, 0.0],
-                        0,
-                        None,
-                        Some(payload),
-                    )
-                    .await
-                    .unwrap();
-            }
-        }
-
-        let query = vec![1.0, 0.0, 0.0, 0.0];
-        let filter = Filter::Eq(
-            "colour".to_owned(),
-            crate::payload::Value::Keyword("red".to_owned()),
-        );
-        let inline_hits = inline
-            .vsearch("idx", query.clone(), 8, 0, 0, true, Some(filter.clone()))
-            .await
-            .unwrap();
-        let pooled_hits = pooled
-            .vsearch("idx", query, 8, 0, 0, true, Some(filter))
-            .await
-            .unwrap();
-
-        assert!(!inline_hits.is_empty(), "the filter matched nothing");
-        assert_eq!(
-            pooled_hits, inline_hits,
-            "pooled and inline VSEARCH disagreed under a filter with payloads",
-        );
-        for hit in &inline_hits {
-            assert_eq!(hit.0 % 2, 0, "filter let a non-red id through");
-        }
-    }
-
     #[test]
     fn test_shard_routing_deterministic() {
         for n in [1usize, 2, 4, 7, 16] {
@@ -11204,214 +9995,6 @@ mod tests {
         }
     }
 
-    /// A V2 entry naming a wire kind this build does not know is an ERROR.
-    ///
-    /// This test used to assert the opposite - "unknown kind falls back to
-    /// legacy tier selection" - and pinned the dangerous behaviour as the
-    /// desired one. The fallback runs through `kind.and_then(from_wire)
-    /// .unwrap_or(tier)`, so an unreadable byte opens the index with the
-    /// PROCESS DEFAULT quantiser: no crash, no warning, every distance
-    /// computed against codes it cannot interpret. It is the same defect
-    /// `read_tier` had for the on-disk tier sidecar, in its second home.
-    ///
-    /// `None` still means "V1 format, no tier recorded", which is a real state
-    /// and legitimately takes the default. Absent and unreadable are different
-    /// things and only one of them has a safe default.
-    #[test]
-    fn registry_v2_refuses_an_unknown_kind() {
-        let dir = TempDir::new().unwrap();
-        let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&3u16.to_le_bytes());
-        bytes.extend_from_slice(b"idx");
-        bytes.extend_from_slice(&64u32.to_le_bytes());
-        bytes.push(99); // not a supported VINDEX wire kind
-        fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
-
-        let err = read_registry(dir.path()).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("99"), "must name the byte: {err}");
-    }
-
-    #[test]
-    fn a_v1_registry_still_has_no_kind_and_that_is_fine() {
-        // The old `[u32 count]` format records no tier. That is absence, not
-        // corruption, and it keeps taking the caller's default.
-        let dir = TempDir::new().unwrap();
-        let mut bytes = 1u32.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&3u16.to_le_bytes());
-        bytes.extend_from_slice(b"idx");
-        bytes.extend_from_slice(&64u32.to_le_bytes());
-        fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
-
-        let entries = read_registry(dir.path()).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].kind, None);
-    }
-
-    #[test]
-    fn an_absent_registry_is_an_empty_store() {
-        let dir = TempDir::new().unwrap();
-        assert!(read_registry(dir.path()).unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_truncated_registry_refuses_instead_of_returning_what_it_got() {
-        // "Whatever parsed cleanly" means indexes silently DISAPPEAR: three of
-        // seven entries read back as three indexes, with full confidence and
-        // no warning. That is the serve-mode failure in a different costume -
-        // partial data accepted as complete.
-        let dir = TempDir::new().unwrap();
-        let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
-        bytes.extend_from_slice(&2u32.to_le_bytes()); // claims two
-        bytes.extend_from_slice(&3u16.to_le_bytes());
-        bytes.extend_from_slice(b"one");
-        bytes.extend_from_slice(&64u32.to_le_bytes());
-        bytes.push(1);
-        bytes.extend_from_slice(&3u16.to_le_bytes()); // second entry, cut off
-        fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
-
-        let err = read_registry(dir.path()).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains('2'), "must name the count: {err}");
-    }
-
-    #[test]
-    fn trailing_bytes_after_the_last_entry_refuse() {
-        // A count that under-reports leaves data nobody reads. Either the
-        // writer or the file is wrong; both are worth stopping for.
-        let dir = TempDir::new().unwrap();
-        let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&3u16.to_le_bytes());
-        bytes.extend_from_slice(b"one");
-        bytes.extend_from_slice(&64u32.to_le_bytes());
-        bytes.push(1);
-        bytes.extend_from_slice(b"leftover");
-        fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
-        assert_eq!(
-            read_registry(dir.path()).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn an_invalid_name_refuses_instead_of_being_mangled() {
-        // `from_utf8_lossy` turns corrupt bytes into U+FFFD and carries on, so
-        // the name in the registry stops matching the directory on disk - and
-        // the index quietly cannot be reopened.
-        let dir = TempDir::new().unwrap();
-        let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&3u16.to_le_bytes());
-        bytes.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
-        bytes.extend_from_slice(&64u32.to_le_bytes());
-        bytes.push(1);
-        fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
-        assert_eq!(
-            read_registry(dir.path()).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn an_enormous_registry_refuses_without_reading_it_all() {
-        let dir = TempDir::new().unwrap();
-        fs::write(dir.path().join(VINDEX_REGISTRY), vec![0u8; 8 * 1024 * 1024]).unwrap();
-        assert_eq!(
-            read_registry(dir.path()).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn a_registry_name_that_would_escape_the_data_directory_refuses() {
-        // Valid UTF-8 is not a valid name. This string is joined onto the data
-        // directory to build a path, and it comes from a file.
-        let dir = TempDir::new().unwrap();
-        for evil in ["x/../../target", "..", "a/b", "", "n\u{0}m"] {
-            let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
-            bytes.extend_from_slice(&1u32.to_le_bytes());
-            bytes.extend_from_slice(&(evil.len() as u16).to_le_bytes());
-            bytes.extend_from_slice(evil.as_bytes());
-            bytes.extend_from_slice(&64u32.to_le_bytes());
-            bytes.push(2);
-            fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
-            assert_eq!(
-                read_registry(dir.path()).unwrap_err().kind(),
-                std::io::ErrorKind::InvalidData,
-                "must refuse {evil:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn sixteen_maximum_length_names_survive_a_round_trip() {
-        // The exact shape that broke: the reader used the 4 KiB SIDECAR bound
-        // on a file that grows with the number of indexes, while the writer had
-        // no bound at all. `validate_vindex_name` allows 255 bytes, so
-        // 8 + 16 x (2 + 255 + 4 + 1) = 4,200 - the sixteenth index wrote
-        // successfully and the next open refused to read the catalogue back.
-        let dir = TempDir::new().unwrap();
-        let names: Vec<String> = (0..16)
-            .map(|i| format!("{i:02}{}", "n".repeat(253)))
-            .collect();
-        assert!(names.iter().all(|n| n.len() == 255));
-        let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
-            .iter()
-            .map(|n| (n.as_str(), 1024usize, 2u8, IndexGeneration::LEGACY))
-            .collect();
-
-        write_registry(dir.path(), &entries).unwrap();
-        let size = fs::metadata(dir.path().join(VINDEX_REGISTRY))
-            .unwrap()
-            .len();
-        assert!(size > 4096, "the case only bites over 4 KiB, got {size}");
-
-        let back = read_registry(dir.path()).unwrap();
-        assert_eq!(back.len(), 16);
-        assert_eq!(back[15].name, names[15]);
-    }
-
-    #[test]
-    fn a_registry_over_the_shard_limit_refuses_to_be_written() {
-        // Refused at write time, not discovered at read time. What the writer
-        // is willing to publish and what the reader will accept have to be one
-        // number.
-        let dir = TempDir::new().unwrap();
-        let names: Vec<String> = (0..=MAX_VINDEXES_PER_SHARD)
-            .map(|i| format!("n{i}"))
-            .collect();
-        let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
-            .iter()
-            .map(|n| (n.as_str(), 8usize, 2u8, IndexGeneration::LEGACY))
-            .collect();
-        let err = write_registry(dir.path(), &entries).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(
-            !dir.path().join(VINDEX_REGISTRY).exists(),
-            "a refused write must not leave a file behind"
-        );
-    }
-
-    #[test]
-    fn the_writer_never_produces_what_the_reader_rejects() {
-        // The two bounds are one number, checked here rather than trusted.
-        let dir = TempDir::new().unwrap();
-        let names: Vec<String> = (0..MAX_VINDEXES_PER_SHARD)
-            .map(|i| format!("{i:04}{}", "x".repeat(251)))
-            .collect();
-        let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
-            .iter()
-            .map(|n| (n.as_str(), 1024usize, 2u8, IndexGeneration::LEGACY))
-            .collect();
-        write_registry(dir.path(), &entries).expect("the largest legal catalogue must write");
-        assert_eq!(
-            read_registry(dir.path()).expect("and must read back").len(),
-            MAX_VINDEXES_PER_SHARD
-        );
-    }
-
     /// A blob key names one COPY of one row of one incarnation of one name.
     /// Two of those differing must give two different keys, or a blob is
     /// served for a row that never wrote it.
@@ -11441,41 +10024,6 @@ mod tests {
                 assert_ne!(a, b, "{what} and {other} share a blob key");
             }
         }
-    }
-
-    /// The registry carries the generation from now on, and a file written
-    /// before it did reads as the legacy one - not as an error, and not as a
-    /// generation some other index could also mint.
-    #[test]
-    fn registry_v2_reads_as_the_legacy_generation() {
-        let dir = TempDir::new().unwrap();
-        let g = IndexGeneration::new(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
-        write_registry(dir.path(), &[("alpha", 64usize, 2u8, g)]).unwrap();
-        let back = read_registry(dir.path()).unwrap();
-        assert_eq!(back.len(), 1);
-        assert_eq!(
-            back[0].generation, g,
-            "the registry must carry the generation it was given"
-        );
-
-        // A V2 file, byte for byte as the previous version wrote it.
-        let mut buf = b"SVI2".to_vec();
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&(5u16).to_le_bytes());
-        buf.extend_from_slice(b"alpha");
-        buf.extend_from_slice(&64u32.to_le_bytes());
-        buf.push(2);
-        fs::write(dir.path().join(VINDEX_REGISTRY), &buf).unwrap();
-        let back = read_registry(dir.path()).unwrap();
-        assert_eq!(back.len(), 1, "a V2 registry still reads");
-        assert_eq!(back[0].name, "alpha");
-        assert_eq!(back[0].dim, 64);
-        assert_eq!(back[0].kind, Some(2));
-        assert_eq!(
-            back[0].generation,
-            IndexGeneration::LEGACY,
-            "an index recorded before generations existed has none"
-        );
     }
 
     /// A store written before the generation key existed keeps its blobs where
@@ -11520,25 +10068,6 @@ mod tests {
             Some(&b"colour=red"[..]),
             "a legacy index stopped finding the blobs it already had"
         );
-    }
-
-    #[test]
-    fn the_registry_round_trips_every_entry_it_was_given() {
-        let dir = TempDir::new().unwrap();
-        let g = IndexGeneration::LEGACY;
-        let entries = [
-            ("alpha", 64usize, 1u8, g),
-            ("beta", 1024, 2, g),
-            ("gamma", 8, 4, g),
-        ];
-        write_registry(dir.path(), &entries).unwrap();
-        let back = read_registry(dir.path()).unwrap();
-        assert_eq!(back.len(), 3);
-        for (i, (name, dim, kind, _)) in entries.iter().enumerate() {
-            assert_eq!(&back[i].name, name);
-            assert_eq!(back[i].dim, *dim);
-            assert_eq!(back[i].kind, Some(*kind));
-        }
     }
 
     #[tokio::test]
@@ -11619,84 +10148,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(keys, 0, "second erase is a no-op");
-    }
-
-    #[tokio::test]
-    async fn erase_tenant_drops_its_vindexes_and_leaves_no_disk_charged() {
-        const VICTIM: u128 = 7;
-        const NEIGHBOUR: u128 = 8;
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-
-        // A vector's payload blob is a KV key under the tenant's prefix. If the
-        // sweep ran before the vindex drop it would delete the blob and leave
-        // the index pointing at a hole, so the order is what this pins down.
-        for t in [VICTIM, NEIGHBOUR] {
-            let name = scope_key(t, "idx");
-            shards.vindex_create_scoped(&name, 4, 0, 0).await.unwrap();
-            for id in 0u64..8 {
-                shards
-                    .vset(
-                        &name,
-                        id,
-                        vec![0.1, 0.2, 0.3, 0.4],
-                        t,
-                        None,
-                        Some(Bytes::from_static(b"payload")),
-                    )
-                    .await
-                    .unwrap();
-            }
-            // A plain KV key alongside the vector data.
-            shards
-                .set_scoped(&scoped(t, "doc"), b"v", Durability::Kernel, t, None)
-                .await
-                .unwrap();
-        }
-
-        let (vindexes, _) = shards
-            .erase_tenant(VICTIM, Durability::Kernel)
-            .await
-            .unwrap();
-        assert!(vindexes >= 1, "the victim's vindex was dropped");
-
-        // Nothing of the victim's is left: no vindex, no key, no disk charged.
-        let names: Vec<String> = shards
-            .vindex_list()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.name)
-            .collect();
-        assert!(
-            !names.contains(&scope_key(VICTIM, "idx")),
-            "victim vindex still listed: {names:?}"
-        );
-        assert_eq!(
-            shards.get(&scoped(VICTIM, "doc")).await.unwrap(),
-            None,
-            "victim KV key survived"
-        );
-        assert_eq!(
-            shards.tenant_disk_bytes(VICTIM),
-            0,
-            "victim still charged for disk after erasure"
-        );
-
-        // The neighbour is untouched: index still listed, key still readable.
-        assert!(
-            names.contains(&scope_key(NEIGHBOUR, "idx")),
-            "neighbour vindex was collateral damage: {names:?}"
-        );
-        assert_eq!(
-            shards
-                .get(&scoped(NEIGHBOUR, "doc"))
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(b"v".as_slice()),
-            "neighbour KV key was collateral damage"
-        );
     }
 
     #[tokio::test]
@@ -11983,67 +10434,6 @@ mod tests {
         assert_eq!(shards.tenant_cache_bytes(7).await.unwrap(), 0);
     }
 
-    #[tokio::test]
-    async fn test_vector_quota_enforced_per_tenant() {
-        // A tenant at max_vectors is rejected on VSET; another tenant
-        // is unaffected; an overwrite never consumes quota; VDEL frees a slot.
-        // Indexes are tenant-scoped names, mirroring how the RESP3 handler
-        // scopes them, so ids never collide across tenants.
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx7", 4, 0, 0).await.unwrap();
-        shards.vindex_create("idx9", 4, 0, 0).await.unwrap();
-        let v = vec![1.0f32, 0.0, 0.0, 0.0];
-        let lim = Some(2u64);
-
-        shards
-            .vset("idx7", 1, v.clone(), 7, lim, None)
-            .await
-            .unwrap();
-        shards
-            .vset("idx7", 2, v.clone(), 7, lim, None)
-            .await
-            .unwrap();
-        assert_eq!(shards.tenant_vector_count(7), 2);
-
-        // A third new id exceeds the limit -> rejected, count unchanged.
-        assert!(
-            shards
-                .vset("idx7", 3, v.clone(), 7, lim, None)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            shards.tenant_vector_count(7),
-            2,
-            "rejected vset must not count"
-        );
-
-        // Overwriting an existing id is always allowed and free, even at the cap.
-        shards
-            .vset("idx7", 1, vec![0.0, 1.0, 0.0, 0.0], 7, lim, None)
-            .await
-            .unwrap();
-        assert_eq!(shards.tenant_vector_count(7), 2, "overwrite is free");
-
-        // A different tenant has its own independent budget.
-        shards
-            .vset("idx9", 1, v.clone(), 9, Some(1), None)
-            .await
-            .unwrap();
-        assert_eq!(shards.tenant_vector_count(9), 1);
-        assert_eq!(shards.tenant_vector_count(7), 2, "tenant 9 did not touch 7");
-
-        // VDEL frees a slot for tenant 7, letting a new id back in.
-        assert!(shards.vdel("idx7", 2, 7).await.unwrap());
-        assert_eq!(shards.tenant_vector_count(7), 1);
-        shards
-            .vset("idx7", 3, v.clone(), 7, lim, None)
-            .await
-            .unwrap();
-        assert_eq!(shards.tenant_vector_count(7), 2);
-    }
-
     // ── The vector quota has to survive a restart ────────────────────────
     //
     // `TenantVectorQuota` is process state: `ShardSet::open` builds it empty
@@ -12082,42 +10472,6 @@ mod tests {
     /// The cluster a row belongs to, so a fixture can spread ids over both.
     fn quota_row(id: u64) -> Vec<f32> {
         quota_vec(id, (id % 2) as usize)
-    }
-
-    #[tokio::test]
-    async fn test_quota_survives_restart() {
-        const T: u128 = 7;
-        const LIMIT: u64 = 3;
-        let dir = TempDir::new().unwrap();
-        let name = scope_key(T, "q");
-        {
-            let shards = ShardSet::open(dir.path(), 2).unwrap();
-            shards
-                .vindex_create_scoped(&name, QUOTA_DIM as u32, 1, 1)
-                .await
-                .unwrap();
-            for id in 0..LIMIT {
-                shards
-                    .vset(&name, id, quota_row(id), T, Some(LIMIT), None)
-                    .await
-                    .unwrap();
-            }
-            assert_eq!(shards.tenant_vector_count(T), LIMIT);
-        }
-
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        assert_eq!(
-            shards.tenant_vector_count(T),
-            LIMIT,
-            "the count a restart rebuilt must be what the shards hold"
-        );
-        assert!(
-            shards
-                .vset(&name, 99, quota_row(99), T, Some(LIMIT), None)
-                .await
-                .is_err(),
-            "a tenant at its limit must not get its budget back by restarting"
-        );
     }
 
     #[tokio::test]
@@ -12282,58 +10636,6 @@ mod tests {
         );
     }
 
-    /// A crash between a move's write to the destination and the delete of
-    /// its source leaves two physical copies of one logical row. The reopen
-    /// has to reconcile them to ONE, the same way the owner map does.
-    #[tokio::test]
-    async fn test_quota_crash_between_move_vset_and_vdel_reconciles_at_reopen() {
-        const T: u128 = 19;
-        const N: u64 = 60;
-        let dir = TempDir::new().unwrap();
-        let name = scope_key(T, "hm");
-        {
-            let shards = ShardSet::open(dir.path(), 2).unwrap();
-            shards
-                .vindex_create_scoped(&name, QUOTA_DIM as u32, 1, 1)
-                .await
-                .unwrap();
-            for id in 0..N {
-                shards
-                    .vset(&name, id, quota_row(id), T, Some(N), None)
-                    .await
-                    .unwrap();
-            }
-            crate::failpoint::arm(crate::failpoint::WriteFailpoint::ReshardSourceDelete);
-            let outcome = shards.reshard(&name, 0.25, 10, T).await;
-            crate::failpoint::disarm(crate::failpoint::WriteFailpoint::ReshardSourceDelete);
-            assert!(
-                crate::failpoint::fired(crate::failpoint::WriteFailpoint::ReshardSourceDelete),
-                "the failpoint never fired, so this test proved nothing"
-            );
-            assert!(outcome.is_err(), "the source delete was refused");
-            let physical: u64 = shards
-                .vindex_list()
-                .await
-                .unwrap()
-                .iter()
-                .find(|r| r.name == name)
-                .map(|r| r.n_vectors)
-                .unwrap();
-            assert!(
-                physical > N,
-                "fixture: the half-done move has to leave a duplicate \
-                 ({physical} vs {N})"
-            );
-        }
-
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        assert_eq!(
-            shards.tenant_vector_count(T),
-            N,
-            "a duplicate left by a half-done move is one logical row"
-        );
-    }
-
     #[tokio::test]
     async fn test_quota_drop_index_credits_then_restart() {
         const T: u128 = 23;
@@ -12418,142 +10720,6 @@ mod tests {
             shards.tenant_vector_count(T),
             4,
             "an orphan directory the catalogue does not name is not the tenant's"
-        );
-    }
-
-    /// A DROP credited what each shard PHYSICALLY held, and a routed index
-    /// keeps a second physical copy of every boundary row - so dropping one
-    /// gave back more slots than the tenant ever spent, `sub` saturated at
-    /// zero, and the tenant could then write a WHOLE `max_vectors` on top of
-    /// what it already held, until the next restart.
-    ///
-    /// Measured on this fixture before the fix: 70 logical rows counted, 59
-    /// replicas, 0 counted after the drop against 10 rows still on disk, then
-    /// 100 more writes accepted for 110 held under a limit of 100. The whole
-    /// sequence is client-reachable: create, reshard, overlap, drop.
-    ///
-    /// Asserted BEFORE any reopen: the reopen repairs it, and a repair that
-    /// arrives at the next restart is not a limit.
-    #[tokio::test]
-    async fn test_quota_drop_of_a_replicated_index_credits_only_what_it_charged() {
-        const T: u128 = 47;
-        const LIMIT: u64 = 100;
-        const KEPT: u64 = 10;
-        const N: u64 = 60;
-        let dir = TempDir::new().unwrap();
-        let keep = scope_key(T, "keep");
-        let rep = scope_key(T, "rep");
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        for n in [&keep, &rep] {
-            shards
-                .vindex_create_scoped(n, QUOTA_DIM as u32, 1, 1)
-                .await
-                .unwrap();
-        }
-        for id in 0..KEPT {
-            shards
-                .vset(&keep, id, quota_row(id), T, Some(LIMIT), None)
-                .await
-                .unwrap();
-        }
-        for id in 0..N {
-            shards
-                .vset(&rep, id, quota_row(id), T, Some(LIMIT), None)
-                .await
-                .unwrap();
-        }
-        shards.reshard(&rep, 0.25, 10, T).await.expect("reshard");
-        let replicated = shards.overlap(&rep, 4.0, T).await.expect("overlap");
-        assert!(replicated > 0, "fixture: the overlap has to replicate");
-        assert_eq!(shards.tenant_vector_count(T), KEPT + N);
-
-        shards.vindex_drop(&rep, T).await.unwrap();
-        assert_eq!(
-            shards.tenant_vector_count(T),
-            KEPT,
-            "the drop must give back the rows the tenant had, not the copies \
-             the index kept of them"
-        );
-
-        // And the limit still binds, without a restart being what makes it.
-        for id in KEPT..LIMIT {
-            shards
-                .vset(&keep, id, quota_row(id), T, Some(LIMIT), None)
-                .await
-                .unwrap_or_else(|e| panic!("row {id} of {LIMIT} refused: {e}"));
-        }
-        assert!(
-            shards
-                .vset(&keep, LIMIT, quota_row(LIMIT), T, Some(LIMIT), None)
-                .await
-                .is_err(),
-            "a tenant must not be able to write past its limit by dropping a \
-             replicated index"
-        );
-        assert_eq!(shards.tenant_vector_count(T), LIMIT);
-    }
-
-    /// Erasing a tenant removes every index it has, so the one number that is
-    /// certainly right afterwards is zero. The physical fragments a routed
-    /// index leaves behind cannot add up to it, and this is the GDPR path -
-    /// the count must not be a leftover of how the rows happened to be laid
-    /// out.
-    ///
-    /// A CONTROL, green before the fix as well as after, and green for the
-    /// wrong reason today: the same over-credit the test above is about
-    /// saturates at zero, which happens to be the right answer here. What it
-    /// guards is the fix - stop the shards crediting a routed index and the
-    /// erase leaves the tenant counted at 65 unless the coordinator zeroes
-    /// it, which is the opposite error and just as wrong.
-    #[tokio::test]
-    async fn test_quota_erase_tenant_zeroes_only_that_tenant() {
-        const A: u128 = 0x53;
-        const B: u128 = 0x59;
-        const N: u64 = 60;
-        let dir = TempDir::new().unwrap();
-        let a_rep = scope_key(A, "rep");
-        let a_plain = scope_key(A, "plain");
-        let b_own = scope_key(B, "own");
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        for n in [&a_rep, &a_plain, &b_own] {
-            shards
-                .vindex_create_scoped(n, QUOTA_DIM as u32, 1, 1)
-                .await
-                .unwrap();
-        }
-        for id in 0..N {
-            shards
-                .vset(&a_rep, id, quota_row(id), A, Some(500), None)
-                .await
-                .unwrap();
-        }
-        for id in 0..5 {
-            shards
-                .vset(&a_plain, id, quota_row(id), A, Some(500), None)
-                .await
-                .unwrap();
-        }
-        for id in 0..7 {
-            shards
-                .vset(&b_own, id, quota_row(id), B, Some(500), None)
-                .await
-                .unwrap();
-        }
-        shards.reshard(&a_rep, 0.25, 10, A).await.expect("reshard");
-        let replicated = shards.overlap(&a_rep, 4.0, A).await.expect("overlap");
-        assert!(replicated > 0, "fixture: the overlap has to replicate");
-        assert_eq!(shards.tenant_vector_count(A), N + 5);
-
-        shards.erase_tenant(A, Durability::Kernel).await.unwrap();
-        assert_eq!(
-            shards.tenant_vector_count(A),
-            0,
-            "an erased tenant holds nothing"
-        );
-        assert_eq!(
-            shards.tenant_vector_count(B),
-            7,
-            "and nobody else was touched"
         );
     }
 
@@ -12678,164 +10844,6 @@ mod tests {
         );
     }
 
-    /// A write that failed BETWEEN staging its blob and committing its vector
-    /// reserved a quota slot and gave it back. The rebuild must agree: the row
-    /// is not there, so the slot is free - both in this process and in the one
-    /// that opens the store next.
-    #[tokio::test]
-    async fn test_quota_retry_after_failed_insert_does_not_double_reserve() {
-        const T: u128 = 31;
-        const LIMIT: u64 = 3;
-        let dir = TempDir::new().unwrap();
-        let name = scope_key(T, "rt");
-        {
-            let shards = ShardSet::open(dir.path(), 2).unwrap();
-            shards
-                .vindex_create_scoped(&name, QUOTA_DIM as u32, 1, 1)
-                .await
-                .unwrap();
-            for id in 0..2 {
-                shards
-                    .vset(&name, id, quota_row(id), T, Some(LIMIT), None)
-                    .await
-                    .unwrap();
-            }
-            // Fail before anything is staged.
-            crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::PayloadPrepare, &name);
-            let refused = shards
-                .vset(
-                    &name,
-                    2,
-                    quota_row(2),
-                    T,
-                    Some(LIMIT),
-                    Some(Bytes::from_static(b"{\"a\":1}")),
-                )
-                .await;
-            crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::PayloadPrepare, &name);
-            assert!(refused.is_err(), "the staging was refused");
-            assert!(
-                crate::failpoint::fired_at(crate::failpoint::WriteFailpoint::PayloadPrepare, &name),
-                "the failpoint never fired, so this test proved nothing"
-            );
-            // And fail again in the window BETWEEN the staged blob and the
-            // commit that would have published the row.
-            crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::VectorCommit, &name);
-            let refused = shards
-                .vset(
-                    &name,
-                    2,
-                    quota_row(2),
-                    T,
-                    Some(LIMIT),
-                    Some(Bytes::from_static(b"{\"a\":1}")),
-                )
-                .await;
-            crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::VectorCommit, &name);
-            assert!(refused.is_err(), "the commit was refused");
-            assert!(
-                crate::failpoint::fired_at(crate::failpoint::WriteFailpoint::VectorCommit, &name),
-                "the failpoint never fired, so this test proved nothing"
-            );
-            assert_eq!(
-                shards.tenant_vector_count(T),
-                2,
-                "a refused write leaves the count where it was"
-            );
-        }
-
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        assert_eq!(
-            shards.tenant_vector_count(T),
-            2,
-            "the rebuild counts rows, not attempts"
-        );
-        shards
-            .vset(&name, 2, quota_row(2), T, Some(LIMIT), None)
-            .await
-            .expect("the slot the failed write gave back is still free after the restart");
-        assert_eq!(shards.tenant_vector_count(T), 3);
-        assert!(
-            shards
-                .vset(&name, 3, quota_row(3), T, Some(LIMIT), None)
-                .await
-                .is_err(),
-            "and the limit still binds"
-        );
-    }
-
-    /// A rebuilt count has to be a LIVE counter, not a number the open left
-    /// behind. The whole point of the rebuild is that a client which retries
-    /// after a restart gets the same answer it got before it - and that the
-    /// answer still changes when the tenant's contents do.
-    #[tokio::test]
-    async fn test_quota_rebuilt_count_still_moves_with_writes_and_deletes() {
-        const T: u128 = 43;
-        const LIMIT: u64 = 3;
-        let dir = TempDir::new().unwrap();
-        let name = scope_key(T, "lv");
-        {
-            let shards = ShardSet::open(dir.path(), 2).unwrap();
-            shards
-                .vindex_create_scoped(&name, QUOTA_DIM as u32, 1, 1)
-                .await
-                .unwrap();
-            for id in 0..LIMIT {
-                shards
-                    .vset(&name, id, quota_row(id), T, Some(LIMIT), None)
-                    .await
-                    .unwrap();
-            }
-            assert!(
-                shards
-                    .vset(&name, 9, quota_row(9), T, Some(LIMIT), None)
-                    .await
-                    .is_err(),
-                "at the limit before the restart"
-            );
-        }
-
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        // The retry a refused client makes: same request, same answer.
-        assert!(
-            shards
-                .vset(&name, 9, quota_row(9), T, Some(LIMIT), None)
-                .await
-                .is_err(),
-            "the retry after the restart gets the answer the first attempt got"
-        );
-        // An overwrite is still free, and on the hash-placed path that
-        // decision is the receiving shard's own.
-        shards
-            .vset(&name, 0, quota_row(100), T, Some(LIMIT), None)
-            .await
-            .expect("an overwrite at the limit is free");
-        assert_eq!(shards.tenant_vector_count(T), LIMIT);
-        // And the rebuilt number is a counter, not a floor: a delete frees
-        // exactly one slot and the next write takes exactly that one.
-        assert!(shards.vdel(&name, 1, T).await.unwrap());
-        assert_eq!(shards.tenant_vector_count(T), LIMIT - 1);
-        shards
-            .vset(&name, 9, quota_row(9), T, Some(LIMIT), None)
-            .await
-            .expect("the freed slot is usable");
-        assert!(
-            shards
-                .vset(&name, 10, quota_row(10), T, Some(LIMIT), None)
-                .await
-                .is_err(),
-            "and only that one"
-        );
-        drop(shards);
-
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        assert_eq!(
-            shards.tenant_vector_count(T),
-            LIMIT,
-            "the second open counts what the first one's writes and delete left"
-        );
-    }
-
     /// A corrupt semantic-router sidecar used to be a `warn!` and a skip, so
     /// the index came back UNROUTED: point ops fell through to hash placement
     /// on a store whose rows had been physically re-partitioned, and the quota
@@ -12928,57 +10936,6 @@ mod tests {
             assert!(key.contains("::"));
             assert_eq!(unscope_key(&key), (t, "myindex".to_owned()));
         }
-    }
-
-    #[tokio::test]
-    async fn test_evict_then_lazy_reopen() {
-        // Evict is non-destructive: it frees RAM but leaves the files, so the
-        // next access lazily reopens the index with its data intact.
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        // Disk-backed (backend byte 1) so it can be evicted and reopened.
-        shards.vindex_create("ev", 4, 1, 1).await.unwrap();
-        for id in 1u64..=20 {
-            let v = vec![id as f32, 0.0, 0.0, 0.0];
-            shards.vset("ev", id, v, 0, None, None).await.unwrap();
-        }
-        // Fold the delta into the on-disk graph so the data is durable across
-        // the evict (not just in the streaming WAL).
-        shards.vindex_consolidate("ev").await.unwrap();
-
-        let q = vec![20.0f32, 0.0, 0.0, 0.0];
-        let ids = |r: &[(u64, f32, Option<Bytes>)]| r.iter().map(|h| h.0).collect::<Vec<_>>();
-        let before = ids(&shards
-            .vsearch("ev", q.clone(), 5, 0, 0, false, None)
-            .await
-            .unwrap());
-        assert!(!before.is_empty());
-
-        let ctl = shards.control_handle();
-        assert!(
-            ctl.open_indices()
-                .await
-                .iter()
-                .any(|s| s.index == "ev" && s.evictable),
-            "index is resident and evictable before eviction"
-        );
-
-        // Evict frees it on every shard that held it.
-        assert!(ctl.evict(0, "ev").await.unwrap());
-        assert!(
-            ctl.open_indices().await.iter().all(|s| s.index != "ev"),
-            "evicted index must not be resident"
-        );
-        // Evicting again is a no-op (already gone everywhere).
-        assert!(!ctl.evict(0, "ev").await.unwrap());
-
-        // Next search lazily reopens it; results match the pre-evict ones.
-        let after = ids(&shards.vsearch("ev", q, 5, 0, 0, false, None).await.unwrap());
-        assert_eq!(before, after, "lazy reopen returns the same results");
-        assert!(
-            ctl.open_indices().await.iter().any(|s| s.index == "ev"),
-            "reopened index is resident again"
-        );
     }
 
     /// A source whose headroom the test dictates.
@@ -13088,122 +11045,6 @@ mod tests {
         );
     }
 
-    /// The registry is the catalogue; the resident map is a cache. An evicted
-    /// disk index is committed and still on disk, so a DROP must delete it -
-    /// not report it absent because it happens not to be in RAM right now.
-    #[tokio::test]
-    async fn dropping_an_evicted_vindex_deletes_it_instead_of_reporting_it_absent() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        // Disk-backed (backend byte 1): only these survive an evict.
-        shards.vindex_create("ev", 4, 1, 1).await.unwrap();
-        for id in 1u64..=20 {
-            let v = vec![id as f32, 0.0, 0.0, 0.0];
-            shards
-                .vset(
-                    "ev",
-                    id,
-                    v,
-                    0,
-                    None,
-                    // Payloads, because reclaiming their blobs is work the drop
-                    // can only do from the OPEN index - `live_ids` comes off the
-                    // backend. A drop that reopens must reclaim them exactly
-                    // like a drop that never evicted, and a test that checked
-                    // only the directory would not notice if it did not.
-                    Some(Bytes::from_static(b"payload")),
-                )
-                .await
-                .unwrap();
-        }
-        // Fold, so the data is in the graph rather than only in the WAL.
-        shards.vindex_consolidate("ev").await.unwrap();
-
-        // Counted rather than probed by key: the key now carries the index's
-        // generation and the row's version, so a test that rebuilt it would be
-        // checking the implementation against itself - and would go quietly
-        // vacuous the moment either changed.
-        let held = shards.payload_blobs_held(0, "ev").await.unwrap();
-        assert!(
-            held > 0,
-            "fixture: no payload blob is stored, so the reclamation \
-             assertion below would be vacuous"
-        );
-
-        let ctl = shards.control_handle();
-        assert!(
-            ctl.evict(0, "ev").await.unwrap(),
-            "fixture: the index must be resident so the evict has something to do"
-        );
-        let sdirs: Vec<_> = (0..2)
-            .map(|i| dir.path().join(format!("shard-{i}")))
-            .collect();
-        assert!(
-            sdirs
-                .iter()
-                .all(|d| read_registry(d).unwrap().iter().any(|e| e.name == "ev")),
-            "fixture: the registry must still name the evicted index, or this \
-             test is not about eviction at all"
-        );
-
-        shards.vindex_drop("ev", 0).await.unwrap();
-
-        for (i, sdir) in sdirs.iter().enumerate() {
-            assert!(
-                !read_registry(sdir).unwrap().iter().any(|e| e.name == "ev"),
-                "shard {i}: the catalogue still names a dropped vindex, so it \
-                 comes back on the next open"
-            );
-            assert!(
-                !sdir.join("vindex-ev").exists(),
-                "shard {i}: the directory of a dropped vindex is still on disk"
-            );
-        }
-        assert_eq!(
-            shards.payload_blobs_held(0, "ev").await.unwrap(),
-            0,
-            "payload blobs survived the drop of an evicted index"
-        );
-    }
-
-    /// LIST reads the resident map, so an index that is committed but evicted
-    /// vanishes from it: an operator sees a store smaller than it is, and the
-    /// existing erasure test could assert "not listed" about an index the
-    /// erasure had silently skipped.
-    #[tokio::test]
-    async fn listing_shows_a_committed_vindex_that_is_not_resident() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("cold", 4, 1, 1).await.unwrap();
-        for id in 1u64..=20 {
-            shards
-                .vset("cold", id, vec![id as f32, 0.0, 0.0, 0.0], 0, None, None)
-                .await
-                .unwrap();
-        }
-        shards.vindex_consolidate("cold").await.unwrap();
-
-        let listed = |rows: Vec<VindexRow>| rows.into_iter().find(|r| r.name == "cold");
-        let hot = listed(shards.vindex_list().await.unwrap())
-            .expect("fixture: resident before the evict");
-        assert_eq!(
-            hot.shards_resident, 2,
-            "fixture: resident on both shards before the evict"
-        );
-
-        let ctl = shards.control_handle();
-        assert!(ctl.evict(0, "cold").await.unwrap(), "fixture: was resident");
-
-        let cold = listed(shards.vindex_list().await.unwrap())
-            .expect("a committed index must be listed even when nothing is resident");
-        assert_eq!(
-            (cold.shards_resident, cold.shards_total),
-            (0, 2),
-            "the row must say the numbers below it were not read from anywhere"
-        );
-        assert_eq!(cold.dim, 4, "dim is knowable from the catalogue alone");
-    }
-
     /// CHECK answered `Problems(vec![])` - "nothing wrong" - for any index it
     /// did not find in the resident map. An fsck that reports clean about a
     /// thing it never opened is the false green the command exists to prevent.
@@ -13234,64 +11075,6 @@ mod tests {
         );
     }
 
-    /// `resident=k/n` is only worth printing if `n` is the store's shard count.
-    /// Counting the shards that ANSWERED makes an index open on three shards of
-    /// four read as 3/3 - complete - which is the exact failure the field was
-    /// added to prevent, one level up.
-    ///
-    /// The state is built by evicting ONE shard, which is the ordinary way an
-    /// index ends up unevenly resident. It used to be built from a create that
-    /// failed on one shard; that is no longer constructible, because such a
-    /// create is now undone.
-    #[tokio::test]
-    async fn an_unevenly_resident_index_does_not_read_as_complete() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 4).unwrap();
-        shards.vindex_create("part", 4, 1, 1).await.unwrap();
-        for id in 0u64..16 {
-            shards
-                .vset("part", id, vec![id as f32, 0.0, 0.0, 0.0], 0, None, None)
-                .await
-                .unwrap();
-        }
-        shards.vindex_consolidate("part").await.unwrap();
-
-        let row_now = |rows: Vec<VindexRow>| {
-            rows.into_iter()
-                .find(|r| r.name == "part")
-                .expect("the index is listed")
-        };
-        let full = row_now(shards.vindex_list().await.unwrap());
-        assert_eq!(
-            (full.shards_resident, full.shards_total),
-            (4, 4),
-            "fixture: resident everywhere before the evict"
-        );
-
-        assert!(
-            matches!(
-                shards
-                    .call(
-                        2,
-                        ShardReq::Evict {
-                            name: "part".into()
-                        }
-                    )
-                    .await
-                    .unwrap(),
-                ShardResp::Evicted(true)
-            ),
-            "fixture: shard 2 held it and released it"
-        );
-
-        let uneven = row_now(shards.vindex_list().await.unwrap());
-        assert_eq!(
-            (uneven.shards_resident, uneven.shards_total),
-            (3, 4),
-            "an index open on three shards of four must not read as complete"
-        );
-    }
-
     /// Set `shard-N` read-only so any operation that must write there fails,
     /// while the other shards succeed. That is the fan-out partial failure.
     #[cfg(test)]
@@ -13310,347 +11093,6 @@ mod tests {
             .into_iter()
             .find(|e| e.name == name)
             .map(|e| e.dim)
-    }
-
-    /// A CREATE that fails on one shard commits on the others and rolls nothing
-    /// back, so the store keeps an index the client was told does not exist -
-    /// and it accepts writes. Recreating the name then splits the catalogue:
-    /// the shard that failed takes the new dim, the rest keep the old one, and
-    /// LIST reports whichever it aggregated first as if the store agreed.
-    #[tokio::test]
-    async fn a_create_that_fails_on_one_shard_leaves_nothing_behind() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 4).unwrap();
-        set_shard_writable(dir.path(), 2, false);
-        assert!(
-            shards.vindex_create("x", 4, 1, 1).await.is_err(),
-            "fixture: the create must fail on the read-only shard"
-        );
-        set_shard_writable(dir.path(), 2, true);
-
-        for shard in 0..4 {
-            assert_eq!(
-                registry_dim(dir.path(), shard, "x"),
-                None,
-                "shard {shard} kept an index whose creation was refused"
-            );
-        }
-        assert!(
-            shards
-                .vset("x", 0, vec![1.0; 4], 0, None, None)
-                .await
-                .is_err(),
-            "a refused index accepted a write"
-        );
-
-        // And the name is clean enough to be created again, with a different
-        // shape, without splitting the catalogue.
-        shards.vindex_create("x", 8, 1, 1).await.unwrap();
-        for shard in 0..4 {
-            assert_eq!(
-                registry_dim(dir.path(), shard, "x"),
-                Some(8),
-                "shard {shard} disagrees about the dim of a freshly created index"
-            );
-        }
-    }
-
-    /// Recovery removes the registry entry and the directory, then sweeps the
-    /// blobs. A crash in that gap leaves the entry already gone, so the NEXT
-    /// open counts zero shards holding the name, decides there is nothing to
-    /// do, clears the record - and the blobs are orphaned for good. The sweep
-    /// must not be conditional on the entry still being there.
-    #[tokio::test]
-    async fn blobs_survive_a_crash_between_removing_the_index_and_sweeping_them() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 3).unwrap();
-        shards.vindex_create("gone", 4, 1, 1).await.unwrap();
-        for id in 0u64..15 {
-            shards
-                .vset(
-                    "gone",
-                    id,
-                    vec![id as f32, 1.0, 1.0, 1.0],
-                    0,
-                    None,
-                    Some(Bytes::from_static(b"payload")),
-                )
-                .await
-                .unwrap();
-        }
-        shards.vindex_consolidate("gone").await.unwrap();
-        assert!(
-            shards.payload_blobs_held(0, "gone").await.unwrap() > 0,
-            "fixture: some blob is stored"
-        );
-        drop(shards);
-
-        // The state a crash mid-recovery leaves: the record still standing, the
-        // catalogue entries and directories already gone, the blobs untouched.
-        crate::catalog_intent::record(dir.path(), crate::catalog_intent::Op::Drop, "gone").unwrap();
-        for shard in 0..3 {
-            let sdir = dir.path().join(format!("shard-{shard}"));
-            persist_registry_removing(&sdir, &RwLock::new(VindexSet::new()), Some("gone")).unwrap();
-            remove_vindex_dir(&sdir, "gone");
-        }
-
-        let reopened = ShardSet::open(dir.path(), 3).unwrap();
-        assert_eq!(
-            reopened.payload_blobs_held(0, "gone").await.unwrap(),
-            0,
-            "blobs were orphaned by a crash mid-recovery"
-        );
-    }
-
-    /// The other half of the same rule: a store left genuinely half-dropped
-    /// cannot be made consistent by a reader, so a read-only open refuses and
-    /// names what is wrong instead of serving around it.
-    #[tokio::test]
-    async fn serve_mode_refuses_a_store_with_a_half_finished_fanout() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 3).unwrap();
-        shards.vindex_create("half", 4, 1, 1).await.unwrap();
-        for id in 0u64..12 {
-            shards
-                .vset("half", id, vec![id as f32, 1.0, 1.0, 1.0], 0, None, None)
-                .await
-                .unwrap();
-        }
-        shards.vindex_consolidate("half").await.unwrap();
-
-        set_shard_writable(dir.path(), 0, false);
-        assert!(
-            shards.vindex_drop("half", 0).await.is_err(),
-            "fixture: shard 0 cannot commit, the other two do"
-        );
-        set_shard_writable(dir.path(), 0, true);
-        assert_eq!(
-            registry_dim(dir.path(), 0, "half"),
-            Some(4),
-            "fixture: exactly one shard still holds it"
-        );
-        drop(shards);
-
-        let msg = match ShardSet::open_mode(dir.path(), 3, true, QuantKind::TurboQuant { bits: 2 })
-        {
-            Ok(_) => panic!("a reader must not serve around a half-finished fan-out"),
-            Err(e) => e.to_string(),
-        };
-        assert!(
-            msg.contains("half"),
-            "the refusal must name the index: {msg}"
-        );
-    }
-
-    /// A read-only open cannot resolve, but it can DECIDE - reading registries
-    /// writes nothing. Declining to serve every in-flight name hides an index a
-    /// refused drop left whole, which is a healthy index missing from serve mode
-    /// for no reason.
-    #[tokio::test]
-    async fn serve_mode_still_serves_an_index_whose_drop_was_refused() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 3).unwrap();
-        shards.vindex_create("kept", 4, 1, 1).await.unwrap();
-        for id in 0u64..15 {
-            shards
-                .vset("kept", id, vec![id as f32, 1.0, 1.0, 1.0], 0, None, None)
-                .await
-                .unwrap();
-        }
-        shards.vindex_consolidate("kept").await.unwrap();
-        for shard in 0..3 {
-            set_shard_writable(dir.path(), shard, false);
-        }
-        assert!(
-            shards.vindex_drop("kept", 0).await.is_err(),
-            "fixture: no shard can commit the removal"
-        );
-        for shard in 0..3 {
-            set_shard_writable(dir.path(), shard, true);
-        }
-        drop(shards);
-        eprintln!(
-            "SONDA intent dopo il drop rifiutato: {:?}",
-            crate::catalog_intent::pending(dir.path())
-        );
-
-        let serve =
-            ShardSet::open_mode(dir.path(), 3, true, QuantKind::TurboQuant { bits: 2 }).unwrap();
-        eprintln!(
-            "SONDA residente subito dopo l'apertura: {:?}",
-            serve
-                .vindex_list()
-                .await
-                .unwrap()
-                .iter()
-                .map(|r| format!("{} resident={}", r.name, r.shards_resident))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            serve
-                .vsearch("kept", vec![1.0; 4], 15, 0, 0, false, None)
-                .await
-                .unwrap()
-                .len(),
-            15,
-            "serve mode hid an index that a refused drop left whole"
-        );
-    }
-
-    /// A DROP refused by EVERY shard removed nothing, and the caller was told
-    /// so. Finishing it at the next open would turn a refused deletion into a
-    /// silent one - and it is not a corner: on a single-shard store every
-    /// failed drop looks like this. It is the reason the record names the
-    /// operation instead of just the name.
-    #[tokio::test]
-    async fn a_drop_refused_everywhere_leaves_the_index_whole() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 3).unwrap();
-        shards.vindex_create("whole", 4, 1, 1).await.unwrap();
-        for id in 0u64..15 {
-            shards
-                .vset("whole", id, vec![id as f32, 1.0, 1.0, 1.0], 0, None, None)
-                .await
-                .unwrap();
-        }
-        shards.vindex_consolidate("whole").await.unwrap();
-
-        for shard in 0..3 {
-            set_shard_writable(dir.path(), shard, false);
-        }
-        assert!(
-            shards.vindex_drop("whole", 0).await.is_err(),
-            "fixture: no shard can commit the removal"
-        );
-        for shard in 0..3 {
-            set_shard_writable(dir.path(), shard, true);
-            assert_eq!(
-                registry_dim(dir.path(), shard, "whole"),
-                Some(4),
-                "fixture: shard {shard} still has it, so nothing was removed"
-            );
-        }
-        drop(shards);
-
-        let reopened = ShardSet::open(dir.path(), 3).unwrap();
-        for shard in 0..3 {
-            assert_eq!(
-                registry_dim(dir.path(), shard, "whole"),
-                Some(4),
-                "shard {shard} completed a drop that never started"
-            );
-        }
-        assert_eq!(
-            reopened
-                .vsearch("whole", vec![1.0; 4], 15, 0, 0, false, None)
-                .await
-                .unwrap()
-                .len(),
-            15,
-            "every row of a refused drop must still be there"
-        );
-    }
-
-    /// A DROP that fails on one shard has already removed the data from the
-    /// others; it cannot be undone, so it has to be finished. Until it is, the
-    /// remainder is a zombie: unreachable through search, still on disk, still
-    /// in that shard's catalogue, and back at the next open.
-    #[tokio::test]
-    async fn a_drop_that_fails_on_one_shard_is_finished_at_the_next_open() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 4).unwrap();
-        shards.vindex_create("y", 4, 1, 1).await.unwrap();
-        for id in 0u64..12 {
-            shards
-                .vset(
-                    "y",
-                    id,
-                    vec![id as f32, 1.0, 1.0, 1.0],
-                    0,
-                    None,
-                    Some(Bytes::from_static(b"payload")),
-                )
-                .await
-                .unwrap();
-        }
-        shards.vindex_consolidate("y").await.unwrap();
-        assert!(
-            shards.payload_blobs_held(0, "y").await.unwrap() > 0,
-            "fixture: no blob is stored, so the reclamation check is vacuous"
-        );
-
-        set_shard_writable(dir.path(), 0, false);
-        assert!(
-            shards.vindex_drop("y", 0).await.is_err(),
-            "fixture: the drop must fail on the read-only shard"
-        );
-        set_shard_writable(dir.path(), 0, true);
-        assert_eq!(
-            registry_dim(dir.path(), 0, "y"),
-            Some(4),
-            "fixture: shard 0 is the one that kept it"
-        );
-        drop(shards);
-
-        let reopened = ShardSet::open(dir.path(), 4).unwrap();
-        for shard in 0..4 {
-            assert_eq!(
-                registry_dim(dir.path(), shard, "y"),
-                None,
-                "shard {shard} brought a half-dropped index back"
-            );
-        }
-        assert!(
-            reopened
-                .vsearch("y", vec![1.0; 4], 5, 0, 0, false, None)
-                .await
-                .is_err(),
-            "a half-dropped index is searchable again after a restart"
-        );
-        assert_eq!(
-            reopened.payload_blobs_held(0, "y").await.unwrap(),
-            0,
-            "the blobs of a finished drop outlived its index"
-        );
-    }
-
-    /// An unreadable registry is the single most useful thing CHECK could ever
-    /// tell an operator, so it must arrive as a FINDING, not as an error that
-    /// takes the whole report down with it. The fail-closed rule is about not
-    /// returning a short answer that looks complete; a report which names the
-    /// damage is complete.
-    #[tokio::test]
-    async fn check_reports_an_unreadable_registry_instead_of_going_dark() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("cold", 4, 1, 1).await.unwrap();
-        shards
-            .vset("cold", 1, vec![1.0, 0.0, 0.0, 0.0], 0, None, None)
-            .await
-            .unwrap();
-        shards.vindex_consolidate("cold").await.unwrap();
-        let ctl = shards.control_handle();
-        assert!(ctl.evict(0, "cold").await.unwrap(), "fixture: was resident");
-
-        // Break the catalogue on shard 0 only, so the coordinator still knows
-        // the index exists and the report has something to be wrong about.
-        let reg = dir.path().join("shard-0").join(VINDEX_REGISTRY);
-        assert!(reg.exists(), "fixture: shard 0 has a registry to break");
-        std::fs::write(&reg, b"not a registry").unwrap();
-
-        let lines = shards
-            .check("cold")
-            .await
-            .expect("an unreadable registry is a finding, not a dead report");
-        assert!(
-            lines.iter().any(|l| l.contains("registry")),
-            "check said nothing about a registry it could not read: {lines:?}"
-        );
-        assert!(
-            !lines.iter().any(|l| l.contains("missing on shard")),
-            "an unreadable shard is UNKNOWN, not missing; saying missing sends \
-             the operator after the wrong fault: {lines:?}"
-        );
     }
 
     /// HEALTH answered "no such vindex" for an index that is committed on every
@@ -13693,149 +11135,6 @@ mod tests {
             lines.iter().any(|l| l.starts_with("not_assessed ")),
             "state must name what it could not read: {lines:?}"
         );
-    }
-
-    /// A committed index whose files will not open is still committed: it is in
-    /// the catalogue, it occupies disk, and no client can get rid of it. Reading
-    /// "cannot open" as "does not exist" left the entry unremovable forever -
-    /// the store had a row nobody could delete, and a tenant erasure returned
-    /// success with the vectors on disk.
-    #[tokio::test]
-    async fn dropping_a_committed_vindex_that_will_not_open_still_removes_it() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("orph", 4, 1, 1).await.unwrap();
-        // A second index whose name has the first as a PREFIX. Reclaiming blobs
-        // by key prefix would take this one's too: the key is
-        // `tenant | marker | name | id`, with nothing between name and id.
-        shards.vindex_create("orph2", 4, 1, 1).await.unwrap();
-        for name in ["orph", "orph2"] {
-            for id in 1u64..=12 {
-                shards
-                    .vset(
-                        name,
-                        id,
-                        vec![id as f32, 0.0, 0.0, 0.0],
-                        0,
-                        None,
-                        Some(Bytes::from_static(b"payload")),
-                    )
-                    .await
-                    .unwrap();
-            }
-            shards.vindex_consolidate(name).await.unwrap();
-        }
-
-        let sibling_before = shards.payload_blobs_held(0, "orph2").await.unwrap();
-        assert!(
-            shards.payload_blobs_held(0, "orph").await.unwrap() > 0 && sibling_before > 0,
-            "fixture: one of the two indexes stored no blob, so this test \
-             could not tell them apart"
-        );
-
-        let ctl = shards.control_handle();
-        assert!(ctl.evict(0, "orph").await.unwrap(), "fixture: was resident");
-
-        // Break it on disk: every graph the index would load, filled with bytes
-        // that are not a graph.
-        let mut broken = 0usize;
-        for i in 0..2 {
-            let vdir = dir.path().join(format!("shard-{i}")).join("vindex-orph");
-            let mut stack = vec![vdir];
-            while let Some(d) = stack.pop() {
-                for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.file_name().is_some_and(|n| n == "graph.vmn") {
-                        std::fs::write(&p, b"not a graph").unwrap();
-                        broken += 1;
-                    }
-                }
-            }
-        }
-        assert!(broken > 0, "fixture: found no graph to break");
-
-        shards.vindex_drop("orph", 0).await.unwrap();
-
-        for i in 0..2 {
-            let sdir = dir.path().join(format!("shard-{i}"));
-            assert!(
-                !read_registry(&sdir)
-                    .unwrap()
-                    .iter()
-                    .any(|e| e.name == "orph"),
-                "shard {i}: the catalogue still names an index nobody can remove"
-            );
-            assert!(
-                !sdir.join("vindex-orph").exists(),
-                "shard {i}: the unopenable index still occupies disk"
-            );
-        }
-        assert_eq!(
-            shards.payload_blobs_held(0, "orph").await.unwrap(),
-            0,
-            "payload blobs outlived the index they belonged to"
-        );
-        assert_eq!(
-            shards.payload_blobs_held(0, "orph2").await.unwrap(),
-            sibling_before,
-            "dropping 'orph' took blobs of 'orph2', whose name it prefixes"
-        );
-    }
-
-    /// The erasure path walks the resident map, so a tenant's evicted index is
-    /// never even attempted: the KV sweep deletes its payload blobs, the call
-    /// reports success, and the vectors stay on disk. The existing erasure test
-    /// cannot see this - it builds a flat index, which cannot be evicted.
-    #[tokio::test]
-    async fn erasing_a_tenant_erases_its_evicted_vindexes_too() {
-        const VICTIM: u128 = 7;
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        let name = scope_key(VICTIM, "idx");
-        shards.vindex_create_scoped(&name, 4, 1, 1).await.unwrap();
-        for id in 0u64..20 {
-            shards
-                .vset(
-                    &name,
-                    id,
-                    vec![id as f32, 0.2, 0.3, 0.4],
-                    VICTIM,
-                    None,
-                    Some(Bytes::from_static(b"payload")),
-                )
-                .await
-                .unwrap();
-        }
-        shards.vindex_consolidate(&name).await.unwrap();
-
-        let ctl = shards.control_handle();
-        assert!(
-            ctl.evict(VICTIM, "idx").await.unwrap(),
-            "fixture: the index must be resident so the evict has something to do"
-        );
-
-        let (vindexes, _) = shards
-            .erase_tenant(VICTIM, Durability::Kernel)
-            .await
-            .unwrap();
-        assert!(
-            vindexes >= 1,
-            "erasure reported no vindex for a tenant that owns one on disk"
-        );
-
-        for i in 0..2 {
-            let sdir = dir.path().join(format!("shard-{i}"));
-            assert!(
-                !sdir.join(format!("vindex-{name}")).exists(),
-                "shard {i}: the erased tenant's vectors are still on disk"
-            );
-            assert!(
-                !read_registry(&sdir).unwrap().iter().any(|e| e.name == name),
-                "shard {i}: the catalogue still names the erased tenant's index"
-            );
-        }
     }
 
     /// Scale-to-zero: a fleet of K disk-backed tenant indices, all resident,
@@ -13903,71 +11202,6 @@ mod tests {
         assert!(
             ctl.open_indices().await.iter().any(|s| s.index == "t9"),
             "reopened tenant is resident again"
-        );
-    }
-
-    #[tokio::test]
-    async fn create_after_evict_keeps_evicted_reopenable() {
-        // Regression: persist_registry used to rebuild from the resident map, so a
-        // create/drop after an evict rewrote the registry WITHOUT the evicted
-        // vindex -> its dir stayed but it was no longer reopenable ("not found").
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        for n in ["a", "b"] {
-            shards.vindex_create(n, 4, 1, 1).await.unwrap(); // disk-backed
-            for id in 1u64..=20 {
-                shards
-                    .vset(n, id, vec![id as f32, 0., 0., 0.], 0, None, None)
-                    .await
-                    .unwrap();
-            }
-            shards.vindex_consolidate(n).await.unwrap();
-        }
-        shards.control_handle().evict(0, "a").await.unwrap(); // a: out of map, dir stays
-        shards.vindex_create("c", 4, 1, 1).await.unwrap(); // triggers persist_registry (the bug trigger)
-
-        // Without the fix, "a" was dropped from the registry here -> not found.
-        let q = vec![20.0f32, 0., 0., 0.];
-        let hits = shards.vsearch("a", q, 5, 0, 0, false, None).await.unwrap();
-        assert!(
-            !hits.is_empty(),
-            "evicted 'a' must reopen after an intervening create"
-        );
-    }
-
-    #[tokio::test]
-    async fn evicted_vindex_survives_restart() {
-        // The registry (not the resident map) is the source of truth for restart
-        // recovery. An evicted vindex - out of the map, files + registry entry
-        // still on disk - whose registry entry survived an intervening create
-        // must come back on a full restart. Guards the registry-as-truth fix
-        // across process boundaries, not just in-process lazy reopen.
-        let dir = TempDir::new().unwrap();
-        let base = dir.path().to_owned();
-        {
-            let shards = ShardSet::open(&base, 2).unwrap();
-            for n in ["a", "b"] {
-                shards.vindex_create(n, 4, 1, 1).await.unwrap(); // disk-backed
-                for id in 1u64..=20 {
-                    shards
-                        .vset(n, id, vec![id as f32, 0., 0., 0.], 0, None, None)
-                        .await
-                        .unwrap();
-                }
-                shards.vindex_consolidate(n).await.unwrap();
-            }
-            shards.control_handle().evict(0, "a").await.unwrap(); // a: out of map, files + registry stay
-            shards.vindex_create("c", 4, 1, 1).await.unwrap(); // rewrites the registry (must keep "a")
-            // shards dropped here: worker threads flush and exit.
-        }
-
-        // Restart: recover_vindexes must reopen "a" from the registry.
-        let shards = ShardSet::open(&base, 2).unwrap();
-        let q = vec![20.0f32, 0., 0., 0.];
-        let hits = shards.vsearch("a", q, 5, 0, 0, false, None).await.unwrap();
-        assert!(
-            !hits.is_empty(),
-            "evicted-then-restarted 'a' must recover from the registry"
         );
     }
 
@@ -14191,275 +11425,6 @@ mod tests {
             .collect()
     }
 
-    // A disk-backed VINDEX must survive a server restart - its files plus
-    // the registry plus the WAL recover the full live set.
-    #[tokio::test]
-    async fn test_vindex_disk_survives_restart() {
-        let dir = TempDir::new().unwrap();
-        let base = dir.path().to_owned();
-        {
-            let shards = ShardSet::open(&base, 4).unwrap();
-            // backend=1 -> disk Vamana.
-            shards.vindex_create("persist", 64, 0, 1).await.unwrap();
-            for id in 0u64..150 {
-                shards
-                    .vset("persist", id, tvec(id + 1), 0, None, None)
-                    .await
-                    .unwrap();
-            }
-            // `shards` dropped here: worker threads flush and exit.
-        }
-
-        // Restart: a fresh ShardSet on the same dir recovers the disk VINDEX
-        // from the registry + WAL.
-        let shards = ShardSet::open(&base, 4).unwrap();
-        let hits = shards
-            .vsearch("persist", tvec(89), 5, 0, 0, false, None)
-            .await
-            .unwrap();
-        assert_eq!(hits[0].0, 88, "disk VINDEX must be recovered after restart");
-        // A flat VINDEX, by contrast, is in-RAM and would not survive - so the
-        // recovered set contains exactly the disk-backed index.
-        assert!(shards.vget("persist", 42).await.unwrap().is_some());
-    }
-
-    // VINDEX.CONSOLIDATE folds a disk index's streaming delta into the graph;
-    // the same vectors are still searchable afterwards.
-    #[tokio::test]
-    async fn test_vindex_consolidate() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // disk
-        for id in 0u64..200 {
-            shards
-                .vset("idx", id, tvec(id + 1), 0, None, None)
-                .await
-                .unwrap();
-        }
-        shards.vindex_consolidate("idx").await.unwrap();
-        let hits = shards
-            .vsearch("idx", tvec(90), 5, 0, 0, false, None)
-            .await
-            .unwrap();
-        assert_eq!(hits[0].0, 89, "nearest still found after consolidate");
-        // Consolidate is idempotent and a no-op on flat indices.
-        shards.vindex_consolidate("idx").await.unwrap();
-        shards.vindex_create("flat", 64, 0, 0).await.unwrap();
-        shards.vindex_consolidate("flat").await.unwrap();
-    }
-
-    /// An explicit `SKEG.VINDEX.CONSOLIDATE` must not block reads on that vindex
-    /// for the duration of the rebuild.
-    ///
-    /// The idle path already builds off-thread via `off_thread_maintenance`
-    /// (brief write lock for begin, `spawn_blocking` for the build, brief lock
-    /// for finish). The explicit command instead called
-    /// `arc.write().backend.consolidate()`, holding the per-vindex write lock
-    /// for the WHOLE rebuild: every query to that vindex queued behind it. On a
-    /// public service taking nightly updates that is minutes of stalled reads.
-    ///
-    /// Timing-based on purpose: the property under test IS "reads proceed while
-    /// the build runs", and there is no way to observe that structurally from
-    /// outside. The margin is wide (a search must be at least 5x faster than the
-    /// consolidate) so it does not flake on a loaded machine.
-    #[tokio::test]
-    async fn explicit_consolidate_does_not_block_reads() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 1).unwrap();
-        shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // disk
-        // Enough vectors that the rebuild is measurably slower than a search.
-        for id in 0u64..4000 {
-            shards
-                .vset("idx", id, tvec(id + 1), 0, None, None)
-                .await
-                .unwrap();
-        }
-
-        let reader = {
-            let s = shards.clone();
-            tokio::spawn(async move {
-                let mut worst = std::time::Duration::ZERO;
-                for i in 0..40u64 {
-                    let t = std::time::Instant::now();
-                    s.vsearch("idx", tvec(i * 7 + 1), 5, 0, 0, false, None)
-                        .await
-                        .unwrap();
-                    worst = worst.max(t.elapsed());
-                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                }
-                worst
-            })
-        };
-
-        let t0 = std::time::Instant::now();
-        shards.vindex_consolidate("idx").await.unwrap();
-        let consolidate = t0.elapsed();
-        let worst_read = reader.await.unwrap();
-
-        assert!(
-            worst_read * 5 < consolidate,
-            "a read waited {worst_read:?} while the consolidate took \
-             {consolidate:?}: the write lock is held for the whole rebuild"
-        );
-
-        // and the result must stay correct
-        let hits = shards
-            .vsearch("idx", tvec(90), 5, 0, 0, false, None)
-            .await
-            .unwrap();
-        assert_eq!(hits[0].0, 89, "nearest neighbour still found");
-    }
-
-    // The off-thread maintenance helper drives a runs-merge and a delete-patch
-    // through VectorBackend end to end: runs fold to one, dead base rows are
-    // reclaimed, and liveness is correct throughout. Exercises the exact server
-    // wiring (delegation + begin/build/finish orchestration), not just the
-    // engine primitives.
-    /// `maintenance_tick` picks one operation per vindex per tick, in a fixed
-    /// priority order, and tells the caller whether it consolidated. That
-    /// return value is what resets idle tracking, so a wrong one silently
-    /// breaks the idle fold. Nothing else exercises this function: the idle
-    /// loop that calls it runs on a timer.
-    /// A set written with N shards must be DISCOVERED as N. Read-only serve
-    /// mode hardcoded 1 and served an eighth of an eight-shard index without
-    /// an error, a warning, or a hint - answering every query confidently
-    /// with 12% of the data.
-    #[tokio::test]
-    async fn shard_count_is_discovered_from_disk_not_assumed() {
-        let dir = TempDir::new().unwrap();
-        {
-            let shards = ShardSet::open_mode_with_workers(
-                dir.path(),
-                8,
-                false,
-                skeg_vector::QuantKind::TurboQuant { bits: 2 },
-                1,
-            )
-            .unwrap();
-            shards.vindex_create("sd", 8, 4, 1).await.unwrap();
-            for id in 0..800u64 {
-                let mut v = vec![0.05f32; 8];
-                v[(id % 4) as usize] = 1.0;
-                shards.vset("sd", id, v, 0, None, None).await.unwrap();
-            }
-        }
-        let layout = crate::layout_manifest::LayoutManifest::open_or_migrate(
-            dir.path(),
-            crate::layout_manifest::OpenMode::ReadOnly,
-        )
-        .unwrap();
-        assert_eq!(
-            layout.shard_count().get(),
-            8,
-            "an eight-shard set must report eight shards"
-        );
-        // Reopening sees every row; the old hardcoded 1 would see an eighth.
-        let n = layout.shard_count().get();
-        let re = ShardSet::open_mode_with_workers(
-            dir.path(),
-            n,
-            false,
-            skeg_vector::QuantKind::TurboQuant { bits: 2 },
-            1,
-        )
-        .unwrap();
-        let rows = re.vindex_list().await.unwrap();
-        let total: u64 = rows
-            .iter()
-            .filter(|r| r.name == "sd")
-            .map(|r| r.n_vectors)
-            .sum();
-        assert_eq!(total, 800, "reopen lost rows: saw {total} of 800");
-        // Fail-closed: an absent or holed layout is an ERROR, never a guess.
-        assert!(
-            crate::layout_manifest::LayoutManifest::open_or_migrate(
-                &dir.path().join("nope"),
-                crate::layout_manifest::OpenMode::ReadOnly,
-            )
-            .is_err()
-        );
-        std::fs::remove_dir_all(dir.path().join("shard-3")).unwrap();
-        let holed = crate::layout_manifest::LayoutManifest::open_or_migrate(
-            dir.path(),
-            crate::layout_manifest::OpenMode::ReadOnly,
-        );
-        assert!(
-            holed.is_err(),
-            "a gap in the numbering must not be served around"
-        );
-    }
-
-    /// Two heavy jobs must not run on the same vindex at once. The engine's
-    /// comments assumed it; nothing enforced it, so an explicit command could
-    /// overlap the automatic loop on the same runs.
-    #[tokio::test]
-    async fn one_heavy_job_per_vindex() {
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-t");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            64,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.set_auto_flush(false);
-        for id in 0u64..4000 {
-            idx.insert(id, &tvec(id + 1)).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-        // Hold the vindex's heavy gate, as an in-flight job would.
-        // Clone the handle, DROP the read lock, then acquire: exactly the
-        // discipline the production path follows.
-        let gate = Arc::clone(&arc.read().heavy);
-        let held = gate.acquire_owned().await.unwrap();
-        let d = vdir.clone();
-        let outcome = off_thread_maintenance(
-            &arc,
-            "consolidate",
-            0,
-            |b| b.consolidate_begin(),
-            move |job| job.build(&d),
-            |b, built| b.consolidate_finish(built),
-        )
-        .await;
-        assert_eq!(
-            outcome,
-            MaintenanceOutcome::BudgetBusy,
-            "a second heavy job started while one was in flight"
-        );
-        // A flush is NOT gated: it must still run alongside.
-        {
-            let mut g = arc.write();
-            for id in 100_000u64..(100_000 + FLUSH_ROWS as u64 + 50) {
-                let v = tvec(id);
-                g.backend
-                    .insert(id, &v, VectorVersion::LEGACY, PayloadRef::Unchanged)
-                    .unwrap();
-            }
-        }
-        let d = vdir.clone();
-        let flushed = off_thread_maintenance(
-            &arc,
-            "flush",
-            0,
-            |b| b.flush_begin(),
-            move |job| job.build(&d),
-            |b, built| b.flush_finish(built),
-        )
-        .await;
-        assert_eq!(
-            flushed,
-            MaintenanceOutcome::Ran,
-            "the flush queued behind a heavy job it is meant to coexist with"
-        );
-        drop(held);
-    }
-
     // ---- the ladder's decision, as a decision ----
     //
     // What matters about the ladder is WHICH rung it picks and in what order,
@@ -14478,842 +11443,6 @@ mod tests {
             base,
             flush_streak: 0,
         }
-    }
-
-    #[test]
-    fn a_quiet_index_schedules_nothing() {
-        assert!(ladder_plan(&st(0, 0, 0, 0, 10_000), 4096).is_empty());
-    }
-
-    #[test]
-    fn a_full_delta_flushes() {
-        assert_eq!(
-            ladder_plan(&st(5000, 0, 0, 0, 10_000), 4096),
-            vec![Rung::Flush]
-        );
-    }
-
-    #[test]
-    fn wal_pressure_without_a_delta_does_not_plan_an_impossible_flush() {
-        let mut s = st(0, 0, 0, 0, 10_000);
-        s.wal_records = 5000;
-        assert!(!ladder_plan(&s, 4096).contains(&Rung::Flush));
-    }
-
-    #[test]
-    fn the_flush_wins_the_tick_when_both_are_due() {
-        // The flush is the cheapest rung and it bounds the RAM delta, so it
-        // goes first - once.
-        let plan = ladder_plan(&st(5000, 4, 4000, 0, 10_000), 4096);
-        assert_eq!(plan.first(), Some(&Rung::Flush));
-    }
-
-    #[test]
-    fn the_merge_goes_first_once_the_flush_has_already_won_a_tick() {
-        // The anti-starvation rule: a permanently hot flush cannot hold the
-        // tick forever while runs pile up. Measured cost of getting this
-        // wrong: 0 -> 33 runs over ten turnovers, with recall falling
-        // 0.9925 -> 0.7180 alongside (mechanism never isolated - see
-        // `ladder_plan`).
-        let mut s = st(5000, 4, 4000, 0, 10_000);
-        s.flush_streak = 1;
-        assert_eq!(ladder_plan(&s, 4096).first(), Some(&Rung::RunsMerge));
-    }
-
-    #[test]
-    fn a_declined_merge_falls_through_to_the_flush() {
-        // `NotNeeded` means the exact check found nothing worth rewriting.
-        // The tick must not be consumed by a refusal - the flush is still due.
-        let mut s = st(5000, 4, 4000, 0, 10_000);
-        s.flush_streak = 1;
-        assert_eq!(ladder_plan(&s, 4096), vec![Rung::RunsMerge, Rung::Flush]);
-    }
-
-    #[test]
-    fn the_merge_is_never_planned_twice() {
-        // It used to be. With a due merge and a quiet delta the ladder tried
-        // the merge, took the refusal, fell past a flush that was not due, and
-        // reached a SECOND runs-merge rung where `runs >= RUNS_MERGE_TRIGGER`
-        // was still true - attempting the identical operation for the identical
-        // refusal. That refusal is not cheap: `merge_runs_begin` builds the
-        // whole survivor set, one hash insert per row of every run, before it
-        // can decide there is nothing to do, holding the write lock readers
-        // contend for.
-        //
-        // Swept, not spot-checked: no reachable state may plan it twice.
-        for delta in [0, 100, 4095, 4096, 100_000] {
-            for runs in 0..8 {
-                for tombs in [0, 1, 5000, 60_000] {
-                    for base in [0, 4096, 100_000] {
-                        for streak in [0u64, 1, 7] {
-                            let mut s = st(delta, runs, runs * 4096, tombs, base);
-                            s.flush_streak = streak;
-                            let plan = ladder_plan(&s, 4096);
-                            let n = plan.iter().filter(|r| **r == Rung::RunsMerge).count();
-                            assert!(n <= 1, "{s:?} plans {n} merges: {plan:?}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn every_plan_is_free_of_repeats() {
-        // The same argument as above, for every rung: a plan is an ordered set
-        // of things to try, and trying one twice in a tick is always waste.
-        for delta in [0, 4096, 50_000] {
-            for runs in 0..6 {
-                for tombs in [0, 100, 30_000, 90_000] {
-                    for base in [0, 4096, 100_000] {
-                        let s = st(delta, runs, runs * 4096, tombs, base);
-                        let plan = ladder_plan(&s, 4096);
-                        let mut seen = plan.clone();
-                        seen.sort_by_key(|r| format!("{r:?}"));
-                        seen.dedup();
-                        assert_eq!(seen.len(), plan.len(), "{s:?} repeats a rung: {plan:?}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_heavily_tombstoned_base_goes_to_the_fold_not_the_patch() {
-        // Past roughly a quarter dead, delete-patch is in its measured losing
-        // regime (0.3x at 40%). It fired at 61% during the demo repair before
-        // this guard existed.
-        let s = st(0, 0, 0, 70_000, 100_000);
-        let plan = ladder_plan(&s, 4096);
-        assert!(plan.contains(&Rung::Consolidate), "{plan:?}");
-        assert!(!plan.contains(&Rung::DeletePatch), "{plan:?}");
-    }
-
-    #[test]
-    fn a_lightly_tombstoned_base_takes_the_patch() {
-        // The regime where reuse wins - the L3 verdict measured 10.6x at 1%
-        // dead and 4.5x at 3%, and the trigger sits at base/16 (6.25%), well
-        // inside it, with the 25% ceiling above.
-        //
-        // Both edges pinned, because the first version of this test asserted
-        // the patch at 6% and failed: 6% is BELOW the trigger, not above it.
-        assert_eq!(
-            ladder_plan(&st(0, 0, 0, 10_000, 100_000), 4096),
-            vec![Rung::DeletePatch]
-        );
-        assert!(
-            ladder_plan(&st(0, 0, 0, 6_000, 100_000), 4096).is_empty(),
-            "6% dead is under the base/16 trigger: nothing is due"
-        );
-    }
-
-    #[test]
-    fn a_lone_dirty_run_is_still_offered_to_the_merge() {
-        // Count OR mass: one run is not "four runs" however much garbage it
-        // holds, and a lone fat dirty run sat untouched forever. Whether it is
-        // dirty enough to rewrite is decided from the survivor set, not here.
-        let s = st(0, 1, 4096, 10, 100_000);
-        assert_eq!(ladder_plan(&s, 4096).first(), Some(&Rung::RunsMerge));
-    }
-
-    /// Sustained writes must not starve the runs-merge. Every rung of the
-    /// ladder ends in `return`, so a permanently-hot flush used to hold the
-    /// tick forever while each flush quietly added another run - measured on
-    /// the churn gate as 0 -> 33 runs over ten turnovers, with recall falling
-    /// from 0.9925 to 0.7180 alongside. (The MECHANISM of that fall was never
-    /// isolated; two stale-vector defects found later explain it at least as
-    /// well as the short beam this used to assert. See `ladder_plan`.)
-    ///
-    /// Driven at a SMALL flush threshold. What matters is the sequence of
-    /// decisions the ladder makes when both rungs are due, not the size of
-    /// the work it schedules; at the production threshold the same test took
-    /// thirty-two minutes, which meant it sat `#[ignore]` and protected
-    /// nothing at all.
-    #[tokio::test]
-    async fn sustained_writes_do_not_starve_the_runs_merge() {
-        const SMALL_FLUSH: usize = 200;
-        const DIM: usize = 16;
-        // A cheap deterministic vector at the small dim this test uses: the
-        // ladder's decision does not depend on the geometry, and the full
-        // 64-dim `tvec` makes every round build a real graph.
-        fn small(seed: u64) -> Vec<f32> {
-            let mut s = (seed << 1) | 1;
-            (0..DIM)
-                .map(|_| {
-                    s ^= s << 13;
-                    s ^= s >> 7;
-                    s ^= s << 17;
-                    (s % 1000) as f32 / 1000.0
-                })
-                .collect()
-        }
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-t");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            DIM,
-            32,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.set_auto_flush(false);
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-        // The churn shape: refill the delta past the threshold before every
-        // tick, so the flush rung is permanently hot.
-        let mut worst_runs = 0usize;
-        let mut next_id = 0u64;
-        for _ in 0..14 {
-            {
-                let mut g = arc.write();
-                for _ in 0..(SMALL_FLUSH + 20) {
-                    let v = small(next_id + 1);
-                    g.backend
-                        .insert(next_id, &v, VectorVersion::LEGACY, PayloadRef::Unchanged)
-                        .unwrap();
-                    next_id += 1;
-                }
-            }
-            maintenance_tick_at(&arc, &vdir, 0, false, SMALL_FLUSH).await;
-            worst_runs = worst_runs.max(arc.read().backend.run_count());
-        }
-        // The bar is the ORDINARY trigger, not an emergency ceiling: the
-        // damage measured on the churn gate happened at four runs per shard,
-        // which is the trigger itself. A fix that only acts at a higher
-        // ceiling would pass a test and fail the workload.
-        assert!(
-            worst_runs <= RUNS_MERGE_TRIGGER + 2,
-            "runs reached {worst_runs}: the flush starved the merge again"
-        );
-    }
-
-    /// A bounded key set can receive an unbounded number of updates.  The
-    /// mutable-map cardinality then stops changing even though every update
-    /// appends another full vector to `delta.log`.  Maintenance must be driven
-    /// by that write debt as well as by the number of distinct rows.
-    #[tokio::test]
-    async fn bounded_cardinality_updates_are_flushed_by_wal_pressure() {
-        const SMALL_FLUSH: usize = 20;
-        const IDS: u64 = 10;
-        const DIM: usize = 16;
-
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-t");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            DIM,
-            32,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.set_auto_flush(false);
-        for mutation in 0u64..(SMALL_FLUSH as u64 * 2) {
-            let id = mutation % IDS;
-            idx.insert(id, &[mutation as f32; DIM]).unwrap();
-        }
-        assert_eq!(idx.delta_len(), IDS as usize, "setup is not bounded");
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-
-        maintenance_tick_at(&arc, &vdir, 0, false, SMALL_FLUSH).await;
-
-        assert_eq!(arc.read().backend.delta_len(), 0, "write debt was ignored");
-        assert_eq!(
-            arc.read().backend.run_count(),
-            1,
-            "flush did not publish a run"
-        );
-        assert_eq!(
-            arc.read().backend.wal_records(),
-            0,
-            "flush did not compact the superseded WAL records"
-        );
-
-        // The bound is cyclic, not a one-shot cleanup: another wave over the
-        // same ids must trip the same trigger and leave no append-only debt.
-        {
-            let mut index = arc.write();
-            for mutation in 0u64..(SMALL_FLUSH as u64 * 2) {
-                let id = mutation % IDS;
-                index
-                    .backend
-                    .insert(
-                        id,
-                        &[(mutation + 100) as f32; DIM],
-                        VectorVersion::LEGACY,
-                        PayloadRef::Unchanged,
-                    )
-                    .unwrap();
-            }
-        }
-        maintenance_tick_at(&arc, &vdir, 0, false, SMALL_FLUSH).await;
-        assert_eq!(arc.read().backend.delta_len(), 0);
-        assert_eq!(arc.read().backend.wal_records(), 0);
-        assert_eq!(arc.read().backend.run_count(), 2);
-    }
-
-    #[tokio::test]
-    async fn maintenance_tick_prefers_flush_then_consolidate() {
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-t");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            64,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        // The server drives the flush from its maintenance loop, so it turns
-        // the inline auto-flush off; without this the delta drains itself and
-        // the flush branch is never reached through `maintenance_tick`.
-        idx.set_auto_flush(false);
-        // Past FLUSH_ROWS, so flush outranks everything else this tick.
-        for id in 0u64..(FLUSH_ROWS as u64 + 100) {
-            idx.insert(id, &tvec(id + 1)).unwrap();
-        }
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-
-        // Flush wins even with `idle` set: it is first in the chain, and it
-        // does not consolidate, so the tick reports false.
-        let delta_before = arc.read().backend.delta_len();
-        assert!(delta_before >= FLUSH_ROWS, "setup did not fill the delta");
-        assert!(
-            !maintenance_tick(&arc, &vdir, 0, true).await,
-            "flush must not report a consolidate",
-        );
-        assert!(
-            arc.read().backend.delta_len() < delta_before,
-            "flush did not drain the delta",
-        );
-
-        // The flushed rows are now a run of 4196 against an empty base, so the
-        // geometric trigger fires: run_rows >= base.max(IDLE_CONSOLIDATE_MIN).
-        // It is the run size that decides, not idleness.
-        //
-        // Asserted as a DECISION first, which is what this test is named for
-        // and the only part that is deterministic. Driving it through
-        // `maintenance_tick` is not: the tick deliberately refuses to park on
-        // the process-wide fold budget, so a concurrent test holding it makes
-        // the tick skip. This used to be a hundred retries over five seconds -
-        // mitigation, not determinism, and it still failed about one full-suite
-        // run in four.
-        let state = {
-            let g = arc.read();
-            LsmState {
-                delta: g.backend.delta_len(),
-                wal_records: g.backend.wal_records(),
-                runs: g.backend.run_count(),
-                run_rows: g.backend.run_rows(),
-                tombs: g.backend.tombstone_count(),
-                base: g.backend.main_len(),
-                flush_streak: g.flush_streak.load(Ordering::Relaxed),
-            }
-        };
-        assert_eq!(
-            ladder_plan(&state, FLUSH_ROWS),
-            vec![Rung::Consolidate],
-            "a run past the geometric threshold must plan the fold: {state:?}"
-        );
-
-        // Then that the planned fold actually completes - WAITING for the
-        // budget rather than skipping, since here there is no request path to
-        // protect and no next tick to retry on.
-        let d = vdir.clone();
-        let ran = try_off_thread_maintenance(
-            &arc,
-            "consolidate",
-            true,
-            |b| b.consolidate_begin(),
-            move |job| job.build(&d),
-            |b, built| b.consolidate_finish(built),
-        )
-        .await
-        .expect("the fold must not fail");
-        assert_eq!(ran, MaintenanceOutcome::Ran);
-        assert_eq!(arc.read().backend.run_count(), 0, "runs did not fold");
-
-        // Nothing left to do: quiet tick, no consolidate reported.
-        assert!(
-            !maintenance_tick(&arc, &vdir, 0, true).await,
-            "a quiet tick must not report work",
-        );
-    }
-
-    /// A quiet store with a little pending work must not rebuild itself.
-    ///
-    /// The chain used to fold whenever `idle && delta + run_rows >= 4096`, so a
-    /// store that went quiet with one flush behind it rebuilt its whole base.
-    /// That is O(live) work to tidy up a run, and on a large index it is
-    /// minutes of it, triggered by nothing more than traffic stopping. A quiet
-    /// store needs its runs not to pile up, which is what runs-merge is for.
-    #[tokio::test]
-    async fn an_idle_tick_does_not_rebuild_a_base_that_dwarfs_its_runs() {
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-t");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            64,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        // A base far larger than what follows it, so the geometric trigger
-        // cannot fire and only the old idle clause could have.
-        for id in 0u64..20_000 {
-            idx.insert(id, &tvec(id + 1)).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        let base = idx.main_len();
-        assert!(base >= 20_000, "base did not build: {base}");
-        idx.set_auto_flush(false);
-        // One flush worth of new rows: enough for the old clause, nowhere near
-        // the base.
-        for id in 20_000u64..(20_000 + FLUSH_ROWS as u64 + 100) {
-            idx.insert(id, &tvec(id + 1)).unwrap();
-        }
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-
-        let folds_before =
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate);
-        // Flush first, as always.
-        assert!(!maintenance_tick(&arc, &vdir, 0, true).await);
-        // Then ticks until the store settles. None of them may fold.
-        for _ in 0..6 {
-            assert!(
-                !maintenance_tick(&arc, &vdir, 0, true).await,
-                "an idle tick folded a base {} rows against {} run rows",
-                arc.read().backend.main_len(),
-                arc.read().backend.run_rows(),
-            );
-        }
-        assert_eq!(
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate)
-                - folds_before,
-            0,
-            "the fold ran despite the runs being a fraction of the base"
-        );
-    }
-
-    /// Past a quarter of the base dead, the tick folds instead of patching.
-    ///
-    /// Delete-patch loses in that regime (0,3x at 40% in the L3 verdict) and
-    /// during the demo repair it fired on a base 61% dead, which is how this
-    /// guard was found missing. The geometric trigger only watches run growth,
-    /// so without the heavy-dead arm nothing would ever reclaim such a base.
-    #[tokio::test]
-    async fn a_heavily_dead_base_folds_instead_of_patching() {
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-t");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            64,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        for id in 0u64..6_000 {
-            idx.insert(id, &tvec(id + 1)).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        // Kill 40% of the base: well past the crossover, squarely in the
-        // regime where patching loses.
-        for id in 0u64..2_400 {
-            idx.delete(id).unwrap();
-        }
-        idx.set_auto_flush(false);
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-
-        let patches_before =
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceDeletePatch);
-        let folds_before =
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate);
-        // The budget can make a single tick skip; retry as the shard loop does.
-        for _ in 0..50 {
-            if maintenance_tick(&arc, &vdir, 0, true).await {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceDeletePatch)
-                - patches_before,
-            0,
-            "delete-patch ran on a 40%-dead base, its measured losing regime"
-        );
-        assert!(
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate)
-                > folds_before,
-            "nothing reclaimed the heavily-dead base"
-        );
-    }
-
-    /// A reshard moves every vector to its semantic owner, point ops keep
-    /// working through the id-owner map, and a reopen rebuilds the map.
-    #[tokio::test]
-    async fn reshard_moves_clusters_to_their_owners_and_ops_survive() {
-        let dir = TempDir::new().unwrap();
-        let open = || {
-            ShardSet::open_mode_with_workers(
-                dir.path(),
-                2,
-                false,
-                skeg_vector::QuantKind::TurboQuant { bits: 2 },
-                1,
-            )
-            .unwrap()
-        };
-        let shards = open();
-        shards.vindex_create("rs", 8, 4, 1).await.unwrap();
-        // Two orthogonal clusters, ids interleaved so hash placement mixes them.
-        let vec_for = |id: u64| {
-            let mut v = vec![0.05f32; 8];
-            v[(id % 2) as usize] = 1.0;
-            v
-        };
-        for id in 0..400u64 {
-            shards
-                .vset("rs", id, vec_for(id), 0, None, None)
-                .await
-                .unwrap();
-        }
-        let moved = shards.reshard("rs", 0.25, 10, 0).await.expect("reshard");
-        assert!(moved > 0, "an interleaved layout must move rows");
-
-        // Each shard now holds one cluster: per-shard counts are ~even and
-        // ids of the same parity live together.
-        let router = shards.router("rs").expect("router trained by reshard");
-        let owner_even = router.assign(&vec_for(0));
-        let owner_odd = router.assign(&vec_for(1));
-        assert_ne!(owner_even, owner_odd, "clusters must have distinct owners");
-
-        // Point ops after the move: get finds every id, delete works.
-        for id in [0u64, 1, 199, 398, 399] {
-            assert_eq!(
-                shards.vget("rs", id).await.unwrap().expect("live id"),
-                vec_for(id),
-                "id {id} lost or corrupted by the move"
-            );
-        }
-        assert!(shards.vdel("rs", 42, 0).await.unwrap());
-        assert!(shards.vget("rs", 42).await.unwrap().is_none());
-        // Overwrite an id with a vector of the OTHER cluster: it must follow
-        // its semantics to the other shard and stay unique.
-        shards
-            .vset("rs", 7, vec_for(0), 0, None, None)
-            .await
-            .unwrap();
-        assert_eq!(shards.vget("rs", 7).await.unwrap().unwrap(), vec_for(0));
-
-        // Search still finds the right cluster.
-        let hits = shards
-            .vsearch("rs", vec_for(3), 5, 0, 0, false, None)
-            .await
-            .unwrap();
-        assert!(
-            hits.iter().all(|&(id, _, _)| id % 2 == 1 || id == 7),
-            "odd-cluster query must return odd ids (or the re-homed 7)"
-        );
-        drop(shards);
-
-        // Reopen: the id-owner map rebuilds and EVERY id resolves (a weak
-        // spot-check here once passed on a 50% hash-fallback coincidence).
-        let re = open();
-        for id in 0..400u64 {
-            if id == 42 {
-                assert!(
-                    re.vget("rs", id).await.unwrap().is_none(),
-                    "delete survives"
-                );
-            } else if id == 7 {
-                assert_eq!(re.vget("rs", 7).await.unwrap().unwrap(), vec_for(0));
-            } else {
-                assert_eq!(
-                    re.vget("rs", id).await.unwrap().unwrap_or_default(),
-                    vec_for(id),
-                    "id {id} unreachable after reopen"
-                );
-            }
-        }
-    }
-
-    /// Concurrent routed vset+vdel on the same id leave the map and the
-    /// shards consistent: exactly one logical copy or none, never an
-    /// untracked duplicate (the race the per-id stripe closes).
-    #[tokio::test]
-    async fn concurrent_routed_ops_on_one_id_stay_consistent() {
-        let dir = TempDir::new().unwrap();
-        let shards = std::sync::Arc::new(
-            ShardSet::open_mode_with_workers(
-                dir.path(),
-                4,
-                false,
-                skeg_vector::QuantKind::TurboQuant { bits: 2 },
-                1,
-            )
-            .unwrap(),
-        );
-        shards.vindex_create("rc", 8, 4, 1).await.unwrap();
-        for id in 0..400u64 {
-            let mut v = vec![0.05f32; 8];
-            v[(id % 4) as usize] = 1.0;
-            shards.vset("rc", id, v, 0, None, None).await.unwrap();
-        }
-        shards.reshard("rc", 0.25, 10, 0).await.unwrap();
-
-        // Hammer id 7 with interleaved overwrite (to a different cluster) and
-        // delete from many tasks; the stripe must serialise them.
-        let mut set = tokio::task::JoinSet::new();
-        for t in 0..40u64 {
-            let s = shards.clone();
-            set.spawn(async move {
-                if t % 2 == 0 {
-                    let mut v = vec![0.05f32; 8];
-                    v[(t % 4) as usize] = 1.0;
-                    let _ = s.vset("rc", 7, v, 0, None, None).await;
-                } else {
-                    let _ = s.vdel("rc", 7, 0).await;
-                }
-            });
-        }
-        while set.join_next().await.is_some() {}
-
-        // Whatever the final state, id 7 has at most one live copy across all
-        // shards, and the map agrees with the shards.
-        let mut live = Vec::new();
-        for shard in 0..4usize {
-            if let ShardResp::Vector(Some(_)) = shards
-                .call(
-                    shard,
-                    ShardReq::Vget {
-                        name: "rc".into(),
-                        id: 7,
-                    },
-                )
-                .await
-                .unwrap()
-            {
-                live.push(shard);
-            }
-        }
-        assert!(
-            live.len() <= 1,
-            "id 7 has {} live copies: {live:?}",
-            live.len()
-        );
-        // vget (map-routed) agrees with the shards.
-        let via_map = shards.vget("rc", 7).await.unwrap().is_some();
-        assert_eq!(
-            via_map,
-            !live.is_empty(),
-            "map disagrees with shards on id 7"
-        );
-    }
-
-    /// Targeted overlap: boundary rows (small margin between their two
-    /// nearest centroids) get a replica on the second shard; probe-2 search
-    /// then finds them from either side, deletes remove both copies, and an
-    /// overwrite cannot resurrect a stale replica.
-    #[tokio::test]
-    async fn targeted_overlap_replicates_boundary_rows_and_ops_stay_exact() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open_mode_with_workers(
-            dir.path(),
-            2,
-            false,
-            skeg_vector::QuantKind::TurboQuant { bits: 2 },
-            1,
-        )
-        .unwrap();
-        shards.vindex_create("ov", 8, 4, 1).await.unwrap();
-        // Two clusters plus BOUNDARY rows sitting between them.
-        let cluster = |c: usize| {
-            let mut v = vec![0.05f32; 8];
-            v[c] = 1.0;
-            v
-        };
-        let boundary = |seed: u64| {
-            let mut v = vec![0.05f32; 8];
-            v[0] = 0.72 + (seed as f32) * 1e-3;
-            v[1] = 0.70;
-            v
-        };
-        for id in 0..300u64 {
-            shards
-                .vset("ov", id, cluster((id % 2) as usize), 0, None, None)
-                .await
-                .unwrap();
-        }
-        for id in 300..340u64 {
-            shards
-                .vset("ov", id, boundary(id), 0, None, None)
-                .await
-                .unwrap();
-        }
-        shards.reshard("ov", 0.25, 10, 0).await.unwrap();
-        // Tau comes from the trained router's own geometry: between the
-        // boundary rows' margin and the cluster cores' margin, so the test
-        // asserts SELECTIVITY instead of guessing a constant.
-        let router = shards.router("ov").expect("router");
-        let margin = |v: &[f32]| {
-            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            let qn: Vec<f32> = v.iter().map(|x| x / n).collect();
-            let mut sims: Vec<f32> = (0..router.k)
-                .map(|j| {
-                    let c = &router.centroids[j * router.dim..(j + 1) * router.dim];
-                    qn.iter().zip(c).map(|(a, b)| a * b).sum()
-                })
-                .collect();
-            sims.sort_by(f32::total_cmp);
-            sims[router.k - 1] - sims[router.k - 2]
-        };
-        let m_boundary = margin(&boundary(320));
-        let m_core = margin(&cluster(0));
-        assert!(
-            m_boundary < m_core,
-            "boundary rows must sit nearer the frontier ({m_boundary} vs {m_core})"
-        );
-        let tau = (m_boundary + m_core) / 2.0;
-        let replicated = shards.overlap("ov", tau, 0).await.expect("overlap");
-        assert!(
-            (30..200).contains(&replicated),
-            "overlap at tau {tau} must catch the ~40 boundary rows, not the cores              (replicated {replicated})"
-        );
-
-        // A probe-2 search from the boundary finds boundary ids.
-        let hits = shards
-            .vsearch_with_probe("ov", boundary(320), 10, 0, 0, false, None, 1)
-            .await
-            .unwrap();
-        assert!(
-            hits.iter().filter(|&&(id, _, _)| id >= 300).count() >= 5,
-            "probe-1 from the boundary must see replicated boundary rows"
-        );
-        // No duplicate ids in results.
-        let mut ids: Vec<u64> = hits.iter().map(|&(id, _, _)| id).collect();
-        let n_before = ids.len();
-        ids.dedup();
-        assert_eq!(ids.len(), n_before, "merge must dedup replicas");
-
-        // Delete removes BOTH copies.
-        assert!(shards.vdel("ov", 320, 0).await.unwrap());
-        assert!(shards.vget("ov", 320).await.unwrap().is_none());
-        let hits = shards
-            .vsearch_with_probe("ov", boundary(320), 10, 0, 0, false, None, 0)
-            .await
-            .unwrap();
-        assert!(
-            hits.iter().all(|&(id, _, _)| id != 320),
-            "a deleted id must not survive as a replica ghost"
-        );
-        // Overwrite lands one logical copy (replica of the old value gone).
-        shards
-            .vset("ov", 321, cluster(0), 0, None, None)
-            .await
-            .unwrap();
-        assert_eq!(shards.vget("ov", 321).await.unwrap().unwrap(), cluster(0));
-    }
-
-    /// Routed probing: with a router, an unfiltered search asks only the
-    /// top-P shards and returns the same answers as the full fan-out for
-    /// in-cluster queries; probe=0 keeps the full fan-out.
-    #[tokio::test]
-    async fn routed_probe_matches_full_fanout_for_cluster_queries() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open_mode_with_workers(
-            dir.path(),
-            4,
-            false,
-            skeg_vector::QuantKind::TurboQuant { bits: 2 },
-            1,
-        )
-        .unwrap();
-        shards.vindex_create("pr", 16, 4, 1).await.unwrap();
-        let vec_for = |id: u64| {
-            let mut v = vec![0.02f32; 16];
-            v[(id % 4) as usize] = 1.0;
-            v[(4 + id % 4) as usize] = 0.5;
-            v
-        };
-        for id in 0..800u64 {
-            shards
-                .vset("pr", id, vec_for(id), 0, None, None)
-                .await
-                .unwrap();
-        }
-        shards.reshard("pr", 0.25, 10, 0).await.unwrap();
-        for probe_q in 0..4u64 {
-            let q = vec_for(probe_q);
-            let full = shards
-                .vsearch_with_probe("pr", q.clone(), 10, 0, 0, false, None, 0)
-                .await
-                .unwrap();
-            let probed = shards
-                .vsearch_with_probe("pr", q, 10, 0, 0, false, None, 2)
-                .await
-                .unwrap();
-            let ids = |v: &Vec<(u64, f32, Option<Bytes>)>| {
-                let mut s: Vec<u64> = v.iter().map(|&(id, _, _)| id).collect();
-                s.sort_unstable();
-                s
-            };
-            assert_eq!(
-                ids(&full),
-                ids(&probed),
-                "probe=2 must match full fan-out for cluster query {probe_q}"
-            );
-        }
-    }
-
-    /// An explicit CONSOLIDATE must leave the index in the SAME state the
-    /// maintenance ladder would: router included. Without it a hand-consolidated
-    /// index scans the entire match set on every filtered search.
-    #[tokio::test]
-    async fn explicit_consolidate_rebuilds_the_ivf_router() {
-        let dir = TempDir::new().unwrap();
-        // One shard, so the per-shard base clears the router's size floor.
-        let shards = ShardSet::open_mode_with_workers(
-            dir.path(),
-            1,
-            false,
-            skeg_vector::QuantKind::TurboQuant { bits: 2 },
-            1,
-        )
-        .unwrap();
-        shards.vindex_create("iv", 8, 4, 1).await.unwrap();
-        // wants_ivf() has a 50k floor; below it no router is wanted and the
-        // exact scan is already the cheap answer. Assert the CONTRACT rather
-        // than build 50k rows here: after a consolidate, an index that wants
-        // a router has one.
-        for id in 0..2000u64 {
-            let mut v = vec![0.05f32; 8];
-            v[(id % 4) as usize] = 1.0;
-            shards.vset("iv", id, v, 0, None, None).await.unwrap();
-        }
-        shards.vindex_consolidate("iv").await.unwrap();
-        let wants = match shards
-            .call(0, ShardReq::WantsIvf { name: "iv".into() })
-            .await
-        {
-            Ok(ShardResp::Count(n)) => n == 1,
-            _ => false,
-        };
-        assert!(
-            !wants,
-            "after an explicit consolidate no index should still WANT a router"
-        );
     }
 
     /// owners_of answers for a routed index from the map, and for an
@@ -15441,49 +11570,6 @@ mod tests {
         );
     }
 
-    /// Dropping a resharded vindex removes its router sidecar, its in-RAM
-    /// router and owner map; recreating the same name starts routing-free.
-    #[tokio::test]
-    async fn drop_clears_the_semantic_router() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open_mode_with_workers(
-            dir.path(),
-            2,
-            false,
-            skeg_vector::QuantKind::TurboQuant { bits: 2 },
-            1,
-        )
-        .unwrap();
-        shards.vindex_create("dr", 8, 4, 1).await.unwrap();
-        for id in 0..200u64 {
-            let mut v = vec![0.05f32; 8];
-            v[(id % 2) as usize] = 1.0;
-            shards.vset("dr", id, v, 0, None, None).await.unwrap();
-        }
-        shards.reshard("dr", 0.25, 10, 0).await.unwrap();
-        assert!(shards.router("dr").is_some());
-        let sidecar = crate::router::router_path(dir.path(), "dr");
-        assert!(sidecar.exists(), "sidecar written");
-
-        shards.vindex_drop("dr", 0).await.unwrap();
-        assert!(
-            shards.router("dr").is_none(),
-            "router still loaded after drop"
-        );
-        assert!(!sidecar.exists(), "sidecar survived the drop");
-        assert!(
-            shards.inner.owners.read().get("dr").is_none(),
-            "owner map survived the drop"
-        );
-
-        // Recreate the same name: no inherited routing.
-        shards.vindex_create("dr", 8, 4, 1).await.unwrap();
-        assert!(
-            shards.router("dr").is_none(),
-            "recreated index inherited a router"
-        );
-    }
-
     /// Training the router samples every shard, writes the sidecar, and a
     /// reopened shard set serves the same centroids (same epoch, bit-exact).
     #[tokio::test]
@@ -15537,444 +11623,9 @@ mod tests {
         );
     }
 
-    /// VGET returns the stored vector for a live id across every location
-    /// (delta, run, base), and nothing for a deleted or unknown id.
-    #[tokio::test]
-    async fn vget_returns_the_stored_vector_and_respects_deletes() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open_mode_with_workers(
-            dir.path(),
-            2,
-            false,
-            skeg_vector::QuantKind::TurboQuant { bits: 2 },
-            1,
-        )
-        .unwrap();
-        shards.vindex_create("vg", 8, 4, 1).await.unwrap();
-        let v: Vec<f32> = (0..8).map(|i| i as f32 / 10.0).collect();
-        shards
-            .vset("vg", 7, v.clone(), 0, None, None)
-            .await
-            .unwrap();
-        let got = shards.vget("vg", 7).await.unwrap().expect("id 7 stored");
-        assert_eq!(got, v, "roundtrip must be bit-exact");
-        assert!(
-            shards.vget("vg", 8).await.unwrap().is_none(),
-            "unknown id must be None"
-        );
-        shards.vdel("vg", 7, 0).await.unwrap();
-        assert!(
-            shards.vget("vg", 7).await.unwrap().is_none(),
-            "deleted id must be None"
-        );
-    }
-
-    #[tokio::test]
-    async fn off_thread_maintenance_runs_merge_and_delete_patch() {
-        let dir = TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-t");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            64,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        // A base of 5000 (one flush + consolidate), then 9000 more -> two runs.
-        for id in 0u64..5000 {
-            idx.insert(id, &tvec(id + 1)).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        let base_before = idx.main_len();
-        for id in 5000u64..14000 {
-            idx.insert(id, &tvec(id + 1)).unwrap();
-        }
-        assert!(
-            idx.run_count() >= 2,
-            "need >=2 runs, got {}",
-            idx.run_count()
-        );
-
-        let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-            VectorBackend::Disk(Box::new(idx)),
-            4,
-        )));
-
-        // L2: runs fold into one.
-        let mut ran = false;
-        for _ in 0..100 {
-            let d = vdir.clone();
-            if off_thread_maintenance(
-                &arc,
-                "runs-merge",
-                0,
-                |b| b.merge_runs_begin(),
-                move |job| job.build(&d),
-                |b, built| b.merge_runs_finish(built),
-            )
-            .await
-                == MaintenanceOutcome::Ran
-            {
-                ran = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(ran, "runs-merge ran");
-        assert_eq!(arc.read().backend.run_count(), 1, "runs folded to one");
-        assert!(
-            arc.read().backend.get(42).unwrap().is_some(),
-            "base id live"
-        );
-
-        // Delete a fifth of the base, then L3: dead base rows reclaimed in place.
-        for id in 0u64..1000 {
-            assert!(
-                arc.write()
-                    .backend
-                    .delete(id, VectorVersion::LEGACY)
-                    .unwrap(),
-                "deleting a live base id"
-            );
-        }
-        assert_eq!(arc.read().backend.tombstone_count(), 1000);
-        let mut ran = false;
-        for _ in 0..100 {
-            let d = vdir.clone();
-            if off_thread_maintenance(
-                &arc,
-                "delete-patch",
-                0,
-                |b| b.delete_patch_begin(),
-                move |job| job.build(&d),
-                |b, built| b.delete_patch_finish(built),
-            )
-            .await
-                == MaintenanceOutcome::Ran
-            {
-                ran = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(ran, "delete-patch ran");
-        assert_eq!(
-            arc.read().backend.main_len(),
-            base_before - 1000,
-            "base shrank by the deletes"
-        );
-        assert!(
-            arc.read().backend.get(0).unwrap().is_none(),
-            "deleted id stays gone"
-        );
-        assert!(
-            arc.read().backend.get(4999).unwrap().is_some(),
-            "surviving base id live"
-        );
-        assert!(
-            arc.read().backend.get(9000).unwrap().is_some(),
-            "a run id still live"
-        );
-    }
-
-    // STRESS: sustained retract churn (insert successor + delete predecessor)
-    // through the real ShardSet, with the background maintenance loop cranked
-    // fast (SKEG_IDLE_MAINT_MS). Measures query latency throughout and checks
-    // the index stays correct. Run: SKEG_IDLE_MAINT_MS=50 cargo test --release
-    // -p skeg-server -- --ignored stress_churn_maintenance --nocapture
-    #[tokio::test]
-    #[ignore = "stress; run with SKEG_IDLE_MAINT_MS=50 in release"]
-    #[allow(clippy::explicit_counter_loop)] // `next` is an id generator, not an index
-    async fn stress_churn_maintenance() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 1).unwrap();
-        shards.vindex_create("c", 64, 4, 1).await.unwrap(); // tq2 disk
-        let env_usize = |k: &str, d: usize| {
-            std::env::var(k)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(d)
-        };
-        let seed = env_usize("SKEG_STRESS_N", 6000) as u64;
-        for id in 0..seed {
-            shards
-                .vset("c", id, tvec(id + 1), 0, None, None)
-                .await
-                .unwrap();
-        }
-        let mut ids: Vec<u64> = (0..seed).collect();
-        let mut next = seed;
-        let mut rng = 0x1234_5678u64;
-        let mut lat: Vec<f64> = Vec::new();
-        let ops = env_usize("SKEG_STRESS_OPS", 20_000);
-        let start = std::time::Instant::now();
-        for step in 0..ops {
-            shards
-                .vset("c", next, tvec(next + 1), 0, None, None)
-                .await
-                .unwrap();
-            let succ = next;
-            next += 1;
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            let j = (rng as usize) % ids.len();
-            shards.vdel("c", ids[j], 0).await.unwrap();
-            ids[j] = succ;
-            if step % 100 == 0 {
-                let live = ids[(rng as usize) % ids.len()];
-                let t = std::time::Instant::now();
-                let _ = shards
-                    .vsearch("c", tvec(live + 1), 10, 0, 0, false, None)
-                    .await
-                    .unwrap();
-                lat.push(t.elapsed().as_secs_f64() * 1e3);
-            }
-        }
-        let elapsed = start.elapsed().as_secs_f64();
-        lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let p50 = lat[lat.len() / 2];
-        let p99 = lat[lat.len() * 99 / 100];
-        let max = *lat.last().unwrap();
-        println!(
-            "churn {ops} retr/{elapsed:.1}s = {:.0}/s | query p50 {p50:.1}ms p99 {p99:.1}ms max {max:.1}ms ({} samples)",
-            ops as f64 / elapsed,
-            lat.len()
-        );
-        // Correctness after churn: a live id is retrievable as its own neighbour.
-        let live = ids[0];
-        let hits = shards
-            .vsearch("c", tvec(live + 1), 5, 0, 0, false, None)
-            .await
-            .unwrap();
-        assert!(
-            hits.iter().any(|h| h.0 == live),
-            "live id retrievable after churn"
-        );
-    }
-
-    // STRESS (concurrent): one task churns (vset+vdel) while ANOTHER hammers
-    // queries and times them. The shard is single-threaded, so an inline
-    // ingest-path fold (synchronous) blocks queued queries - this is the test
-    // that actually catches a stall (the sequential stress cannot). Run:
-    // SKEG_IDLE_MAINT_MS=50 SKEG_STRESS_N=50000 cargo test --release -p
-    // skeg-server -- --ignored stress_concurrent_query --nocapture
-    #[tokio::test]
-    #[ignore = "stress; run in release with SKEG_STRESS_N set"]
-    #[allow(clippy::explicit_counter_loop)] // `next` is an id generator, not an index
-    async fn stress_concurrent_query_during_churn() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let dir = TempDir::new().unwrap();
-        let shards = std::sync::Arc::new(ShardSet::open(dir.path(), 1).unwrap());
-        shards.vindex_create("c", 64, 4, 1).await.unwrap(); // tq2 disk
-        let env_usize = |k: &str, d: usize| {
-            std::env::var(k)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(d)
-        };
-        let seed = env_usize("SKEG_STRESS_N", 50_000) as u64;
-        let ops = env_usize("SKEG_STRESS_OPS", 120_000);
-        for id in 0..seed {
-            shards
-                .vset("c", id, tvec(id + 1), 0, None, None)
-                .await
-                .unwrap();
-        }
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-
-        // Query task: continuous, times each search (a fixed query vector).
-        let q_shards = shards.clone();
-        let q_done = done.clone();
-        let query = async move {
-            let mut lat: Vec<f64> = Vec::new();
-            while !q_done.load(Ordering::Relaxed) {
-                let t = std::time::Instant::now();
-                let _ = q_shards
-                    .vsearch("c", tvec(7), 10, 0, 0, false, None)
-                    .await
-                    .unwrap();
-                lat.push(t.elapsed().as_secs_f64() * 1e3);
-            }
-            lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            lat
-        };
-
-        // Churn task: sustained retract.
-        let c_shards = shards.clone();
-        let c_done = done.clone();
-        let churn = async move {
-            let mut ids: Vec<u64> = (0..seed).collect();
-            let mut next = seed;
-            let mut rng = 0x1234_5678u64;
-            let start = std::time::Instant::now();
-            for _ in 0..ops {
-                c_shards
-                    .vset("c", next, tvec(next + 1), 0, None, None)
-                    .await
-                    .unwrap();
-                let succ = next;
-                next += 1;
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                let j = (rng as usize) % ids.len();
-                c_shards.vdel("c", ids[j], 0).await.unwrap();
-                ids[j] = succ;
-            }
-            let e = start.elapsed().as_secs_f64();
-            c_done.store(true, Ordering::Relaxed);
-            let known_live = ids[0];
-            (ops as f64 / e, e, known_live)
-        };
-
-        let ((rps, secs, known_live), lat) = tokio::join!(churn, query);
-        let hits = shards
-            .vsearch("c", tvec(known_live + 1), 5, 0, 0, false, None)
-            .await
-            .unwrap();
-        assert!(
-            hits.iter().any(|hit| hit.0 == known_live),
-            "a live id stays retrievable after concurrent churn"
-        );
-        let p50 = lat[lat.len() / 2];
-        let p99 = lat[lat.len() * 99 / 100];
-        let max = *lat.last().unwrap();
-        println!(
-            "CONCURRENT | churn {rps:.0} retr/s over {secs:.1}s | {} queries: p50 {p50:.1}ms p99 {p99:.1}ms MAX {max:.1}ms",
-            lat.len()
-        );
-    }
-
     // Find a hit's payload by id in a WITHPAYLOAD result.
     fn payload_of(hits: &[(u64, f32, Option<Bytes>)], id: u64) -> Option<&[u8]> {
         hits.iter().find(|h| h.0 == id).and_then(|h| h.2.as_deref())
-    }
-
-    // A payload stored with VSET comes back byte-identical with a WITHPAYLOAD
-    // search, for empty, binary-with-NUL, and large (>4KB) blobs. Without
-    // WITHPAYLOAD no payload is attached.
-    #[tokio::test]
-    async fn test_payload_round_trip() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 64, 0, 0).await.unwrap(); // flat
-
-        let empty: Vec<u8> = Vec::new();
-        let binary: Vec<u8> = vec![0u8, 1, 2, 0, 255, 0, 7];
-        let large: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-        for (id, blob) in [(1u64, &empty), (2, &binary), (3, &large)] {
-            shards
-                .vset(
-                    "idx",
-                    id,
-                    tvec(id + 1),
-                    0,
-                    None,
-                    Some(Bytes::from(blob.clone())),
-                )
-                .await
-                .unwrap();
-        }
-
-        // WITHPAYLOAD: each id carries its exact blob.
-        let hits = shards
-            .vsearch("idx", tvec(2), 10, 0, 0, true, None)
-            .await
-            .unwrap();
-        assert_eq!(payload_of(&hits, 1), Some(&empty[..]));
-        assert_eq!(payload_of(&hits, 2), Some(&binary[..]));
-        assert_eq!(payload_of(&hits, 3), Some(&large[..]));
-
-        // Without the flag: no payload attached at all.
-        let plain = shards
-            .vsearch("idx", tvec(2), 10, 0, 0, false, None)
-            .await
-            .unwrap();
-        assert!(plain.iter().all(|h| h.2.is_none()));
-    }
-
-    // Payloads survive a restart (disk index + vLog replay), and a VDEL before
-    // the restart removes the blob for good.
-    #[tokio::test]
-    async fn test_payload_survives_restart() {
-        let dir = TempDir::new().unwrap();
-        let base = dir.path().to_owned();
-        {
-            let shards = ShardSet::open(&base, 2).unwrap();
-            shards.vindex_create("persist", 64, 0, 1).await.unwrap(); // disk
-            shards
-                .vset(
-                    "persist",
-                    10,
-                    tvec(11),
-                    0,
-                    None,
-                    Some(Bytes::from_static(b"keep")),
-                )
-                .await
-                .unwrap();
-            shards
-                .vset(
-                    "persist",
-                    20,
-                    tvec(21),
-                    0,
-                    None,
-                    Some(Bytes::from_static(b"gone")),
-                )
-                .await
-                .unwrap();
-            assert!(shards.vdel("persist", 20, 0).await.unwrap());
-        }
-        let shards = ShardSet::open(&base, 2).unwrap();
-        let hits = shards
-            .vsearch("persist", tvec(11), 10, 0, 0, true, None)
-            .await
-            .unwrap();
-        assert_eq!(payload_of(&hits, 10), Some(&b"keep"[..]));
-        // id 20 was deleted before restart: no hit, hence no payload.
-        assert!(hits.iter().all(|h| h.0 != 20));
-    }
-
-    // A payload is scoped to its tenant. The vector index is shared at this
-    // layer, so tenant 9 still sees id 1, but reads no payload for it.
-    #[tokio::test]
-    async fn test_payload_tenant_isolation() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 64, 0, 0).await.unwrap();
-        shards
-            .vset(
-                "idx",
-                1,
-                tvec(2),
-                7,
-                None,
-                Some(Bytes::from_static(b"tenant-7-secret")),
-            )
-            .await
-            .unwrap();
-
-        let as7 = shards
-            .vsearch("idx", tvec(2), 5, 0, 7, true, None)
-            .await
-            .unwrap();
-        assert_eq!(payload_of(&as7, 1), Some(&b"tenant-7-secret"[..]));
-
-        let as9 = shards
-            .vsearch("idx", tvec(2), 5, 0, 9, true, None)
-            .await
-            .unwrap();
-        assert!(
-            as9.iter().any(|h| h.0 == 1),
-            "vector is shared at this layer"
-        );
-        assert_eq!(
-            payload_of(&as9, 1),
-            None,
-            "tenant 9 must not read tenant 7's payload"
-        );
     }
 
     // Dropping an index reclaims its payload blobs, so a recreated index
@@ -16017,100 +11668,6 @@ mod tests {
 
     fn ids_of(hits: &[(u64, f32, Option<Bytes>)]) -> BTreeSet<u64> {
         hits.iter().map(|h| h.0).collect()
-    }
-
-    // A FILTER returns the exact nearest among only the matching ids, not the
-    // global nearest minus non-matches. id 1 is the global nearest (the query is
-    // its own vector) but belongs to `bob`; a `user = alice` filter must return
-    // alice's vectors and exclude id 1 entirely.
-    #[tokio::test]
-    async fn test_filter_exact_over_subset() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 64, 0, 0).await.unwrap();
-        let set = |id: u64, who: &'static [u8]| {
-            let s = &shards;
-            async move {
-                s.vset("idx", id, tvec(id), 0, None, Some(Bytes::from_static(who)))
-                    .await
-                    .unwrap();
-            }
-        };
-        set(1, b"user=bob").await;
-        set(2, b"user=alice type=doc").await;
-        set(3, b"user=alice type=img").await;
-
-        // Query == id 1's vector, so id 1 is the global nearest.
-        let global = shards
-            .vsearch("idx", tvec(1), 10, 0, 0, false, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            ids_of(&global).iter().next(),
-            Some(&1),
-            "id 1 is global nearest"
-        );
-
-        // user = alice excludes id 1 (bob) and returns alice's two, exactly.
-        let alice = shards
-            .vsearch("idx", tvec(1), 10, 0, 0, false, flt("user = alice"))
-            .await
-            .unwrap();
-        assert_eq!(ids_of(&alice), BTreeSet::from([2, 3]));
-
-        // AND narrows further; an empty match yields zero hits.
-        let one = shards
-            .vsearch(
-                "idx",
-                tvec(1),
-                10,
-                0,
-                0,
-                false,
-                flt("user = alice AND type = doc"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ids_of(&one), BTreeSet::from([2]));
-        let none = shards
-            .vsearch("idx", tvec(1), 10, 0, 0, false, flt("user = nobody"))
-            .await
-            .unwrap();
-        assert!(none.is_empty());
-    }
-
-    // VMSET bulk-inserts every item (vectors searchable) and indexes each
-    // supplied payload (filtered search sees it), same as a sequence of VSETs.
-    #[tokio::test]
-    async fn vmset_bulk_inserts_and_indexes() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // f32, disk
-        let items = vec![
-            (1u64, tvec(1), Some(Bytes::from_static(b"user=bob"))),
-            (2u64, tvec(2), Some(Bytes::from_static(b"user=alice"))),
-            (3u64, tvec(3), None),
-        ];
-        let n = all_ok(shards.vmset("idx", items, 0, None).await);
-        assert_eq!(n, 3, "all three items inserted");
-
-        // Every vector is searchable.
-        let got = shards
-            .vsearch("idx", tvec(1), 10, 0, 0, false, None)
-            .await
-            .unwrap();
-        assert!(ids_of(&got).contains(&1), "id 1 searchable after VMSET");
-
-        // Supplied payloads are indexed: a filter selects exactly the match.
-        let alice = shards
-            .vsearch("idx", tvec(2), 10, 0, 0, false, flt("user = alice"))
-            .await
-            .unwrap();
-        assert_eq!(
-            ids_of(&alice),
-            BTreeSet::from([2]),
-            "VMSET payload is filterable"
-        );
     }
 
     // Completeness: after a large concurrent VMSET, EVERY item's payload is
@@ -16299,79 +11856,6 @@ mod tests {
         }
     }
 
-    // VDEL drops an id from the payload index, so a later filtered search no
-    // longer returns it; an overwrite VSET replaces the id's fields.
-    #[tokio::test]
-    async fn test_filter_index_lifecycle() {
-        let dir = TempDir::new().unwrap();
-        let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 64, 0, 0).await.unwrap();
-        shards
-            .vset("idx", 1, tvec(1), 0, None, Some(Bytes::from_static(b"k=a")))
-            .await
-            .unwrap();
-        shards
-            .vset("idx", 2, tvec(2), 0, None, Some(Bytes::from_static(b"k=a")))
-            .await
-            .unwrap();
-
-        // Overwrite id 2 to k=b: it leaves the k=a set.
-        shards
-            .vset("idx", 2, tvec(2), 0, None, Some(Bytes::from_static(b"k=b")))
-            .await
-            .unwrap();
-        let a = shards
-            .vsearch("idx", tvec(1), 10, 0, 0, false, flt("k = a"))
-            .await
-            .unwrap();
-        assert_eq!(ids_of(&a), BTreeSet::from([1]));
-
-        // VDEL id 1: the k=a set is now empty.
-        assert!(shards.vdel("idx", 1, 0).await.unwrap());
-        let a2 = shards
-            .vsearch("idx", tvec(1), 10, 0, 0, false, flt("k = a"))
-            .await
-            .unwrap();
-        assert!(a2.is_empty());
-    }
-
-    // After a restart the payload index is rebuilt from the stored blobs on the
-    // first filtered search, so a FILTER returns the same ids as before.
-    #[tokio::test]
-    async fn test_filter_index_rebuilt_after_restart() {
-        let dir = TempDir::new().unwrap();
-        let base = dir.path().to_owned();
-        {
-            let shards = ShardSet::open(&base, 2).unwrap();
-            shards.vindex_create("persist", 64, 0, 1).await.unwrap(); // disk
-            for id in 1u64..=4 {
-                let who: &[u8] = if id % 2 == 0 {
-                    b"user=alice"
-                } else {
-                    b"user=bob"
-                };
-                shards
-                    .vset(
-                        "persist",
-                        id,
-                        tvec(id),
-                        0,
-                        None,
-                        Some(Bytes::from(who.to_vec())),
-                    )
-                    .await
-                    .unwrap();
-            }
-        }
-        // Restart: the payload index starts empty and is rebuilt on first use.
-        let shards = ShardSet::open(&base, 2).unwrap();
-        let alice = shards
-            .vsearch("persist", tvec(2), 10, 0, 0, false, flt("user = alice"))
-            .await
-            .unwrap();
-        assert_eq!(ids_of(&alice), BTreeSet::from([2, 4]));
-    }
-
     /// Two VSEARCH callers hitting **different** vindexes on the same
     /// shard must not serialize against each other.
     ///
@@ -16535,6 +12019,4622 @@ mod tests {
 
         drop(held_sender);
         second.await.unwrap().unwrap();
+    }
+
+    /// The on-disk vindex registry: magics, record layout, bounds.
+    ///
+    /// Grouped here, unchanged, so the split that follows cuts one
+    /// contiguous block of tests instead of hunting them by compiler error.
+    mod registry {
+        use super::*;
+
+        /// A V2 entry naming a wire kind this build does not know is an ERROR.
+        ///
+        /// This test used to assert the opposite - "unknown kind falls back to
+        /// legacy tier selection" - and pinned the dangerous behaviour as the
+        /// desired one. The fallback runs through `kind.and_then(from_wire)
+        /// .unwrap_or(tier)`, so an unreadable byte opens the index with the
+        /// PROCESS DEFAULT quantiser: no crash, no warning, every distance
+        /// computed against codes it cannot interpret. It is the same defect
+        /// `read_tier` had for the on-disk tier sidecar, in its second home.
+        ///
+        /// `None` still means "V1 format, no tier recorded", which is a real state
+        /// and legitimately takes the default. Absent and unreadable are different
+        /// things and only one of them has a safe default.
+        #[test]
+        fn registry_v2_refuses_an_unknown_kind() {
+            let dir = TempDir::new().unwrap();
+            let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&3u16.to_le_bytes());
+            bytes.extend_from_slice(b"idx");
+            bytes.extend_from_slice(&64u32.to_le_bytes());
+            bytes.push(99); // not a supported VINDEX wire kind
+            fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
+
+            let err = read_registry(dir.path()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("99"), "must name the byte: {err}");
+        }
+
+        #[test]
+        fn a_v1_registry_still_has_no_kind_and_that_is_fine() {
+            // The old `[u32 count]` format records no tier. That is absence, not
+            // corruption, and it keeps taking the caller's default.
+            let dir = TempDir::new().unwrap();
+            let mut bytes = 1u32.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&3u16.to_le_bytes());
+            bytes.extend_from_slice(b"idx");
+            bytes.extend_from_slice(&64u32.to_le_bytes());
+            fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
+
+            let entries = read_registry(dir.path()).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].kind, None);
+        }
+
+        #[test]
+        fn an_absent_registry_is_an_empty_store() {
+            let dir = TempDir::new().unwrap();
+            assert!(read_registry(dir.path()).unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_truncated_registry_refuses_instead_of_returning_what_it_got() {
+            // "Whatever parsed cleanly" means indexes silently DISAPPEAR: three of
+            // seven entries read back as three indexes, with full confidence and
+            // no warning. That is the serve-mode failure in a different costume -
+            // partial data accepted as complete.
+            let dir = TempDir::new().unwrap();
+            let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
+            bytes.extend_from_slice(&2u32.to_le_bytes()); // claims two
+            bytes.extend_from_slice(&3u16.to_le_bytes());
+            bytes.extend_from_slice(b"one");
+            bytes.extend_from_slice(&64u32.to_le_bytes());
+            bytes.push(1);
+            bytes.extend_from_slice(&3u16.to_le_bytes()); // second entry, cut off
+            fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
+
+            let err = read_registry(dir.path()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains('2'), "must name the count: {err}");
+        }
+
+        #[test]
+        fn trailing_bytes_after_the_last_entry_refuse() {
+            // A count that under-reports leaves data nobody reads. Either the
+            // writer or the file is wrong; both are worth stopping for.
+            let dir = TempDir::new().unwrap();
+            let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&3u16.to_le_bytes());
+            bytes.extend_from_slice(b"one");
+            bytes.extend_from_slice(&64u32.to_le_bytes());
+            bytes.push(1);
+            bytes.extend_from_slice(b"leftover");
+            fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
+            assert_eq!(
+                read_registry(dir.path()).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+
+        #[test]
+        fn an_invalid_name_refuses_instead_of_being_mangled() {
+            // `from_utf8_lossy` turns corrupt bytes into U+FFFD and carries on, so
+            // the name in the registry stops matching the directory on disk - and
+            // the index quietly cannot be reopened.
+            let dir = TempDir::new().unwrap();
+            let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&3u16.to_le_bytes());
+            bytes.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
+            bytes.extend_from_slice(&64u32.to_le_bytes());
+            bytes.push(1);
+            fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
+            assert_eq!(
+                read_registry(dir.path()).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+
+        #[test]
+        fn an_enormous_registry_refuses_without_reading_it_all() {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join(VINDEX_REGISTRY), vec![0u8; 8 * 1024 * 1024]).unwrap();
+            assert_eq!(
+                read_registry(dir.path()).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+
+        #[test]
+        fn a_registry_name_that_would_escape_the_data_directory_refuses() {
+            // Valid UTF-8 is not a valid name. This string is joined onto the data
+            // directory to build a path, and it comes from a file.
+            let dir = TempDir::new().unwrap();
+            for evil in ["x/../../target", "..", "a/b", "", "n\u{0}m"] {
+                let mut bytes = VINDEX_REGISTRY_V2_MAGIC.to_vec();
+                bytes.extend_from_slice(&1u32.to_le_bytes());
+                bytes.extend_from_slice(&(evil.len() as u16).to_le_bytes());
+                bytes.extend_from_slice(evil.as_bytes());
+                bytes.extend_from_slice(&64u32.to_le_bytes());
+                bytes.push(2);
+                fs::write(dir.path().join(VINDEX_REGISTRY), bytes).unwrap();
+                assert_eq!(
+                    read_registry(dir.path()).unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidData,
+                    "must refuse {evil:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn sixteen_maximum_length_names_survive_a_round_trip() {
+            // The exact shape that broke: the reader used the 4 KiB SIDECAR bound
+            // on a file that grows with the number of indexes, while the writer had
+            // no bound at all. `validate_vindex_name` allows 255 bytes, so
+            // 8 + 16 x (2 + 255 + 4 + 1) = 4,200 - the sixteenth index wrote
+            // successfully and the next open refused to read the catalogue back.
+            let dir = TempDir::new().unwrap();
+            let names: Vec<String> = (0..16)
+                .map(|i| format!("{i:02}{}", "n".repeat(253)))
+                .collect();
+            assert!(names.iter().all(|n| n.len() == 255));
+            let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
+                .iter()
+                .map(|n| (n.as_str(), 1024usize, 2u8, IndexGeneration::LEGACY))
+                .collect();
+
+            write_registry(dir.path(), &entries).unwrap();
+            let size = fs::metadata(dir.path().join(VINDEX_REGISTRY))
+                .unwrap()
+                .len();
+            assert!(size > 4096, "the case only bites over 4 KiB, got {size}");
+
+            let back = read_registry(dir.path()).unwrap();
+            assert_eq!(back.len(), 16);
+            assert_eq!(back[15].name, names[15]);
+        }
+
+        #[test]
+        fn a_registry_over_the_shard_limit_refuses_to_be_written() {
+            // Refused at write time, not discovered at read time. What the writer
+            // is willing to publish and what the reader will accept have to be one
+            // number.
+            let dir = TempDir::new().unwrap();
+            let names: Vec<String> = (0..=MAX_VINDEXES_PER_SHARD)
+                .map(|i| format!("n{i}"))
+                .collect();
+            let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
+                .iter()
+                .map(|n| (n.as_str(), 8usize, 2u8, IndexGeneration::LEGACY))
+                .collect();
+            let err = write_registry(dir.path(), &entries).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(
+                !dir.path().join(VINDEX_REGISTRY).exists(),
+                "a refused write must not leave a file behind"
+            );
+        }
+
+        #[test]
+        fn the_writer_never_produces_what_the_reader_rejects() {
+            // The two bounds are one number, checked here rather than trusted.
+            let dir = TempDir::new().unwrap();
+            let names: Vec<String> = (0..MAX_VINDEXES_PER_SHARD)
+                .map(|i| format!("{i:04}{}", "x".repeat(251)))
+                .collect();
+            let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
+                .iter()
+                .map(|n| (n.as_str(), 1024usize, 2u8, IndexGeneration::LEGACY))
+                .collect();
+            write_registry(dir.path(), &entries).expect("the largest legal catalogue must write");
+            assert_eq!(
+                read_registry(dir.path()).expect("and must read back").len(),
+                MAX_VINDEXES_PER_SHARD
+            );
+        }
+
+        /// The registry carries the generation from now on, and a file written
+        /// before it did reads as the legacy one - not as an error, and not as a
+        /// generation some other index could also mint.
+        #[test]
+        fn registry_v2_reads_as_the_legacy_generation() {
+            let dir = TempDir::new().unwrap();
+            let g = IndexGeneration::new(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+            write_registry(dir.path(), &[("alpha", 64usize, 2u8, g)]).unwrap();
+            let back = read_registry(dir.path()).unwrap();
+            assert_eq!(back.len(), 1);
+            assert_eq!(
+                back[0].generation, g,
+                "the registry must carry the generation it was given"
+            );
+
+            // A V2 file, byte for byte as the previous version wrote it.
+            let mut buf = b"SVI2".to_vec();
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&(5u16).to_le_bytes());
+            buf.extend_from_slice(b"alpha");
+            buf.extend_from_slice(&64u32.to_le_bytes());
+            buf.push(2);
+            fs::write(dir.path().join(VINDEX_REGISTRY), &buf).unwrap();
+            let back = read_registry(dir.path()).unwrap();
+            assert_eq!(back.len(), 1, "a V2 registry still reads");
+            assert_eq!(back[0].name, "alpha");
+            assert_eq!(back[0].dim, 64);
+            assert_eq!(back[0].kind, Some(2));
+            assert_eq!(
+                back[0].generation,
+                IndexGeneration::LEGACY,
+                "an index recorded before generations existed has none"
+            );
+        }
+
+        #[test]
+        fn the_registry_round_trips_every_entry_it_was_given() {
+            let dir = TempDir::new().unwrap();
+            let g = IndexGeneration::LEGACY;
+            let entries = [
+                ("alpha", 64usize, 1u8, g),
+                ("beta", 1024, 2, g),
+                ("gamma", 8, 4, g),
+            ];
+            write_registry(dir.path(), &entries).unwrap();
+            let back = read_registry(dir.path()).unwrap();
+            assert_eq!(back.len(), 3);
+            for (i, (name, dim, kind, _)) in entries.iter().enumerate() {
+                assert_eq!(&back[i].name, name);
+                assert_eq!(back[i].dim, *dim);
+                assert_eq!(back[i].kind, Some(*kind));
+            }
+        }
+    }
+
+    /// The LSM ladder and the budgets that gate it.
+    ///
+    /// Grouped here, unchanged, so the split that follows cuts one
+    /// contiguous block of tests instead of hunting them by compiler error.
+    mod maintenance {
+        use super::*;
+
+        /// The fold budget gates heavy builds and never gates a flush.
+        ///
+        /// This is the guard against the measured incident: an explicit
+        /// consolidate broadcasts to every shard, and eight capped folds still
+        /// took 947% of a 10-core machine. With the budget exhausted a
+        /// consolidate must park; a flush must not, because gating the ingest
+        /// path behind a parked fold would stall writes.
+        #[tokio::test]
+        async fn fold_budget_parks_heavy_builds_and_exempts_the_flush() {
+            assert!(is_budgeted("consolidate"));
+            assert!(is_budgeted("runs-merge"));
+            assert!(is_budgeted("delete-patch"));
+            assert!(!is_budgeted("flush"));
+
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-b");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                64,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            for id in 0u64..(FLUSH_ROWS as u64 + 64) {
+                idx.insert(id, &tvec(id + 1)).unwrap();
+            }
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+
+            // Use a private budget: draining the process-wide semaphore here made
+            // unrelated maintenance tests observe BudgetBusy in parallel suites.
+            static TEST_BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+            let budget = &TEST_BUDGET;
+            let held = budget.acquire().await.unwrap();
+
+            // A flush must complete regardless.
+            let d = vdir.clone();
+            let ran = try_off_thread_maintenance_with_abort_and_budget(
+                &arc,
+                "flush",
+                true,
+                |b| b.flush_begin(),
+                move |job| job.build(&d),
+                |b, built| b.flush_finish(built),
+                |_| {},
+                budget,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                ran,
+                MaintenanceOutcome::Ran,
+                "the flush must run with the budget exhausted"
+            );
+
+            // A consolidate must park until a permit frees.
+            let arc2 = arc.clone();
+            let d2 = vdir.clone();
+            let fold = tokio::spawn(async move {
+                try_off_thread_maintenance_with_abort_and_budget(
+                    &arc2,
+                    "consolidate",
+                    true,
+                    |b| b.consolidate_begin(),
+                    move |job| job.build(&d2),
+                    |b, built| b.consolidate_finish(built),
+                    |_| {},
+                    budget,
+                )
+                .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(
+                !fold.is_finished(),
+                "the consolidate ran past an exhausted fold budget"
+            );
+            drop(held);
+            let ran = fold.await.unwrap().unwrap();
+            assert_eq!(
+                ran,
+                MaintenanceOutcome::Ran,
+                "the parked consolidate must complete once a permit frees"
+            );
+        }
+
+        #[tokio::test]
+        async fn maintenance_reserves_bytes_before_begin_and_releases_on_refusal() {
+            #[derive(Debug)]
+            struct FixedMemory(u64);
+            impl crate::memory::MemorySource for FixedMemory {
+                fn headroom(&self) -> crate::memory::Headroom {
+                    crate::memory::Headroom::Known(self.0)
+                }
+            }
+
+            let governor = Arc::new(
+                crate::memory::MemoryGovernor::new(Arc::new(FixedMemory(1024)), None, Some(0))
+                    .unwrap(),
+            );
+            let dir = TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty(dir.path(), 4, 64).unwrap();
+            idx.set_auto_flush(false);
+            idx.insert(1, &[1.0; 4]).unwrap();
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new_with_governor(
+                VectorBackend::Disk(Box::new(idx)),
+                1,
+                Arc::clone(&governor),
+            )));
+            let began = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mark = Arc::clone(&began);
+            let outcome = off_thread_maintenance(
+                &arc,
+                "consolidate",
+                0,
+                move |_| {
+                    mark.store(true, Ordering::Release);
+                    Ok(Some(()))
+                },
+                |_| Ok(()),
+                |_, ()| Ok(skeg_vector::FinishOutcome::Committed),
+            )
+            .await;
+
+            assert_eq!(outcome, MaintenanceOutcome::BudgetBusy);
+            assert!(
+                !began.load(Ordering::Acquire),
+                "begin allocated before admission"
+            );
+            assert_eq!(governor.reserved_bytes(), 0, "a refusal leaked a permit");
+        }
+
+        #[tokio::test]
+        async fn maintenance_byte_permit_survives_cancellation_and_is_raii_on_failure() {
+            #[derive(Debug)]
+            struct FixedMemory(u64);
+            impl crate::memory::MemorySource for FixedMemory {
+                fn headroom(&self) -> crate::memory::Headroom {
+                    crate::memory::Headroom::Known(self.0)
+                }
+            }
+            let governor = Arc::new(
+                crate::memory::MemoryGovernor::new(
+                    Arc::new(FixedMemory(256 * 1024 * 1024)),
+                    None,
+                    Some(0),
+                )
+                .unwrap(),
+            );
+            let dir = TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty(dir.path(), 4, 64).unwrap();
+            idx.set_auto_flush(false);
+            idx.insert(1, &[1.0; 4]).unwrap();
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new_with_governor(
+                VectorBackend::Disk(Box::new(idx)),
+                1,
+                Arc::clone(&governor),
+            )));
+
+            let in_build = Arc::clone(&governor);
+            let failed = try_off_thread_maintenance(
+                &arc,
+                "consolidate",
+                true,
+                |_| Ok(Some(())),
+                move |_| -> std::io::Result<()> {
+                    assert!(
+                        in_build.reserved_bytes() > 0,
+                        "build ran without its byte permit"
+                    );
+                    Err(std::io::Error::other("injected failure"))
+                },
+                |_, ()| Ok(skeg_vector::FinishOutcome::Committed),
+            )
+            .await;
+            assert!(failed.unwrap_err().contains("injected failure"));
+            assert_eq!(
+                governor.reserved_bytes(),
+                0,
+                "failure leaked the byte permit"
+            );
+
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let task_arc = Arc::clone(&arc);
+            let task = tokio::spawn(async move {
+                try_off_thread_maintenance(
+                    &task_arc,
+                    "consolidate",
+                    true,
+                    |_| Ok(Some(())),
+                    move |_| {
+                        started_tx.send(()).unwrap();
+                        release_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .map_err(std::io::Error::other)?;
+                        Ok(())
+                    },
+                    |_, ()| Ok(skeg_vector::FinishOutcome::Committed),
+                )
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), started_rx)
+                .await
+                .expect("blocking build start deadline")
+                .expect("blocking build started");
+            task.abort();
+            let _ = task.await;
+            assert!(
+                governor.reserved_bytes() > 0,
+                "aborting the async waiter released a permit while spawn_blocking still ran"
+            );
+            release_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while governor.reserved_bytes() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("blocking task released its byte permit");
+        }
+
+        #[tokio::test]
+        async fn byte_busy_merge_does_not_consume_the_flush_turn() {
+            #[derive(Debug)]
+            struct FixedMemory(u64);
+            impl crate::memory::MemorySource for FixedMemory {
+                fn headroom(&self) -> crate::memory::Headroom {
+                    crate::memory::Headroom::Known(self.0)
+                }
+            }
+
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-byte-ladder");
+            let mut idx = DiskVamanaIndex::create_empty(&vdir, 4, 64).unwrap();
+            idx.set_auto_flush(false);
+            for run in 0..RUNS_MERGE_TRIGGER {
+                for row in 0..64_u64 {
+                    let id = run as u64 * 64 + row;
+                    idx.insert(id, &[id as f32; 4]).unwrap();
+                }
+                let job = idx.flush_begin().unwrap().unwrap();
+                let built = job.build(&vdir).unwrap();
+                idx.flush_finish(built).unwrap().expect_clean();
+            }
+            idx.insert(99_999, &[1.0; 4]).unwrap();
+            let merge = idx.maintenance_working_set_bytes(MaintenanceKind::RunsMerge);
+            let flush = idx.maintenance_working_set_bytes(MaintenanceKind::Flush);
+            assert!(merge > flush, "test shape must separate the two estimates");
+            let governor = Arc::new(
+                crate::memory::MemoryGovernor::new(
+                    Arc::new(FixedMemory(flush + (merge - flush) / 2)),
+                    None,
+                    Some(0),
+                )
+                .unwrap(),
+            );
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new_with_governor(
+                VectorBackend::Disk(Box::new(idx)),
+                1,
+                Arc::clone(&governor),
+            )));
+
+            maintenance_tick_at(&arc, &vdir, 0, false, 1).await;
+
+            let g = arc.read();
+            assert_eq!(
+                g.backend.delta_len(),
+                0,
+                "flush never got its lower-rung turn"
+            );
+            assert_eq!(g.backend.run_count(), RUNS_MERGE_TRIGGER + 1);
+            assert_eq!(governor.reserved_bytes(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_failed_flush_build_does_not_block_every_later_flush() {
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-failed-flush");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                16,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            for id in 0u64..64 {
+                idx.insert(id, &[id as f32; 16]).unwrap();
+            }
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+
+            let failed = try_off_thread_maintenance_with_abort(
+                &arc,
+                "flush",
+                true,
+                |b| b.flush_begin(),
+                |_job| -> std::io::Result<FlushBuilt> {
+                    Err(std::io::Error::other("injected build failure"))
+                },
+                |b, built| b.flush_finish(built),
+                VectorBackend::flush_abort,
+            )
+            .await;
+            assert!(
+                failed.unwrap_err().contains("injected build failure"),
+                "the injected failure must reach the caller"
+            );
+
+            let retry = arc.write().backend.flush_begin().unwrap();
+            assert!(
+                retry.is_some(),
+                "a build failure must return the staged delta so the next tick can retry"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_flush_finish_is_precommit_and_retryable() {
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-failed-finish");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                16,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            for id in 0u64..64 {
+                idx.insert(id, &[id as f32; 16]).unwrap();
+            }
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+
+            // `compact_wal` creates this path as a file. A directory is an
+            // inexpensive deterministic I/O failure after the run build, inside
+            // finish, with no environment-specific failpoint machinery.
+            std::fs::create_dir(vdir.join("delta.log.compact")).unwrap();
+            let build_dir = vdir.clone();
+            let failed = try_off_thread_maintenance_with_abort(
+                &arc,
+                "flush",
+                true,
+                |b| b.flush_begin(),
+                move |job| job.build(&build_dir),
+                |b, built| b.flush_finish(built),
+                VectorBackend::flush_abort,
+            )
+            .await;
+            assert!(
+                failed.unwrap_err().contains("finish failed"),
+                "the injected finish failure must reach the caller"
+            );
+
+            let retry = arc.write().backend.flush_begin().unwrap();
+            assert!(
+                retry.is_some(),
+                "a pre-commit finish failure must restore staging for a retry"
+            );
+        }
+
+        /// A merge that COMMITS and then cannot unlink what it replaced is a
+        /// merge that happened.
+        ///
+        /// `merge_runs_finish` marks the merged run durable and splices it in -
+        /// that is the commit - and only then removes the old run directories.
+        /// Those removals used to use `?`, so a failure returned an error, the
+        /// caller ran the abort callback, and the ladder counted a failure: all
+        /// of it over a merge that was already serving queries.
+        ///
+        /// The failpoint is targeted at the post-commit step alone: an old run
+        /// directory with no write permission cannot have its contents unlinked,
+        /// while everything before the commit touches other paths entirely.
+        #[tokio::test]
+        async fn a_merge_that_cannot_unlink_its_old_runs_still_counts_as_done() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-m");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                16,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            // Two runs, so there is a merge to do and an old directory to remove.
+            for round in 0..2u64 {
+                for id in 0..64u64 {
+                    idx.insert(round * 1000 + id, &[id as f32; 16]).unwrap();
+                }
+                let built = idx.flush_begin().unwrap().unwrap().build(&vdir).unwrap();
+                idx.flush_finish(built).unwrap().expect_clean();
+            }
+            assert_eq!(
+                idx.run_count(),
+                2,
+                "the fixture must give the merge something"
+            );
+            let live_before = idx.len();
+
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+
+            let old_run = vdir.join("run-0");
+            assert!(
+                old_run.exists(),
+                "the fixture must have an old run to unlink"
+            );
+            let saved = std::fs::metadata(&old_run).unwrap().permissions();
+            std::fs::set_permissions(&old_run, PermissionsExt::from_mode(0o555)).unwrap();
+
+            let build_dir = vdir.clone();
+            let outcome = off_thread_maintenance(
+                &arc,
+                "runs-merge",
+                0,
+                |b| b.merge_runs_begin(),
+                move |job| job.build(&build_dir),
+                |b, built| b.merge_runs_finish(built),
+            )
+            .await;
+            std::fs::set_permissions(&old_run, saved).unwrap();
+
+            assert_eq!(
+                outcome,
+                MaintenanceOutcome::Ran,
+                "a committed merge whose cleanup failed is not a failed merge"
+            );
+            let g = arc.read();
+            assert_eq!(
+                g.backend.run_count(),
+                1,
+                "and the merge really did take effect"
+            );
+            assert_eq!(g.backend.len(), live_before, "with every row still live");
+        }
+
+        /// The same rule for the fold, whose commit is the atomic CURRENT flip.
+        ///
+        /// Everything after `install_base_generation` used `?`, so a run directory
+        /// that would not unlink turned a published generation into a reported
+        /// failure - and `discard_runs` returned early, leaving those runs still
+        /// listed in memory beside a base that had just folded them in.
+        #[tokio::test]
+        async fn a_fold_that_cannot_unlink_its_runs_still_counts_as_done() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-c");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                16,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            for id in 0..128u64 {
+                idx.insert(id, &[id as f32; 16]).unwrap();
+            }
+            let built = idx.flush_begin().unwrap().unwrap().build(&vdir).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            assert_eq!(idx.run_count(), 1);
+            let live_before = idx.len();
+
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+
+            let run = vdir.join("run-0");
+            let saved = std::fs::metadata(&run).unwrap().permissions();
+            std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
+
+            let build_dir = vdir.clone();
+            let outcome = off_thread_maintenance(
+                &arc,
+                "consolidate",
+                0,
+                |b| b.consolidate_begin(),
+                move |job| job.build(&build_dir),
+                |b, built| b.consolidate_finish(built),
+            )
+            .await;
+            std::fs::set_permissions(&run, saved).unwrap();
+
+            assert_eq!(
+                outcome,
+                MaintenanceOutcome::Ran,
+                "a published generation whose cleanup failed is not a failed fold"
+            );
+            let g = arc.read();
+            assert_eq!(
+                g.backend.run_count(),
+                0,
+                "the run must be gone from the layer set even though its directory \
+                 would not unlink: leaving it listed puts the pre-fold rows on top \
+                 of the base that just folded them in"
+            );
+            assert_eq!(g.backend.len(), live_before, "with every row still live");
+        }
+
+        /// Two heavy jobs must not run on the same vindex at once. The engine's
+        /// comments assumed it; nothing enforced it, so an explicit command could
+        /// overlap the automatic loop on the same runs.
+        #[tokio::test]
+        async fn one_heavy_job_per_vindex() {
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-t");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                64,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            for id in 0u64..4000 {
+                idx.insert(id, &tvec(id + 1)).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+            // Hold the vindex's heavy gate, as an in-flight job would.
+            // Clone the handle, DROP the read lock, then acquire: exactly the
+            // discipline the production path follows.
+            let gate = Arc::clone(&arc.read().heavy);
+            let held = gate.acquire_owned().await.unwrap();
+            let d = vdir.clone();
+            let outcome = off_thread_maintenance(
+                &arc,
+                "consolidate",
+                0,
+                |b| b.consolidate_begin(),
+                move |job| job.build(&d),
+                |b, built| b.consolidate_finish(built),
+            )
+            .await;
+            assert_eq!(
+                outcome,
+                MaintenanceOutcome::BudgetBusy,
+                "a second heavy job started while one was in flight"
+            );
+            // A flush is NOT gated: it must still run alongside.
+            {
+                let mut g = arc.write();
+                for id in 100_000u64..(100_000 + FLUSH_ROWS as u64 + 50) {
+                    let v = tvec(id);
+                    g.backend
+                        .insert(id, &v, VectorVersion::LEGACY, PayloadRef::Unchanged)
+                        .unwrap();
+                }
+            }
+            let d = vdir.clone();
+            let flushed = off_thread_maintenance(
+                &arc,
+                "flush",
+                0,
+                |b| b.flush_begin(),
+                move |job| job.build(&d),
+                |b, built| b.flush_finish(built),
+            )
+            .await;
+            assert_eq!(
+                flushed,
+                MaintenanceOutcome::Ran,
+                "the flush queued behind a heavy job it is meant to coexist with"
+            );
+            drop(held);
+        }
+
+        #[test]
+        fn a_quiet_index_schedules_nothing() {
+            assert!(ladder_plan(&st(0, 0, 0, 0, 10_000), 4096).is_empty());
+        }
+
+        #[test]
+        fn a_full_delta_flushes() {
+            assert_eq!(
+                ladder_plan(&st(5000, 0, 0, 0, 10_000), 4096),
+                vec![Rung::Flush]
+            );
+        }
+
+        #[test]
+        fn wal_pressure_without_a_delta_does_not_plan_an_impossible_flush() {
+            let mut s = st(0, 0, 0, 0, 10_000);
+            s.wal_records = 5000;
+            assert!(!ladder_plan(&s, 4096).contains(&Rung::Flush));
+        }
+
+        #[test]
+        fn the_flush_wins_the_tick_when_both_are_due() {
+            // The flush is the cheapest rung and it bounds the RAM delta, so it
+            // goes first - once.
+            let plan = ladder_plan(&st(5000, 4, 4000, 0, 10_000), 4096);
+            assert_eq!(plan.first(), Some(&Rung::Flush));
+        }
+
+        #[test]
+        fn the_merge_goes_first_once_the_flush_has_already_won_a_tick() {
+            // The anti-starvation rule: a permanently hot flush cannot hold the
+            // tick forever while runs pile up. Measured cost of getting this
+            // wrong: 0 -> 33 runs over ten turnovers, with recall falling
+            // 0.9925 -> 0.7180 alongside (mechanism never isolated - see
+            // `ladder_plan`).
+            let mut s = st(5000, 4, 4000, 0, 10_000);
+            s.flush_streak = 1;
+            assert_eq!(ladder_plan(&s, 4096).first(), Some(&Rung::RunsMerge));
+        }
+
+        #[test]
+        fn a_declined_merge_falls_through_to_the_flush() {
+            // `NotNeeded` means the exact check found nothing worth rewriting.
+            // The tick must not be consumed by a refusal - the flush is still due.
+            let mut s = st(5000, 4, 4000, 0, 10_000);
+            s.flush_streak = 1;
+            assert_eq!(ladder_plan(&s, 4096), vec![Rung::RunsMerge, Rung::Flush]);
+        }
+
+        #[test]
+        fn the_merge_is_never_planned_twice() {
+            // It used to be. With a due merge and a quiet delta the ladder tried
+            // the merge, took the refusal, fell past a flush that was not due, and
+            // reached a SECOND runs-merge rung where `runs >= RUNS_MERGE_TRIGGER`
+            // was still true - attempting the identical operation for the identical
+            // refusal. That refusal is not cheap: `merge_runs_begin` builds the
+            // whole survivor set, one hash insert per row of every run, before it
+            // can decide there is nothing to do, holding the write lock readers
+            // contend for.
+            //
+            // Swept, not spot-checked: no reachable state may plan it twice.
+            for delta in [0, 100, 4095, 4096, 100_000] {
+                for runs in 0..8 {
+                    for tombs in [0, 1, 5000, 60_000] {
+                        for base in [0, 4096, 100_000] {
+                            for streak in [0u64, 1, 7] {
+                                let mut s = st(delta, runs, runs * 4096, tombs, base);
+                                s.flush_streak = streak;
+                                let plan = ladder_plan(&s, 4096);
+                                let n = plan.iter().filter(|r| **r == Rung::RunsMerge).count();
+                                assert!(n <= 1, "{s:?} plans {n} merges: {plan:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn every_plan_is_free_of_repeats() {
+            // The same argument as above, for every rung: a plan is an ordered set
+            // of things to try, and trying one twice in a tick is always waste.
+            for delta in [0, 4096, 50_000] {
+                for runs in 0..6 {
+                    for tombs in [0, 100, 30_000, 90_000] {
+                        for base in [0, 4096, 100_000] {
+                            let s = st(delta, runs, runs * 4096, tombs, base);
+                            let plan = ladder_plan(&s, 4096);
+                            let mut seen = plan.clone();
+                            seen.sort_by_key(|r| format!("{r:?}"));
+                            seen.dedup();
+                            assert_eq!(seen.len(), plan.len(), "{s:?} repeats a rung: {plan:?}");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_heavily_tombstoned_base_goes_to_the_fold_not_the_patch() {
+            // Past roughly a quarter dead, delete-patch is in its measured losing
+            // regime (0.3x at 40%). It fired at 61% during the demo repair before
+            // this guard existed.
+            let s = st(0, 0, 0, 70_000, 100_000);
+            let plan = ladder_plan(&s, 4096);
+            assert!(plan.contains(&Rung::Consolidate), "{plan:?}");
+            assert!(!plan.contains(&Rung::DeletePatch), "{plan:?}");
+        }
+
+        #[test]
+        fn a_lightly_tombstoned_base_takes_the_patch() {
+            // The regime where reuse wins - the L3 verdict measured 10.6x at 1%
+            // dead and 4.5x at 3%, and the trigger sits at base/16 (6.25%), well
+            // inside it, with the 25% ceiling above.
+            //
+            // Both edges pinned, because the first version of this test asserted
+            // the patch at 6% and failed: 6% is BELOW the trigger, not above it.
+            assert_eq!(
+                ladder_plan(&st(0, 0, 0, 10_000, 100_000), 4096),
+                vec![Rung::DeletePatch]
+            );
+            assert!(
+                ladder_plan(&st(0, 0, 0, 6_000, 100_000), 4096).is_empty(),
+                "6% dead is under the base/16 trigger: nothing is due"
+            );
+        }
+
+        #[test]
+        fn a_lone_dirty_run_is_still_offered_to_the_merge() {
+            // Count OR mass: one run is not "four runs" however much garbage it
+            // holds, and a lone fat dirty run sat untouched forever. Whether it is
+            // dirty enough to rewrite is decided from the survivor set, not here.
+            let s = st(0, 1, 4096, 10, 100_000);
+            assert_eq!(ladder_plan(&s, 4096).first(), Some(&Rung::RunsMerge));
+        }
+
+        /// Sustained writes must not starve the runs-merge. Every rung of the
+        /// ladder ends in `return`, so a permanently-hot flush used to hold the
+        /// tick forever while each flush quietly added another run - measured on
+        /// the churn gate as 0 -> 33 runs over ten turnovers, with recall falling
+        /// from 0.9925 to 0.7180 alongside. (The MECHANISM of that fall was never
+        /// isolated; two stale-vector defects found later explain it at least as
+        /// well as the short beam this used to assert. See `ladder_plan`.)
+        ///
+        /// Driven at a SMALL flush threshold. What matters is the sequence of
+        /// decisions the ladder makes when both rungs are due, not the size of
+        /// the work it schedules; at the production threshold the same test took
+        /// thirty-two minutes, which meant it sat `#[ignore]` and protected
+        /// nothing at all.
+        #[tokio::test]
+        async fn sustained_writes_do_not_starve_the_runs_merge() {
+            const SMALL_FLUSH: usize = 200;
+            const DIM: usize = 16;
+            // A cheap deterministic vector at the small dim this test uses: the
+            // ladder's decision does not depend on the geometry, and the full
+            // 64-dim `tvec` makes every round build a real graph.
+            fn small(seed: u64) -> Vec<f32> {
+                let mut s = (seed << 1) | 1;
+                (0..DIM)
+                    .map(|_| {
+                        s ^= s << 13;
+                        s ^= s >> 7;
+                        s ^= s << 17;
+                        (s % 1000) as f32 / 1000.0
+                    })
+                    .collect()
+            }
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-t");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                DIM,
+                32,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+            // The churn shape: refill the delta past the threshold before every
+            // tick, so the flush rung is permanently hot.
+            let mut worst_runs = 0usize;
+            let mut next_id = 0u64;
+            for _ in 0..14 {
+                {
+                    let mut g = arc.write();
+                    for _ in 0..(SMALL_FLUSH + 20) {
+                        let v = small(next_id + 1);
+                        g.backend
+                            .insert(next_id, &v, VectorVersion::LEGACY, PayloadRef::Unchanged)
+                            .unwrap();
+                        next_id += 1;
+                    }
+                }
+                maintenance_tick_at(&arc, &vdir, 0, false, SMALL_FLUSH).await;
+                worst_runs = worst_runs.max(arc.read().backend.run_count());
+            }
+            // The bar is the ORDINARY trigger, not an emergency ceiling: the
+            // damage measured on the churn gate happened at four runs per shard,
+            // which is the trigger itself. A fix that only acts at a higher
+            // ceiling would pass a test and fail the workload.
+            assert!(
+                worst_runs <= RUNS_MERGE_TRIGGER + 2,
+                "runs reached {worst_runs}: the flush starved the merge again"
+            );
+        }
+
+        /// A bounded key set can receive an unbounded number of updates.  The
+        /// mutable-map cardinality then stops changing even though every update
+        /// appends another full vector to `delta.log`.  Maintenance must be driven
+        /// by that write debt as well as by the number of distinct rows.
+        #[tokio::test]
+        async fn bounded_cardinality_updates_are_flushed_by_wal_pressure() {
+            const SMALL_FLUSH: usize = 20;
+            const IDS: u64 = 10;
+            const DIM: usize = 16;
+
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-t");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                DIM,
+                32,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            for mutation in 0u64..(SMALL_FLUSH as u64 * 2) {
+                let id = mutation % IDS;
+                idx.insert(id, &[mutation as f32; DIM]).unwrap();
+            }
+            assert_eq!(idx.delta_len(), IDS as usize, "setup is not bounded");
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+
+            maintenance_tick_at(&arc, &vdir, 0, false, SMALL_FLUSH).await;
+
+            assert_eq!(arc.read().backend.delta_len(), 0, "write debt was ignored");
+            assert_eq!(
+                arc.read().backend.run_count(),
+                1,
+                "flush did not publish a run"
+            );
+            assert_eq!(
+                arc.read().backend.wal_records(),
+                0,
+                "flush did not compact the superseded WAL records"
+            );
+
+            // The bound is cyclic, not a one-shot cleanup: another wave over the
+            // same ids must trip the same trigger and leave no append-only debt.
+            {
+                let mut index = arc.write();
+                for mutation in 0u64..(SMALL_FLUSH as u64 * 2) {
+                    let id = mutation % IDS;
+                    index
+                        .backend
+                        .insert(
+                            id,
+                            &[(mutation + 100) as f32; DIM],
+                            VectorVersion::LEGACY,
+                            PayloadRef::Unchanged,
+                        )
+                        .unwrap();
+                }
+            }
+            maintenance_tick_at(&arc, &vdir, 0, false, SMALL_FLUSH).await;
+            assert_eq!(arc.read().backend.delta_len(), 0);
+            assert_eq!(arc.read().backend.wal_records(), 0);
+            assert_eq!(arc.read().backend.run_count(), 2);
+        }
+
+        #[tokio::test]
+        async fn maintenance_tick_prefers_flush_then_consolidate() {
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-t");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                64,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            // The server drives the flush from its maintenance loop, so it turns
+            // the inline auto-flush off; without this the delta drains itself and
+            // the flush branch is never reached through `maintenance_tick`.
+            idx.set_auto_flush(false);
+            // Past FLUSH_ROWS, so flush outranks everything else this tick.
+            for id in 0u64..(FLUSH_ROWS as u64 + 100) {
+                idx.insert(id, &tvec(id + 1)).unwrap();
+            }
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+
+            // Flush wins even with `idle` set: it is first in the chain, and it
+            // does not consolidate, so the tick reports false.
+            let delta_before = arc.read().backend.delta_len();
+            assert!(delta_before >= FLUSH_ROWS, "setup did not fill the delta");
+            assert!(
+                !maintenance_tick(&arc, &vdir, 0, true).await,
+                "flush must not report a consolidate",
+            );
+            assert!(
+                arc.read().backend.delta_len() < delta_before,
+                "flush did not drain the delta",
+            );
+
+            // The flushed rows are now a run of 4196 against an empty base, so the
+            // geometric trigger fires: run_rows >= base.max(IDLE_CONSOLIDATE_MIN).
+            // It is the run size that decides, not idleness.
+            //
+            // Asserted as a DECISION first, which is what this test is named for
+            // and the only part that is deterministic. Driving it through
+            // `maintenance_tick` is not: the tick deliberately refuses to park on
+            // the process-wide fold budget, so a concurrent test holding it makes
+            // the tick skip. This used to be a hundred retries over five seconds -
+            // mitigation, not determinism, and it still failed about one full-suite
+            // run in four.
+            let state = {
+                let g = arc.read();
+                LsmState {
+                    delta: g.backend.delta_len(),
+                    wal_records: g.backend.wal_records(),
+                    runs: g.backend.run_count(),
+                    run_rows: g.backend.run_rows(),
+                    tombs: g.backend.tombstone_count(),
+                    base: g.backend.main_len(),
+                    flush_streak: g.flush_streak.load(Ordering::Relaxed),
+                }
+            };
+            assert_eq!(
+                ladder_plan(&state, FLUSH_ROWS),
+                vec![Rung::Consolidate],
+                "a run past the geometric threshold must plan the fold: {state:?}"
+            );
+
+            // Then that the planned fold actually completes - WAITING for the
+            // budget rather than skipping, since here there is no request path to
+            // protect and no next tick to retry on.
+            let d = vdir.clone();
+            let ran = try_off_thread_maintenance(
+                &arc,
+                "consolidate",
+                true,
+                |b| b.consolidate_begin(),
+                move |job| job.build(&d),
+                |b, built| b.consolidate_finish(built),
+            )
+            .await
+            .expect("the fold must not fail");
+            assert_eq!(ran, MaintenanceOutcome::Ran);
+            assert_eq!(arc.read().backend.run_count(), 0, "runs did not fold");
+
+            // Nothing left to do: quiet tick, no consolidate reported.
+            assert!(
+                !maintenance_tick(&arc, &vdir, 0, true).await,
+                "a quiet tick must not report work",
+            );
+        }
+
+        /// A quiet store with a little pending work must not rebuild itself.
+        ///
+        /// The chain used to fold whenever `idle && delta + run_rows >= 4096`, so a
+        /// store that went quiet with one flush behind it rebuilt its whole base.
+        /// That is O(live) work to tidy up a run, and on a large index it is
+        /// minutes of it, triggered by nothing more than traffic stopping. A quiet
+        /// store needs its runs not to pile up, which is what runs-merge is for.
+        #[tokio::test]
+        async fn an_idle_tick_does_not_rebuild_a_base_that_dwarfs_its_runs() {
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-t");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                64,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            // A base far larger than what follows it, so the geometric trigger
+            // cannot fire and only the old idle clause could have.
+            for id in 0u64..20_000 {
+                idx.insert(id, &tvec(id + 1)).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            let base = idx.main_len();
+            assert!(base >= 20_000, "base did not build: {base}");
+            idx.set_auto_flush(false);
+            // One flush worth of new rows: enough for the old clause, nowhere near
+            // the base.
+            for id in 20_000u64..(20_000 + FLUSH_ROWS as u64 + 100) {
+                idx.insert(id, &tvec(id + 1)).unwrap();
+            }
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+
+            let folds_before =
+                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate);
+            // Flush first, as always.
+            assert!(!maintenance_tick(&arc, &vdir, 0, true).await);
+            // Then ticks until the store settles. None of them may fold.
+            for _ in 0..6 {
+                assert!(
+                    !maintenance_tick(&arc, &vdir, 0, true).await,
+                    "an idle tick folded a base {} rows against {} run rows",
+                    arc.read().backend.main_len(),
+                    arc.read().backend.run_rows(),
+                );
+            }
+            assert_eq!(
+                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate)
+                    - folds_before,
+                0,
+                "the fold ran despite the runs being a fraction of the base"
+            );
+        }
+
+        /// Past a quarter of the base dead, the tick folds instead of patching.
+        ///
+        /// Delete-patch loses in that regime (0,3x at 40% in the L3 verdict) and
+        /// during the demo repair it fired on a base 61% dead, which is how this
+        /// guard was found missing. The geometric trigger only watches run growth,
+        /// so without the heavy-dead arm nothing would ever reclaim such a base.
+        #[tokio::test]
+        async fn a_heavily_dead_base_folds_instead_of_patching() {
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-t");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                64,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            for id in 0u64..6_000 {
+                idx.insert(id, &tvec(id + 1)).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            // Kill 40% of the base: well past the crossover, squarely in the
+            // regime where patching loses.
+            for id in 0u64..2_400 {
+                idx.delete(id).unwrap();
+            }
+            idx.set_auto_flush(false);
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+
+            let patches_before =
+                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceDeletePatch);
+            let folds_before =
+                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate);
+            // The budget can make a single tick skip; retry as the shard loop does.
+            for _ in 0..50 {
+                if maintenance_tick(&arc, &vdir, 0, true).await {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceDeletePatch)
+                    - patches_before,
+                0,
+                "delete-patch ran on a 40%-dead base, its measured losing regime"
+            );
+            assert!(
+                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate)
+                    > folds_before,
+                "nothing reclaimed the heavily-dead base"
+            );
+        }
+
+        #[tokio::test]
+        async fn off_thread_maintenance_runs_merge_and_delete_patch() {
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-t");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                64,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            // A base of 5000 (one flush + consolidate), then 9000 more -> two runs.
+            for id in 0u64..5000 {
+                idx.insert(id, &tvec(id + 1)).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            let base_before = idx.main_len();
+            for id in 5000u64..14000 {
+                idx.insert(id, &tvec(id + 1)).unwrap();
+            }
+            assert!(
+                idx.run_count() >= 2,
+                "need >=2 runs, got {}",
+                idx.run_count()
+            );
+
+            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
+                VectorBackend::Disk(Box::new(idx)),
+                4,
+            )));
+
+            // L2: runs fold into one.
+            let mut ran = false;
+            for _ in 0..100 {
+                let d = vdir.clone();
+                if off_thread_maintenance(
+                    &arc,
+                    "runs-merge",
+                    0,
+                    |b| b.merge_runs_begin(),
+                    move |job| job.build(&d),
+                    |b, built| b.merge_runs_finish(built),
+                )
+                .await
+                    == MaintenanceOutcome::Ran
+                {
+                    ran = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(ran, "runs-merge ran");
+            assert_eq!(arc.read().backend.run_count(), 1, "runs folded to one");
+            assert!(
+                arc.read().backend.get(42).unwrap().is_some(),
+                "base id live"
+            );
+
+            // Delete a fifth of the base, then L3: dead base rows reclaimed in place.
+            for id in 0u64..1000 {
+                assert!(
+                    arc.write()
+                        .backend
+                        .delete(id, VectorVersion::LEGACY)
+                        .unwrap(),
+                    "deleting a live base id"
+                );
+            }
+            assert_eq!(arc.read().backend.tombstone_count(), 1000);
+            let mut ran = false;
+            for _ in 0..100 {
+                let d = vdir.clone();
+                if off_thread_maintenance(
+                    &arc,
+                    "delete-patch",
+                    0,
+                    |b| b.delete_patch_begin(),
+                    move |job| job.build(&d),
+                    |b, built| b.delete_patch_finish(built),
+                )
+                .await
+                    == MaintenanceOutcome::Ran
+                {
+                    ran = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(ran, "delete-patch ran");
+            assert_eq!(
+                arc.read().backend.main_len(),
+                base_before - 1000,
+                "base shrank by the deletes"
+            );
+            assert!(
+                arc.read().backend.get(0).unwrap().is_none(),
+                "deleted id stays gone"
+            );
+            assert!(
+                arc.read().backend.get(4999).unwrap().is_some(),
+                "surviving base id live"
+            );
+            assert!(
+                arc.read().backend.get(9000).unwrap().is_some(),
+                "a run id still live"
+            );
+        }
+    }
+
+    /// Vindex lifecycle: create, drop, list, consolidate, erase.
+    ///
+    /// Grouped here, unchanged, so the split that follows cuts one
+    /// contiguous block of tests instead of hunting them by compiler error.
+    mod vindex {
+        use super::*;
+
+        #[tokio::test]
+        async fn erase_tenant_drops_its_vindexes_and_leaves_no_disk_charged() {
+            const VICTIM: u128 = 7;
+            const NEIGHBOUR: u128 = 8;
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+
+            // A vector's payload blob is a KV key under the tenant's prefix. If the
+            // sweep ran before the vindex drop it would delete the blob and leave
+            // the index pointing at a hole, so the order is what this pins down.
+            for t in [VICTIM, NEIGHBOUR] {
+                let name = scope_key(t, "idx");
+                shards.vindex_create_scoped(&name, 4, 0, 0).await.unwrap();
+                for id in 0u64..8 {
+                    shards
+                        .vset(
+                            &name,
+                            id,
+                            vec![0.1, 0.2, 0.3, 0.4],
+                            t,
+                            None,
+                            Some(Bytes::from_static(b"payload")),
+                        )
+                        .await
+                        .unwrap();
+                }
+                // A plain KV key alongside the vector data.
+                shards
+                    .set_scoped(&scoped(t, "doc"), b"v", Durability::Kernel, t, None)
+                    .await
+                    .unwrap();
+            }
+
+            let (vindexes, _) = shards
+                .erase_tenant(VICTIM, Durability::Kernel)
+                .await
+                .unwrap();
+            assert!(vindexes >= 1, "the victim's vindex was dropped");
+
+            // Nothing of the victim's is left: no vindex, no key, no disk charged.
+            let names: Vec<String> = shards
+                .vindex_list()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.name)
+                .collect();
+            assert!(
+                !names.contains(&scope_key(VICTIM, "idx")),
+                "victim vindex still listed: {names:?}"
+            );
+            assert_eq!(
+                shards.get(&scoped(VICTIM, "doc")).await.unwrap(),
+                None,
+                "victim KV key survived"
+            );
+            assert_eq!(
+                shards.tenant_disk_bytes(VICTIM),
+                0,
+                "victim still charged for disk after erasure"
+            );
+
+            // The neighbour is untouched: index still listed, key still readable.
+            assert!(
+                names.contains(&scope_key(NEIGHBOUR, "idx")),
+                "neighbour vindex was collateral damage: {names:?}"
+            );
+            assert_eq!(
+                shards
+                    .get(&scoped(NEIGHBOUR, "doc"))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(b"v".as_slice()),
+                "neighbour KV key was collateral damage"
+            );
+        }
+
+        /// A crash between a move's write to the destination and the delete of
+        /// its source leaves two physical copies of one logical row. The reopen
+        /// has to reconcile them to ONE, the same way the owner map does.
+        #[tokio::test]
+        async fn test_quota_crash_between_move_vset_and_vdel_reconciles_at_reopen() {
+            const T: u128 = 19;
+            const N: u64 = 60;
+            let dir = TempDir::new().unwrap();
+            let name = scope_key(T, "hm");
+            {
+                let shards = ShardSet::open(dir.path(), 2).unwrap();
+                shards
+                    .vindex_create_scoped(&name, QUOTA_DIM as u32, 1, 1)
+                    .await
+                    .unwrap();
+                for id in 0..N {
+                    shards
+                        .vset(&name, id, quota_row(id), T, Some(N), None)
+                        .await
+                        .unwrap();
+                }
+                crate::failpoint::arm(crate::failpoint::WriteFailpoint::ReshardSourceDelete);
+                let outcome = shards.reshard(&name, 0.25, 10, T).await;
+                crate::failpoint::disarm(crate::failpoint::WriteFailpoint::ReshardSourceDelete);
+                assert!(
+                    crate::failpoint::fired(crate::failpoint::WriteFailpoint::ReshardSourceDelete),
+                    "the failpoint never fired, so this test proved nothing"
+                );
+                assert!(outcome.is_err(), "the source delete was refused");
+                let physical: u64 = shards
+                    .vindex_list()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.name == name)
+                    .map(|r| r.n_vectors)
+                    .unwrap();
+                assert!(
+                    physical > N,
+                    "fixture: the half-done move has to leave a duplicate \
+                     ({physical} vs {N})"
+                );
+            }
+
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            assert_eq!(
+                shards.tenant_vector_count(T),
+                N,
+                "a duplicate left by a half-done move is one logical row"
+            );
+        }
+
+        /// The registry is the catalogue; the resident map is a cache. An evicted
+        /// disk index is committed and still on disk, so a DROP must delete it -
+        /// not report it absent because it happens not to be in RAM right now.
+        #[tokio::test]
+        async fn dropping_an_evicted_vindex_deletes_it_instead_of_reporting_it_absent() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            // Disk-backed (backend byte 1): only these survive an evict.
+            shards.vindex_create("ev", 4, 1, 1).await.unwrap();
+            for id in 1u64..=20 {
+                let v = vec![id as f32, 0.0, 0.0, 0.0];
+                shards
+                    .vset(
+                        "ev",
+                        id,
+                        v,
+                        0,
+                        None,
+                        // Payloads, because reclaiming their blobs is work the drop
+                        // can only do from the OPEN index - `live_ids` comes off the
+                        // backend. A drop that reopens must reclaim them exactly
+                        // like a drop that never evicted, and a test that checked
+                        // only the directory would not notice if it did not.
+                        Some(Bytes::from_static(b"payload")),
+                    )
+                    .await
+                    .unwrap();
+            }
+            // Fold, so the data is in the graph rather than only in the WAL.
+            shards.vindex_consolidate("ev").await.unwrap();
+
+            // Counted rather than probed by key: the key now carries the index's
+            // generation and the row's version, so a test that rebuilt it would be
+            // checking the implementation against itself - and would go quietly
+            // vacuous the moment either changed.
+            let held = shards.payload_blobs_held(0, "ev").await.unwrap();
+            assert!(
+                held > 0,
+                "fixture: no payload blob is stored, so the reclamation \
+                 assertion below would be vacuous"
+            );
+
+            let ctl = shards.control_handle();
+            assert!(
+                ctl.evict(0, "ev").await.unwrap(),
+                "fixture: the index must be resident so the evict has something to do"
+            );
+            let sdirs: Vec<_> = (0..2)
+                .map(|i| dir.path().join(format!("shard-{i}")))
+                .collect();
+            assert!(
+                sdirs
+                    .iter()
+                    .all(|d| read_registry(d).unwrap().iter().any(|e| e.name == "ev")),
+                "fixture: the registry must still name the evicted index, or this \
+                 test is not about eviction at all"
+            );
+
+            shards.vindex_drop("ev", 0).await.unwrap();
+
+            for (i, sdir) in sdirs.iter().enumerate() {
+                assert!(
+                    !read_registry(sdir).unwrap().iter().any(|e| e.name == "ev"),
+                    "shard {i}: the catalogue still names a dropped vindex, so it \
+                     comes back on the next open"
+                );
+                assert!(
+                    !sdir.join("vindex-ev").exists(),
+                    "shard {i}: the directory of a dropped vindex is still on disk"
+                );
+            }
+            assert_eq!(
+                shards.payload_blobs_held(0, "ev").await.unwrap(),
+                0,
+                "payload blobs survived the drop of an evicted index"
+            );
+        }
+
+        /// LIST reads the resident map, so an index that is committed but evicted
+        /// vanishes from it: an operator sees a store smaller than it is, and the
+        /// existing erasure test could assert "not listed" about an index the
+        /// erasure had silently skipped.
+        #[tokio::test]
+        async fn listing_shows_a_committed_vindex_that_is_not_resident() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("cold", 4, 1, 1).await.unwrap();
+            for id in 1u64..=20 {
+                shards
+                    .vset("cold", id, vec![id as f32, 0.0, 0.0, 0.0], 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            shards.vindex_consolidate("cold").await.unwrap();
+
+            let listed = |rows: Vec<VindexRow>| rows.into_iter().find(|r| r.name == "cold");
+            let hot = listed(shards.vindex_list().await.unwrap())
+                .expect("fixture: resident before the evict");
+            assert_eq!(
+                hot.shards_resident, 2,
+                "fixture: resident on both shards before the evict"
+            );
+
+            let ctl = shards.control_handle();
+            assert!(ctl.evict(0, "cold").await.unwrap(), "fixture: was resident");
+
+            let cold = listed(shards.vindex_list().await.unwrap())
+                .expect("a committed index must be listed even when nothing is resident");
+            assert_eq!(
+                (cold.shards_resident, cold.shards_total),
+                (0, 2),
+                "the row must say the numbers below it were not read from anywhere"
+            );
+            assert_eq!(cold.dim, 4, "dim is knowable from the catalogue alone");
+        }
+
+        /// `resident=k/n` is only worth printing if `n` is the store's shard count.
+        /// Counting the shards that ANSWERED makes an index open on three shards of
+        /// four read as 3/3 - complete - which is the exact failure the field was
+        /// added to prevent, one level up.
+        ///
+        /// The state is built by evicting ONE shard, which is the ordinary way an
+        /// index ends up unevenly resident. It used to be built from a create that
+        /// failed on one shard; that is no longer constructible, because such a
+        /// create is now undone.
+        #[tokio::test]
+        async fn an_unevenly_resident_index_does_not_read_as_complete() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 4).unwrap();
+            shards.vindex_create("part", 4, 1, 1).await.unwrap();
+            for id in 0u64..16 {
+                shards
+                    .vset("part", id, vec![id as f32, 0.0, 0.0, 0.0], 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            shards.vindex_consolidate("part").await.unwrap();
+
+            let row_now = |rows: Vec<VindexRow>| {
+                rows.into_iter()
+                    .find(|r| r.name == "part")
+                    .expect("the index is listed")
+            };
+            let full = row_now(shards.vindex_list().await.unwrap());
+            assert_eq!(
+                (full.shards_resident, full.shards_total),
+                (4, 4),
+                "fixture: resident everywhere before the evict"
+            );
+
+            assert!(
+                matches!(
+                    shards
+                        .call(
+                            2,
+                            ShardReq::Evict {
+                                name: "part".into()
+                            }
+                        )
+                        .await
+                        .unwrap(),
+                    ShardResp::Evicted(true)
+                ),
+                "fixture: shard 2 held it and released it"
+            );
+
+            let uneven = row_now(shards.vindex_list().await.unwrap());
+            assert_eq!(
+                (uneven.shards_resident, uneven.shards_total),
+                (3, 4),
+                "an index open on three shards of four must not read as complete"
+            );
+        }
+
+        /// A CREATE that fails on one shard commits on the others and rolls nothing
+        /// back, so the store keeps an index the client was told does not exist -
+        /// and it accepts writes. Recreating the name then splits the catalogue:
+        /// the shard that failed takes the new dim, the rest keep the old one, and
+        /// LIST reports whichever it aggregated first as if the store agreed.
+        #[tokio::test]
+        async fn a_create_that_fails_on_one_shard_leaves_nothing_behind() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 4).unwrap();
+            set_shard_writable(dir.path(), 2, false);
+            assert!(
+                shards.vindex_create("x", 4, 1, 1).await.is_err(),
+                "fixture: the create must fail on the read-only shard"
+            );
+            set_shard_writable(dir.path(), 2, true);
+
+            for shard in 0..4 {
+                assert_eq!(
+                    registry_dim(dir.path(), shard, "x"),
+                    None,
+                    "shard {shard} kept an index whose creation was refused"
+                );
+            }
+            assert!(
+                shards
+                    .vset("x", 0, vec![1.0; 4], 0, None, None)
+                    .await
+                    .is_err(),
+                "a refused index accepted a write"
+            );
+
+            // And the name is clean enough to be created again, with a different
+            // shape, without splitting the catalogue.
+            shards.vindex_create("x", 8, 1, 1).await.unwrap();
+            for shard in 0..4 {
+                assert_eq!(
+                    registry_dim(dir.path(), shard, "x"),
+                    Some(8),
+                    "shard {shard} disagrees about the dim of a freshly created index"
+                );
+            }
+        }
+
+        /// Recovery removes the registry entry and the directory, then sweeps the
+        /// blobs. A crash in that gap leaves the entry already gone, so the NEXT
+        /// open counts zero shards holding the name, decides there is nothing to
+        /// do, clears the record - and the blobs are orphaned for good. The sweep
+        /// must not be conditional on the entry still being there.
+        #[tokio::test]
+        async fn blobs_survive_a_crash_between_removing_the_index_and_sweeping_them() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 3).unwrap();
+            shards.vindex_create("gone", 4, 1, 1).await.unwrap();
+            for id in 0u64..15 {
+                shards
+                    .vset(
+                        "gone",
+                        id,
+                        vec![id as f32, 1.0, 1.0, 1.0],
+                        0,
+                        None,
+                        Some(Bytes::from_static(b"payload")),
+                    )
+                    .await
+                    .unwrap();
+            }
+            shards.vindex_consolidate("gone").await.unwrap();
+            assert!(
+                shards.payload_blobs_held(0, "gone").await.unwrap() > 0,
+                "fixture: some blob is stored"
+            );
+            drop(shards);
+
+            // The state a crash mid-recovery leaves: the record still standing, the
+            // catalogue entries and directories already gone, the blobs untouched.
+            crate::catalog_intent::record(dir.path(), crate::catalog_intent::Op::Drop, "gone")
+                .unwrap();
+            for shard in 0..3 {
+                let sdir = dir.path().join(format!("shard-{shard}"));
+                persist_registry_removing(&sdir, &RwLock::new(VindexSet::new()), Some("gone"))
+                    .unwrap();
+                remove_vindex_dir(&sdir, "gone");
+            }
+
+            let reopened = ShardSet::open(dir.path(), 3).unwrap();
+            assert_eq!(
+                reopened.payload_blobs_held(0, "gone").await.unwrap(),
+                0,
+                "blobs were orphaned by a crash mid-recovery"
+            );
+        }
+
+        /// The other half of the same rule: a store left genuinely half-dropped
+        /// cannot be made consistent by a reader, so a read-only open refuses and
+        /// names what is wrong instead of serving around it.
+        #[tokio::test]
+        async fn serve_mode_refuses_a_store_with_a_half_finished_fanout() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 3).unwrap();
+            shards.vindex_create("half", 4, 1, 1).await.unwrap();
+            for id in 0u64..12 {
+                shards
+                    .vset("half", id, vec![id as f32, 1.0, 1.0, 1.0], 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            shards.vindex_consolidate("half").await.unwrap();
+
+            set_shard_writable(dir.path(), 0, false);
+            assert!(
+                shards.vindex_drop("half", 0).await.is_err(),
+                "fixture: shard 0 cannot commit, the other two do"
+            );
+            set_shard_writable(dir.path(), 0, true);
+            assert_eq!(
+                registry_dim(dir.path(), 0, "half"),
+                Some(4),
+                "fixture: exactly one shard still holds it"
+            );
+            drop(shards);
+
+            let msg =
+                match ShardSet::open_mode(dir.path(), 3, true, QuantKind::TurboQuant { bits: 2 }) {
+                    Ok(_) => panic!("a reader must not serve around a half-finished fan-out"),
+                    Err(e) => e.to_string(),
+                };
+            assert!(
+                msg.contains("half"),
+                "the refusal must name the index: {msg}"
+            );
+        }
+
+        /// A read-only open cannot resolve, but it can DECIDE - reading registries
+        /// writes nothing. Declining to serve every in-flight name hides an index a
+        /// refused drop left whole, which is a healthy index missing from serve mode
+        /// for no reason.
+        #[tokio::test]
+        async fn serve_mode_still_serves_an_index_whose_drop_was_refused() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 3).unwrap();
+            shards.vindex_create("kept", 4, 1, 1).await.unwrap();
+            for id in 0u64..15 {
+                shards
+                    .vset("kept", id, vec![id as f32, 1.0, 1.0, 1.0], 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            shards.vindex_consolidate("kept").await.unwrap();
+            for shard in 0..3 {
+                set_shard_writable(dir.path(), shard, false);
+            }
+            assert!(
+                shards.vindex_drop("kept", 0).await.is_err(),
+                "fixture: no shard can commit the removal"
+            );
+            for shard in 0..3 {
+                set_shard_writable(dir.path(), shard, true);
+            }
+            drop(shards);
+            eprintln!(
+                "SONDA intent dopo il drop rifiutato: {:?}",
+                crate::catalog_intent::pending(dir.path())
+            );
+
+            let serve = ShardSet::open_mode(dir.path(), 3, true, QuantKind::TurboQuant { bits: 2 })
+                .unwrap();
+            eprintln!(
+                "SONDA residente subito dopo l'apertura: {:?}",
+                serve
+                    .vindex_list()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| format!("{} resident={}", r.name, r.shards_resident))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                serve
+                    .vsearch("kept", vec![1.0; 4], 15, 0, 0, false, None)
+                    .await
+                    .unwrap()
+                    .len(),
+                15,
+                "serve mode hid an index that a refused drop left whole"
+            );
+        }
+
+        /// A DROP refused by EVERY shard removed nothing, and the caller was told
+        /// so. Finishing it at the next open would turn a refused deletion into a
+        /// silent one - and it is not a corner: on a single-shard store every
+        /// failed drop looks like this. It is the reason the record names the
+        /// operation instead of just the name.
+        #[tokio::test]
+        async fn a_drop_refused_everywhere_leaves_the_index_whole() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 3).unwrap();
+            shards.vindex_create("whole", 4, 1, 1).await.unwrap();
+            for id in 0u64..15 {
+                shards
+                    .vset("whole", id, vec![id as f32, 1.0, 1.0, 1.0], 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            shards.vindex_consolidate("whole").await.unwrap();
+
+            for shard in 0..3 {
+                set_shard_writable(dir.path(), shard, false);
+            }
+            assert!(
+                shards.vindex_drop("whole", 0).await.is_err(),
+                "fixture: no shard can commit the removal"
+            );
+            for shard in 0..3 {
+                set_shard_writable(dir.path(), shard, true);
+                assert_eq!(
+                    registry_dim(dir.path(), shard, "whole"),
+                    Some(4),
+                    "fixture: shard {shard} still has it, so nothing was removed"
+                );
+            }
+            drop(shards);
+
+            let reopened = ShardSet::open(dir.path(), 3).unwrap();
+            for shard in 0..3 {
+                assert_eq!(
+                    registry_dim(dir.path(), shard, "whole"),
+                    Some(4),
+                    "shard {shard} completed a drop that never started"
+                );
+            }
+            assert_eq!(
+                reopened
+                    .vsearch("whole", vec![1.0; 4], 15, 0, 0, false, None)
+                    .await
+                    .unwrap()
+                    .len(),
+                15,
+                "every row of a refused drop must still be there"
+            );
+        }
+
+        /// A DROP that fails on one shard has already removed the data from the
+        /// others; it cannot be undone, so it has to be finished. Until it is, the
+        /// remainder is a zombie: unreachable through search, still on disk, still
+        /// in that shard's catalogue, and back at the next open.
+        #[tokio::test]
+        async fn a_drop_that_fails_on_one_shard_is_finished_at_the_next_open() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 4).unwrap();
+            shards.vindex_create("y", 4, 1, 1).await.unwrap();
+            for id in 0u64..12 {
+                shards
+                    .vset(
+                        "y",
+                        id,
+                        vec![id as f32, 1.0, 1.0, 1.0],
+                        0,
+                        None,
+                        Some(Bytes::from_static(b"payload")),
+                    )
+                    .await
+                    .unwrap();
+            }
+            shards.vindex_consolidate("y").await.unwrap();
+            assert!(
+                shards.payload_blobs_held(0, "y").await.unwrap() > 0,
+                "fixture: no blob is stored, so the reclamation check is vacuous"
+            );
+
+            set_shard_writable(dir.path(), 0, false);
+            assert!(
+                shards.vindex_drop("y", 0).await.is_err(),
+                "fixture: the drop must fail on the read-only shard"
+            );
+            set_shard_writable(dir.path(), 0, true);
+            assert_eq!(
+                registry_dim(dir.path(), 0, "y"),
+                Some(4),
+                "fixture: shard 0 is the one that kept it"
+            );
+            drop(shards);
+
+            let reopened = ShardSet::open(dir.path(), 4).unwrap();
+            for shard in 0..4 {
+                assert_eq!(
+                    registry_dim(dir.path(), shard, "y"),
+                    None,
+                    "shard {shard} brought a half-dropped index back"
+                );
+            }
+            assert!(
+                reopened
+                    .vsearch("y", vec![1.0; 4], 5, 0, 0, false, None)
+                    .await
+                    .is_err(),
+                "a half-dropped index is searchable again after a restart"
+            );
+            assert_eq!(
+                reopened.payload_blobs_held(0, "y").await.unwrap(),
+                0,
+                "the blobs of a finished drop outlived its index"
+            );
+        }
+
+        /// An unreadable registry is the single most useful thing CHECK could ever
+        /// tell an operator, so it must arrive as a FINDING, not as an error that
+        /// takes the whole report down with it. The fail-closed rule is about not
+        /// returning a short answer that looks complete; a report which names the
+        /// damage is complete.
+        #[tokio::test]
+        async fn check_reports_an_unreadable_registry_instead_of_going_dark() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("cold", 4, 1, 1).await.unwrap();
+            shards
+                .vset("cold", 1, vec![1.0, 0.0, 0.0, 0.0], 0, None, None)
+                .await
+                .unwrap();
+            shards.vindex_consolidate("cold").await.unwrap();
+            let ctl = shards.control_handle();
+            assert!(ctl.evict(0, "cold").await.unwrap(), "fixture: was resident");
+
+            // Break the catalogue on shard 0 only, so the coordinator still knows
+            // the index exists and the report has something to be wrong about.
+            let reg = dir.path().join("shard-0").join(VINDEX_REGISTRY);
+            assert!(reg.exists(), "fixture: shard 0 has a registry to break");
+            std::fs::write(&reg, b"not a registry").unwrap();
+
+            let lines = shards
+                .check("cold")
+                .await
+                .expect("an unreadable registry is a finding, not a dead report");
+            assert!(
+                lines.iter().any(|l| l.contains("registry")),
+                "check said nothing about a registry it could not read: {lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|l| l.contains("missing on shard")),
+                "an unreadable shard is UNKNOWN, not missing; saying missing sends \
+                 the operator after the wrong fault: {lines:?}"
+            );
+        }
+
+        /// A committed index whose files will not open is still committed: it is in
+        /// the catalogue, it occupies disk, and no client can get rid of it. Reading
+        /// "cannot open" as "does not exist" left the entry unremovable forever -
+        /// the store had a row nobody could delete, and a tenant erasure returned
+        /// success with the vectors on disk.
+        #[tokio::test]
+        async fn dropping_a_committed_vindex_that_will_not_open_still_removes_it() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("orph", 4, 1, 1).await.unwrap();
+            // A second index whose name has the first as a PREFIX. Reclaiming blobs
+            // by key prefix would take this one's too: the key is
+            // `tenant | marker | name | id`, with nothing between name and id.
+            shards.vindex_create("orph2", 4, 1, 1).await.unwrap();
+            for name in ["orph", "orph2"] {
+                for id in 1u64..=12 {
+                    shards
+                        .vset(
+                            name,
+                            id,
+                            vec![id as f32, 0.0, 0.0, 0.0],
+                            0,
+                            None,
+                            Some(Bytes::from_static(b"payload")),
+                        )
+                        .await
+                        .unwrap();
+                }
+                shards.vindex_consolidate(name).await.unwrap();
+            }
+
+            let sibling_before = shards.payload_blobs_held(0, "orph2").await.unwrap();
+            assert!(
+                shards.payload_blobs_held(0, "orph").await.unwrap() > 0 && sibling_before > 0,
+                "fixture: one of the two indexes stored no blob, so this test \
+                 could not tell them apart"
+            );
+
+            let ctl = shards.control_handle();
+            assert!(ctl.evict(0, "orph").await.unwrap(), "fixture: was resident");
+
+            // Break it on disk: every graph the index would load, filled with bytes
+            // that are not a graph.
+            let mut broken = 0usize;
+            for i in 0..2 {
+                let vdir = dir.path().join(format!("shard-{i}")).join("vindex-orph");
+                let mut stack = vec![vdir];
+                while let Some(d) = stack.pop() {
+                    for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.file_name().is_some_and(|n| n == "graph.vmn") {
+                            std::fs::write(&p, b"not a graph").unwrap();
+                            broken += 1;
+                        }
+                    }
+                }
+            }
+            assert!(broken > 0, "fixture: found no graph to break");
+
+            shards.vindex_drop("orph", 0).await.unwrap();
+
+            for i in 0..2 {
+                let sdir = dir.path().join(format!("shard-{i}"));
+                assert!(
+                    !read_registry(&sdir)
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.name == "orph"),
+                    "shard {i}: the catalogue still names an index nobody can remove"
+                );
+                assert!(
+                    !sdir.join("vindex-orph").exists(),
+                    "shard {i}: the unopenable index still occupies disk"
+                );
+            }
+            assert_eq!(
+                shards.payload_blobs_held(0, "orph").await.unwrap(),
+                0,
+                "payload blobs outlived the index they belonged to"
+            );
+            assert_eq!(
+                shards.payload_blobs_held(0, "orph2").await.unwrap(),
+                sibling_before,
+                "dropping 'orph' took blobs of 'orph2', whose name it prefixes"
+            );
+        }
+
+        /// The erasure path walks the resident map, so a tenant's evicted index is
+        /// never even attempted: the KV sweep deletes its payload blobs, the call
+        /// reports success, and the vectors stay on disk. The existing erasure test
+        /// cannot see this - it builds a flat index, which cannot be evicted.
+        #[tokio::test]
+        async fn erasing_a_tenant_erases_its_evicted_vindexes_too() {
+            const VICTIM: u128 = 7;
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            let name = scope_key(VICTIM, "idx");
+            shards.vindex_create_scoped(&name, 4, 1, 1).await.unwrap();
+            for id in 0u64..20 {
+                shards
+                    .vset(
+                        &name,
+                        id,
+                        vec![id as f32, 0.2, 0.3, 0.4],
+                        VICTIM,
+                        None,
+                        Some(Bytes::from_static(b"payload")),
+                    )
+                    .await
+                    .unwrap();
+            }
+            shards.vindex_consolidate(&name).await.unwrap();
+
+            let ctl = shards.control_handle();
+            assert!(
+                ctl.evict(VICTIM, "idx").await.unwrap(),
+                "fixture: the index must be resident so the evict has something to do"
+            );
+
+            let (vindexes, _) = shards
+                .erase_tenant(VICTIM, Durability::Kernel)
+                .await
+                .unwrap();
+            assert!(
+                vindexes >= 1,
+                "erasure reported no vindex for a tenant that owns one on disk"
+            );
+
+            for i in 0..2 {
+                let sdir = dir.path().join(format!("shard-{i}"));
+                assert!(
+                    !sdir.join(format!("vindex-{name}")).exists(),
+                    "shard {i}: the erased tenant's vectors are still on disk"
+                );
+                assert!(
+                    !read_registry(&sdir).unwrap().iter().any(|e| e.name == name),
+                    "shard {i}: the catalogue still names the erased tenant's index"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn create_after_evict_keeps_evicted_reopenable() {
+            // Regression: persist_registry used to rebuild from the resident map, so a
+            // create/drop after an evict rewrote the registry WITHOUT the evicted
+            // vindex -> its dir stayed but it was no longer reopenable ("not found").
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            for n in ["a", "b"] {
+                shards.vindex_create(n, 4, 1, 1).await.unwrap(); // disk-backed
+                for id in 1u64..=20 {
+                    shards
+                        .vset(n, id, vec![id as f32, 0., 0., 0.], 0, None, None)
+                        .await
+                        .unwrap();
+                }
+                shards.vindex_consolidate(n).await.unwrap();
+            }
+            shards.control_handle().evict(0, "a").await.unwrap(); // a: out of map, dir stays
+            shards.vindex_create("c", 4, 1, 1).await.unwrap(); // triggers persist_registry (the bug trigger)
+
+            // Without the fix, "a" was dropped from the registry here -> not found.
+            let q = vec![20.0f32, 0., 0., 0.];
+            let hits = shards.vsearch("a", q, 5, 0, 0, false, None).await.unwrap();
+            assert!(
+                !hits.is_empty(),
+                "evicted 'a' must reopen after an intervening create"
+            );
+        }
+
+        #[tokio::test]
+        async fn evicted_vindex_survives_restart() {
+            // The registry (not the resident map) is the source of truth for restart
+            // recovery. An evicted vindex - out of the map, files + registry entry
+            // still on disk - whose registry entry survived an intervening create
+            // must come back on a full restart. Guards the registry-as-truth fix
+            // across process boundaries, not just in-process lazy reopen.
+            let dir = TempDir::new().unwrap();
+            let base = dir.path().to_owned();
+            {
+                let shards = ShardSet::open(&base, 2).unwrap();
+                for n in ["a", "b"] {
+                    shards.vindex_create(n, 4, 1, 1).await.unwrap(); // disk-backed
+                    for id in 1u64..=20 {
+                        shards
+                            .vset(n, id, vec![id as f32, 0., 0., 0.], 0, None, None)
+                            .await
+                            .unwrap();
+                    }
+                    shards.vindex_consolidate(n).await.unwrap();
+                }
+                shards.control_handle().evict(0, "a").await.unwrap(); // a: out of map, files + registry stay
+                shards.vindex_create("c", 4, 1, 1).await.unwrap(); // rewrites the registry (must keep "a")
+                // shards dropped here: worker threads flush and exit.
+            }
+
+            // Restart: recover_vindexes must reopen "a" from the registry.
+            let shards = ShardSet::open(&base, 2).unwrap();
+            let q = vec![20.0f32, 0., 0., 0.];
+            let hits = shards.vsearch("a", q, 5, 0, 0, false, None).await.unwrap();
+            assert!(
+                !hits.is_empty(),
+                "evicted-then-restarted 'a' must recover from the registry"
+            );
+        }
+
+        // VINDEX.CONSOLIDATE folds a disk index's streaming delta into the graph;
+        // the same vectors are still searchable afterwards.
+        #[tokio::test]
+        async fn test_vindex_consolidate() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // disk
+            for id in 0u64..200 {
+                shards
+                    .vset("idx", id, tvec(id + 1), 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            shards.vindex_consolidate("idx").await.unwrap();
+            let hits = shards
+                .vsearch("idx", tvec(90), 5, 0, 0, false, None)
+                .await
+                .unwrap();
+            assert_eq!(hits[0].0, 89, "nearest still found after consolidate");
+            // Consolidate is idempotent and a no-op on flat indices.
+            shards.vindex_consolidate("idx").await.unwrap();
+            shards.vindex_create("flat", 64, 0, 0).await.unwrap();
+            shards.vindex_consolidate("flat").await.unwrap();
+        }
+
+        // The off-thread maintenance helper drives a runs-merge and a delete-patch
+        // through VectorBackend end to end: runs fold to one, dead base rows are
+        // reclaimed, and liveness is correct throughout. Exercises the exact server
+        // wiring (delegation + begin/build/finish orchestration), not just the
+        // engine primitives.
+        /// `maintenance_tick` picks one operation per vindex per tick, in a fixed
+        /// priority order, and tells the caller whether it consolidated. That
+        /// return value is what resets idle tracking, so a wrong one silently
+        /// breaks the idle fold. Nothing else exercises this function: the idle
+        /// loop that calls it runs on a timer.
+        /// A set written with N shards must be DISCOVERED as N. Read-only serve
+        /// mode hardcoded 1 and served an eighth of an eight-shard index without
+        /// an error, a warning, or a hint - answering every query confidently
+        /// with 12% of the data.
+        #[tokio::test]
+        async fn shard_count_is_discovered_from_disk_not_assumed() {
+            let dir = TempDir::new().unwrap();
+            {
+                let shards = ShardSet::open_mode_with_workers(
+                    dir.path(),
+                    8,
+                    false,
+                    skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                    1,
+                )
+                .unwrap();
+                shards.vindex_create("sd", 8, 4, 1).await.unwrap();
+                for id in 0..800u64 {
+                    let mut v = vec![0.05f32; 8];
+                    v[(id % 4) as usize] = 1.0;
+                    shards.vset("sd", id, v, 0, None, None).await.unwrap();
+                }
+            }
+            let layout = crate::layout_manifest::LayoutManifest::open_or_migrate(
+                dir.path(),
+                crate::layout_manifest::OpenMode::ReadOnly,
+            )
+            .unwrap();
+            assert_eq!(
+                layout.shard_count().get(),
+                8,
+                "an eight-shard set must report eight shards"
+            );
+            // Reopening sees every row; the old hardcoded 1 would see an eighth.
+            let n = layout.shard_count().get();
+            let re = ShardSet::open_mode_with_workers(
+                dir.path(),
+                n,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap();
+            let rows = re.vindex_list().await.unwrap();
+            let total: u64 = rows
+                .iter()
+                .filter(|r| r.name == "sd")
+                .map(|r| r.n_vectors)
+                .sum();
+            assert_eq!(total, 800, "reopen lost rows: saw {total} of 800");
+            // Fail-closed: an absent or holed layout is an ERROR, never a guess.
+            assert!(
+                crate::layout_manifest::LayoutManifest::open_or_migrate(
+                    &dir.path().join("nope"),
+                    crate::layout_manifest::OpenMode::ReadOnly,
+                )
+                .is_err()
+            );
+            std::fs::remove_dir_all(dir.path().join("shard-3")).unwrap();
+            let holed = crate::layout_manifest::LayoutManifest::open_or_migrate(
+                dir.path(),
+                crate::layout_manifest::OpenMode::ReadOnly,
+            );
+            assert!(
+                holed.is_err(),
+                "a gap in the numbering must not be served around"
+            );
+        }
+
+        /// An explicit CONSOLIDATE must leave the index in the SAME state the
+        /// maintenance ladder would: router included. Without it a hand-consolidated
+        /// index scans the entire match set on every filtered search.
+        #[tokio::test]
+        async fn explicit_consolidate_rebuilds_the_ivf_router() {
+            let dir = TempDir::new().unwrap();
+            // One shard, so the per-shard base clears the router's size floor.
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                1,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap();
+            shards.vindex_create("iv", 8, 4, 1).await.unwrap();
+            // wants_ivf() has a 50k floor; below it no router is wanted and the
+            // exact scan is already the cheap answer. Assert the CONTRACT rather
+            // than build 50k rows here: after a consolidate, an index that wants
+            // a router has one.
+            for id in 0..2000u64 {
+                let mut v = vec![0.05f32; 8];
+                v[(id % 4) as usize] = 1.0;
+                shards.vset("iv", id, v, 0, None, None).await.unwrap();
+            }
+            shards.vindex_consolidate("iv").await.unwrap();
+            let wants = match shards
+                .call(0, ShardReq::WantsIvf { name: "iv".into() })
+                .await
+            {
+                Ok(ShardResp::Count(n)) => n == 1,
+                _ => false,
+            };
+            assert!(
+                !wants,
+                "after an explicit consolidate no index should still WANT a router"
+            );
+        }
+
+        /// Dropping a resharded vindex removes its router sidecar, its in-RAM
+        /// router and owner map; recreating the same name starts routing-free.
+        #[tokio::test]
+        async fn drop_clears_the_semantic_router() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap();
+            shards.vindex_create("dr", 8, 4, 1).await.unwrap();
+            for id in 0..200u64 {
+                let mut v = vec![0.05f32; 8];
+                v[(id % 2) as usize] = 1.0;
+                shards.vset("dr", id, v, 0, None, None).await.unwrap();
+            }
+            shards.reshard("dr", 0.25, 10, 0).await.unwrap();
+            assert!(shards.router("dr").is_some());
+            let sidecar = crate::router::router_path(dir.path(), "dr");
+            assert!(sidecar.exists(), "sidecar written");
+
+            shards.vindex_drop("dr", 0).await.unwrap();
+            assert!(
+                shards.router("dr").is_none(),
+                "router still loaded after drop"
+            );
+            assert!(!sidecar.exists(), "sidecar survived the drop");
+            assert!(
+                shards.inner.owners.read().get("dr").is_none(),
+                "owner map survived the drop"
+            );
+
+            // Recreate the same name: no inherited routing.
+            shards.vindex_create("dr", 8, 4, 1).await.unwrap();
+            assert!(
+                shards.router("dr").is_none(),
+                "recreated index inherited a router"
+            );
+        }
+    }
+
+    /// The vector data path: vset, vget, vdel, vsearch and payloads.
+    ///
+    /// Grouped here, unchanged, so the split that follows cuts one
+    /// contiguous block of tests instead of hunting them by compiler error.
+    mod vector {
+        use super::*;
+
+        /// A relocation carries the version it READ, and a shard can already hold
+        /// a newer copy of that row: the owner map is derived state and is allowed
+        /// to be behind, so a move can arrive at a destination that has moved on.
+        ///
+        /// The engine refuses the stale vector on its own. What it cannot refuse
+        /// is everything hanging off it - the payload was indexed and written to
+        /// the vLog whether or not the vector was stored, so the row that stood
+        /// ended up described by the payload of the value it had replaced. A wrong
+        /// answer with the right vector attached to it.
+        #[tokio::test]
+        async fn a_stale_internal_write_stores_neither_its_vector_nor_its_payload() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 1).unwrap();
+            shards.vindex_create("p", 4, 0, 1).await.unwrap();
+            let newer = vec![1.0f32, 0.0, 0.0, 0.0];
+            let older = vec![0.0f32, 1.0, 0.0, 0.0];
+            let put = |vector: Vec<f32>, version: u64, blob: &'static str| ShardReq::Vset {
+                name: "p".to_owned(),
+                id: 7,
+                vector,
+                tenant: 0,
+                limit: None,
+                disk_limit: None,
+                effect: crate::quota::QuotaEffect::Move,
+                version: Some(version),
+                payload: Some(Bytes::from_static(blob.as_bytes())),
+            };
+            assert!(matches!(
+                shards
+                    .call(0, put(newer.clone(), 9, "{\"tag\":\"new\"}"))
+                    .await
+                    .unwrap(),
+                ShardResp::Done
+            ));
+            // The straggler: the same row as some earlier read saw it.
+            assert!(matches!(
+                shards
+                    .call(0, put(older, 4, "{\"tag\":\"old\"}"))
+                    .await
+                    .unwrap(),
+                ShardResp::Done,
+            ));
+
+            assert_eq!(
+                shards.vget("p", 7).await.unwrap().unwrap(),
+                newer,
+                "the newer vector must stand"
+            );
+            let hits = shards
+                .vsearch("p", newer, 1, 0, 0, true, None)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            let blob = hits[0].2.clone().expect("the payload comes back");
+            assert_eq!(
+                &blob[..],
+                b"{\"tag\":\"new\"}",
+                "the stale copy's payload replaced the live row's"
+            );
+        }
+
+        /// The client-reachable half of the same defect: `SKEG.VDEL` on a flat
+        /// vindex with an id nobody ever inserted. Every routed delete carries a
+        /// real version, so this used to allocate a dead row per call - unbounded
+        /// growth from one command, and the reported RAM counted live rows only,
+        /// so nothing anywhere showed it.
+        #[tokio::test]
+        async fn deleting_unknown_ids_on_a_flat_vindex_does_not_grow_the_reported_ram() {
+            const DIM: u32 = 256;
+            const N: u64 = 5_000;
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 1).unwrap();
+            // backend byte 0 = flat.
+            shards.vindex_create("f", DIM, 0, 0).await.unwrap();
+            shards
+                .vset("f", 1, vec![1.0; DIM as usize], 0, None, None)
+                .await
+                .unwrap();
+            let reported = |stats: &[IndexStat]| -> usize {
+                stats
+                    .iter()
+                    .filter(|s| s.index == "f")
+                    .map(|s| s.resident_bytes)
+                    .sum()
+            };
+            let before = reported(&shards.control_handle().open_indices().await);
+
+            for id in 0..N {
+                assert!(!shards.vdel("f", 1_000_000 + id, 0).await.unwrap());
+            }
+            let after = reported(&shards.control_handle().open_indices().await);
+            assert!(
+                after - before < N as usize * 32,
+                "{N} deletes of ids the index never held grew it by {} bytes \
+                 (a dead row each would be {})",
+                after - before,
+                N as usize * DIM as usize * 4
+            );
+        }
+
+        /// One client search must move the vsearch counter by one, not by the
+        /// shard count.
+        ///
+        /// vsearch is the only op that scatters to every shard, and the counter was
+        /// ticked inside each shard worker: a single search on an 8-shard server
+        /// reported 8 operations, and the latency histogram measured per-shard work
+        /// instead of what the client waited for. Both numbers are read as query
+        /// traffic and query latency, so both were wrong by the shard count.
+        #[tokio::test]
+        async fn one_search_counts_as_one_operation_not_one_per_shard() {
+            const SHARDS: usize = 4;
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                SHARDS,
+                false,
+                skeg_vector::QuantKind::Int8,
+                1,
+            )
+            .unwrap();
+            shards.vindex_create("idx", 4, 0, 0).await.unwrap();
+            for id in 0..8u64 {
+                shards
+                    .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, None)
+                    .await
+                    .unwrap();
+            }
+
+            let before = skeg_telemetry::op_total(skeg_telemetry::Op::VSearch);
+            for _ in 0..3 {
+                shards
+                    .vsearch("idx", vec![1.0; 4], 2, 16, 0, false, None)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                skeg_telemetry::op_total(skeg_telemetry::Op::VSearch) - before,
+                3,
+                "3 searches on {SHARDS} shards must count as 3 operations"
+            );
+        }
+
+        /// A reopened index must serve a filtered search without rebuilding its
+        /// payload index first.
+        ///
+        /// The rebuild reads every live id's payload from the vlog, one await per
+        /// record, and it was deferred to the first filtered search. On a 223k
+        /// corpus that first search took 5.2 seconds against 6 ms for every one
+        /// after it: the whole cost of reopening landed on whichever user arrived
+        /// first. It belongs at open, where the readiness barrier already waits.
+        #[tokio::test]
+        async fn reopen_loads_the_payload_index_before_serving() {
+            let dir = TempDir::new().unwrap();
+            {
+                let shards = ShardSet::open_mode_with_workers(
+                    dir.path(),
+                    2,
+                    false,
+                    skeg_vector::QuantKind::Int8,
+                    1,
+                )
+                .unwrap();
+                shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+                for id in 0..16u64 {
+                    shards
+                        .vset(
+                            "idx",
+                            id,
+                            vec![id as f32 + 1.0; 4],
+                            0,
+                            None,
+                            Some(Bytes::from(format!("n={id}"))),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::Int8,
+                1,
+            )
+            .unwrap();
+            // Deterministically simulate an unrelated shard rebuilding in parallel.
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadIndexRebuilds);
+            // Check every shard before the first search can lazily repair readiness.
+            for shard in 0..2 {
+                let response = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    shards.call(shard, ShardReq::PayloadLoaded { name: "idx".into() }),
+                )
+                .await
+                .expect("payload readiness probe timed out")
+                .unwrap();
+                assert!(
+                    matches!(response, ShardResp::Count(1)),
+                    "shard {shard} must load the payload index at open, before serving"
+                );
+            }
+            let hits = shards
+                .vsearch(
+                    "idx",
+                    vec![1.0; 4],
+                    4,
+                    32,
+                    0,
+                    false,
+                    Some(crate::payload::parse_filter("n EXISTS").unwrap()),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !hits.is_empty(),
+                "the filter must find the reloaded payloads"
+            );
+        }
+
+        /// A payload overwritten after the cache was stamped must never be served
+        /// from the cache.
+        ///
+        /// This is the failure the whole design is built around. The payload blobs
+        /// live in the vlog and keep changing after the cache file is written, so a
+        /// cache trusted on age alone would answer filtered searches from values
+        /// that no longer exist: results silently missing, no error anywhere. The
+        /// cache is therefore stamped with the vlog snapshot position and an id
+        /// whose key appears in the replayed tail is refused.
+        #[tokio::test]
+        async fn a_payload_changed_after_the_snapshot_is_not_served_from_the_cache() {
+            let dir = TempDir::new().unwrap();
+            {
+                let shards = ShardSet::open_mode_with_workers(
+                    dir.path(),
+                    1,
+                    false,
+                    skeg_vector::QuantKind::Int8,
+                    1,
+                )
+                .unwrap();
+                shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+                for id in 0..8u64 {
+                    shards
+                        .vset(
+                            "idx",
+                            id,
+                            vec![id as f32 + 1.0; 4],
+                            0,
+                            None,
+                            Some(Bytes::from("t=old")),
+                        )
+                        .await
+                        .unwrap();
+                }
+                shards.write_snapshot_and_payload_indexes().await;
+                // After the stamp: this id's payload changes, the cache still says
+                // "t=old" for it.
+                shards
+                    .vset("idx", 3, vec![4.0; 4], 0, None, Some(Bytes::from("t=new")))
+                    .await
+                    .unwrap();
+            }
+
+            let cached_before =
+                skeg_telemetry::counter_value(skeg_telemetry::Counter::PayloadIndexFromDisk);
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                1,
+                false,
+                skeg_vector::QuantKind::Int8,
+                1,
+            )
+            .unwrap();
+            let old = shards
+                .vsearch(
+                    "idx",
+                    vec![1.0; 4],
+                    8,
+                    32,
+                    0,
+                    false,
+                    Some(crate::payload::parse_filter("t = old").unwrap()),
+                )
+                .await
+                .unwrap();
+            let new = shards
+                .vsearch(
+                    "idx",
+                    vec![1.0; 4],
+                    8,
+                    32,
+                    0,
+                    false,
+                    Some(crate::payload::parse_filter("t = new").unwrap()),
+                )
+                .await
+                .unwrap();
+            assert!(
+                new.iter().any(|(id, _, _)| *id == 3),
+                "id 3 was rewritten to t=new and the filter misses it: the cache served a dead value"
+            );
+            assert!(
+                !old.iter().any(|(id, _, _)| *id == 3),
+                "id 3 still reads t=old: the cache overrode what the log says"
+            );
+            assert_eq!(old.len(), 7, "the other seven must stay t=old");
+            // Without this the test would also pass with the cache never read: green,
+            // and proving nothing.
+            assert!(
+                skeg_telemetry::counter_value(skeg_telemetry::Counter::PayloadIndexFromDisk)
+                    - cached_before
+                    >= 7,
+                "the cache was never read: this test is not proving what it claims"
+            );
+        }
+
+        /// A tenant's filtered search must still work after a restart.
+        ///
+        /// Payload keys are built from the tenant-scoped vindex name. Warming with
+        /// the bare name builds different keys, finds nothing, and still marks the
+        /// index loaded, so every filtered search for that tenant comes back empty
+        /// with no error anywhere. Tenant 0 makes scoped and bare identical, so a
+        /// single-tenant test cannot see it.
+        #[tokio::test]
+        async fn a_tenant_filtered_search_survives_a_restart() {
+            const T: u128 = 0x2b;
+            let dir = TempDir::new().unwrap();
+            let scoped = scope_key(T, "idx");
+            {
+                let shards = ShardSet::open_mode_with_workers(
+                    dir.path(),
+                    1,
+                    false,
+                    skeg_vector::QuantKind::Int8,
+                    1,
+                )
+                .unwrap();
+                shards.vindex_create_scoped(&scoped, 4, 0, 1).await.unwrap();
+                for id in 0..6u64 {
+                    shards
+                        .vset(
+                            &scoped,
+                            id,
+                            vec![id as f32 + 1.0; 4],
+                            T,
+                            None,
+                            Some(Bytes::from("lic=mit")),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                1,
+                false,
+                skeg_vector::QuantKind::Int8,
+                1,
+            )
+            .unwrap();
+            let hits = shards
+                .vsearch(
+                    &scoped,
+                    vec![1.0; 4],
+                    6,
+                    32,
+                    T,
+                    false,
+                    Some(crate::payload::parse_filter("lic = mit").unwrap()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                hits.len(),
+                6,
+                "the tenant's filtered search came back with {} of 6 payloads after a restart",
+                hits.len()
+            );
+        }
+
+        /// A vindex evicted and reopened while the server runs must reflect writes
+        /// that landed after the store opened.
+        ///
+        /// The persisted payload cache is only safe during the open-time warm,
+        /// where the log tail describes every change since the stamp. A vindex
+        /// reopened hours later has no such record: writes since then are invisible
+        /// to that tail, so trusting the cache would serve values that were
+        /// overwritten. This is the case that says the cache must stay out of the
+        /// lazy reopen path.
+        #[tokio::test]
+        async fn an_evicted_vindex_reopens_with_writes_that_came_after_open() {
+            let dir = TempDir::new().unwrap();
+            {
+                let shards = open_one(dir.path()).await;
+                shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+                for id in 0..6u64 {
+                    shards
+                        .vset(
+                            "idx",
+                            id,
+                            vec![id as f32 + 1.0; 4],
+                            0,
+                            None,
+                            Some(Bytes::from("t=old")),
+                        )
+                        .await
+                        .unwrap();
+                }
+                shards.write_snapshot_and_payload_indexes().await;
+            }
+
+            let shards = open_one(dir.path()).await;
+            // Warm has run and the cache says every id is t=old. Now change one and
+            // force the vindex through the evict/reopen path.
+            shards
+                .vset("idx", 2, vec![3.0; 4], 0, None, Some(Bytes::from("t=new")))
+                .await
+                .unwrap();
+            assert!(
+                shards.control_handle().evict(0, "idx").await.unwrap(),
+                "the vindex should have been evicted"
+            );
+
+            let new = shards
+                .vsearch("idx", vec![1.0; 4], 6, 32, 0, false, filt("t = new"))
+                .await
+                .unwrap();
+            assert!(
+                new.iter().any(|(id, _, _)| *id == 2),
+                "id 2 was rewritten before the evict and the reopen lost it"
+            );
+            let old = shards
+                .vsearch("idx", vec![1.0; 4], 6, 32, 0, false, filt("t = old"))
+                .await
+                .unwrap();
+            assert!(
+                !old.iter().any(|(id, _, _)| *id == 2),
+                "id 2 came back as t=old"
+            );
+            assert_eq!(old.len(), 5);
+        }
+
+        /// Dropping a vindex and creating another with the same name must not
+        /// resurrect the old payloads through the cache file.
+        #[tokio::test]
+        async fn a_dropped_name_reused_does_not_resurrect_old_payloads() {
+            let dir = TempDir::new().unwrap();
+            {
+                let shards = open_one(dir.path()).await;
+                shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+                for id in 0..4u64 {
+                    shards
+                        .vset(
+                            "idx",
+                            id,
+                            vec![id as f32 + 1.0; 4],
+                            0,
+                            None,
+                            Some(Bytes::from("gen=one")),
+                        )
+                        .await
+                        .unwrap();
+                }
+                shards.write_snapshot_and_payload_indexes().await;
+                shards.vindex_drop("idx", 0).await.unwrap();
+                shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+                for id in 0..4u64 {
+                    shards
+                        .vset(
+                            "idx",
+                            id,
+                            vec![id as f32 + 1.0; 4],
+                            0,
+                            None,
+                            Some(Bytes::from("gen=two")),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let shards = open_one(dir.path()).await;
+            let one = shards
+                .vsearch("idx", vec![1.0; 4], 8, 32, 0, false, filt("gen = one"))
+                .await
+                .unwrap_or_default();
+            let two = shards
+                .vsearch("idx", vec![1.0; 4], 8, 32, 0, false, filt("gen = two"))
+                .await
+                .unwrap();
+            assert!(
+                one.is_empty(),
+                "the dropped generation came back: {} hits",
+                one.len()
+            );
+            assert_eq!(two.len(), 4, "the live generation is incomplete");
+        }
+
+        /// A deleted vector must not come back through the payload cache.
+        #[tokio::test]
+        async fn a_deleted_vector_stays_deleted_across_a_restart() {
+            let dir = TempDir::new().unwrap();
+            {
+                let shards = open_one(dir.path()).await;
+                shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+                for id in 0..5u64 {
+                    shards
+                        .vset(
+                            "idx",
+                            id,
+                            vec![id as f32 + 1.0; 4],
+                            0,
+                            None,
+                            Some(Bytes::from("k=v")),
+                        )
+                        .await
+                        .unwrap();
+                }
+                shards.write_snapshot_and_payload_indexes().await;
+                assert!(shards.vdel("idx", 3, 0).await.unwrap());
+            }
+
+            let shards = open_one(dir.path()).await;
+            let hits = shards
+                .vsearch("idx", vec![1.0; 4], 8, 32, 0, false, filt("k = v"))
+                .await
+                .unwrap();
+            assert!(
+                !hits.iter().any(|(id, _, _)| *id == 3),
+                "the deleted id came back"
+            );
+            assert_eq!(hits.len(), 4);
+        }
+
+        /// Consolidating rebuilds the graph; the payload index must survive it and
+        /// keep answering filters over the same ids.
+        #[tokio::test]
+        async fn consolidate_keeps_the_payload_index_answering() {
+            let dir = TempDir::new().unwrap();
+            let shards = open_one(dir.path()).await;
+            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+            for id in 0..40u64 {
+                let tag = if id % 2 == 0 { "p=even" } else { "p=odd" };
+                shards
+                    .vset(
+                        "idx",
+                        id,
+                        vec![id as f32 + 1.0; 4],
+                        0,
+                        None,
+                        Some(Bytes::from(tag)),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let before = shards
+                .vsearch("idx", vec![1.0; 4], 40, 64, 0, false, filt("p = even"))
+                .await
+                .unwrap();
+            shards.vindex_consolidate("idx").await.unwrap();
+            let after = shards
+                .vsearch("idx", vec![1.0; 4], 40, 64, 0, false, filt("p = even"))
+                .await
+                .unwrap();
+            assert_eq!(before.len(), 20, "half the vectors are even");
+            assert_eq!(
+                after.len(),
+                before.len(),
+                "consolidate changed what the filter matches"
+            );
+        }
+
+        #[tokio::test]
+        async fn vsearch_pool_rejects_before_scattering_when_saturated() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::Int8,
+                1,
+            )
+            .unwrap();
+            let permit = shards
+                .inner
+                .vsearch_admission
+                .as_ref()
+                .unwrap()
+                .clone()
+                .try_acquire_owned()
+                .unwrap();
+
+            let err = shards
+                .vsearch("idx", vec![0.0; 4], 1, 0, 0, false, None)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ShardError::Busy));
+            drop(permit);
+        }
+
+        #[tokio::test]
+        async fn worker_pool_returns_complete_results_for_concurrent_scatter() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::Int8,
+                2,
+            )
+            .unwrap();
+            shards.vindex_create("idx", 4, 0, 0).await.unwrap();
+            for id in 0..8 {
+                shards
+                    .vset("idx", id, vec![id as f32 + 1.0; 4], 0, None, None)
+                    .await
+                    .unwrap();
+            }
+
+            let left = shards.vsearch("idx", vec![1.0; 4], 8, 0, 0, false, None);
+            let right = shards.vsearch("idx", vec![1.0; 4], 8, 0, 0, false, None);
+            let (left, right) = tokio::join!(left, right);
+            assert_eq!(left.unwrap().len(), 8);
+            assert_eq!(right.unwrap().len(), 8);
+        }
+
+        #[tokio::test]
+        async fn worker_pool_matches_inline_vsearch_results() {
+            let inline_dir = TempDir::new().unwrap();
+            let pool_dir = TempDir::new().unwrap();
+            let inline = ShardSet::open_mode_with_workers(
+                inline_dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::Int8,
+                0,
+            )
+            .unwrap();
+            let pooled = ShardSet::open_mode_with_workers(
+                pool_dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::Int8,
+                2,
+            )
+            .unwrap();
+
+            for shards in [&inline, &pooled] {
+                shards.vindex_create("idx", 4, 0, 0).await.unwrap();
+                for id in 0..8 {
+                    shards
+                        .vset(
+                            "idx",
+                            id,
+                            vec![id as f32 + 1.0, 1.0, 0.0, 0.0],
+                            0,
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let query = vec![1.0, 0.0, 0.0, 0.0];
+            let inline_ids: Vec<_> = inline
+                .vsearch("idx", query.clone(), 8, 0, 0, false, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.0)
+                .collect();
+            let pooled_ids: Vec<_> = pooled
+                .vsearch("idx", query, 8, 0, 0, false, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.0)
+                .collect();
+
+            assert_eq!(pooled_ids, inline_ids);
+        }
+
+        /// The plain-query equivalence above misses the two branches where the
+        /// pooled and inline routes used to be written separately: the payload
+        /// index rebuild that a filter triggers, and the payload fetch. Those are
+        /// exactly where a fix applied to one route and not the other would hide,
+        /// because a dev run has `workers == 0` and production does not.
+        #[tokio::test]
+        async fn worker_pool_matches_inline_vsearch_with_filter_and_payload() {
+            let inline_dir = TempDir::new().unwrap();
+            let pool_dir = TempDir::new().unwrap();
+            let inline = ShardSet::open_mode_with_workers(
+                inline_dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::Int8,
+                0,
+            )
+            .unwrap();
+            let pooled = ShardSet::open_mode_with_workers(
+                pool_dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::Int8,
+                2,
+            )
+            .unwrap();
+
+            for shards in [&inline, &pooled] {
+                shards.vindex_create("idx", 4, 0, 0).await.unwrap();
+                for id in 0..8u64 {
+                    let colour = if id % 2 == 0 { "red" } else { "blue" };
+                    // `parse_fields` reads whitespace-separated `key=value`, not JSON.
+                    let payload = Bytes::from(format!("colour={colour} id={id}"));
+                    shards
+                        .vset(
+                            "idx",
+                            id,
+                            vec![id as f32 + 1.0, 1.0, 0.0, 0.0],
+                            0,
+                            None,
+                            Some(payload),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let query = vec![1.0, 0.0, 0.0, 0.0];
+            let filter = Filter::Eq(
+                "colour".to_owned(),
+                crate::payload::Value::Keyword("red".to_owned()),
+            );
+            let inline_hits = inline
+                .vsearch("idx", query.clone(), 8, 0, 0, true, Some(filter.clone()))
+                .await
+                .unwrap();
+            let pooled_hits = pooled
+                .vsearch("idx", query, 8, 0, 0, true, Some(filter))
+                .await
+                .unwrap();
+
+            assert!(!inline_hits.is_empty(), "the filter matched nothing");
+            assert_eq!(
+                pooled_hits, inline_hits,
+                "pooled and inline VSEARCH disagreed under a filter with payloads",
+            );
+            for hit in &inline_hits {
+                assert_eq!(hit.0 % 2, 0, "filter let a non-red id through");
+            }
+        }
+
+        #[tokio::test]
+        async fn test_vector_quota_enforced_per_tenant() {
+            // A tenant at max_vectors is rejected on VSET; another tenant
+            // is unaffected; an overwrite never consumes quota; VDEL frees a slot.
+            // Indexes are tenant-scoped names, mirroring how the RESP3 handler
+            // scopes them, so ids never collide across tenants.
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("idx7", 4, 0, 0).await.unwrap();
+            shards.vindex_create("idx9", 4, 0, 0).await.unwrap();
+            let v = vec![1.0f32, 0.0, 0.0, 0.0];
+            let lim = Some(2u64);
+
+            shards
+                .vset("idx7", 1, v.clone(), 7, lim, None)
+                .await
+                .unwrap();
+            shards
+                .vset("idx7", 2, v.clone(), 7, lim, None)
+                .await
+                .unwrap();
+            assert_eq!(shards.tenant_vector_count(7), 2);
+
+            // A third new id exceeds the limit -> rejected, count unchanged.
+            assert!(
+                shards
+                    .vset("idx7", 3, v.clone(), 7, lim, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                shards.tenant_vector_count(7),
+                2,
+                "rejected vset must not count"
+            );
+
+            // Overwriting an existing id is always allowed and free, even at the cap.
+            shards
+                .vset("idx7", 1, vec![0.0, 1.0, 0.0, 0.0], 7, lim, None)
+                .await
+                .unwrap();
+            assert_eq!(shards.tenant_vector_count(7), 2, "overwrite is free");
+
+            // A different tenant has its own independent budget.
+            shards
+                .vset("idx9", 1, v.clone(), 9, Some(1), None)
+                .await
+                .unwrap();
+            assert_eq!(shards.tenant_vector_count(9), 1);
+            assert_eq!(shards.tenant_vector_count(7), 2, "tenant 9 did not touch 7");
+
+            // VDEL frees a slot for tenant 7, letting a new id back in.
+            assert!(shards.vdel("idx7", 2, 7).await.unwrap());
+            assert_eq!(shards.tenant_vector_count(7), 1);
+            shards
+                .vset("idx7", 3, v.clone(), 7, lim, None)
+                .await
+                .unwrap();
+            assert_eq!(shards.tenant_vector_count(7), 2);
+        }
+
+        #[tokio::test]
+        async fn test_quota_survives_restart() {
+            const T: u128 = 7;
+            const LIMIT: u64 = 3;
+            let dir = TempDir::new().unwrap();
+            let name = scope_key(T, "q");
+            {
+                let shards = ShardSet::open(dir.path(), 2).unwrap();
+                shards
+                    .vindex_create_scoped(&name, QUOTA_DIM as u32, 1, 1)
+                    .await
+                    .unwrap();
+                for id in 0..LIMIT {
+                    shards
+                        .vset(&name, id, quota_row(id), T, Some(LIMIT), None)
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(shards.tenant_vector_count(T), LIMIT);
+            }
+
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            assert_eq!(
+                shards.tenant_vector_count(T),
+                LIMIT,
+                "the count a restart rebuilt must be what the shards hold"
+            );
+            assert!(
+                shards
+                    .vset(&name, 99, quota_row(99), T, Some(LIMIT), None)
+                    .await
+                    .is_err(),
+                "a tenant at its limit must not get its budget back by restarting"
+            );
+        }
+
+        /// A DROP credited what each shard PHYSICALLY held, and a routed index
+        /// keeps a second physical copy of every boundary row - so dropping one
+        /// gave back more slots than the tenant ever spent, `sub` saturated at
+        /// zero, and the tenant could then write a WHOLE `max_vectors` on top of
+        /// what it already held, until the next restart.
+        ///
+        /// Measured on this fixture before the fix: 70 logical rows counted, 59
+        /// replicas, 0 counted after the drop against 10 rows still on disk, then
+        /// 100 more writes accepted for 110 held under a limit of 100. The whole
+        /// sequence is client-reachable: create, reshard, overlap, drop.
+        ///
+        /// Asserted BEFORE any reopen: the reopen repairs it, and a repair that
+        /// arrives at the next restart is not a limit.
+        #[tokio::test]
+        async fn test_quota_drop_of_a_replicated_index_credits_only_what_it_charged() {
+            const T: u128 = 47;
+            const LIMIT: u64 = 100;
+            const KEPT: u64 = 10;
+            const N: u64 = 60;
+            let dir = TempDir::new().unwrap();
+            let keep = scope_key(T, "keep");
+            let rep = scope_key(T, "rep");
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            for n in [&keep, &rep] {
+                shards
+                    .vindex_create_scoped(n, QUOTA_DIM as u32, 1, 1)
+                    .await
+                    .unwrap();
+            }
+            for id in 0..KEPT {
+                shards
+                    .vset(&keep, id, quota_row(id), T, Some(LIMIT), None)
+                    .await
+                    .unwrap();
+            }
+            for id in 0..N {
+                shards
+                    .vset(&rep, id, quota_row(id), T, Some(LIMIT), None)
+                    .await
+                    .unwrap();
+            }
+            shards.reshard(&rep, 0.25, 10, T).await.expect("reshard");
+            let replicated = shards.overlap(&rep, 4.0, T).await.expect("overlap");
+            assert!(replicated > 0, "fixture: the overlap has to replicate");
+            assert_eq!(shards.tenant_vector_count(T), KEPT + N);
+
+            shards.vindex_drop(&rep, T).await.unwrap();
+            assert_eq!(
+                shards.tenant_vector_count(T),
+                KEPT,
+                "the drop must give back the rows the tenant had, not the copies \
+                 the index kept of them"
+            );
+
+            // And the limit still binds, without a restart being what makes it.
+            for id in KEPT..LIMIT {
+                shards
+                    .vset(&keep, id, quota_row(id), T, Some(LIMIT), None)
+                    .await
+                    .unwrap_or_else(|e| panic!("row {id} of {LIMIT} refused: {e}"));
+            }
+            assert!(
+                shards
+                    .vset(&keep, LIMIT, quota_row(LIMIT), T, Some(LIMIT), None)
+                    .await
+                    .is_err(),
+                "a tenant must not be able to write past its limit by dropping a \
+                 replicated index"
+            );
+            assert_eq!(shards.tenant_vector_count(T), LIMIT);
+        }
+
+        /// Erasing a tenant removes every index it has, so the one number that is
+        /// certainly right afterwards is zero. The physical fragments a routed
+        /// index leaves behind cannot add up to it, and this is the GDPR path -
+        /// the count must not be a leftover of how the rows happened to be laid
+        /// out.
+        ///
+        /// A CONTROL, green before the fix as well as after, and green for the
+        /// wrong reason today: the same over-credit the test above is about
+        /// saturates at zero, which happens to be the right answer here. What it
+        /// guards is the fix - stop the shards crediting a routed index and the
+        /// erase leaves the tenant counted at 65 unless the coordinator zeroes
+        /// it, which is the opposite error and just as wrong.
+        #[tokio::test]
+        async fn test_quota_erase_tenant_zeroes_only_that_tenant() {
+            const A: u128 = 0x53;
+            const B: u128 = 0x59;
+            const N: u64 = 60;
+            let dir = TempDir::new().unwrap();
+            let a_rep = scope_key(A, "rep");
+            let a_plain = scope_key(A, "plain");
+            let b_own = scope_key(B, "own");
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            for n in [&a_rep, &a_plain, &b_own] {
+                shards
+                    .vindex_create_scoped(n, QUOTA_DIM as u32, 1, 1)
+                    .await
+                    .unwrap();
+            }
+            for id in 0..N {
+                shards
+                    .vset(&a_rep, id, quota_row(id), A, Some(500), None)
+                    .await
+                    .unwrap();
+            }
+            for id in 0..5 {
+                shards
+                    .vset(&a_plain, id, quota_row(id), A, Some(500), None)
+                    .await
+                    .unwrap();
+            }
+            for id in 0..7 {
+                shards
+                    .vset(&b_own, id, quota_row(id), B, Some(500), None)
+                    .await
+                    .unwrap();
+            }
+            shards.reshard(&a_rep, 0.25, 10, A).await.expect("reshard");
+            let replicated = shards.overlap(&a_rep, 4.0, A).await.expect("overlap");
+            assert!(replicated > 0, "fixture: the overlap has to replicate");
+            assert_eq!(shards.tenant_vector_count(A), N + 5);
+
+            shards.erase_tenant(A, Durability::Kernel).await.unwrap();
+            assert_eq!(
+                shards.tenant_vector_count(A),
+                0,
+                "an erased tenant holds nothing"
+            );
+            assert_eq!(
+                shards.tenant_vector_count(B),
+                7,
+                "and nobody else was touched"
+            );
+        }
+
+        /// A write that failed BETWEEN staging its blob and committing its vector
+        /// reserved a quota slot and gave it back. The rebuild must agree: the row
+        /// is not there, so the slot is free - both in this process and in the one
+        /// that opens the store next.
+        #[tokio::test]
+        async fn test_quota_retry_after_failed_insert_does_not_double_reserve() {
+            const T: u128 = 31;
+            const LIMIT: u64 = 3;
+            let dir = TempDir::new().unwrap();
+            let name = scope_key(T, "rt");
+            {
+                let shards = ShardSet::open(dir.path(), 2).unwrap();
+                shards
+                    .vindex_create_scoped(&name, QUOTA_DIM as u32, 1, 1)
+                    .await
+                    .unwrap();
+                for id in 0..2 {
+                    shards
+                        .vset(&name, id, quota_row(id), T, Some(LIMIT), None)
+                        .await
+                        .unwrap();
+                }
+                // Fail before anything is staged.
+                crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::PayloadPrepare, &name);
+                let refused = shards
+                    .vset(
+                        &name,
+                        2,
+                        quota_row(2),
+                        T,
+                        Some(LIMIT),
+                        Some(Bytes::from_static(b"{\"a\":1}")),
+                    )
+                    .await;
+                crate::failpoint::disarm_at(
+                    crate::failpoint::WriteFailpoint::PayloadPrepare,
+                    &name,
+                );
+                assert!(refused.is_err(), "the staging was refused");
+                assert!(
+                    crate::failpoint::fired_at(
+                        crate::failpoint::WriteFailpoint::PayloadPrepare,
+                        &name
+                    ),
+                    "the failpoint never fired, so this test proved nothing"
+                );
+                // And fail again in the window BETWEEN the staged blob and the
+                // commit that would have published the row.
+                crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::VectorCommit, &name);
+                let refused = shards
+                    .vset(
+                        &name,
+                        2,
+                        quota_row(2),
+                        T,
+                        Some(LIMIT),
+                        Some(Bytes::from_static(b"{\"a\":1}")),
+                    )
+                    .await;
+                crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::VectorCommit, &name);
+                assert!(refused.is_err(), "the commit was refused");
+                assert!(
+                    crate::failpoint::fired_at(
+                        crate::failpoint::WriteFailpoint::VectorCommit,
+                        &name
+                    ),
+                    "the failpoint never fired, so this test proved nothing"
+                );
+                assert_eq!(
+                    shards.tenant_vector_count(T),
+                    2,
+                    "a refused write leaves the count where it was"
+                );
+            }
+
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            assert_eq!(
+                shards.tenant_vector_count(T),
+                2,
+                "the rebuild counts rows, not attempts"
+            );
+            shards
+                .vset(&name, 2, quota_row(2), T, Some(LIMIT), None)
+                .await
+                .expect("the slot the failed write gave back is still free after the restart");
+            assert_eq!(shards.tenant_vector_count(T), 3);
+            assert!(
+                shards
+                    .vset(&name, 3, quota_row(3), T, Some(LIMIT), None)
+                    .await
+                    .is_err(),
+                "and the limit still binds"
+            );
+        }
+
+        /// A rebuilt count has to be a LIVE counter, not a number the open left
+        /// behind. The whole point of the rebuild is that a client which retries
+        /// after a restart gets the same answer it got before it - and that the
+        /// answer still changes when the tenant's contents do.
+        #[tokio::test]
+        async fn test_quota_rebuilt_count_still_moves_with_writes_and_deletes() {
+            const T: u128 = 43;
+            const LIMIT: u64 = 3;
+            let dir = TempDir::new().unwrap();
+            let name = scope_key(T, "lv");
+            {
+                let shards = ShardSet::open(dir.path(), 2).unwrap();
+                shards
+                    .vindex_create_scoped(&name, QUOTA_DIM as u32, 1, 1)
+                    .await
+                    .unwrap();
+                for id in 0..LIMIT {
+                    shards
+                        .vset(&name, id, quota_row(id), T, Some(LIMIT), None)
+                        .await
+                        .unwrap();
+                }
+                assert!(
+                    shards
+                        .vset(&name, 9, quota_row(9), T, Some(LIMIT), None)
+                        .await
+                        .is_err(),
+                    "at the limit before the restart"
+                );
+            }
+
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            // The retry a refused client makes: same request, same answer.
+            assert!(
+                shards
+                    .vset(&name, 9, quota_row(9), T, Some(LIMIT), None)
+                    .await
+                    .is_err(),
+                "the retry after the restart gets the answer the first attempt got"
+            );
+            // An overwrite is still free, and on the hash-placed path that
+            // decision is the receiving shard's own.
+            shards
+                .vset(&name, 0, quota_row(100), T, Some(LIMIT), None)
+                .await
+                .expect("an overwrite at the limit is free");
+            assert_eq!(shards.tenant_vector_count(T), LIMIT);
+            // And the rebuilt number is a counter, not a floor: a delete frees
+            // exactly one slot and the next write takes exactly that one.
+            assert!(shards.vdel(&name, 1, T).await.unwrap());
+            assert_eq!(shards.tenant_vector_count(T), LIMIT - 1);
+            shards
+                .vset(&name, 9, quota_row(9), T, Some(LIMIT), None)
+                .await
+                .expect("the freed slot is usable");
+            assert!(
+                shards
+                    .vset(&name, 10, quota_row(10), T, Some(LIMIT), None)
+                    .await
+                    .is_err(),
+                "and only that one"
+            );
+            drop(shards);
+
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            assert_eq!(
+                shards.tenant_vector_count(T),
+                LIMIT,
+                "the second open counts what the first one's writes and delete left"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_evict_then_lazy_reopen() {
+            // Evict is non-destructive: it frees RAM but leaves the files, so the
+            // next access lazily reopens the index with its data intact.
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            // Disk-backed (backend byte 1) so it can be evicted and reopened.
+            shards.vindex_create("ev", 4, 1, 1).await.unwrap();
+            for id in 1u64..=20 {
+                let v = vec![id as f32, 0.0, 0.0, 0.0];
+                shards.vset("ev", id, v, 0, None, None).await.unwrap();
+            }
+            // Fold the delta into the on-disk graph so the data is durable across
+            // the evict (not just in the streaming WAL).
+            shards.vindex_consolidate("ev").await.unwrap();
+
+            let q = vec![20.0f32, 0.0, 0.0, 0.0];
+            let ids = |r: &[(u64, f32, Option<Bytes>)]| r.iter().map(|h| h.0).collect::<Vec<_>>();
+            let before = ids(&shards
+                .vsearch("ev", q.clone(), 5, 0, 0, false, None)
+                .await
+                .unwrap());
+            assert!(!before.is_empty());
+
+            let ctl = shards.control_handle();
+            assert!(
+                ctl.open_indices()
+                    .await
+                    .iter()
+                    .any(|s| s.index == "ev" && s.evictable),
+                "index is resident and evictable before eviction"
+            );
+
+            // Evict frees it on every shard that held it.
+            assert!(ctl.evict(0, "ev").await.unwrap());
+            assert!(
+                ctl.open_indices().await.iter().all(|s| s.index != "ev"),
+                "evicted index must not be resident"
+            );
+            // Evicting again is a no-op (already gone everywhere).
+            assert!(!ctl.evict(0, "ev").await.unwrap());
+
+            // Next search lazily reopens it; results match the pre-evict ones.
+            let after = ids(&shards.vsearch("ev", q, 5, 0, 0, false, None).await.unwrap());
+            assert_eq!(before, after, "lazy reopen returns the same results");
+            assert!(
+                ctl.open_indices().await.iter().any(|s| s.index == "ev"),
+                "reopened index is resident again"
+            );
+        }
+
+        // A disk-backed VINDEX must survive a server restart - its files plus
+        // the registry plus the WAL recover the full live set.
+        #[tokio::test]
+        async fn test_vindex_disk_survives_restart() {
+            let dir = TempDir::new().unwrap();
+            let base = dir.path().to_owned();
+            {
+                let shards = ShardSet::open(&base, 4).unwrap();
+                // backend=1 -> disk Vamana.
+                shards.vindex_create("persist", 64, 0, 1).await.unwrap();
+                for id in 0u64..150 {
+                    shards
+                        .vset("persist", id, tvec(id + 1), 0, None, None)
+                        .await
+                        .unwrap();
+                }
+                // `shards` dropped here: worker threads flush and exit.
+            }
+
+            // Restart: a fresh ShardSet on the same dir recovers the disk VINDEX
+            // from the registry + WAL.
+            let shards = ShardSet::open(&base, 4).unwrap();
+            let hits = shards
+                .vsearch("persist", tvec(89), 5, 0, 0, false, None)
+                .await
+                .unwrap();
+            assert_eq!(hits[0].0, 88, "disk VINDEX must be recovered after restart");
+            // A flat VINDEX, by contrast, is in-RAM and would not survive - so the
+            // recovered set contains exactly the disk-backed index.
+            assert!(shards.vget("persist", 42).await.unwrap().is_some());
+        }
+
+        /// An explicit `SKEG.VINDEX.CONSOLIDATE` must not block reads on that vindex
+        /// for the duration of the rebuild.
+        ///
+        /// The idle path already builds off-thread via `off_thread_maintenance`
+        /// (brief write lock for begin, `spawn_blocking` for the build, brief lock
+        /// for finish). The explicit command instead called
+        /// `arc.write().backend.consolidate()`, holding the per-vindex write lock
+        /// for the WHOLE rebuild: every query to that vindex queued behind it. On a
+        /// public service taking nightly updates that is minutes of stalled reads.
+        ///
+        /// Timing-based on purpose: the property under test IS "reads proceed while
+        /// the build runs", and there is no way to observe that structurally from
+        /// outside. The margin is wide (a search must be at least 5x faster than the
+        /// consolidate) so it does not flake on a loaded machine.
+        #[tokio::test]
+        async fn explicit_consolidate_does_not_block_reads() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 1).unwrap();
+            shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // disk
+            // Enough vectors that the rebuild is measurably slower than a search.
+            for id in 0u64..4000 {
+                shards
+                    .vset("idx", id, tvec(id + 1), 0, None, None)
+                    .await
+                    .unwrap();
+            }
+
+            let reader = {
+                let s = shards.clone();
+                tokio::spawn(async move {
+                    let mut worst = std::time::Duration::ZERO;
+                    for i in 0..40u64 {
+                        let t = std::time::Instant::now();
+                        s.vsearch("idx", tvec(i * 7 + 1), 5, 0, 0, false, None)
+                            .await
+                            .unwrap();
+                        worst = worst.max(t.elapsed());
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                    worst
+                })
+            };
+
+            let t0 = std::time::Instant::now();
+            shards.vindex_consolidate("idx").await.unwrap();
+            let consolidate = t0.elapsed();
+            let worst_read = reader.await.unwrap();
+
+            assert!(
+                worst_read * 5 < consolidate,
+                "a read waited {worst_read:?} while the consolidate took \
+                 {consolidate:?}: the write lock is held for the whole rebuild"
+            );
+
+            // and the result must stay correct
+            let hits = shards
+                .vsearch("idx", tvec(90), 5, 0, 0, false, None)
+                .await
+                .unwrap();
+            assert_eq!(hits[0].0, 89, "nearest neighbour still found");
+        }
+
+        /// A reshard moves every vector to its semantic owner, point ops keep
+        /// working through the id-owner map, and a reopen rebuilds the map.
+        #[tokio::test]
+        async fn reshard_moves_clusters_to_their_owners_and_ops_survive() {
+            let dir = TempDir::new().unwrap();
+            let open = || {
+                ShardSet::open_mode_with_workers(
+                    dir.path(),
+                    2,
+                    false,
+                    skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                    1,
+                )
+                .unwrap()
+            };
+            let shards = open();
+            shards.vindex_create("rs", 8, 4, 1).await.unwrap();
+            // Two orthogonal clusters, ids interleaved so hash placement mixes them.
+            let vec_for = |id: u64| {
+                let mut v = vec![0.05f32; 8];
+                v[(id % 2) as usize] = 1.0;
+                v
+            };
+            for id in 0..400u64 {
+                shards
+                    .vset("rs", id, vec_for(id), 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            let moved = shards.reshard("rs", 0.25, 10, 0).await.expect("reshard");
+            assert!(moved > 0, "an interleaved layout must move rows");
+
+            // Each shard now holds one cluster: per-shard counts are ~even and
+            // ids of the same parity live together.
+            let router = shards.router("rs").expect("router trained by reshard");
+            let owner_even = router.assign(&vec_for(0));
+            let owner_odd = router.assign(&vec_for(1));
+            assert_ne!(owner_even, owner_odd, "clusters must have distinct owners");
+
+            // Point ops after the move: get finds every id, delete works.
+            for id in [0u64, 1, 199, 398, 399] {
+                assert_eq!(
+                    shards.vget("rs", id).await.unwrap().expect("live id"),
+                    vec_for(id),
+                    "id {id} lost or corrupted by the move"
+                );
+            }
+            assert!(shards.vdel("rs", 42, 0).await.unwrap());
+            assert!(shards.vget("rs", 42).await.unwrap().is_none());
+            // Overwrite an id with a vector of the OTHER cluster: it must follow
+            // its semantics to the other shard and stay unique.
+            shards
+                .vset("rs", 7, vec_for(0), 0, None, None)
+                .await
+                .unwrap();
+            assert_eq!(shards.vget("rs", 7).await.unwrap().unwrap(), vec_for(0));
+
+            // Search still finds the right cluster.
+            let hits = shards
+                .vsearch("rs", vec_for(3), 5, 0, 0, false, None)
+                .await
+                .unwrap();
+            assert!(
+                hits.iter().all(|&(id, _, _)| id % 2 == 1 || id == 7),
+                "odd-cluster query must return odd ids (or the re-homed 7)"
+            );
+            drop(shards);
+
+            // Reopen: the id-owner map rebuilds and EVERY id resolves (a weak
+            // spot-check here once passed on a 50% hash-fallback coincidence).
+            let re = open();
+            for id in 0..400u64 {
+                if id == 42 {
+                    assert!(
+                        re.vget("rs", id).await.unwrap().is_none(),
+                        "delete survives"
+                    );
+                } else if id == 7 {
+                    assert_eq!(re.vget("rs", 7).await.unwrap().unwrap(), vec_for(0));
+                } else {
+                    assert_eq!(
+                        re.vget("rs", id).await.unwrap().unwrap_or_default(),
+                        vec_for(id),
+                        "id {id} unreachable after reopen"
+                    );
+                }
+            }
+        }
+
+        /// Concurrent routed vset+vdel on the same id leave the map and the
+        /// shards consistent: exactly one logical copy or none, never an
+        /// untracked duplicate (the race the per-id stripe closes).
+        #[tokio::test]
+        async fn concurrent_routed_ops_on_one_id_stay_consistent() {
+            let dir = TempDir::new().unwrap();
+            let shards = std::sync::Arc::new(
+                ShardSet::open_mode_with_workers(
+                    dir.path(),
+                    4,
+                    false,
+                    skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                    1,
+                )
+                .unwrap(),
+            );
+            shards.vindex_create("rc", 8, 4, 1).await.unwrap();
+            for id in 0..400u64 {
+                let mut v = vec![0.05f32; 8];
+                v[(id % 4) as usize] = 1.0;
+                shards.vset("rc", id, v, 0, None, None).await.unwrap();
+            }
+            shards.reshard("rc", 0.25, 10, 0).await.unwrap();
+
+            // Hammer id 7 with interleaved overwrite (to a different cluster) and
+            // delete from many tasks; the stripe must serialise them.
+            let mut set = tokio::task::JoinSet::new();
+            for t in 0..40u64 {
+                let s = shards.clone();
+                set.spawn(async move {
+                    if t % 2 == 0 {
+                        let mut v = vec![0.05f32; 8];
+                        v[(t % 4) as usize] = 1.0;
+                        let _ = s.vset("rc", 7, v, 0, None, None).await;
+                    } else {
+                        let _ = s.vdel("rc", 7, 0).await;
+                    }
+                });
+            }
+            while set.join_next().await.is_some() {}
+
+            // Whatever the final state, id 7 has at most one live copy across all
+            // shards, and the map agrees with the shards.
+            let mut live = Vec::new();
+            for shard in 0..4usize {
+                if let ShardResp::Vector(Some(_)) = shards
+                    .call(
+                        shard,
+                        ShardReq::Vget {
+                            name: "rc".into(),
+                            id: 7,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                {
+                    live.push(shard);
+                }
+            }
+            assert!(
+                live.len() <= 1,
+                "id 7 has {} live copies: {live:?}",
+                live.len()
+            );
+            // vget (map-routed) agrees with the shards.
+            let via_map = shards.vget("rc", 7).await.unwrap().is_some();
+            assert_eq!(
+                via_map,
+                !live.is_empty(),
+                "map disagrees with shards on id 7"
+            );
+        }
+
+        /// Targeted overlap: boundary rows (small margin between their two
+        /// nearest centroids) get a replica on the second shard; probe-2 search
+        /// then finds them from either side, deletes remove both copies, and an
+        /// overwrite cannot resurrect a stale replica.
+        #[tokio::test]
+        async fn targeted_overlap_replicates_boundary_rows_and_ops_stay_exact() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap();
+            shards.vindex_create("ov", 8, 4, 1).await.unwrap();
+            // Two clusters plus BOUNDARY rows sitting between them.
+            let cluster = |c: usize| {
+                let mut v = vec![0.05f32; 8];
+                v[c] = 1.0;
+                v
+            };
+            let boundary = |seed: u64| {
+                let mut v = vec![0.05f32; 8];
+                v[0] = 0.72 + (seed as f32) * 1e-3;
+                v[1] = 0.70;
+                v
+            };
+            for id in 0..300u64 {
+                shards
+                    .vset("ov", id, cluster((id % 2) as usize), 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            for id in 300..340u64 {
+                shards
+                    .vset("ov", id, boundary(id), 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            shards.reshard("ov", 0.25, 10, 0).await.unwrap();
+            // Tau comes from the trained router's own geometry: between the
+            // boundary rows' margin and the cluster cores' margin, so the test
+            // asserts SELECTIVITY instead of guessing a constant.
+            let router = shards.router("ov").expect("router");
+            let margin = |v: &[f32]| {
+                let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let qn: Vec<f32> = v.iter().map(|x| x / n).collect();
+                let mut sims: Vec<f32> = (0..router.k)
+                    .map(|j| {
+                        let c = &router.centroids[j * router.dim..(j + 1) * router.dim];
+                        qn.iter().zip(c).map(|(a, b)| a * b).sum()
+                    })
+                    .collect();
+                sims.sort_by(f32::total_cmp);
+                sims[router.k - 1] - sims[router.k - 2]
+            };
+            let m_boundary = margin(&boundary(320));
+            let m_core = margin(&cluster(0));
+            assert!(
+                m_boundary < m_core,
+                "boundary rows must sit nearer the frontier ({m_boundary} vs {m_core})"
+            );
+            let tau = (m_boundary + m_core) / 2.0;
+            let replicated = shards.overlap("ov", tau, 0).await.expect("overlap");
+            assert!(
+                (30..200).contains(&replicated),
+                "overlap at tau {tau} must catch the ~40 boundary rows, not the cores              (replicated {replicated})"
+            );
+
+            // A probe-2 search from the boundary finds boundary ids.
+            let hits = shards
+                .vsearch_with_probe("ov", boundary(320), 10, 0, 0, false, None, 1)
+                .await
+                .unwrap();
+            assert!(
+                hits.iter().filter(|&&(id, _, _)| id >= 300).count() >= 5,
+                "probe-1 from the boundary must see replicated boundary rows"
+            );
+            // No duplicate ids in results.
+            let mut ids: Vec<u64> = hits.iter().map(|&(id, _, _)| id).collect();
+            let n_before = ids.len();
+            ids.dedup();
+            assert_eq!(ids.len(), n_before, "merge must dedup replicas");
+
+            // Delete removes BOTH copies.
+            assert!(shards.vdel("ov", 320, 0).await.unwrap());
+            assert!(shards.vget("ov", 320).await.unwrap().is_none());
+            let hits = shards
+                .vsearch_with_probe("ov", boundary(320), 10, 0, 0, false, None, 0)
+                .await
+                .unwrap();
+            assert!(
+                hits.iter().all(|&(id, _, _)| id != 320),
+                "a deleted id must not survive as a replica ghost"
+            );
+            // Overwrite lands one logical copy (replica of the old value gone).
+            shards
+                .vset("ov", 321, cluster(0), 0, None, None)
+                .await
+                .unwrap();
+            assert_eq!(shards.vget("ov", 321).await.unwrap().unwrap(), cluster(0));
+        }
+
+        /// Routed probing: with a router, an unfiltered search asks only the
+        /// top-P shards and returns the same answers as the full fan-out for
+        /// in-cluster queries; probe=0 keeps the full fan-out.
+        #[tokio::test]
+        async fn routed_probe_matches_full_fanout_for_cluster_queries() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                4,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap();
+            shards.vindex_create("pr", 16, 4, 1).await.unwrap();
+            let vec_for = |id: u64| {
+                let mut v = vec![0.02f32; 16];
+                v[(id % 4) as usize] = 1.0;
+                v[(4 + id % 4) as usize] = 0.5;
+                v
+            };
+            for id in 0..800u64 {
+                shards
+                    .vset("pr", id, vec_for(id), 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            shards.reshard("pr", 0.25, 10, 0).await.unwrap();
+            for probe_q in 0..4u64 {
+                let q = vec_for(probe_q);
+                let full = shards
+                    .vsearch_with_probe("pr", q.clone(), 10, 0, 0, false, None, 0)
+                    .await
+                    .unwrap();
+                let probed = shards
+                    .vsearch_with_probe("pr", q, 10, 0, 0, false, None, 2)
+                    .await
+                    .unwrap();
+                let ids = |v: &Vec<(u64, f32, Option<Bytes>)>| {
+                    let mut s: Vec<u64> = v.iter().map(|&(id, _, _)| id).collect();
+                    s.sort_unstable();
+                    s
+                };
+                assert_eq!(
+                    ids(&full),
+                    ids(&probed),
+                    "probe=2 must match full fan-out for cluster query {probe_q}"
+                );
+            }
+        }
+
+        /// VGET returns the stored vector for a live id across every location
+        /// (delta, run, base), and nothing for a deleted or unknown id.
+        #[tokio::test]
+        async fn vget_returns_the_stored_vector_and_respects_deletes() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                2,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap();
+            shards.vindex_create("vg", 8, 4, 1).await.unwrap();
+            let v: Vec<f32> = (0..8).map(|i| i as f32 / 10.0).collect();
+            shards
+                .vset("vg", 7, v.clone(), 0, None, None)
+                .await
+                .unwrap();
+            let got = shards.vget("vg", 7).await.unwrap().expect("id 7 stored");
+            assert_eq!(got, v, "roundtrip must be bit-exact");
+            assert!(
+                shards.vget("vg", 8).await.unwrap().is_none(),
+                "unknown id must be None"
+            );
+            shards.vdel("vg", 7, 0).await.unwrap();
+            assert!(
+                shards.vget("vg", 7).await.unwrap().is_none(),
+                "deleted id must be None"
+            );
+        }
+
+        // STRESS: sustained retract churn (insert successor + delete predecessor)
+        // through the real ShardSet, with the background maintenance loop cranked
+        // fast (SKEG_IDLE_MAINT_MS). Measures query latency throughout and checks
+        // the index stays correct. Run: SKEG_IDLE_MAINT_MS=50 cargo test --release
+        // -p skeg-server -- --ignored stress_churn_maintenance --nocapture
+        #[tokio::test]
+        #[ignore = "stress; run with SKEG_IDLE_MAINT_MS=50 in release"]
+        #[allow(clippy::explicit_counter_loop)] // `next` is an id generator, not an index
+        async fn stress_churn_maintenance() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 1).unwrap();
+            shards.vindex_create("c", 64, 4, 1).await.unwrap(); // tq2 disk
+            let env_usize = |k: &str, d: usize| {
+                std::env::var(k)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(d)
+            };
+            let seed = env_usize("SKEG_STRESS_N", 6000) as u64;
+            for id in 0..seed {
+                shards
+                    .vset("c", id, tvec(id + 1), 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            let mut ids: Vec<u64> = (0..seed).collect();
+            let mut next = seed;
+            let mut rng = 0x1234_5678u64;
+            let mut lat: Vec<f64> = Vec::new();
+            let ops = env_usize("SKEG_STRESS_OPS", 20_000);
+            let start = std::time::Instant::now();
+            for step in 0..ops {
+                shards
+                    .vset("c", next, tvec(next + 1), 0, None, None)
+                    .await
+                    .unwrap();
+                let succ = next;
+                next += 1;
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let j = (rng as usize) % ids.len();
+                shards.vdel("c", ids[j], 0).await.unwrap();
+                ids[j] = succ;
+                if step % 100 == 0 {
+                    let live = ids[(rng as usize) % ids.len()];
+                    let t = std::time::Instant::now();
+                    let _ = shards
+                        .vsearch("c", tvec(live + 1), 10, 0, 0, false, None)
+                        .await
+                        .unwrap();
+                    lat.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p50 = lat[lat.len() / 2];
+            let p99 = lat[lat.len() * 99 / 100];
+            let max = *lat.last().unwrap();
+            println!(
+                "churn {ops} retr/{elapsed:.1}s = {:.0}/s | query p50 {p50:.1}ms p99 {p99:.1}ms max {max:.1}ms ({} samples)",
+                ops as f64 / elapsed,
+                lat.len()
+            );
+            // Correctness after churn: a live id is retrievable as its own neighbour.
+            let live = ids[0];
+            let hits = shards
+                .vsearch("c", tvec(live + 1), 5, 0, 0, false, None)
+                .await
+                .unwrap();
+            assert!(
+                hits.iter().any(|h| h.0 == live),
+                "live id retrievable after churn"
+            );
+        }
+
+        // STRESS (concurrent): one task churns (vset+vdel) while ANOTHER hammers
+        // queries and times them. The shard is single-threaded, so an inline
+        // ingest-path fold (synchronous) blocks queued queries - this is the test
+        // that actually catches a stall (the sequential stress cannot). Run:
+        // SKEG_IDLE_MAINT_MS=50 SKEG_STRESS_N=50000 cargo test --release -p
+        // skeg-server -- --ignored stress_concurrent_query --nocapture
+        #[tokio::test]
+        #[ignore = "stress; run in release with SKEG_STRESS_N set"]
+        #[allow(clippy::explicit_counter_loop)] // `next` is an id generator, not an index
+        async fn stress_concurrent_query_during_churn() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let dir = TempDir::new().unwrap();
+            let shards = std::sync::Arc::new(ShardSet::open(dir.path(), 1).unwrap());
+            shards.vindex_create("c", 64, 4, 1).await.unwrap(); // tq2 disk
+            let env_usize = |k: &str, d: usize| {
+                std::env::var(k)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(d)
+            };
+            let seed = env_usize("SKEG_STRESS_N", 50_000) as u64;
+            let ops = env_usize("SKEG_STRESS_OPS", 120_000);
+            for id in 0..seed {
+                shards
+                    .vset("c", id, tvec(id + 1), 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            let done = std::sync::Arc::new(AtomicBool::new(false));
+
+            // Query task: continuous, times each search (a fixed query vector).
+            let q_shards = shards.clone();
+            let q_done = done.clone();
+            let query = async move {
+                let mut lat: Vec<f64> = Vec::new();
+                while !q_done.load(Ordering::Relaxed) {
+                    let t = std::time::Instant::now();
+                    let _ = q_shards
+                        .vsearch("c", tvec(7), 10, 0, 0, false, None)
+                        .await
+                        .unwrap();
+                    lat.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                lat
+            };
+
+            // Churn task: sustained retract.
+            let c_shards = shards.clone();
+            let c_done = done.clone();
+            let churn = async move {
+                let mut ids: Vec<u64> = (0..seed).collect();
+                let mut next = seed;
+                let mut rng = 0x1234_5678u64;
+                let start = std::time::Instant::now();
+                for _ in 0..ops {
+                    c_shards
+                        .vset("c", next, tvec(next + 1), 0, None, None)
+                        .await
+                        .unwrap();
+                    let succ = next;
+                    next += 1;
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let j = (rng as usize) % ids.len();
+                    c_shards.vdel("c", ids[j], 0).await.unwrap();
+                    ids[j] = succ;
+                }
+                let e = start.elapsed().as_secs_f64();
+                c_done.store(true, Ordering::Relaxed);
+                let known_live = ids[0];
+                (ops as f64 / e, e, known_live)
+            };
+
+            let ((rps, secs, known_live), lat) = tokio::join!(churn, query);
+            let hits = shards
+                .vsearch("c", tvec(known_live + 1), 5, 0, 0, false, None)
+                .await
+                .unwrap();
+            assert!(
+                hits.iter().any(|hit| hit.0 == known_live),
+                "a live id stays retrievable after concurrent churn"
+            );
+            let p50 = lat[lat.len() / 2];
+            let p99 = lat[lat.len() * 99 / 100];
+            let max = *lat.last().unwrap();
+            println!(
+                "CONCURRENT | churn {rps:.0} retr/s over {secs:.1}s | {} queries: p50 {p50:.1}ms p99 {p99:.1}ms MAX {max:.1}ms",
+                lat.len()
+            );
+        }
+
+        // A payload stored with VSET comes back byte-identical with a WITHPAYLOAD
+        // search, for empty, binary-with-NUL, and large (>4KB) blobs. Without
+        // WITHPAYLOAD no payload is attached.
+        #[tokio::test]
+        async fn test_payload_round_trip() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("idx", 64, 0, 0).await.unwrap(); // flat
+
+            let empty: Vec<u8> = Vec::new();
+            let binary: Vec<u8> = vec![0u8, 1, 2, 0, 255, 0, 7];
+            let large: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+            for (id, blob) in [(1u64, &empty), (2, &binary), (3, &large)] {
+                shards
+                    .vset(
+                        "idx",
+                        id,
+                        tvec(id + 1),
+                        0,
+                        None,
+                        Some(Bytes::from(blob.clone())),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // WITHPAYLOAD: each id carries its exact blob.
+            let hits = shards
+                .vsearch("idx", tvec(2), 10, 0, 0, true, None)
+                .await
+                .unwrap();
+            assert_eq!(payload_of(&hits, 1), Some(&empty[..]));
+            assert_eq!(payload_of(&hits, 2), Some(&binary[..]));
+            assert_eq!(payload_of(&hits, 3), Some(&large[..]));
+
+            // Without the flag: no payload attached at all.
+            let plain = shards
+                .vsearch("idx", tvec(2), 10, 0, 0, false, None)
+                .await
+                .unwrap();
+            assert!(plain.iter().all(|h| h.2.is_none()));
+        }
+
+        // Payloads survive a restart (disk index + vLog replay), and a VDEL before
+        // the restart removes the blob for good.
+        #[tokio::test]
+        async fn test_payload_survives_restart() {
+            let dir = TempDir::new().unwrap();
+            let base = dir.path().to_owned();
+            {
+                let shards = ShardSet::open(&base, 2).unwrap();
+                shards.vindex_create("persist", 64, 0, 1).await.unwrap(); // disk
+                shards
+                    .vset(
+                        "persist",
+                        10,
+                        tvec(11),
+                        0,
+                        None,
+                        Some(Bytes::from_static(b"keep")),
+                    )
+                    .await
+                    .unwrap();
+                shards
+                    .vset(
+                        "persist",
+                        20,
+                        tvec(21),
+                        0,
+                        None,
+                        Some(Bytes::from_static(b"gone")),
+                    )
+                    .await
+                    .unwrap();
+                assert!(shards.vdel("persist", 20, 0).await.unwrap());
+            }
+            let shards = ShardSet::open(&base, 2).unwrap();
+            let hits = shards
+                .vsearch("persist", tvec(11), 10, 0, 0, true, None)
+                .await
+                .unwrap();
+            assert_eq!(payload_of(&hits, 10), Some(&b"keep"[..]));
+            // id 20 was deleted before restart: no hit, hence no payload.
+            assert!(hits.iter().all(|h| h.0 != 20));
+        }
+
+        // A payload is scoped to its tenant. The vector index is shared at this
+        // layer, so tenant 9 still sees id 1, but reads no payload for it.
+        #[tokio::test]
+        async fn test_payload_tenant_isolation() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("idx", 64, 0, 0).await.unwrap();
+            shards
+                .vset(
+                    "idx",
+                    1,
+                    tvec(2),
+                    7,
+                    None,
+                    Some(Bytes::from_static(b"tenant-7-secret")),
+                )
+                .await
+                .unwrap();
+
+            let as7 = shards
+                .vsearch("idx", tvec(2), 5, 0, 7, true, None)
+                .await
+                .unwrap();
+            assert_eq!(payload_of(&as7, 1), Some(&b"tenant-7-secret"[..]));
+
+            let as9 = shards
+                .vsearch("idx", tvec(2), 5, 0, 9, true, None)
+                .await
+                .unwrap();
+            assert!(
+                as9.iter().any(|h| h.0 == 1),
+                "vector is shared at this layer"
+            );
+            assert_eq!(
+                payload_of(&as9, 1),
+                None,
+                "tenant 9 must not read tenant 7's payload"
+            );
+        }
+
+        // A FILTER returns the exact nearest among only the matching ids, not the
+        // global nearest minus non-matches. id 1 is the global nearest (the query is
+        // its own vector) but belongs to `bob`; a `user = alice` filter must return
+        // alice's vectors and exclude id 1 entirely.
+        #[tokio::test]
+        async fn test_filter_exact_over_subset() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("idx", 64, 0, 0).await.unwrap();
+            let set = |id: u64, who: &'static [u8]| {
+                let s = &shards;
+                async move {
+                    s.vset("idx", id, tvec(id), 0, None, Some(Bytes::from_static(who)))
+                        .await
+                        .unwrap();
+                }
+            };
+            set(1, b"user=bob").await;
+            set(2, b"user=alice type=doc").await;
+            set(3, b"user=alice type=img").await;
+
+            // Query == id 1's vector, so id 1 is the global nearest.
+            let global = shards
+                .vsearch("idx", tvec(1), 10, 0, 0, false, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                ids_of(&global).iter().next(),
+                Some(&1),
+                "id 1 is global nearest"
+            );
+
+            // user = alice excludes id 1 (bob) and returns alice's two, exactly.
+            let alice = shards
+                .vsearch("idx", tvec(1), 10, 0, 0, false, flt("user = alice"))
+                .await
+                .unwrap();
+            assert_eq!(ids_of(&alice), BTreeSet::from([2, 3]));
+
+            // AND narrows further; an empty match yields zero hits.
+            let one = shards
+                .vsearch(
+                    "idx",
+                    tvec(1),
+                    10,
+                    0,
+                    0,
+                    false,
+                    flt("user = alice AND type = doc"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ids_of(&one), BTreeSet::from([2]));
+            let none = shards
+                .vsearch("idx", tvec(1), 10, 0, 0, false, flt("user = nobody"))
+                .await
+                .unwrap();
+            assert!(none.is_empty());
+        }
+
+        // VMSET bulk-inserts every item (vectors searchable) and indexes each
+        // supplied payload (filtered search sees it), same as a sequence of VSETs.
+        #[tokio::test]
+        async fn vmset_bulk_inserts_and_indexes() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // f32, disk
+            let items = vec![
+                (1u64, tvec(1), Some(Bytes::from_static(b"user=bob"))),
+                (2u64, tvec(2), Some(Bytes::from_static(b"user=alice"))),
+                (3u64, tvec(3), None),
+            ];
+            let n = all_ok(shards.vmset("idx", items, 0, None).await);
+            assert_eq!(n, 3, "all three items inserted");
+
+            // Every vector is searchable.
+            let got = shards
+                .vsearch("idx", tvec(1), 10, 0, 0, false, None)
+                .await
+                .unwrap();
+            assert!(ids_of(&got).contains(&1), "id 1 searchable after VMSET");
+
+            // Supplied payloads are indexed: a filter selects exactly the match.
+            let alice = shards
+                .vsearch("idx", tvec(2), 10, 0, 0, false, flt("user = alice"))
+                .await
+                .unwrap();
+            assert_eq!(
+                ids_of(&alice),
+                BTreeSet::from([2]),
+                "VMSET payload is filterable"
+            );
+        }
+
+        // VDEL drops an id from the payload index, so a later filtered search no
+        // longer returns it; an overwrite VSET replaces the id's fields.
+        #[tokio::test]
+        async fn test_filter_index_lifecycle() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("idx", 64, 0, 0).await.unwrap();
+            shards
+                .vset("idx", 1, tvec(1), 0, None, Some(Bytes::from_static(b"k=a")))
+                .await
+                .unwrap();
+            shards
+                .vset("idx", 2, tvec(2), 0, None, Some(Bytes::from_static(b"k=a")))
+                .await
+                .unwrap();
+
+            // Overwrite id 2 to k=b: it leaves the k=a set.
+            shards
+                .vset("idx", 2, tvec(2), 0, None, Some(Bytes::from_static(b"k=b")))
+                .await
+                .unwrap();
+            let a = shards
+                .vsearch("idx", tvec(1), 10, 0, 0, false, flt("k = a"))
+                .await
+                .unwrap();
+            assert_eq!(ids_of(&a), BTreeSet::from([1]));
+
+            // VDEL id 1: the k=a set is now empty.
+            assert!(shards.vdel("idx", 1, 0).await.unwrap());
+            let a2 = shards
+                .vsearch("idx", tvec(1), 10, 0, 0, false, flt("k = a"))
+                .await
+                .unwrap();
+            assert!(a2.is_empty());
+        }
+
+        // After a restart the payload index is rebuilt from the stored blobs on the
+        // first filtered search, so a FILTER returns the same ids as before.
+        #[tokio::test]
+        async fn test_filter_index_rebuilt_after_restart() {
+            let dir = TempDir::new().unwrap();
+            let base = dir.path().to_owned();
+            {
+                let shards = ShardSet::open(&base, 2).unwrap();
+                shards.vindex_create("persist", 64, 0, 1).await.unwrap(); // disk
+                for id in 1u64..=4 {
+                    let who: &[u8] = if id % 2 == 0 {
+                        b"user=alice"
+                    } else {
+                        b"user=bob"
+                    };
+                    shards
+                        .vset(
+                            "persist",
+                            id,
+                            tvec(id),
+                            0,
+                            None,
+                            Some(Bytes::from(who.to_vec())),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            // Restart: the payload index starts empty and is rebuilt on first use.
+            let shards = ShardSet::open(&base, 2).unwrap();
+            let alice = shards
+                .vsearch("persist", tvec(2), 10, 0, 0, false, flt("user = alice"))
+                .await
+                .unwrap();
+            assert_eq!(ids_of(&alice), BTreeSet::from([2, 4]));
+        }
     }
 }
 
