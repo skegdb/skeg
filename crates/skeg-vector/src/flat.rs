@@ -408,7 +408,7 @@ impl FlatIndex {
     /// `rerank_width(k)` candidates by their proxy score, then each
     /// candidate is reranked with the exact f32 cosine against the
     /// stored f32 vectors. Equivalent semantics to
-    /// [`search_quantized`](Self::search_quantized) for `bits = 4`,
+    /// `search_quantized` for `bits = 4`,
     /// just routed through the block-32 layout.
     ///
     /// Returns `None` (delegating to the row-major path is the
