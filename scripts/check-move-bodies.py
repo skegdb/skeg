@@ -67,17 +67,38 @@ STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 CHAR = re.compile(r"'(?:[^'\\]|\\.)'")
 
 
-BLOCK_ONE_LINE = re.compile(r"/\*.*?\*/")
+def strip_block_comments(line):
+    """Blank every `/* ... */` on this line, nesting included - Rust nests
+    block comments, so `/* a /* b */ c */` is one comment, and a regex that
+    stops at the first `*/` would leave ` c */` and any brace in it as code.
+    Returns the stripped line and the nesting depth left open at its end; a
+    depth above zero means the comment continues on the next line."""
+    out = []
+    depth = 0
+    i = 0
+    while i < len(line):
+        pair = line[i : i + 2]
+        if pair == "/*":
+            depth += 1
+            i += 2
+        elif pair == "*/" and depth > 0:
+            depth -= 1
+            i += 2
+        else:
+            if depth == 0:
+                out.append(line[i])
+            i += 1
+    return "".join(out), depth
 
 
 def code_only(line):
-    """The line with string and char literals blanked, any `/* ... */` that
-    opens and closes on this same line removed, and any `//` comment removed,
-    so a brace inside any of them does not count as structure. A block comment
-    spanning lines is not handled here; `method_bodies` refuses the file."""
+    """The line with string and char literals blanked, block comments that
+    close on this line removed, and any `//` comment removed, so a brace inside
+    any of them does not count as structure. A block comment left open at the
+    end of the line is not handled here; `method_bodies` refuses the file."""
     line = STRING.sub('""', line)
     line = CHAR.sub("' '", line)
-    line = BLOCK_ONE_LINE.sub(" ", line)
+    line, _ = strip_block_comments(line)
     return line.split("//", 1)[0]
 
 
@@ -89,9 +110,10 @@ def brace_delta(line):
 def method_bodies(source):
     """Map (impl type, method name) -> digest of the normalised body."""
     for line in source.split("\n"):
-        if "/*" in code_only(line):
+        stripped = CHAR.sub("' '", STRING.sub('""', line))
+        if strip_block_comments(stripped)[1] > 0:
             raise UnsupportedSource("a block comment spanning lines is not handled; "
-                                    "this checker reads // comments and single-line /* */ only")
+                                    "this checker reads // comments and /* */ closed on the same line")
     lines = source.split("\n")
     out = {}
     impl_type = None

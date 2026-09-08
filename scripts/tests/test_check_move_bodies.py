@@ -127,6 +127,17 @@ impl Gamma {
         bodies = checker.method_bodies(inline)
         self.assertEqual(sorted(name for _, name in bodies), ["only_here", "shared", "shared"])
 
+    def test_a_nested_block_comment_does_not_hide_later_methods(self):
+        # Rust nests block comments. A regex that stops at the first */ leaves
+        # ` c */ }` behind, and the brace in it closed the impl early - a
+        # mutation to a later method came back as "changed: none".
+        nested = BEFORE.replace("        1\n", "        /* a /* b */ c } */ 1\n")
+        bodies = checker.method_bodies(nested)
+        self.assertEqual(sorted(name for _, name in bodies), ["only_here", "shared", "shared"])
+        mutated = nested.replace("        2\n", "        20\n")
+        changed, _, _ = checker.compare(bodies, checker.method_bodies(mutated))
+        self.assertEqual(changed, [("Alpha", "only_here")])
+
     def test_a_multi_line_block_comment_is_refused_not_misread(self):
         # A brace inside a /* that closes on a later line would close the impl
         # early and hide every later method; refusing the file is the only
