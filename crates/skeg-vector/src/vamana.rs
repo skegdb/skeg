@@ -7271,107 +7271,8 @@ mod tests {
         );
     }
 
-    /// A wrong dimension is a client mistake, not a reason to abort. The
-    /// server used to pre-check it purely because these two entry points
-    /// asserted, and a panic here takes down a shard thread that is serving
-    /// every other vindex on it.
-    #[test]
-    fn wrong_dimension_is_an_error_not_a_panic() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-dim");
-        let dim = 16;
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            dim,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.insert(1, &vec![0.5f32; dim]).unwrap();
-
-        let short = idx.insert(2, &vec![0.5f32; dim - 1]).unwrap_err();
-        assert_eq!(short.kind(), io::ErrorKind::InvalidInput);
-        let long = idx.insert(3, &vec![0.5f32; dim + 1]).unwrap_err();
-        assert_eq!(long.kind(), io::ErrorKind::InvalidInput);
-
-        let bad_query = idx.search(&vec![0.5f32; dim + 4], 5).unwrap_err();
-        assert_eq!(bad_query.kind(), io::ErrorKind::InvalidInput);
-
-        // The index is still usable: the rejected calls changed nothing.
-        assert!(idx.get(1).unwrap().is_some());
-        assert_eq!(idx.search(&vec![0.5f32; dim], 5).unwrap().len(), 1);
-    }
-
-    /// The documented precedence is `delta > flushing > runs > base`. The
-    /// synchronous `consolidate` collected survivors from `delta`, `runs` and
-    /// `base` only, so anything staged in `flushing` by an in-flight
-    /// `flush_begin` was outside the fold. `consolidate` then truncates the WAL
-    /// and reopens from disk, which drops the in-memory staging map.
-    ///
-    /// The window is reachable: `off_thread_maintenance` releases the write
-    /// lock while the flush builds off-thread, and the client command
-    /// `SKEG.VINDEX.CONSOLIDATE` takes that lock and calls this exact path.
-    #[test]
-    fn consolidate_keeps_vectors_staged_by_an_in_flight_flush() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-flush-consolidate");
-        let dim = 16;
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            dim,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        let vec_for =
-            |id: u64| -> Vec<f32> { (0..dim).map(|d| (id as f32 + d as f32) / 100.0).collect() };
-        // A non-empty base first: otherwise the fold finds no survivors at all
-        // and `consolidate` returns early without truncating the WAL, which
-        // walks past the window this test is about.
-        for id in 0u64..200 {
-            idx.insert(id, &vec_for(id)).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        assert!(
-            idx.get(0).unwrap().is_some(),
-            "base did not survive its fold"
-        );
-
-        // Now stage a second batch for a flush, and consolidate before the
-        // flush lands. The staged ids live only in `flushing` and the WAL.
-        for id in 200u64..400 {
-            idx.insert(id, &vec_for(id)).unwrap();
-        }
-        let job = idx.flush_begin().unwrap().expect("delta is non-empty");
-        idx.consolidate().unwrap().expect_clean();
-        // Every id must still be retrievable. Before the fix the fold missed
-        // them, the WAL was truncated, and the reopen dropped the staging map.
-        for id in 0u64..400 {
-            assert!(
-                idx.get(id).unwrap().is_some(),
-                "id {id} was staged for flush and lost by consolidate",
-            );
-        }
-        drop(job);
-    }
     use super::*;
     use ordered_float::OrderedFloat;
-
-    #[test]
-    fn shutdown_wal_sync_is_fallible_and_typed() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
-        idx.insert(7, &[1.0; 4]).unwrap();
-
-        crate::failpoint::arm(crate::failpoint::WriteFailpoint::DeltaWalSync);
-        let err = idx.sync_wal().unwrap_err();
-        crate::failpoint::disarm_all();
-        assert!(crate::failpoint::fired(
-            crate::failpoint::WriteFailpoint::DeltaWalSync
-        ));
-        assert!(err.to_string().contains("delta WAL sync"));
-        idx.sync_wal().expect("disarmed barrier succeeds");
-    }
 
     /// The route decision, pinned at its measured boundaries. The dead-fraction
     /// guard exists because its absence cost 407-475s per shard in production:
@@ -7395,121 +7296,6 @@ mod tests {
         assert!(!route_from_shape(180_000, 278_000, 458_000));
         // The same shape as one shard saw it.
         assert!(!route_from_shape(22_000, 34_000, 56_000));
-    }
-
-    /// The invariant a fold must never break, whichever route builds it: every
-    /// live id stays findable by its own vector, and a deleted id never comes
-    /// back. This is the harness that has to stay green when the fold flips
-    /// from "rebuild everything" to "keep the base edges, insert what is new".
-    ///
-    /// A wrong graph fails this loudly: a lost node stops answering for
-    /// itself, and a resurrected tombstone shows up in someone's results.
-    #[test]
-    fn incremental_fold_keeps_every_id_findable_and_no_resurrection() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let vdir = dir.path().join("vindex-patched-fold");
-        let dim = 16;
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            &vdir,
-            dim,
-            200,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        // Deterministic, well-spread vectors: self-search must return self.
-        let vec_for = |id: u64| -> Vec<f32> {
-            use rand::Rng;
-            let mut rng = StdRng::seed_from_u64(0xF01D ^ id);
-            (0..dim).map(|_| rng.random_range(-1.0f32..1.0)).collect()
-        };
-
-        // First fold: empty base, so this exercises the full-build route and
-        // gives the second fold a base worth reusing.
-        for id in 0u64..2000 {
-            idx.insert(id, &vec_for(id)).unwrap();
-        }
-        let job = idx.consolidate_begin().unwrap().expect("work to fold");
-        let built = job.build(&vdir).unwrap();
-        assert!(!built.patched, "an empty base must take the full route");
-        idx.consolidate_finish(built).unwrap().expect_clean();
-
-        // Churn: delete some base ids, add new ones. The new mass is well under
-        // the live base, which is the regime the cheap route is for.
-        for id in (0u64..2000).step_by(40) {
-            assert!(idx.delete(id).unwrap(), "delete of {id} did not land");
-        }
-        for id in 2000u64..2600 {
-            idx.insert(id, &vec_for(id)).unwrap();
-        }
-        let job = idx.consolidate_begin().unwrap().expect("work to fold");
-        let built = job.build(&vdir).unwrap();
-        assert!(
-            built.patched,
-            "600 new rows against 1950 live base rows must take the patched route"
-        );
-        idx.consolidate_finish(built).unwrap().expect_clean();
-
-        // Every live id answers for itself...
-        let mut misses = Vec::new();
-        for id in 0u64..2600 {
-            let deleted = id < 2000 && id % 40 == 0;
-            if deleted {
-                continue;
-            }
-            let hits = idx.search(&vec_for(id), 1).unwrap();
-            if hits.first().map(|&(hid, _)| hid) != Some(id) {
-                misses.push(id);
-            }
-        }
-        assert!(
-            misses.is_empty(),
-            "{} ids no longer answer for themselves after the fold; first: {:?}",
-            misses.len(),
-            &misses[..misses.len().min(5)]
-        );
-        // ...and no tombstone rises.
-        for id in (0u64..2000).step_by(40) {
-            let hits = idx.search(&vec_for(id), 5).unwrap();
-            assert!(
-                hits.iter().all(|&(hid, _)| hid != id),
-                "deleted id {id} came back through the fold"
-            );
-        }
-
-        // Recall@10 against brute force on perturbed queries. Honest scope
-        // note: at dim 16 this does NOT falsify a degenerate build. A mutation
-        // that skipped inserting the new points entirely still passed, because
-        // `patch_connectivity` attaches each stranded node to its exact
-        // nearest neighbour and in low dimension that single edge is enough
-        // for full recall. Structural quality is guarded by the recall gate on
-        // real 100-dim embeddings (bench/inplace_gate.py), not here; this
-        // check only catches gross breakage.
-        let live: Vec<u64> = (0u64..2600)
-            .filter(|id| !(*id < 2000 && id % 40 == 0))
-            .collect();
-        let mut total_hits = 0usize;
-        let mut queries = 0usize;
-        for probe in (0..2600u64).step_by(26) {
-            let mut q = vec_for(probe);
-            for (j, v) in q.iter_mut().enumerate() {
-                *v += ((probe as f32 + j as f32).sin()) * 0.05;
-            }
-            let mut truth: Vec<(OrderedFloat<f32>, u64)> = live
-                .iter()
-                .map(|&id| (OrderedFloat(dist(&q, &vec_for(id))), id))
-                .collect();
-            truth.sort_unstable();
-            let want: AHashSet<u64> = truth[..10].iter().map(|&(_, id)| id).collect();
-            let got = idx.search(&q, 10).unwrap();
-            total_hits += got.iter().filter(|&&(id, _)| want.contains(&id)).count();
-            queries += 1;
-        }
-        let recall = total_hits as f64 / (queries * 10) as f64;
-        assert!(
-            recall >= 0.95,
-            "recall@10 vs brute force is {recall:.3} after the patched fold; \
-             the graph is navigable but structurally degraded"
-        );
     }
 
     use rand::rngs::StdRng;
@@ -7542,36 +7328,6 @@ mod tests {
     }
 
     #[test]
-    fn vector_writer_preserves_header_and_row_major_payload() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("vectors.bin");
-        let values = vec![1.25f32, -2.5, 0.0, 3.75, 4.5, -6.25];
-        let source = InMemoryVectorSource::new(values.clone(), 3);
-        write_vectors_bin(&path, &source).unwrap();
-
-        let bytes = std::fs::read(path).unwrap();
-        assert_eq!(
-            bytes.len(),
-            HEADER_LEN + values.len() * std::mem::size_of::<f32>()
-        );
-        assert_eq!(
-            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            VEC_MAGIC
-        );
-        assert_eq!(
-            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            FORMAT_VERSION
-        );
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 3);
-        let payload: Vec<f32> = bytes[HEADER_LEN..]
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
-        assert_eq!(payload, values);
-    }
-
-    #[test]
     fn sequential_row_reader_preserves_a_multi_block_range() {
         let dim = 7;
         let n = 80_000;
@@ -7600,128 +7356,6 @@ mod tests {
     }
 
     #[test]
-    fn build_100_vectors_fully_connected() {
-        let dim = 48;
-        let n = 100;
-        let vectors = random_vectors(n, dim, 1);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default());
-
-        // BFS from the medoid must reach every node (patch_connectivity guarantees it).
-        let (_, count) = reachable_from_medoid(&index.nodes, index.n, index.medoid);
-        assert_eq!(
-            count, index.n,
-            "graph must be fully reachable from the medoid"
-        );
-    }
-
-    #[test]
-    fn search_recall_at_10() {
-        let dim = 64;
-        let n = 1000;
-        let vectors = random_vectors(n, dim, 42);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
-
-        let mut rng = StdRng::seed_from_u64(777);
-        let mut hits = 0;
-        let mut total = 0;
-        for _ in 0..50 {
-            let query: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
-            let want = brute_force(&vectors, dim, &query, 10);
-            let got: Vec<u64> = index
-                .search(&query, 10)
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            hits += got.iter().filter(|id| want.contains(id)).count();
-            total += want.len();
-        }
-        let recall = hits as f64 / total as f64;
-        assert!(
-            recall >= 0.98,
-            "Vamana recall@10 = {recall:.4} (target >= 0.98)"
-        );
-    }
-
-    #[test]
-    fn robust_prune_excludes_self() {
-        let dim = 16;
-        let vectors = random_vectors(20, dim, 3);
-        // candidates deliberately include p itself.
-        let mut cand: Vec<(f32, VecId)> = (0..20u32)
-            .map(|id| (dist(row(&vectors, 5, dim), row(&vectors, id, dim)), id))
-            .collect();
-        let src = InMemoryVectorSource::new(vectors, dim);
-        let result = robust_prune(5, &mut cand, 1.2, 8, &src);
-        assert!(
-            !result.contains(&5),
-            "a node must never be its own neighbour"
-        );
-    }
-
-    #[test]
-    fn robust_prune_satisfies_alpha_condition() {
-        // With a non-binding `r` (>= candidate count) every candidate is either
-        // selected or pruned by the alpha rule - never just cut off by the
-        // degree limit. So a pruned candidate must be dominated by some
-        // selected neighbour: alpha * d(p*, v) <= d(p, v).
-        let dim = 24;
-        let n = 60u32;
-        let vectors = random_vectors(n as usize, dim, 9);
-        let p = 0u32;
-        let alpha = 1.2;
-        let mut cand: Vec<(f32, VecId)> = (1..n)
-            .map(|id| (dist(row(&vectors, p, dim), row(&vectors, id, dim)), id))
-            .collect();
-        let original: Vec<(f32, VecId)> = cand.clone();
-        let src = InMemoryVectorSource::new(vectors.clone(), dim);
-        let result = robust_prune(p, &mut cand, alpha, MAX_R, &src);
-
-        for &(d_pv, v) in &original {
-            if result.contains(&v) {
-                continue;
-            }
-            let dominated = result
-                .iter()
-                .any(|&star| alpha * dist(row(&vectors, star, dim), row(&vectors, v, dim)) <= d_pv);
-            assert!(
-                dominated,
-                "pruned candidate {v} not dominated by any neighbour"
-            );
-        }
-    }
-
-    #[test]
-    fn greedy_search_terminates_on_any_graph() {
-        // A random graph that never went through the build still terminates.
-        let dim = 16;
-        let n = 80;
-        let vectors = random_vectors(n, dim, 5);
-        let mut nodes = vec![Node::new(); n];
-        init_random_graph(&mut nodes, n as u32, 12, 99);
-        let query = vec![0.3f32; dim];
-        let mut visited = VisitedBitset::new(n);
-        let mut seen = VisitedBitset::new(n);
-        let list = greedy_search(
-            &[0],
-            50,
-            None,
-            |id| dist(&query, row(&vectors, id, dim)),
-            |id| nodes[id as usize].slice().iter().copied().collect(),
-            None,
-            &mut visited,
-            &mut seen,
-            None,
-        );
-        assert!(list.iter().count() > 0, "search must return candidates");
-        assert!(
-            visited.iter().count() <= n,
-            "visited set bounded by node count"
-        );
-    }
-
-    #[test]
     fn graph_file_roundtrip() {
         let dim = 16;
         let n = 300;
@@ -7745,40 +7379,6 @@ mod tests {
                 "node edges must survive the roundtrip"
             );
         }
-    }
-
-    #[test]
-    fn disk_search_recall_at_10() {
-        let dim = 64;
-        let n = 1000;
-        let vectors = random_vectors(n, dim, 42);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        index.save(tmp.path()).unwrap();
-        let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
-
-        let mut rng = StdRng::seed_from_u64(777);
-        let mut hits = 0;
-        let mut total = 0;
-        for _ in 0..50 {
-            let query: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
-            let want = brute_force(&vectors, dim, &query, 10);
-            let got: Vec<u64> = disk
-                .search(&query, 10)
-                .unwrap()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            hits += got.iter().filter(|id| want.contains(id)).count();
-            total += want.len();
-        }
-        let recall = hits as f64 / total as f64;
-        assert!(
-            recall >= 0.95,
-            "on-disk Vamana recall@10 = {recall:.4} (target >= 0.95)"
-        );
     }
 
     // Range-filtered search over the disk index: every result honours [lo,hi],
@@ -7910,94 +7510,6 @@ mod tests {
         );
     }
 
-    // Filtered walk recall: against the exact top-10 over the matching subset
-    // (the ground truth), the oversampled filtered walk recovers >= 0.90 at a
-    // low-selectivity (~50%) filter, and never returns a non-matching id.
-    #[test]
-    fn disk_filtered_search_recall() {
-        let dim = 64;
-        let n = 1000;
-        let vectors = random_vectors(n, dim, 42);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
-        let tmp = tempfile::TempDir::new().unwrap();
-        index.save(tmp.path()).unwrap();
-        let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
-
-        let matches = |id: u64| id % 2 == 0; // even ids, ~50% selectivity
-        // A handful of matching ids spread across the set, used as walk seeds.
-        let seeds: Vec<u64> = (0..n as u64)
-            .filter(|&id| matches(id))
-            .step_by(64)
-            .collect();
-        let mut rng = StdRng::seed_from_u64(777);
-        let mut hits = 0;
-        let mut total = 0;
-        for _ in 0..50 {
-            let query: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
-            // Ground truth: exact top-10 cosine over just the matching ids.
-            let mut scored: Vec<(f32, u64)> = (0..n as u64)
-                .filter(|&id| matches(id))
-                .map(|id| (cosine_f32(&query, row(&vectors, id as u32, dim)), id))
-                .collect();
-            scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-            let want: Vec<u64> = scored.iter().take(10).map(|&(_, id)| id).collect();
-
-            let got: Vec<u64> = disk
-                .search_filtered(&query, 10, 0, &matches, &seeds, 0.5)
-                .unwrap()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            assert!(
-                got.iter().all(|&id| matches(id)),
-                "filtered walk returned a non-matching id"
-            );
-            hits += got.iter().filter(|id| want.contains(id)).count();
-            total += want.len();
-        }
-        let recall = hits as f64 / total as f64;
-        assert!(
-            recall >= 0.90,
-            "filtered walk recall@10 = {recall:.4} (target >= 0.90)"
-        );
-    }
-
-    #[test]
-    fn disk_search_finds_exact_match() {
-        let dim = 48;
-        let n = 500;
-        let vectors = random_vectors(n, dim, 7);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
-        let tmp = tempfile::TempDir::new().unwrap();
-        index.save(tmp.path()).unwrap();
-        let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
-
-        let query = row(&vectors, 222, dim).to_vec();
-        let hits = disk.search(&query, 5).unwrap();
-        assert_eq!(hits[0].0, 222, "exact match must rank first after re-rank");
-        assert!((hits[0].1 - 1.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn search_finds_exact_match() {
-        let dim = 16;
-        let n = 400;
-        let vectors = random_vectors(n, dim, 7);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
-        // Query equal to stored vector #137 must return it at cosine ~1.
-        let query = row(&vectors, 137, dim).to_vec();
-        let hits = index.search(&query, 5);
-        assert_eq!(hits[0].0, 137, "exact match must rank first");
-        assert!(
-            (hits[0].1 - 1.0).abs() < 1e-4,
-            "self-cosine ~1, got {}",
-            hits[0].1
-        );
-    }
-
     #[test]
     fn disk_streaming_insert_searchable() {
         let dim = 48;
@@ -8020,174 +7532,6 @@ mod tests {
         assert_eq!(hits[0].0, 9999, "the freshly inserted vector must be found");
         assert!((hits[0].1 - 1.0).abs() < 1e-4);
         assert_eq!(disk.get(9999).unwrap().as_deref(), Some(newv.as_slice()));
-    }
-
-    #[test]
-    fn disk_delete_tombstone_filtered() {
-        let dim = 16;
-        let n = 300;
-        let vectors = random_vectors(n, dim, 2);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
-        let tmp = tempfile::TempDir::new().unwrap();
-        index.save(tmp.path()).unwrap();
-        let mut disk = DiskVamanaIndex::open(tmp.path()).unwrap();
-
-        assert!(disk.delete(42).unwrap(), "delete of a live id returns true");
-        assert!(!disk.delete(42).unwrap(), "second delete returns false");
-        assert_eq!(disk.len(), n - 1);
-        let query = row(&vectors, 42, dim).to_vec();
-        let hits = disk.search(&query, 10).unwrap();
-        assert!(
-            hits.iter().all(|&(id, _)| id != 42),
-            "tombstoned id must not appear"
-        );
-        assert!(
-            disk.get(42).unwrap().is_none(),
-            "get of a deleted id -> None"
-        );
-    }
-
-    #[test]
-    fn disk_consolidate_preserves_live_set() {
-        let dim = 40;
-        let n = 300;
-        let vectors = random_vectors(n, dim, 5);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
-        let tmp = tempfile::TempDir::new().unwrap();
-        index.save(tmp.path()).unwrap();
-        let mut disk = DiskVamanaIndex::open(tmp.path()).unwrap();
-
-        // Insert 50 fresh vectors, delete 30 old ones, then consolidate.
-        let extra = random_vectors(50, dim, 99);
-        for j in 0..50usize {
-            disk.insert(10_000 + j as u64, &extra[j * dim..(j + 1) * dim])
-                .unwrap();
-        }
-        for id in 0..30u64 {
-            disk.delete(id).unwrap();
-        }
-        let before = disk.len();
-        assert_eq!(before, n + 50 - 30);
-
-        disk.consolidate().unwrap().expect_clean();
-        assert_eq!(disk.len(), before, "consolidation preserves the live count");
-        assert_eq!(disk.delta_len(), 0, "delta is empty after consolidation");
-
-        // An inserted vector survives consolidation; a deleted id stays gone.
-        let hits = disk.search(&extra[0..dim], 1).unwrap();
-        assert_eq!(hits[0].0, 10_000, "inserted vector survives consolidation");
-        let deleted = disk.search(row(&vectors, 5, dim), 10).unwrap();
-        assert!(
-            deleted.iter().all(|&(id, _)| id != 5),
-            "deleted id stays gone"
-        );
-    }
-
-    #[test]
-    fn disk_open_with_pq_tier_searches() {
-        // dim divisible by m. The PQ tier drives the walk; the f32 re-rank
-        // then puts an exact-match query (a corpus vector, cosine 1.0) top-1.
-        let dim = 64;
-        let n = 1500;
-        let vectors = random_vectors(n, dim, 7);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
-        let tmp = tempfile::TempDir::new().unwrap();
-        index.save(tmp.path()).unwrap();
-
-        let disk =
-            DiskVamanaIndex::open_with_tier(tmp.path(), QuantKind::Pq { m: 16, k: 64 }).unwrap();
-        assert_eq!(disk.len(), n);
-
-        let probes: Vec<usize> = (0..n).step_by(50).collect();
-        let hits = probes
-            .iter()
-            .filter(|&&q| {
-                let top = disk.search(row(&vectors, q as u32, dim), 1).unwrap();
-                top.first().map(|&(id, _)| id) == Some(q as u64)
-            })
-            .count();
-        assert!(
-            hits + 2 >= probes.len(),
-            "PQ-tier walk found {hits}/{} exact matches",
-            probes.len()
-        );
-    }
-
-    #[test]
-    fn disk_open_with_turboquant_tier_searches() {
-        // Same shape as the PQ tier integration test, but the walk is driven
-        // by the TurboQuant proxy (4-bit). Top-1 still recovers exact matches
-        // for corpus vectors after the f32 re-rank.
-        let dim = 64;
-        let n = 1500;
-        let vectors = random_vectors(n, dim, 7);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
-        let tmp = tempfile::TempDir::new().unwrap();
-        index.save(tmp.path()).unwrap();
-
-        for bits in [1u8, 2, 4] {
-            let disk = DiskVamanaIndex::open_with_tier(tmp.path(), QuantKind::TurboQuant { bits })
-                .unwrap();
-            assert_eq!(disk.len(), n);
-            let probes: Vec<usize> = (0..n).step_by(50).collect();
-            let hits = probes
-                .iter()
-                .filter(|&&q| {
-                    let top = disk.search(row(&vectors, q as u32, dim), 1).unwrap();
-                    top.first().map(|&(id, _)| id) == Some(q as u64)
-                })
-                .count();
-            // Allow 3 misses across 30 probes for the 1-bit tier (the
-            // coarsest); 4-bit lands near-perfect.
-            let allow = if bits == 1 { 3 } else { 2 };
-            assert!(
-                hits + allow >= probes.len(),
-                "TurboQuant {bits}-bit walk found {hits}/{} exact matches",
-                probes.len()
-            );
-        }
-    }
-
-    #[test]
-    fn disk_reopen_recovers_delta_via_wal() {
-        let dim = 48;
-        let n = 200;
-        let vectors = random_vectors(n, dim, 3);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default());
-        let tmp = tempfile::TempDir::new().unwrap();
-        index.save(tmp.path()).unwrap();
-
-        // Open, stream-insert a vector and delete a main id, then drop the
-        // index - the in-RAM delta is gone, only the WAL on disk remains.
-        let v_a: Vec<f32> = (0..dim)
-            .map(|i| if i % 3 == 0 { 0.8 } else { -0.2 })
-            .collect();
-        {
-            let mut disk = DiskVamanaIndex::open(tmp.path()).unwrap();
-            disk.insert(5000, &v_a).unwrap();
-            assert!(disk.delete(7).unwrap());
-            assert_eq!(disk.len(), n); // +1 insert, -1 delete
-        }
-
-        // Reopen: the WAL replay must restore the streamed insert and delete.
-        let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(disk.len(), n, "live count restored after WAL replay");
-        assert_eq!(
-            disk.get(5000).unwrap().as_deref(),
-            Some(v_a.as_slice()),
-            "streamed insert recovered from the WAL",
-        );
-        assert!(
-            disk.get(7).unwrap().is_none(),
-            "delete recovered from the WAL"
-        );
-        let hits = disk.search(&v_a, 1).unwrap();
-        assert_eq!(hits[0].0, 5000, "the WAL-recovered vector is searchable");
     }
 
     #[test]
@@ -8214,53 +7558,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
-    #[test]
-    fn disk_reopen_ignores_only_torn_framed_wal_tail() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let wal_path = tmp.path().join(DELTA_LOG_FILE);
-        {
-            let mut disk = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
-            disk.insert(1, &[1.0; 4]).unwrap();
-            disk.insert(2, &[2.0; 4]).unwrap();
-        }
-        let mut wal = std::fs::read(&wal_path).unwrap();
-        assert!(wal.starts_with(DELTA_WAL_V3_MAGIC));
-        wal.truncate(wal.len() - 3);
-        std::fs::write(wal_path, wal).unwrap();
-
-        let reopened = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert!(
-            reopened.get(1).unwrap().is_some(),
-            "completed record survives"
-        );
-        assert!(reopened.get(2).unwrap().is_none(), "torn tail is ignored");
-    }
-
-    #[test]
-    fn disk_reopen_accepts_legacy_wal_and_upgrades_on_consolidate() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let wal_path = tmp.path().join(DELTA_LOG_FILE);
-        {
-            let _disk = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
-        }
-        let mut legacy = vec![0];
-        legacy.extend_from_slice(&7u64.to_le_bytes());
-        for x in [1.0f32; 4] {
-            legacy.extend_from_slice(&x.to_le_bytes());
-        }
-        std::fs::write(&wal_path, legacy).unwrap();
-
-        let mut reopened = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(reopened.get(7).unwrap(), Some(vec![1.0; 4]));
-        reopened.consolidate().unwrap().expect_clean();
-        assert!(
-            std::fs::read(wal_path)
-                .unwrap()
-                .starts_with(DELTA_WAL_V3_MAGIC),
-            "a successful consolidate migrates the legacy WAL"
-        );
-    }
-
     // Insert past the L0 flush threshold so at least one run is built; returns
     // the corpus so callers can probe specific vectors.
     fn fill_past_flush(disk: &mut DiskVamanaIndex, n: usize, dim: usize) -> Vec<f32> {
@@ -8270,271 +7567,6 @@ mod tests {
                 .unwrap();
         }
         vectors
-    }
-
-    #[test]
-    fn disk_flush_builds_a_run_and_stays_searchable() {
-        let (dim, n) = (16, 5000); // > FLUSH (4096): one flush fires
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-        let vectors = fill_past_flush(&mut disk, n, dim);
-
-        assert!(!disk.runs.is_empty(), "a flush must have built a run");
-        assert!(disk.delta.len() < 4096, "L0 stayed bounded after flushing");
-        assert_eq!(disk.len(), n, "every inserted vector is live");
-        let q = &vectors[100 * dim..101 * dim];
-        assert_eq!(
-            disk.search(q, 1).unwrap()[0].0,
-            100,
-            "a flushed vector is its own NN"
-        );
-    }
-
-    #[test]
-    fn disk_consolidate_folds_runs_into_base() {
-        let (dim, n) = (16, 5000);
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-        let vectors = fill_past_flush(&mut disk, n, dim);
-        disk.consolidate().unwrap().expect_clean();
-
-        assert!(disk.runs.is_empty(), "consolidate clears the runs");
-        assert_eq!(
-            disk.base.main_n as usize, n,
-            "all vectors folded into the base"
-        );
-        assert_eq!(disk.len(), n);
-        let run_dirs = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with("run-"))
-            .count();
-        assert_eq!(run_dirs, 0, "run directories are removed once folded in");
-        let q = &vectors[4500 * dim..4501 * dim];
-        assert_eq!(
-            disk.search(q, 1).unwrap()[0].0,
-            4500,
-            "search exact after consolidate"
-        );
-    }
-
-    #[test]
-    fn disk_reopen_after_flush_recovers_via_wal() {
-        let (dim, n) = (16, 5000);
-        let tmp = tempfile::TempDir::new().unwrap();
-        let vectors = {
-            let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-            let v = fill_past_flush(&mut disk, n, dim);
-            assert!(!disk.runs.is_empty(), "flushed before drop");
-            assert_eq!(disk.wal_records(), n);
-            v
-        }; // dropped: in-RAM runs gone, only the WAL + stale run dirs on disk
-
-        let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(disk.len(), n, "WAL replay restores every flushed vector");
-        assert_eq!(disk.wal_records(), n);
-        let q = &vectors[100 * dim..101 * dim];
-        assert_eq!(
-            disk.search(q, 1).unwrap()[0].0,
-            100,
-            "recovered vector is searchable"
-        );
-        let stale = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with("run-"))
-            .count();
-        assert_eq!(stale, 0, "stale run dirs are cleaned on open");
-    }
-
-    #[test]
-    fn disk_wal_cleared_after_consolidation() {
-        let dim = 16;
-        let n = 150;
-        let vectors = random_vectors(n, dim, 8);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let index = VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default());
-        let tmp = tempfile::TempDir::new().unwrap();
-        index.save(tmp.path()).unwrap();
-
-        let mut disk = DiskVamanaIndex::open(tmp.path()).unwrap();
-        for j in 0..20u64 {
-            disk.insert(9000 + j, &random_vectors(1, dim, 100 + j))
-                .unwrap();
-        }
-        assert_eq!(disk.wal_records(), 20);
-        disk.consolidate().unwrap().expect_clean();
-        assert_eq!(disk.wal_records(), 0);
-        // Consolidation leaves only the V3 header.
-        let wal = std::fs::read(tmp.path().join("delta.log")).unwrap();
-        assert_eq!(
-            wal, DELTA_WAL_V3_MAGIC,
-            "consolidation leaves a V3 WAL header with no records"
-        );
-        let reopened = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(reopened.len(), n + 20);
-        assert_eq!(reopened.delta_len(), 0, "reopen replays an empty WAL");
-        assert_eq!(reopened.wal_records(), 0);
-    }
-
-    #[test]
-    fn disk_empty_index_searches_empty() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let disk = DiskVamanaIndex::create_empty(tmp.path(), 8, 64).unwrap();
-        assert!(disk.is_empty());
-        assert_eq!(disk.len(), 0);
-        assert!(disk.search(&[0.0; 8], 5).unwrap().is_empty());
-        assert!(disk.get(123).unwrap().is_none());
-    }
-
-    #[test]
-    fn disk_insert_overwrite_returns_latest() {
-        let dim = 16;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-        let v1 = vec![1.0f32; dim];
-        let mut v2 = vec![-1.0f32; dim];
-        v2[0] = 1.0;
-        disk.insert(1, &v1).unwrap();
-        disk.insert(1, &v2).unwrap(); // overwrite same id
-        assert_eq!(disk.len(), 1, "an overwrite does not change the live count");
-        assert_eq!(disk.get(1).unwrap(), Some(v2));
-    }
-
-    #[test]
-    fn disk_delete_then_reinsert_resurrects() {
-        let dim = 16;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-        let v = vec![0.5f32; dim];
-        disk.insert(7, &v).unwrap();
-        assert!(disk.delete(7).unwrap());
-        assert_eq!(disk.len(), 0);
-        disk.insert(7, &v).unwrap(); // resurrect a tombstoned id
-        assert_eq!(disk.len(), 1);
-        assert!(disk.get(7).unwrap().is_some());
-    }
-
-    #[test]
-    fn disk_wal_tolerates_truncated_tail() {
-        let dim = 12;
-        let tmp = tempfile::TempDir::new().unwrap();
-        {
-            let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-            disk.insert(1, &vec![0.1f32; dim]).unwrap();
-            disk.insert(2, &vec![0.2f32; dim]).unwrap();
-        }
-        // Simulate a crash mid-append: drop the last 5 bytes of the WAL.
-        let log = tmp.path().join("delta.log");
-        let bytes = std::fs::read(&log).unwrap();
-        std::fs::write(&log, &bytes[..bytes.len() - 5]).unwrap();
-        // Reopen: the intact record replays, the truncated one is dropped,
-        // and crucially there is no panic.
-        let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert!(
-            disk.get(1).unwrap().is_some(),
-            "the intact WAL record replays"
-        );
-        assert!(
-            disk.len() <= 2,
-            "a truncated trailing record is skipped, not fatal"
-        );
-    }
-
-    #[test]
-    fn search_k_larger_than_n_is_clamped() {
-        let dim = 24;
-        let vectors = random_vectors(10, dim, 4);
-        let ids: Vec<u64> = (0..10u64).collect();
-        let index = VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default());
-        let hits = index.search(&vec![0.2f32; dim], 100);
-        assert!(hits.len() <= 10, "k > n returns at most n results");
-    }
-
-    /// The background split (begin/build/finish) must land on the same state as
-    /// the inline consolidate for the same operation history.
-    #[test]
-    fn background_consolidate_matches_inline() {
-        let dim = 16;
-        let n = 300;
-        let vecs = random_vectors(n, dim, 11);
-        let mk = |tmp: &std::path::Path| {
-            let mut idx = DiskVamanaIndex::create_empty(tmp, dim, 64).unwrap();
-            for (i, v) in vecs.chunks_exact(dim).enumerate() {
-                idx.insert(i as u64, v).unwrap();
-            }
-            for id in 0..40u64 {
-                idx.delete(id * 3).unwrap(); // scattered deletes
-            }
-            idx
-        };
-        let t_inline = tempfile::TempDir::new().unwrap();
-        let mut inline = mk(t_inline.path());
-        inline.consolidate().unwrap().expect_clean();
-
-        let t_bg = tempfile::TempDir::new().unwrap();
-        let mut bg = mk(t_bg.path());
-        let job = bg.consolidate_begin().unwrap().expect("non-empty");
-        let built = job.build(t_bg.path()).unwrap();
-        bg.consolidate_finish(built).unwrap().expect_clean();
-
-        assert_eq!(bg.len(), inline.len(), "same live count");
-        assert_eq!(bg.run_count(), 0, "runs folded");
-        assert_eq!(bg.delta_len(), 0, "no post-begin writes -> empty delta");
-        let q = &vecs[..dim];
-        let a = inline.search(q, 10).unwrap();
-        let b = bg.search(q, 10).unwrap();
-        assert_eq!(
-            a.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            b.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            "same top-k"
-        );
-    }
-
-    /// Writes that race the background build (inserts, deletes of snapshot ids,
-    /// deletes of post-begin ids) must all survive the finish swap, in RAM and
-    /// across a restart.
-    #[test]
-    fn writes_during_background_build_survive() {
-        let dim = 16;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-        let vecs = random_vectors(200, dim, 7);
-        for (i, v) in vecs.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        let job = idx.consolidate_begin().unwrap().expect("non-empty");
-
-        // Race the build: new inserts, a delete of a folded id, and an
-        // insert-then-delete entirely inside the window.
-        idx.insert(1000, &vec![0.25f32; dim]).unwrap();
-        idx.insert(1001, &vec![0.35f32; dim]).unwrap();
-        assert!(idx.delete(5).unwrap(), "folded id was live");
-        idx.insert(1002, &vec![0.45f32; dim]).unwrap();
-        assert!(idx.delete(1002).unwrap(), "post-begin id was live");
-
-        let built = job.build(tmp.path()).unwrap();
-        idx.consolidate_finish(built).unwrap().expect_clean();
-
-        assert_eq!(idx.len(), 200 + 2 - 1, "200 folded + 2 new - 1 deleted");
-        assert!(idx.get(1000).unwrap().is_some(), "post-begin insert kept");
-        assert!(idx.get(1001).unwrap().is_some(), "post-begin insert kept");
-        assert!(
-            idx.get(5).unwrap().is_none(),
-            "post-begin delete of folded id holds"
-        );
-        assert!(
-            idx.get(1002).unwrap().is_none(),
-            "insert+delete in window stays dead"
-        );
-
-        // The same must hold from disk alone (WAL suffix replay).
-        drop(idx);
-        let reopened = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(reopened.len(), 201);
-        assert!(reopened.get(1000).unwrap().is_some());
-        assert!(reopened.get(5).unwrap().is_none());
-        assert!(reopened.get(1002).unwrap().is_none());
     }
 
     /// A flush that fires during the background window (delta reaching FLUSH)
@@ -8606,314 +7638,7 @@ mod tests {
         assert_eq!(hit[0].0, survivor, "query returns its own vector as top-1");
     }
 
-    /// Inserts, deletes, and flushes that race a background runs-merge all
-    /// survive: the base/delta/WAL are untouched, so search precedence resolves
-    /// everything.
-    #[test]
-    fn writes_during_runs_merge_survive() {
-        let dim = 16;
-        let n = 3 * DiskVamanaIndex::FLUSH;
-        let vecs = random_vectors(n, dim, 22);
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-        for (i, v) in vecs.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        let live_before = idx.len();
-        let job = idx.merge_runs_begin().unwrap().expect("runs to merge");
-
-        // Race the build.
-        idx.insert(90_000, &vec![0.11f32; dim]).unwrap();
-        assert!(idx.delete(1).unwrap(), "delete a folded-in id"); // 1 % 7 != 0, was live
-        idx.insert(90_001, &vec![0.22f32; dim]).unwrap();
-        assert!(idx.delete(90_001).unwrap(), "insert+delete in the window");
-
-        let built = job.build(tmp.path()).unwrap();
-        idx.merge_runs_finish(built).unwrap().expect_clean();
-
-        assert_eq!(
-            idx.len(),
-            live_before + 1 - 1,
-            "one new live (90000), one folded id deleted"
-        );
-        assert!(idx.get(90_000).unwrap().is_some(), "post-begin insert kept");
-        assert!(
-            idx.get(1).unwrap().is_none(),
-            "post-begin delete of a folded id holds"
-        );
-        assert!(
-            idx.get(90_001).unwrap().is_none(),
-            "insert+delete in window stays dead"
-        );
-
-        // Reopen: the merge is transient (no WAL touch); the WAL replays the full
-        // history, so the live set is identical from disk alone.
-        drop(idx);
-        let re = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(re.len(), live_before);
-        assert!(re.get(90_000).unwrap().is_some());
-        assert!(re.get(1).unwrap().is_none());
-    }
-
-    /// Delete-patch removes the tombstoned rows from the base graph in place
-    /// (O(deleted), no full rebuild) while keeping the survivors searchable.
-    #[test]
-    fn delete_patch_removes_deleted_and_preserves_search() {
-        let dim = 16;
-        let n = 400usize;
-        let vecs = random_vectors(n, dim, 31);
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-        for (i, v) in vecs.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean(); // land every vector in the base
-        let base_before = idx.main_len();
-        assert_eq!(base_before, n, "all rows in base");
-
-        let deleted: Vec<u64> = (0..n as u64).step_by(5).collect();
-        for &id in &deleted {
-            idx.delete(id).unwrap();
-        }
-        let live_before = idx.len();
-
-        let job = idx
-            .delete_patch_begin()
-            .unwrap()
-            .expect("dead rows to reclaim");
-        let built = job.build(tmp.path()).unwrap();
-        idx.delete_patch_finish(built).unwrap().expect_clean();
-
-        assert_eq!(
-            idx.main_len(),
-            n - deleted.len(),
-            "base shrank by the deletes"
-        );
-        assert_eq!(idx.len(), live_before, "live set unchanged by the patch");
-        for &id in &deleted {
-            assert!(idx.get(id).unwrap().is_none(), "deleted id {id} stays gone");
-        }
-        // The rewired graph still reaches its survivors: top-1 self-match on a
-        // broad sample.
-        let mut self_hits = 0usize;
-        let survivors: Vec<u64> = (0..n as u64).filter(|id| id % 5 != 0).collect();
-        for &id in &survivors {
-            let q = &vecs[id as usize * dim..(id as usize + 1) * dim];
-            if idx.search(q, 1).unwrap().first().is_some_and(|h| h.0 == id) {
-                self_hits += 1;
-            }
-        }
-        let frac = self_hits as f64 / survivors.len() as f64;
-        assert!(
-            frac >= 0.90,
-            "patched graph stays connected: {frac:.3} self-match"
-        );
-    }
-
-    /// Writes that race a background delete-patch survive, and the result is
-    /// correct from disk alone after a reopen - the patch leaves runs/delta/WAL
-    /// untouched, so the removed rows (tombstoned or run-shadowed) still replay.
-    #[test]
-    fn delete_patch_survives_race_and_reopen() {
-        let dim = 16;
-        let n = 300usize;
-        let vecs = random_vectors(n, dim, 32);
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-        for (i, v) in vecs.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        for id in (0..n as u64).step_by(5) {
-            idx.delete(id).unwrap(); // dead-at-begin base rows
-        }
-        let live_before = idx.len();
-
-        let job = idx
-            .delete_patch_begin()
-            .unwrap()
-            .expect("dead rows to reclaim");
-        // Race the off-thread build.
-        idx.insert(90_000, &vec![0.11f32; dim]).unwrap(); // new live
-        assert!(idx.delete(1).unwrap(), "delete a survivor mid-patch"); // 1 % 5 != 0
-        idx.insert(90_001, &vec![0.22f32; dim]).unwrap();
-        assert!(idx.delete(90_001).unwrap(), "insert+delete in the window");
-        let built = job.build(tmp.path()).unwrap();
-        idx.delete_patch_finish(built).unwrap().expect_clean();
-
-        // +1 (90000 live), -1 (id 1 deleted). Deletes of already-dead rows n/a.
-        assert_eq!(idx.len(), live_before + 1 - 1);
-        assert!(idx.get(90_000).unwrap().is_some(), "post-begin insert kept");
-        assert!(
-            idx.get(1).unwrap().is_none(),
-            "post-begin delete of a survivor holds"
-        );
-        assert!(
-            idx.get(90_001).unwrap().is_none(),
-            "insert+delete in window stays dead"
-        );
-        assert!(idx.get(0).unwrap().is_none(), "pre-begin delete stays gone");
-
-        // Reopen from disk: base is patched, WAL replays the full history.
-        drop(idx);
-        let re = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(re.len(), live_before, "live count identical from disk");
-        assert!(re.get(90_000).unwrap().is_some());
-        assert!(re.get(1).unwrap().is_none());
-        assert!(re.get(0).unwrap().is_none());
-        let survivor = 2u64;
-        assert!(
-            re.get(survivor).unwrap().is_some(),
-            "a survivor is still present"
-        );
-    }
-
     // ── Off-thread flush (feat/off-thread-flush) ────────────────────────────
-
-    // The staged delta stays searchable during the off-thread build, then lands
-    // in a run; the live set is unchanged and everything remains retrievable.
-    #[test]
-    fn off_thread_flush_stages_and_splices() {
-        let dim = 16;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            tmp.path(),
-            dim,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.set_auto_flush(false);
-        let base = random_vectors(500, dim, 7);
-        for (i, v) in base.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        let more = random_vectors(300, dim, 8);
-        for (i, v) in more.chunks_exact(dim).enumerate() {
-            idx.insert(500 + i as u64, v).unwrap();
-        }
-        let live = idx.len();
-        assert_eq!(idx.delta_len(), 300);
-
-        let job = idx.flush_begin().unwrap().expect("delta to flush");
-        assert_eq!(idx.delta_len(), 0, "delta moved to staging");
-        // A staged entry is still found DURING the flush (search + get).
-        let x = 600u64;
-        let qv = &more[(x - 500) as usize * dim..(x - 500 + 1) as usize * dim];
-        assert_eq!(
-            idx.search(qv, 1).unwrap()[0].0,
-            x,
-            "staged searchable mid-flush"
-        );
-        assert!(idx.get(x).unwrap().is_some(), "staged get() mid-flush");
-
-        let built = job.build(tmp.path()).unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-        assert_eq!(idx.run_count(), 1, "flushed into one run");
-        assert_eq!(idx.len(), live, "live set unchanged");
-        assert_eq!(
-            idx.search(qv, 1).unwrap()[0].0,
-            x,
-            "searchable after finish"
-        );
-    }
-
-    /// The donor path must lose nothing the from-scratch path keeps.
-    ///
-    /// Both legs merge the same two runs - one reusing the donor's adjacency,
-    /// one rebuilding - and both must still answer probes drawn from either
-    /// source run. The timing it prints is a by-product; the assertion is the
-    /// point, which is why this runs by default now instead of sitting behind
-    /// `--ignored` at 20k x 256 dims where nobody ever ran it.
-    #[test]
-    fn merge_donor_keeps_every_id_from_both_runs() {
-        let dim = 16;
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
-        idx.set_auto_flush(false);
-        let big = random_vectors(2_000, dim, 51);
-        for (i, v) in big.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        let built = idx
-            .flush_begin()
-            .unwrap()
-            .unwrap()
-            .build(tmp.path())
-            .unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-        let small = random_vectors(300, dim, 52);
-        for (i, v) in small.chunks_exact(dim).enumerate() {
-            idx.insert(100_000 + i as u64, v).unwrap();
-        }
-        let built = idx
-            .flush_begin()
-            .unwrap()
-            .unwrap()
-            .build(tmp.path())
-            .unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-
-        let job = idx.merge_runs_begin().unwrap().unwrap();
-        assert!(job.patch.is_some());
-        // Leg B first (from-scratch): strip the patch off a clone of the state
-        // by rebuilding the job? Jobs are one-shot; run B on a second index
-        // with identical content instead.
-        let t0 = std::time::Instant::now();
-        let built = job.build(tmp.path()).unwrap();
-        let reuse = t0.elapsed();
-        idx.merge_runs_finish(built).unwrap().expect_clean();
-
-        let tmp2 = tempfile::TempDir::new().unwrap();
-        let mut idx2 = DiskVamanaIndex::create_empty_with_tier(tmp2.path(), dim, 64, tier).unwrap();
-        idx2.set_auto_flush(false);
-        for (i, v) in big.chunks_exact(dim).enumerate() {
-            idx2.insert(i as u64, v).unwrap();
-        }
-        let built = idx2
-            .flush_begin()
-            .unwrap()
-            .unwrap()
-            .build(tmp2.path())
-            .unwrap();
-        idx2.flush_finish(built).unwrap().expect_clean();
-        for (i, v) in small.chunks_exact(dim).enumerate() {
-            idx2.insert(100_000 + i as u64, v).unwrap();
-        }
-        let built = idx2
-            .flush_begin()
-            .unwrap()
-            .unwrap()
-            .build(tmp2.path())
-            .unwrap();
-        idx2.flush_finish(built).unwrap().expect_clean();
-        let mut job2 = idx2.merge_runs_begin().unwrap().unwrap();
-        job2.patch = None;
-        job2.donor_seg = usize::MAX;
-        let t0 = std::time::Instant::now();
-        let built = job2.build(tmp2.path()).unwrap();
-        let scratch = t0.elapsed();
-        idx2.merge_runs_finish(built).unwrap().expect_clean();
-
-        eprintln!(
-            "merge 2k+300 dim16: reuse {:?} vs scratch {:?} ({:.2}x)",
-            reuse,
-            scratch,
-            scratch.as_secs_f64() / reuse.as_secs_f64()
-        );
-        // Both merged runs answer probes from both source runs.
-        for (which, ix) in [(1u8, &idx), (2u8, &idx2)] {
-            for probe in [0usize, 1_999] {
-                let q = &big[probe * dim..(probe + 1) * dim];
-                assert!(
-                    ix.search(q, 5).unwrap().iter().any(|h| h.0 == probe as u64),
-                    "leg {which}: donor id {probe} lost"
-                );
-            }
-        }
-    }
 
     /// Build a run of 128 rows, delete some, and return the doomed ids plus
     /// the live count the index must report from here on.
@@ -8993,120 +7718,6 @@ mod tests {
         assert_eq!(re.len(), live + 1);
     }
 
-    /// The reported resident bytes must not DROP when a flush starts.
-    ///
-    /// `flush_begin` does `flushing = take(&mut delta)`, so a figure counting
-    /// only `delta` fell to nothing at the moment the process was holding the
-    /// most - the staging copy is still resident and still searched until
-    /// `flush_finish`. An operator watching for a memory problem saw the
-    /// number go down as the memory went up, and a budget derived from it
-    /// would admit against memory already committed.
-    #[test]
-    fn resident_bytes_counts_the_flush_staging_buffer() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), 256, 64, tier).unwrap();
-        idx.set_auto_flush(false);
-        for id in 0..512u64 {
-            idx.insert(id, &[id as f32; 256]).unwrap();
-        }
-        let with_delta = idx.resident_bytes();
-        // 512 vectors of 256 f32 is a megabyte of payload; the figure has to
-        // be in that neighbourhood, or it is not measuring the delta at all.
-        assert!(
-            with_delta > 512 * 256 * 4,
-            "the delta itself must be counted: {with_delta}"
-        );
-
-        // Between begin and finish the rows live in `flushing`, not `delta`.
-        let job = idx.flush_begin().unwrap().unwrap();
-        let staged = idx.resident_bytes();
-        assert!(
-            staged >= with_delta,
-            "resident bytes fell from {with_delta} to {staged} while the rows \
-             were merely moved into the staging buffer"
-        );
-
-        let built = job.build(tmp.path()).unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-        assert!(
-            idx.resident_bytes() < staged,
-            "and it must come back down once the run replaces the staging"
-        );
-    }
-
-    /// ADVERSARIAL: a flush that completes DURING a fold's build.
-    ///
-    /// `flush` is deliberately exempt from the per-vindex heavy gate - it must
-    /// never be starved by a fold - and a fold holds no lock while it builds.
-    /// So this interleaving is reachable whenever an explicit
-    /// SKEG.VINDEX.CONSOLIDATE overlaps the maintenance loop's flush:
-    ///
-    ///     consolidate_begin   captures survivors, run set, and a WAL OFFSET
-    ///     (build, no lock)
-    ///     flush_finish        compact_wal REWRITES the WAL from scratch
-    ///     consolidate_finish  slices the new WAL at the old offset, and
-    ///                         discards every run up to the current run_seq -
-    ///                         including the one the flush just created
-    ///
-    /// The flushed rows would then be in no layer at all: not in the new base
-    /// (the fold never saw them), not in a run (deleted), not in the WAL
-    /// (compacted away, and the offset no longer means anything).
-    #[test]
-    fn a_flush_completing_during_a_fold_does_not_lose_its_rows() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), 16, 64, tier).unwrap();
-        idx.set_auto_flush(false);
-
-        // A base worth folding.
-        for id in 0..256u64 {
-            idx.insert(id, &[id as f32; 16]).unwrap();
-        }
-        let built = idx
-            .flush_begin()
-            .unwrap()
-            .unwrap()
-            .build(tmp.path())
-            .unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-
-        // The fold starts.
-        let job = idx.consolidate_begin().unwrap().unwrap();
-
-        // While it builds, new rows arrive AND a flush completes.
-        let late: Vec<u64> = (1000..1100).collect();
-        for &id in &late {
-            idx.insert(id, &[id as f32; 16]).unwrap();
-        }
-        let fbuilt = idx
-            .flush_begin()
-            .unwrap()
-            .unwrap()
-            .build(tmp.path())
-            .unwrap();
-        idx.flush_finish(fbuilt).unwrap().expect_clean();
-
-        // The fold finishes.
-        let b = job.build(tmp.path()).unwrap();
-        let _ = idx.consolidate_finish(b).unwrap();
-
-        for &id in &late {
-            assert!(
-                idx.get(id).unwrap().is_some(),
-                "id {id} was flushed during the fold and is now in no layer"
-            );
-        }
-        drop(idx);
-        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
-        for &id in &late {
-            assert!(
-                re.get(id).unwrap().is_some(),
-                "id {id} survived the process but not the reopen"
-            );
-        }
-    }
-
     /// After the WAL is replaced, appends must reach the file `delta.log`
     /// NAMES - even when the directory fsync that follows the rename fails.
     ///
@@ -9156,240 +7767,6 @@ mod tests {
                 "id {id} was acknowledged after a WAL replacement and is not \
                  in the file delta.log names"
             );
-        }
-    }
-
-    /// The INLINE fold must obey the same rules as the background one.
-    ///
-    /// `consolidate()` and `consolidate_finish()` publish the same thing and
-    /// were fixed apart: the background path got the post-commit ordering
-    /// while the inline path kept three `?` in a row. `discard_runs` clears
-    /// `runs` and `run_dirs` before it can fail, so returning early left the
-    /// OLD base in memory with no runs beside it - a live process serving
-    /// fewer rows than it holds, until a restart.
-    #[test]
-    fn the_inline_fold_realigns_memory_even_when_cleanup_fails() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let (mut idx, doomed, live) = folded_fixture(tmp.path(), tier);
-
-        let run = tmp.path().join("run-0");
-        let saved = std::fs::metadata(&run).unwrap().permissions();
-        std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
-        let outcome = idx.consolidate().unwrap();
-        std::fs::set_permissions(&run, saved).unwrap();
-        assert!(
-            outcome.cleanup_error().is_some(),
-            "the fixture must actually fail the cleanup"
-        );
-
-        // The LIVE process, before any restart: it must serve the folded base.
-        assert_eq!(
-            idx.len(),
-            live,
-            "the inline fold left the process serving a stale base"
-        );
-        for &id in &doomed {
-            assert!(idx.get(id).unwrap().is_none(), "id {id} came back live");
-        }
-
-        // And across the boundary.
-        drop(idx);
-        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
-        assert_eq!(re.len(), live);
-        for &id in &doomed {
-            assert!(re.get(id).unwrap().is_none(), "id {id} came back on reopen");
-        }
-    }
-
-    /// A fold whose DIRECTORY removal fails must still stop the run from being
-    /// a layer after a restart.
-    ///
-    /// `open` rebuilds the layer set by enumerating `run-*` directories that
-    /// carry a `run.ok` marker, so a directory that would not unlink used to
-    /// come back as an ACTIVE run - on top of a base that had already folded
-    /// its rows in, and after the fold cleared the tombstones out of memory
-    /// and out of the rewritten WAL. Deleted data returned.
-    ///
-    /// The marker IS the durable membership, so retiring it is what the fold
-    /// must do; unlinking the directory is only reclaiming space. Here the
-    /// marker can be removed and the directory cannot.
-    ///
-    /// Honest about its own strength: this one does NOT discriminate against
-    /// the previous code, because `remove_dir_all` walks the directory and may
-    /// unlink `run.ok` before it reaches the entry it cannot remove - taking
-    /// the marker with it by accident. It pins the property; the test below is
-    /// the one that catches the bug.
-    #[test]
-    fn a_fold_retires_its_runs_even_when_the_directory_will_not_unlink() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let (mut idx, doomed, live) = folded_fixture(tmp.path(), tier);
-
-        // A read-only SUBdirectory holding a file: `run-0` itself stays
-        // writable, so the marker can be unlinked, but `remove_dir_all` cannot
-        // empty the child.
-        let run = tmp.path().join("run-0");
-        let stuck = run.join("stuck");
-        std::fs::create_dir(&stuck).unwrap();
-        std::fs::write(stuck.join("f"), b"x").unwrap();
-        let saved = std::fs::metadata(&stuck).unwrap().permissions();
-        std::fs::set_permissions(&stuck, PermissionsExt::from_mode(0o555)).unwrap();
-
-        let job = idx.consolidate_begin().unwrap().unwrap();
-        let b = job.build(tmp.path()).unwrap();
-        let outcome = idx.consolidate_finish(b).unwrap();
-        assert!(
-            outcome.cleanup_error().is_some(),
-            "the fixture must actually fail the directory removal"
-        );
-        std::fs::set_permissions(&stuck, saved).unwrap();
-        assert_eq!(idx.run_count(), 0, "the live process drops the run");
-        drop(idx);
-
-        // THE BOUNDARY.
-        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
-        assert_eq!(
-            re.run_count(),
-            0,
-            "a retired run must not come back as a layer because its directory \
-             survived"
-        );
-        assert_eq!(re.len(), live, "and the rows it deleted must stay deleted");
-        for &id in &doomed {
-            assert!(re.get(id).unwrap().is_none(), "id {id} came back");
-        }
-    }
-
-    /// And when even the MARKER cannot be retired, the fold must keep the WAL.
-    ///
-    /// The rewrite is what drops the folded operations, tombstones included.
-    /// If a marker survived, a reopen brings that run back with its pre-fold
-    /// rows, and the WAL is the only thing still masking the ones this fold
-    /// deleted - so rewriting it would resurrect deleted data at the next
-    /// start. Keeping it costs a replay and some RAM, and keeps every row
-    /// correct. The run reappearing is then acceptable; a deleted row
-    /// reappearing never is.
-    #[test]
-    fn a_fold_that_cannot_retire_a_run_keeps_the_wal_that_masks_it() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let (mut idx, doomed, live) = folded_fixture(tmp.path(), tier);
-
-        // No write permission on `run-0` itself: the marker cannot be unlinked.
-        let run = tmp.path().join("run-0");
-        let saved = std::fs::metadata(&run).unwrap().permissions();
-        std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
-
-        let job = idx.consolidate_begin().unwrap().unwrap();
-        let b = job.build(tmp.path()).unwrap();
-        let outcome = idx.consolidate_finish(b).unwrap();
-        assert!(
-            outcome.cleanup_error().is_some(),
-            "the fixture must actually fail the retire"
-        );
-        std::fs::set_permissions(&run, saved).unwrap();
-        drop(idx);
-
-        // THE ASSERTION THAT MATTERS. The run may well come back - what must
-        // not is a row the fold deleted.
-        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
-        assert_eq!(re.len(), live, "live count changed across the reopen");
-        for &id in &doomed {
-            assert!(
-                re.get(id).unwrap().is_none(),
-                "id {id} was deleted before the fold and came back"
-            );
-        }
-    }
-
-    /// A healthy index reports nothing, and each corruption shape this
-    /// engine has actually produced is caught by name.
-    #[test]
-    fn check_is_quiet_when_healthy_and_names_each_corruption() {
-        let dim = 16;
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
-        idx.set_auto_flush(false);
-        let vecs = random_vectors(500, dim, 61);
-        for (i, v) in vecs.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        // A run too, so the run checks have something to look at.
-        for (i, v) in random_vectors(100, dim, 62).chunks_exact(dim).enumerate() {
-            idx.insert(9000 + i as u64, v).unwrap();
-        }
-        let built = idx
-            .flush_begin()
-            .unwrap()
-            .unwrap()
-            .build(tmp.path())
-            .unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-
-        let clean = idx.check().unwrap();
-        assert!(clean.is_empty(), "healthy index reported: {clean:?}");
-
-        // 2. missing run.ok marker
-        let seq = *idx.run_dirs.first().expect("a run");
-        std::fs::remove_file(tmp.path().join(format!("run-{seq}")).join(RUN_OK_FILE)).unwrap();
-        let broken = idx.check().unwrap();
-        assert!(
-            broken.iter().any(|p| p.contains("marker")),
-            "missing run.ok not caught: {broken:?}"
-        );
-
-        // 3. CURRENT pointing at a slot with no graph
-        let slot = current_slot(tmp.path()).unwrap().expect("CURRENT");
-        std::fs::remove_file(tmp.path().join(slot.dir_name()).join(GRAPH_FILE)).unwrap();
-        let broken = idx.check().unwrap();
-        assert!(
-            broken.iter().any(|p| p.contains("CURRENT names")),
-            "bad CURRENT not caught: {broken:?}"
-        );
-    }
-
-    #[test]
-    fn an_absent_tier_sidecar_is_the_legacy_default() {
-        // Stores written before the sidecar existed used int8, and that is the
-        // only reason a missing file gets a default at all.
-        let tmp = tempfile::TempDir::new().unwrap();
-        assert_eq!(read_tier(tmp.path()).unwrap(), QuantKind::Int8);
-    }
-
-    #[test]
-    fn every_written_tier_reads_back_as_itself() {
-        // `tier_str` and `read_tier` are the two halves of one format. A round
-        // trip is what stops them drifting apart.
-        let tmp = tempfile::TempDir::new().unwrap();
-        for t in [
-            QuantKind::Int8,
-            QuantKind::TurboQuant { bits: 1 },
-            QuantKind::TurboQuant { bits: 2 },
-            QuantKind::TurboQuant { bits: 4 },
-        ] {
-            std::fs::write(tmp.path().join(TIER_FILE), tier_str(t)).unwrap();
-            assert_eq!(read_tier(tmp.path()).unwrap(), t, "round trip for {t:?}");
-        }
-    }
-
-    #[test]
-    fn a_corrupt_tier_sidecar_does_not_silently_become_int8() {
-        // The dangerous one. Falling through to int8 reads a tq2 store with
-        // the wrong quantiser: no crash, no warning, every distance computed
-        // against codes it cannot interpret.
-        let tmp = tempfile::TempDir::new().unwrap();
-        for bad in ["tq3", "", "  ", "TQ2", "int9", "\u{0}"] {
-            std::fs::write(tmp.path().join(TIER_FILE), bad).unwrap();
-            let Err(e) = read_tier(tmp.path()) else {
-                panic!("{bad:?} must not be read as a tier");
-            };
-            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "for {bad:?}");
         }
     }
 
@@ -9464,26 +7841,6 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join(CURRENT_FILE), "1\n").unwrap();
         assert_eq!(current_slot(tmp.path()).unwrap(), Some(Slot::G1));
-    }
-
-    #[test]
-    fn a_new_index_lives_in_the_slot_its_pointer_names() {
-        // The create writes a directory and separately writes CURRENT. Two
-        // statements of one fact: if they ever disagree every new index is born
-        // unopenable. This ties them, so a hand-written name cannot drift from
-        // the one `Slot` owns.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), 8, 32, QuantKind::Int8)
-            .expect("a fresh index");
-        drop(idx);
-        let slot = current_slot(tmp.path())
-            .expect("CURRENT parses")
-            .expect("CURRENT names a slot");
-        assert!(
-            tmp.path().join(slot.dir_name()).join(GRAPH_FILE).exists(),
-            "CURRENT names {} but the graph is not there",
-            slot.dir_name()
-        );
     }
 
     #[test]
@@ -9599,290 +7956,6 @@ mod tests {
         assert_eq!(node.slice().len(), MAX_R);
     }
 
-    /// A CLEAN run must never be rewritten, however large it is.
-    ///
-    /// The vacuum first shipped triggering on `run_rows / live_rows >= 1.0`,
-    /// which is AMPLIFICATION, not garbage: a spotless run holding every live
-    /// row scores exactly 1.0 on it. So the vacuum rewrote a clean run, left
-    /// the ratio at 1.0, and rewrote it again on the next tick - forever. The
-    /// symptoms (merges tripled, RSS climbing while idle) were nearly
-    /// reported as a measurement of the engine.
-    #[test]
-    fn a_clean_run_is_never_vacuumed_however_big() {
-        let dim = 16;
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
-        idx.set_auto_flush(false);
-        // One run holding every live row and nothing else: amplification 1.0,
-        // garbage 0.0.
-        let v = random_vectors(9000, dim, 81);
-        for (i, x) in v.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, x).unwrap();
-        }
-        let job = idx.flush_begin().unwrap().expect("delta to flush");
-        let built = job.build(tmp.path()).unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-        assert_eq!(idx.run_count(), 1);
-
-        // Twenty quiet ticks: not one of them may produce a rewrite.
-        for tick in 0..20 {
-            assert!(
-                idx.merge_runs_begin().unwrap().is_none(),
-                "tick {tick}: a clean run was scheduled for a rewrite"
-            );
-        }
-    }
-
-    /// A DIRTY run is vacuumed - once. Then it is clean, and stays untouched
-    /// until new writes make it dirty again.
-    #[test]
-    fn a_dirty_run_is_vacuumed_once_and_then_left_alone() {
-        let dim = 16;
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
-        idx.set_auto_flush(false);
-        let v = random_vectors(12000, dim, 82);
-        for (i, x) in v.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, x).unwrap();
-        }
-        let job = idx.flush_begin().unwrap().expect("delta to flush");
-        let built = job.build(tmp.path()).unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-
-        // Kill most of it: the run is now mostly garbage.
-        for id in 0..9000u64 {
-            idx.delete(id).unwrap();
-        }
-        let job = idx
-            .merge_runs_begin()
-            .unwrap()
-            .expect("a mostly-dead run must be vacuumed");
-        let built = job.build(tmp.path()).unwrap();
-        idx.merge_runs_finish(built).unwrap().expect_clean();
-
-        // The rewrite reclaimed the dead rows...
-        assert!(
-            idx.run_rows() <= 3200,
-            "vacuum kept {} rows for 3000 live ones",
-            idx.run_rows()
-        );
-        // ...and now nothing more is due, tick after tick.
-        for tick in 0..20 {
-            assert!(
-                idx.merge_runs_begin().unwrap().is_none(),
-                "tick {tick}: vacuumed run scheduled again - the loop is back"
-            );
-        }
-    }
-
-    /// UNFILTERED search must score an id on its NEWEST vector.
-    ///
-    /// Candidates are sorted by proxy across every segment and deduplicated
-    /// by first-encountered, so when the base still holds an id's old vector
-    /// and a run holds the new one, the OLD copy can win the dedup purely by
-    /// scoring better on the proxy - and the id is then re-ranked against a
-    /// vector it no longer has. The liveness filter does not catch it: it
-    /// checks tombstones, delta and flush staging, never "a newer RUN also
-    /// holds this id".
-    ///
-    /// The query sits on top of an OLD vector, which is where the failure is
-    /// most visible: the stale copy scores 1.0 and the correct answer does
-    /// not.
-    #[test]
-    fn unfiltered_search_scores_the_newest_version_not_the_best_proxy() {
-        let dim = 16;
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
-        idx.set_auto_flush(false);
-
-        let a = random_vectors(400, dim, 71);
-        for (i, v) in a.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-
-        let b = random_vectors(400, dim, 72);
-        for (i, v) in b.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        let job = idx.flush_begin().unwrap().expect("delta to flush");
-        let built = job.build(tmp.path()).unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-        assert_eq!(idx.run_count(), 1);
-        assert_eq!(idx.delta_len(), 0);
-
-        let probe = 5usize;
-        let query = &a[probe * dim..(probe + 1) * dim];
-        let hits = idx.search(query, 20).unwrap();
-        if let Some((_, score)) = hits.iter().find(|(id, _)| *id == probe as u64) {
-            let want = cosine_f32(query, &b[probe * dim..(probe + 1) * dim]);
-            assert!(
-                (score - want).abs() < 0.01,
-                "id {probe} scored {score:.3}: that is its OLD vector \
-                 (current would be {want:.3})"
-            );
-        }
-    }
-
-    /// A point lookup must return the NEWEST version of a row, and a run is
-    /// newer than the base. `get` checked the base first - with a comment
-    /// claiming the opposite - so an acknowledged overwrite stayed invisible
-    /// to VGET until a consolidate folded its run into the base. Search was
-    /// unaffected (it walks runs newest-first), so recall stayed high while
-    /// point reads returned stale vectors: 3,534 of 60,000 on a settled
-    /// index holding a single run.
-    #[test]
-    fn a_point_read_prefers_the_run_over_the_older_base() {
-        let dim = 16;
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
-        idx.set_auto_flush(false);
-
-        // Generation one, folded into the base.
-        let old = random_vectors(300, dim, 91);
-        for (i, v) in old.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        assert_eq!(
-            idx.run_count(),
-            0,
-            "setup: everything should be in the base"
-        );
-
-        // Generation two: overwrite every id, then flush into a RUN (not a
-        // consolidate). Base and run now both hold every id; the run is newer.
-        let new = random_vectors(300, dim, 92);
-        for (i, v) in new.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        let job = idx.flush_begin().unwrap().expect("delta to flush");
-        let built = job.build(tmp.path()).unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-        assert_eq!(
-            idx.run_count(),
-            1,
-            "setup: the overwrite must live in a run"
-        );
-        assert_eq!(idx.delta_len(), 0, "setup: the delta must be drained");
-
-        for probe in [0usize, 7, 150, 299] {
-            let got = idx.get(probe as u64).unwrap().expect("row present");
-            let want = &new[probe * dim..(probe + 1) * dim];
-            let stale = &old[probe * dim..(probe + 1) * dim];
-            let cos = |a: &[f32], b: &[f32]| cosine_f32(a, b);
-            assert!(
-                cos(&got, want) > 0.999,
-                "id {probe}: point read returned the pre-flush vector \
-                 (cos to new {:.3}, to old {:.3})",
-                cos(&got, want),
-                cos(&got, stale)
-            );
-        }
-    }
-
-    /// A graph file carrying a dangling edge is REFUSED at open on the
-    /// in-RAM path (the reader validates every neighbour against `n`). The
-    /// mmap path casts the node region without that per-node pass, which is
-    /// exactly why `check` keeps its own edge scan - this test pins the
-    /// reader's guarantee so a refactor cannot quietly drop it.
-    #[test]
-    fn a_dangling_edge_on_disk_is_refused_at_open() {
-        let dim = 8;
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let tmp = tempfile::TempDir::new().unwrap();
-        let n = 40usize;
-        let vecs = random_vectors(n, dim, 71);
-        let ids: Vec<u64> = (0..n as u64).collect();
-        let mut nodes = vec![Node::new(); n];
-        for (row, node) in nodes.iter_mut().enumerate() {
-            let mut e = vec![((row + 1) % n) as VecId];
-            if row == 0 {
-                e.push(n as VecId + 999); // off the end of the world
-            }
-            node.set(&e);
-        }
-        let g0 = tmp.path().join("g0");
-        std::fs::create_dir_all(&g0).unwrap();
-        write_tier(tmp.path(), tier).unwrap();
-        write_graph_vmn(
-            &g0.join(GRAPH_FILE),
-            n as u32,
-            dim,
-            0,
-            MAX_R,
-            128,
-            &ids,
-            &nodes,
-        )
-        .unwrap();
-        write_vectors_bin(
-            &g0.join(VECTORS_FILE),
-            &InMemoryVectorSource::new(vecs, dim),
-        )
-        .unwrap();
-        set_current_slot(tmp.path(), Slot::G0).unwrap();
-        write_framed_wal(&tmp.path().join(DELTA_LOG_FILE), &[]).unwrap();
-
-        match DiskVamanaIndex::open_with_tier(tmp.path(), tier) {
-            Ok(_) => panic!("a dangling edge must not open"),
-            Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
-        }
-    }
-
-    /// A runs-merge with a dominant donor run reuses its graph: every id
-    /// from BOTH runs must remain findable through the merged run.
-    #[test]
-    fn runs_merge_donor_reuse_keeps_every_id_findable() {
-        let dim = 16;
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
-        idx.set_auto_flush(false);
-        // Donor run: 1200 rows (majority). Second run: 300.
-        let big = random_vectors(1200, dim, 41);
-        for (i, v) in big.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        let job = idx.flush_begin().unwrap().expect("flush 1");
-        let built = job.build(tmp.path()).unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-        let small = random_vectors(300, dim, 42);
-        for (i, v) in small.chunks_exact(dim).enumerate() {
-            idx.insert(10_000 + i as u64, v).unwrap();
-        }
-        let job = idx.flush_begin().unwrap().expect("flush 2");
-        let built = job.build(tmp.path()).unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-        assert_eq!(idx.run_count(), 2);
-        let job = idx.merge_runs_begin().unwrap().expect("merge job");
-        assert!(job.patch.is_some(), "donor path must engage (1200 of 1500)");
-        let built = job.build(tmp.path()).unwrap();
-        idx.merge_runs_finish(built).unwrap().expect_clean();
-        assert_eq!(idx.run_count(), 1);
-        for probe in [0usize, 600, 1199] {
-            let q = &big[probe * dim..(probe + 1) * dim];
-            let hits = idx.search(q, 5).unwrap();
-            assert!(
-                hits.iter().any(|h| h.0 == probe as u64),
-                "donor id {probe} lost"
-            );
-        }
-        for probe in [0usize, 299] {
-            let q = &small[probe * dim..(probe + 1) * dim];
-            let hits = idx.search(q, 5).unwrap();
-            assert!(
-                hits.iter().any(|h| h.0 == 10_000 + probe as u64),
-                "inserted id {} lost",
-                10_000 + probe
-            );
-        }
-    }
-
     /// A crash mid base-swap (the new slot written but CURRENT not yet
     /// flipped) leaves the OLD generation live and intact - the torn-swap
     /// window the generation pointer closes.
@@ -9922,148 +7995,6 @@ mod tests {
         }
     }
 
-    /// A repeated query must hit the semantic entry cache and return the
-    /// same results it returned cold.
-    #[test]
-    fn entry_cache_seeds_repeat_queries_without_changing_results() {
-        let dim = 16;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            tmp.path(),
-            dim,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        for (i, v) in random_vectors(3000, dim, 77).chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        if !entry_cache_enabled() {
-            return; // the suite also runs with SKEG_ENTRY_CACHE=0
-        }
-        let q: Vec<f32> = random_vectors(1, dim, 78);
-        let hits0 = skeg_telemetry::counter_value(skeg_telemetry::Counter::EntryCacheHits);
-        let cold = idx.search(&q, 10).unwrap();
-        let warm = idx.search(&q, 10).unwrap();
-        assert_eq!(
-            cold.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
-            warm.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
-            "seeded results differ from cold results"
-        );
-        assert!(
-            skeg_telemetry::counter_value(skeg_telemetry::Counter::EntryCacheHits) > hits0,
-            "the repeat query never hit the entry cache"
-        );
-    }
-
-    /// A reopen must keep the flushed runs as runs, not replay them into the
-    /// delta.
-    ///
-    /// `clean_stale_runs` used to delete every run directory at open and
-    /// recover the whole WAL into RAM: correct, and O(everything-since-last-
-    /// fold). The demo restarted with 218k rows in the delta - 900 MB of RAM
-    /// and a flat scan on every search - because a growth's worth of runs
-    /// was thrown away and re-read. Runs are durable graphs on disk; a
-    /// reopen re-opens them and replays only the WAL suffix (the current
-    /// delta).
-    #[test]
-    fn reopen_keeps_flushed_runs_out_of_the_delta() {
-        let dim = 16;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let tier = QuantKind::TurboQuant { bits: 2 };
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
-        idx.set_auto_flush(false);
-        let base = random_vectors(400, dim, 21);
-        for (i, v) in base.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        // Two flushed runs plus a small live delta.
-        for batch in 0..2u64 {
-            let more = random_vectors(200, dim, 22 + batch);
-            for (i, v) in more.chunks_exact(dim).enumerate() {
-                idx.insert(1000 + batch * 1000 + i as u64, v).unwrap();
-            }
-            let job = idx.flush_begin().unwrap().expect("delta to flush");
-            let built = job.build(tmp.path()).unwrap();
-            idx.flush_finish(built).unwrap().expect_clean();
-        }
-        let tail = random_vectors(50, dim, 30);
-        for (i, v) in tail.chunks_exact(dim).enumerate() {
-            idx.insert(5000 + i as u64, v).unwrap();
-        }
-        let live = idx.len();
-        assert_eq!(idx.run_count(), 2);
-        drop(idx);
-
-        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
-        assert_eq!(re.len(), live, "live set survives the reopen");
-        assert_eq!(re.run_count(), 2, "flushed runs reopened as runs");
-        assert_eq!(re.delta_len(), 50, "only the WAL suffix lands in the delta");
-        // Every id from every location is still findable.
-        for id in [0u64, 399, 1000, 1199, 2000, 2199, 5000, 5049] {
-            assert!(re.get(id).unwrap().is_some(), "id {id} lost across reopen");
-        }
-        // And a fresh insert keeps working (run_seq must not collide).
-        let mut re = re;
-        re.insert(9000, &vec![0.25f32; dim]).unwrap();
-        let job = re.flush_begin().unwrap().expect("delta to flush");
-        let built = job.build(tmp.path()).unwrap();
-        re.flush_finish(built).unwrap().expect_clean();
-        assert_eq!(re.run_count(), 3, "post-reopen flush adds a new run");
-    }
-
-    // Inserts, deletes, and re-inserts that race the off-thread flush all resolve
-    // correctly (delta > flushing > run precedence), and a reopen from disk gives
-    // the same live set (the WAL was never truncated by the flush).
-    #[test]
-    fn writes_during_off_thread_flush_survive() {
-        let dim = 16;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            tmp.path(),
-            dim,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
-        idx.set_auto_flush(false);
-        let base = random_vectors(500, dim, 9);
-        for (i, v) in base.chunks_exact(dim).enumerate() {
-            idx.insert(i as u64, v).unwrap();
-        }
-        idx.consolidate().unwrap().expect_clean();
-        let more = random_vectors(300, dim, 10);
-        for (i, v) in more.chunks_exact(dim).enumerate() {
-            idx.insert(500 + i as u64, v).unwrap();
-        }
-        let live = idx.len();
-
-        let job = idx.flush_begin().unwrap().unwrap();
-        idx.insert(9000, &vec![0.5f32; dim]).unwrap(); // new
-        assert!(idx.delete(500).unwrap(), "delete a staged id"); // 500 is staged
-        idx.insert(501, &vec![0.7f32; dim]).unwrap(); // overwrite a staged id
-        let built = job.build(tmp.path()).unwrap();
-        idx.flush_finish(built).unwrap().expect_clean();
-
-        assert!(idx.get(9000).unwrap().is_some(), "post-begin insert kept");
-        assert!(idx.get(500).unwrap().is_none(), "deleted staged id gone");
-        assert_eq!(
-            idx.get(501).unwrap().unwrap(),
-            vec![0.7f32; dim],
-            "re-insert wins over run"
-        );
-        assert_eq!(idx.len(), live + 1 - 1, "one new, one deleted");
-
-        drop(idx);
-        let re = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(re.len(), live, "same live set from disk");
-        assert!(re.get(9000).unwrap().is_some());
-        assert!(re.get(500).unwrap().is_none());
-        assert_eq!(re.get(501).unwrap().unwrap(), vec![0.7f32; dim]);
-    }
-
     // A crash between flush_begin and flush_finish loses nothing: the staged
     // batch's inserts are still in the WAL, so a reopen replays them.
     #[test]
@@ -10098,57 +8029,6 @@ mod tests {
     }
 
     #[test]
-    fn aborting_a_flush_restores_staging_without_overwriting_newer_writes() {
-        let dim = 16;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
-        idx.set_auto_flush(false);
-        idx.insert(1, &vec![1.0; dim]).unwrap();
-        idx.insert(2, &vec![2.0; dim]).unwrap();
-
-        let _failed_job = idx.flush_begin().unwrap().expect("flush starts");
-        idx.insert(1, &vec![10.0; dim]).unwrap();
-        idx.delete(2).unwrap();
-        idx.insert(3, &vec![3.0; dim]).unwrap();
-        idx.flush_abort();
-
-        assert_eq!(idx.get(1).unwrap().unwrap(), vec![10.0; dim]);
-        assert!(idx.get(2).unwrap().is_none());
-        assert_eq!(idx.get(3).unwrap().unwrap(), vec![3.0; dim]);
-        assert_eq!(idx.len(), 2);
-        assert!(
-            idx.flush_begin().unwrap().is_some(),
-            "the restored delta must be flushable again"
-        );
-    }
-
-    // set_auto_flush(false) stops the inline flush; the default keeps it.
-    #[test]
-    fn set_auto_flush_off_disables_inline_flush() {
-        let dim = 16;
-        let n = DiskVamanaIndex::FLUSH + 500;
-        let vecs = random_vectors(n, dim, 13);
-        let tmp0 = tempfile::TempDir::new().unwrap();
-        let mut off = DiskVamanaIndex::create_empty(tmp0.path(), dim, 64).unwrap();
-        off.set_auto_flush(false);
-        for (i, v) in vecs.chunks_exact(dim).enumerate() {
-            off.insert(i as u64, v).unwrap();
-        }
-        assert_eq!(off.run_count(), 0, "auto_flush off => no inline flush");
-        assert!(
-            off.delta_len() >= DiskVamanaIndex::FLUSH,
-            "delta grew past FLUSH"
-        );
-
-        let tmp1 = tempfile::TempDir::new().unwrap();
-        let mut on = DiskVamanaIndex::create_empty(tmp1.path(), dim, 64).unwrap();
-        for (i, v) in vecs.chunks_exact(dim).enumerate() {
-            on.insert(i as u64, v).unwrap();
-        }
-        assert!(on.run_count() >= 1, "default auto_flush flushes inline");
-    }
-
-    #[test]
     fn maintenance_working_set_is_conservative_and_shape_sensitive() {
         let dim = 64;
         let tmp = tempfile::TempDir::new().unwrap();
@@ -10175,5 +8055,2187 @@ mod tests {
         let ivf = idx.maintenance_working_set_bytes(MaintenanceKind::Ivf);
         assert!(patch >= row_f32, "delete-patch reads every base vector");
         assert!(ivf >= row_f32, "IVF reads every base vector");
+    }
+
+    /// The delta WAL: framing, encode/decode, replay across formats.
+    ///
+    /// Grouped here, unchanged, so the extraction that follows cuts one
+    /// contiguous block of tests instead of hunting them by compiler error.
+    mod wal {
+        use super::*;
+
+        #[test]
+        fn shutdown_wal_sync_is_fallible_and_typed() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
+            idx.insert(7, &[1.0; 4]).unwrap();
+
+            crate::failpoint::arm(crate::failpoint::WriteFailpoint::DeltaWalSync);
+            let err = idx.sync_wal().unwrap_err();
+            crate::failpoint::disarm_all();
+            assert!(crate::failpoint::fired(
+                crate::failpoint::WriteFailpoint::DeltaWalSync
+            ));
+            assert!(err.to_string().contains("delta WAL sync"));
+            idx.sync_wal().expect("disarmed barrier succeeds");
+        }
+
+        #[test]
+        fn disk_reopen_after_flush_recovers_via_wal() {
+            let (dim, n) = (16, 5000);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let vectors = {
+                let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+                let v = fill_past_flush(&mut disk, n, dim);
+                assert!(!disk.runs.is_empty(), "flushed before drop");
+                assert_eq!(disk.wal_records(), n);
+                v
+            }; // dropped: in-RAM runs gone, only the WAL + stale run dirs on disk
+
+            let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert_eq!(disk.len(), n, "WAL replay restores every flushed vector");
+            assert_eq!(disk.wal_records(), n);
+            let q = &vectors[100 * dim..101 * dim];
+            assert_eq!(
+                disk.search(q, 1).unwrap()[0].0,
+                100,
+                "recovered vector is searchable"
+            );
+            let stale = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with("run-"))
+                .count();
+            assert_eq!(stale, 0, "stale run dirs are cleaned on open");
+        }
+
+        #[test]
+        fn disk_wal_cleared_after_consolidation() {
+            let dim = 16;
+            let n = 150;
+            let vectors = random_vectors(n, dim, 8);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default());
+            let tmp = tempfile::TempDir::new().unwrap();
+            index.save(tmp.path()).unwrap();
+
+            let mut disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+            for j in 0..20u64 {
+                disk.insert(9000 + j, &random_vectors(1, dim, 100 + j))
+                    .unwrap();
+            }
+            assert_eq!(disk.wal_records(), 20);
+            disk.consolidate().unwrap().expect_clean();
+            assert_eq!(disk.wal_records(), 0);
+            // Consolidation leaves only the V3 header.
+            let wal = std::fs::read(tmp.path().join("delta.log")).unwrap();
+            assert_eq!(
+                wal, DELTA_WAL_V3_MAGIC,
+                "consolidation leaves a V3 WAL header with no records"
+            );
+            let reopened = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert_eq!(reopened.len(), n + 20);
+            assert_eq!(reopened.delta_len(), 0, "reopen replays an empty WAL");
+            assert_eq!(reopened.wal_records(), 0);
+        }
+    }
+
+    /// The segment's files: graph, vectors, tier, versions, attributes.
+    ///
+    /// Grouped here, unchanged, so the extraction that follows cuts one
+    /// contiguous block of tests instead of hunting them by compiler error.
+    mod format {
+        use super::*;
+
+        #[test]
+        fn vector_writer_preserves_header_and_row_major_payload() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("vectors.bin");
+            let values = vec![1.25f32, -2.5, 0.0, 3.75, 4.5, -6.25];
+            let source = InMemoryVectorSource::new(values.clone(), 3);
+            write_vectors_bin(&path, &source).unwrap();
+
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(
+                bytes.len(),
+                HEADER_LEN + values.len() * std::mem::size_of::<f32>()
+            );
+            assert_eq!(
+                u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                VEC_MAGIC
+            );
+            assert_eq!(
+                u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                FORMAT_VERSION
+            );
+            assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
+            assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 3);
+            let payload: Vec<f32> = bytes[HEADER_LEN..]
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+            assert_eq!(payload, values);
+        }
+
+        #[test]
+        fn an_absent_tier_sidecar_is_the_legacy_default() {
+            // Stores written before the sidecar existed used int8, and that is the
+            // only reason a missing file gets a default at all.
+            let tmp = tempfile::TempDir::new().unwrap();
+            assert_eq!(read_tier(tmp.path()).unwrap(), QuantKind::Int8);
+        }
+
+        #[test]
+        fn every_written_tier_reads_back_as_itself() {
+            // `tier_str` and `read_tier` are the two halves of one format. A round
+            // trip is what stops them drifting apart.
+            let tmp = tempfile::TempDir::new().unwrap();
+            for t in [
+                QuantKind::Int8,
+                QuantKind::TurboQuant { bits: 1 },
+                QuantKind::TurboQuant { bits: 2 },
+                QuantKind::TurboQuant { bits: 4 },
+            ] {
+                std::fs::write(tmp.path().join(TIER_FILE), tier_str(t)).unwrap();
+                assert_eq!(read_tier(tmp.path()).unwrap(), t, "round trip for {t:?}");
+            }
+        }
+
+        #[test]
+        fn a_corrupt_tier_sidecar_does_not_silently_become_int8() {
+            // The dangerous one. Falling through to int8 reads a tq2 store with
+            // the wrong quantiser: no crash, no warning, every distance computed
+            // against codes it cannot interpret.
+            let tmp = tempfile::TempDir::new().unwrap();
+            for bad in ["tq3", "", "  ", "TQ2", "int9", "\u{0}"] {
+                std::fs::write(tmp.path().join(TIER_FILE), bad).unwrap();
+                let Err(e) = read_tier(tmp.path()) else {
+                    panic!("{bad:?} must not be read as a tier");
+                };
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData, "for {bad:?}");
+            }
+        }
+
+        #[test]
+        fn a_new_index_lives_in_the_slot_its_pointer_names() {
+            // The create writes a directory and separately writes CURRENT. Two
+            // statements of one fact: if they ever disagree every new index is born
+            // unopenable. This ties them, so a hand-written name cannot drift from
+            // the one `Slot` owns.
+            let tmp = tempfile::TempDir::new().unwrap();
+            let idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), 8, 32, QuantKind::Int8)
+                .expect("a fresh index");
+            drop(idx);
+            let slot = current_slot(tmp.path())
+                .expect("CURRENT parses")
+                .expect("CURRENT names a slot");
+            assert!(
+                tmp.path().join(slot.dir_name()).join(GRAPH_FILE).exists(),
+                "CURRENT names {} but the graph is not there",
+                slot.dir_name()
+            );
+        }
+
+        /// A graph file carrying a dangling edge is REFUSED at open on the
+        /// in-RAM path (the reader validates every neighbour against `n`). The
+        /// mmap path casts the node region without that per-node pass, which is
+        /// exactly why `check` keeps its own edge scan - this test pins the
+        /// reader's guarantee so a refactor cannot quietly drop it.
+        #[test]
+        fn a_dangling_edge_on_disk_is_refused_at_open() {
+            let dim = 8;
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let n = 40usize;
+            let vecs = random_vectors(n, dim, 71);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let mut nodes = vec![Node::new(); n];
+            for (row, node) in nodes.iter_mut().enumerate() {
+                let mut e = vec![((row + 1) % n) as VecId];
+                if row == 0 {
+                    e.push(n as VecId + 999); // off the end of the world
+                }
+                node.set(&e);
+            }
+            let g0 = tmp.path().join("g0");
+            std::fs::create_dir_all(&g0).unwrap();
+            write_tier(tmp.path(), tier).unwrap();
+            write_graph_vmn(
+                &g0.join(GRAPH_FILE),
+                n as u32,
+                dim,
+                0,
+                MAX_R,
+                128,
+                &ids,
+                &nodes,
+            )
+            .unwrap();
+            write_vectors_bin(
+                &g0.join(VECTORS_FILE),
+                &InMemoryVectorSource::new(vecs, dim),
+            )
+            .unwrap();
+            set_current_slot(tmp.path(), Slot::G0).unwrap();
+            write_framed_wal(&tmp.path().join(DELTA_LOG_FILE), &[]).unwrap();
+
+            match DiskVamanaIndex::open_with_tier(tmp.path(), tier) {
+                Ok(_) => panic!("a dangling edge must not open"),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+            }
+        }
+    }
+
+    /// Graph construction: greedy search, pruning, connectivity repair.
+    ///
+    /// Grouped here, unchanged, so the extraction that follows cuts one
+    /// contiguous block of tests instead of hunting them by compiler error.
+    mod build {
+        use super::*;
+
+        #[test]
+        fn build_100_vectors_fully_connected() {
+            let dim = 48;
+            let n = 100;
+            let vectors = random_vectors(n, dim, 1);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default());
+
+            // BFS from the medoid must reach every node (patch_connectivity guarantees it).
+            let (_, count) = reachable_from_medoid(&index.nodes, index.n, index.medoid);
+            assert_eq!(
+                count, index.n,
+                "graph must be fully reachable from the medoid"
+            );
+        }
+
+        #[test]
+        fn robust_prune_excludes_self() {
+            let dim = 16;
+            let vectors = random_vectors(20, dim, 3);
+            // candidates deliberately include p itself.
+            let mut cand: Vec<(f32, VecId)> = (0..20u32)
+                .map(|id| (dist(row(&vectors, 5, dim), row(&vectors, id, dim)), id))
+                .collect();
+            let src = InMemoryVectorSource::new(vectors, dim);
+            let result = robust_prune(5, &mut cand, 1.2, 8, &src);
+            assert!(
+                !result.contains(&5),
+                "a node must never be its own neighbour"
+            );
+        }
+
+        #[test]
+        fn robust_prune_satisfies_alpha_condition() {
+            // With a non-binding `r` (>= candidate count) every candidate is either
+            // selected or pruned by the alpha rule - never just cut off by the
+            // degree limit. So a pruned candidate must be dominated by some
+            // selected neighbour: alpha * d(p*, v) <= d(p, v).
+            let dim = 24;
+            let n = 60u32;
+            let vectors = random_vectors(n as usize, dim, 9);
+            let p = 0u32;
+            let alpha = 1.2;
+            let mut cand: Vec<(f32, VecId)> = (1..n)
+                .map(|id| (dist(row(&vectors, p, dim), row(&vectors, id, dim)), id))
+                .collect();
+            let original: Vec<(f32, VecId)> = cand.clone();
+            let src = InMemoryVectorSource::new(vectors.clone(), dim);
+            let result = robust_prune(p, &mut cand, alpha, MAX_R, &src);
+
+            for &(d_pv, v) in &original {
+                if result.contains(&v) {
+                    continue;
+                }
+                let dominated = result.iter().any(|&star| {
+                    alpha * dist(row(&vectors, star, dim), row(&vectors, v, dim)) <= d_pv
+                });
+                assert!(
+                    dominated,
+                    "pruned candidate {v} not dominated by any neighbour"
+                );
+            }
+        }
+
+        #[test]
+        fn greedy_search_terminates_on_any_graph() {
+            // A random graph that never went through the build still terminates.
+            let dim = 16;
+            let n = 80;
+            let vectors = random_vectors(n, dim, 5);
+            let mut nodes = vec![Node::new(); n];
+            init_random_graph(&mut nodes, n as u32, 12, 99);
+            let query = vec![0.3f32; dim];
+            let mut visited = VisitedBitset::new(n);
+            let mut seen = VisitedBitset::new(n);
+            let list = greedy_search(
+                &[0],
+                50,
+                None,
+                |id| dist(&query, row(&vectors, id, dim)),
+                |id| nodes[id as usize].slice().iter().copied().collect(),
+                None,
+                &mut visited,
+                &mut seen,
+                None,
+            );
+            assert!(list.iter().count() > 0, "search must return candidates");
+            assert!(
+                visited.iter().count() <= n,
+                "visited set bounded by node count"
+            );
+        }
+    }
+
+    /// The write path: insert, delete, versions, overwrite semantics.
+    ///
+    /// Grouped here, unchanged, so the extraction that follows cuts one
+    /// contiguous block of tests instead of hunting them by compiler error.
+    mod write {
+        use super::*;
+
+        /// A wrong dimension is a client mistake, not a reason to abort. The
+        /// server used to pre-check it purely because these two entry points
+        /// asserted, and a panic here takes down a shard thread that is serving
+        /// every other vindex on it.
+        #[test]
+        fn wrong_dimension_is_an_error_not_a_panic() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-dim");
+            let dim = 16;
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                dim,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.insert(1, &vec![0.5f32; dim]).unwrap();
+
+            let short = idx.insert(2, &vec![0.5f32; dim - 1]).unwrap_err();
+            assert_eq!(short.kind(), io::ErrorKind::InvalidInput);
+            let long = idx.insert(3, &vec![0.5f32; dim + 1]).unwrap_err();
+            assert_eq!(long.kind(), io::ErrorKind::InvalidInput);
+
+            let bad_query = idx.search(&vec![0.5f32; dim + 4], 5).unwrap_err();
+            assert_eq!(bad_query.kind(), io::ErrorKind::InvalidInput);
+
+            // The index is still usable: the rejected calls changed nothing.
+            assert!(idx.get(1).unwrap().is_some());
+            assert_eq!(idx.search(&vec![0.5f32; dim], 5).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn disk_delete_tombstone_filtered() {
+            let dim = 16;
+            let n = 300;
+            let vectors = random_vectors(n, dim, 2);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
+            let tmp = tempfile::TempDir::new().unwrap();
+            index.save(tmp.path()).unwrap();
+            let mut disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+
+            assert!(disk.delete(42).unwrap(), "delete of a live id returns true");
+            assert!(!disk.delete(42).unwrap(), "second delete returns false");
+            assert_eq!(disk.len(), n - 1);
+            let query = row(&vectors, 42, dim).to_vec();
+            let hits = disk.search(&query, 10).unwrap();
+            assert!(
+                hits.iter().all(|&(id, _)| id != 42),
+                "tombstoned id must not appear"
+            );
+            assert!(
+                disk.get(42).unwrap().is_none(),
+                "get of a deleted id -> None"
+            );
+        }
+
+        #[test]
+        fn disk_reopen_recovers_delta_via_wal() {
+            let dim = 48;
+            let n = 200;
+            let vectors = random_vectors(n, dim, 3);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default());
+            let tmp = tempfile::TempDir::new().unwrap();
+            index.save(tmp.path()).unwrap();
+
+            // Open, stream-insert a vector and delete a main id, then drop the
+            // index - the in-RAM delta is gone, only the WAL on disk remains.
+            let v_a: Vec<f32> = (0..dim)
+                .map(|i| if i % 3 == 0 { 0.8 } else { -0.2 })
+                .collect();
+            {
+                let mut disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+                disk.insert(5000, &v_a).unwrap();
+                assert!(disk.delete(7).unwrap());
+                assert_eq!(disk.len(), n); // +1 insert, -1 delete
+            }
+
+            // Reopen: the WAL replay must restore the streamed insert and delete.
+            let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert_eq!(disk.len(), n, "live count restored after WAL replay");
+            assert_eq!(
+                disk.get(5000).unwrap().as_deref(),
+                Some(v_a.as_slice()),
+                "streamed insert recovered from the WAL",
+            );
+            assert!(
+                disk.get(7).unwrap().is_none(),
+                "delete recovered from the WAL"
+            );
+            let hits = disk.search(&v_a, 1).unwrap();
+            assert_eq!(hits[0].0, 5000, "the WAL-recovered vector is searchable");
+        }
+
+        #[test]
+        fn disk_reopen_ignores_only_torn_framed_wal_tail() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let wal_path = tmp.path().join(DELTA_LOG_FILE);
+            {
+                let mut disk = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
+                disk.insert(1, &[1.0; 4]).unwrap();
+                disk.insert(2, &[2.0; 4]).unwrap();
+            }
+            let mut wal = std::fs::read(&wal_path).unwrap();
+            assert!(wal.starts_with(DELTA_WAL_V3_MAGIC));
+            wal.truncate(wal.len() - 3);
+            std::fs::write(wal_path, wal).unwrap();
+
+            let reopened = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert!(
+                reopened.get(1).unwrap().is_some(),
+                "completed record survives"
+            );
+            assert!(reopened.get(2).unwrap().is_none(), "torn tail is ignored");
+        }
+
+        #[test]
+        fn disk_insert_overwrite_returns_latest() {
+            let dim = 16;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+            let v1 = vec![1.0f32; dim];
+            let mut v2 = vec![-1.0f32; dim];
+            v2[0] = 1.0;
+            disk.insert(1, &v1).unwrap();
+            disk.insert(1, &v2).unwrap(); // overwrite same id
+            assert_eq!(disk.len(), 1, "an overwrite does not change the live count");
+            assert_eq!(disk.get(1).unwrap(), Some(v2));
+        }
+
+        #[test]
+        fn disk_delete_then_reinsert_resurrects() {
+            let dim = 16;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+            let v = vec![0.5f32; dim];
+            disk.insert(7, &v).unwrap();
+            assert!(disk.delete(7).unwrap());
+            assert_eq!(disk.len(), 0);
+            disk.insert(7, &v).unwrap(); // resurrect a tombstoned id
+            assert_eq!(disk.len(), 1);
+            assert!(disk.get(7).unwrap().is_some());
+        }
+
+        #[test]
+        fn disk_wal_tolerates_truncated_tail() {
+            let dim = 12;
+            let tmp = tempfile::TempDir::new().unwrap();
+            {
+                let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+                disk.insert(1, &vec![0.1f32; dim]).unwrap();
+                disk.insert(2, &vec![0.2f32; dim]).unwrap();
+            }
+            // Simulate a crash mid-append: drop the last 5 bytes of the WAL.
+            let log = tmp.path().join("delta.log");
+            let bytes = std::fs::read(&log).unwrap();
+            std::fs::write(&log, &bytes[..bytes.len() - 5]).unwrap();
+            // Reopen: the intact record replays, the truncated one is dropped,
+            // and crucially there is no panic.
+            let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert!(
+                disk.get(1).unwrap().is_some(),
+                "the intact WAL record replays"
+            );
+            assert!(
+                disk.len() <= 2,
+                "a truncated trailing record is skipped, not fatal"
+            );
+        }
+
+        /// Writes that race the background build (inserts, deletes of snapshot ids,
+        /// deletes of post-begin ids) must all survive the finish swap, in RAM and
+        /// across a restart.
+        #[test]
+        fn writes_during_background_build_survive() {
+            let dim = 16;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+            let vecs = random_vectors(200, dim, 7);
+            for (i, v) in vecs.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            let job = idx.consolidate_begin().unwrap().expect("non-empty");
+
+            // Race the build: new inserts, a delete of a folded id, and an
+            // insert-then-delete entirely inside the window.
+            idx.insert(1000, &vec![0.25f32; dim]).unwrap();
+            idx.insert(1001, &vec![0.35f32; dim]).unwrap();
+            assert!(idx.delete(5).unwrap(), "folded id was live");
+            idx.insert(1002, &vec![0.45f32; dim]).unwrap();
+            assert!(idx.delete(1002).unwrap(), "post-begin id was live");
+
+            let built = job.build(tmp.path()).unwrap();
+            idx.consolidate_finish(built).unwrap().expect_clean();
+
+            assert_eq!(idx.len(), 200 + 2 - 1, "200 folded + 2 new - 1 deleted");
+            assert!(idx.get(1000).unwrap().is_some(), "post-begin insert kept");
+            assert!(idx.get(1001).unwrap().is_some(), "post-begin insert kept");
+            assert!(
+                idx.get(5).unwrap().is_none(),
+                "post-begin delete of folded id holds"
+            );
+            assert!(
+                idx.get(1002).unwrap().is_none(),
+                "insert+delete in window stays dead"
+            );
+
+            // The same must hold from disk alone (WAL suffix replay).
+            drop(idx);
+            let reopened = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert_eq!(reopened.len(), 201);
+            assert!(reopened.get(1000).unwrap().is_some());
+            assert!(reopened.get(5).unwrap().is_none());
+            assert!(reopened.get(1002).unwrap().is_none());
+        }
+
+        /// Inserts, deletes, and flushes that race a background runs-merge all
+        /// survive: the base/delta/WAL are untouched, so search precedence resolves
+        /// everything.
+        #[test]
+        fn writes_during_runs_merge_survive() {
+            let dim = 16;
+            let n = 3 * DiskVamanaIndex::FLUSH;
+            let vecs = random_vectors(n, dim, 22);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+            for (i, v) in vecs.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            let live_before = idx.len();
+            let job = idx.merge_runs_begin().unwrap().expect("runs to merge");
+
+            // Race the build.
+            idx.insert(90_000, &vec![0.11f32; dim]).unwrap();
+            assert!(idx.delete(1).unwrap(), "delete a folded-in id"); // 1 % 7 != 0, was live
+            idx.insert(90_001, &vec![0.22f32; dim]).unwrap();
+            assert!(idx.delete(90_001).unwrap(), "insert+delete in the window");
+
+            let built = job.build(tmp.path()).unwrap();
+            idx.merge_runs_finish(built).unwrap().expect_clean();
+
+            assert_eq!(
+                idx.len(),
+                live_before + 1 - 1,
+                "one new live (90000), one folded id deleted"
+            );
+            assert!(idx.get(90_000).unwrap().is_some(), "post-begin insert kept");
+            assert!(
+                idx.get(1).unwrap().is_none(),
+                "post-begin delete of a folded id holds"
+            );
+            assert!(
+                idx.get(90_001).unwrap().is_none(),
+                "insert+delete in window stays dead"
+            );
+
+            // Reopen: the merge is transient (no WAL touch); the WAL replays the full
+            // history, so the live set is identical from disk alone.
+            drop(idx);
+            let re = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert_eq!(re.len(), live_before);
+            assert!(re.get(90_000).unwrap().is_some());
+            assert!(re.get(1).unwrap().is_none());
+        }
+
+        /// Writes that race a background delete-patch survive, and the result is
+        /// correct from disk alone after a reopen - the patch leaves runs/delta/WAL
+        /// untouched, so the removed rows (tombstoned or run-shadowed) still replay.
+        #[test]
+        fn delete_patch_survives_race_and_reopen() {
+            let dim = 16;
+            let n = 300usize;
+            let vecs = random_vectors(n, dim, 32);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+            for (i, v) in vecs.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            for id in (0..n as u64).step_by(5) {
+                idx.delete(id).unwrap(); // dead-at-begin base rows
+            }
+            let live_before = idx.len();
+
+            let job = idx
+                .delete_patch_begin()
+                .unwrap()
+                .expect("dead rows to reclaim");
+            // Race the off-thread build.
+            idx.insert(90_000, &vec![0.11f32; dim]).unwrap(); // new live
+            assert!(idx.delete(1).unwrap(), "delete a survivor mid-patch"); // 1 % 5 != 0
+            idx.insert(90_001, &vec![0.22f32; dim]).unwrap();
+            assert!(idx.delete(90_001).unwrap(), "insert+delete in the window");
+            let built = job.build(tmp.path()).unwrap();
+            idx.delete_patch_finish(built).unwrap().expect_clean();
+
+            // +1 (90000 live), -1 (id 1 deleted). Deletes of already-dead rows n/a.
+            assert_eq!(idx.len(), live_before + 1 - 1);
+            assert!(idx.get(90_000).unwrap().is_some(), "post-begin insert kept");
+            assert!(
+                idx.get(1).unwrap().is_none(),
+                "post-begin delete of a survivor holds"
+            );
+            assert!(
+                idx.get(90_001).unwrap().is_none(),
+                "insert+delete in window stays dead"
+            );
+            assert!(idx.get(0).unwrap().is_none(), "pre-begin delete stays gone");
+
+            // Reopen from disk: base is patched, WAL replays the full history.
+            drop(idx);
+            let re = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert_eq!(re.len(), live_before, "live count identical from disk");
+            assert!(re.get(90_000).unwrap().is_some());
+            assert!(re.get(1).unwrap().is_none());
+            assert!(re.get(0).unwrap().is_none());
+            let survivor = 2u64;
+            assert!(
+                re.get(survivor).unwrap().is_some(),
+                "a survivor is still present"
+            );
+        }
+
+        // Inserts, deletes, and re-inserts that race the off-thread flush all resolve
+        // correctly (delta > flushing > run precedence), and a reopen from disk gives
+        // the same live set (the WAL was never truncated by the flush).
+        #[test]
+        fn writes_during_off_thread_flush_survive() {
+            let dim = 16;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                tmp.path(),
+                dim,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            let base = random_vectors(500, dim, 9);
+            for (i, v) in base.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            let more = random_vectors(300, dim, 10);
+            for (i, v) in more.chunks_exact(dim).enumerate() {
+                idx.insert(500 + i as u64, v).unwrap();
+            }
+            let live = idx.len();
+
+            let job = idx.flush_begin().unwrap().unwrap();
+            idx.insert(9000, &vec![0.5f32; dim]).unwrap(); // new
+            assert!(idx.delete(500).unwrap(), "delete a staged id"); // 500 is staged
+            idx.insert(501, &vec![0.7f32; dim]).unwrap(); // overwrite a staged id
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+
+            assert!(idx.get(9000).unwrap().is_some(), "post-begin insert kept");
+            assert!(idx.get(500).unwrap().is_none(), "deleted staged id gone");
+            assert_eq!(
+                idx.get(501).unwrap().unwrap(),
+                vec![0.7f32; dim],
+                "re-insert wins over run"
+            );
+            assert_eq!(idx.len(), live + 1 - 1, "one new, one deleted");
+
+            drop(idx);
+            let re = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert_eq!(re.len(), live, "same live set from disk");
+            assert!(re.get(9000).unwrap().is_some());
+            assert!(re.get(500).unwrap().is_none());
+            assert_eq!(re.get(501).unwrap().unwrap(), vec![0.7f32; dim]);
+        }
+
+        #[test]
+        fn aborting_a_flush_restores_staging_without_overwriting_newer_writes() {
+            let dim = 16;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+            idx.set_auto_flush(false);
+            idx.insert(1, &vec![1.0; dim]).unwrap();
+            idx.insert(2, &vec![2.0; dim]).unwrap();
+
+            let _failed_job = idx.flush_begin().unwrap().expect("flush starts");
+            idx.insert(1, &vec![10.0; dim]).unwrap();
+            idx.delete(2).unwrap();
+            idx.insert(3, &vec![3.0; dim]).unwrap();
+            idx.flush_abort();
+
+            assert_eq!(idx.get(1).unwrap().unwrap(), vec![10.0; dim]);
+            assert!(idx.get(2).unwrap().is_none());
+            assert_eq!(idx.get(3).unwrap().unwrap(), vec![3.0; dim]);
+            assert_eq!(idx.len(), 2);
+            assert!(
+                idx.flush_begin().unwrap().is_some(),
+                "the restored delta must be flushable again"
+            );
+        }
+
+        // set_auto_flush(false) stops the inline flush; the default keeps it.
+        #[test]
+        fn set_auto_flush_off_disables_inline_flush() {
+            let dim = 16;
+            let n = DiskVamanaIndex::FLUSH + 500;
+            let vecs = random_vectors(n, dim, 13);
+            let tmp0 = tempfile::TempDir::new().unwrap();
+            let mut off = DiskVamanaIndex::create_empty(tmp0.path(), dim, 64).unwrap();
+            off.set_auto_flush(false);
+            for (i, v) in vecs.chunks_exact(dim).enumerate() {
+                off.insert(i as u64, v).unwrap();
+            }
+            assert_eq!(off.run_count(), 0, "auto_flush off => no inline flush");
+            assert!(
+                off.delta_len() >= DiskVamanaIndex::FLUSH,
+                "delta grew past FLUSH"
+            );
+
+            let tmp1 = tempfile::TempDir::new().unwrap();
+            let mut on = DiskVamanaIndex::create_empty(tmp1.path(), dim, 64).unwrap();
+            for (i, v) in vecs.chunks_exact(dim).enumerate() {
+                on.insert(i as u64, v).unwrap();
+            }
+            assert!(on.run_count() >= 1, "default auto_flush flushes inline");
+        }
+    }
+
+    /// The read path: recall, filters, ranges, exact match.
+    ///
+    /// Grouped here, unchanged, so the extraction that follows cuts one
+    /// contiguous block of tests instead of hunting them by compiler error.
+    mod search {
+        use super::*;
+
+        #[test]
+        fn search_recall_at_10() {
+            let dim = 64;
+            let n = 1000;
+            let vectors = random_vectors(n, dim, 42);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
+
+            let mut rng = StdRng::seed_from_u64(777);
+            let mut hits = 0;
+            let mut total = 0;
+            for _ in 0..50 {
+                let query: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+                let want = brute_force(&vectors, dim, &query, 10);
+                let got: Vec<u64> = index
+                    .search(&query, 10)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                hits += got.iter().filter(|id| want.contains(id)).count();
+                total += want.len();
+            }
+            let recall = hits as f64 / total as f64;
+            assert!(
+                recall >= 0.98,
+                "Vamana recall@10 = {recall:.4} (target >= 0.98)"
+            );
+        }
+
+        #[test]
+        fn disk_search_recall_at_10() {
+            let dim = 64;
+            let n = 1000;
+            let vectors = random_vectors(n, dim, 42);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            index.save(tmp.path()).unwrap();
+            let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+
+            let mut rng = StdRng::seed_from_u64(777);
+            let mut hits = 0;
+            let mut total = 0;
+            for _ in 0..50 {
+                let query: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+                let want = brute_force(&vectors, dim, &query, 10);
+                let got: Vec<u64> = disk
+                    .search(&query, 10)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                hits += got.iter().filter(|id| want.contains(id)).count();
+                total += want.len();
+            }
+            let recall = hits as f64 / total as f64;
+            assert!(
+                recall >= 0.95,
+                "on-disk Vamana recall@10 = {recall:.4} (target >= 0.95)"
+            );
+        }
+
+        // Filtered walk recall: against the exact top-10 over the matching subset
+        // (the ground truth), the oversampled filtered walk recovers >= 0.90 at a
+        // low-selectivity (~50%) filter, and never returns a non-matching id.
+        #[test]
+        fn disk_filtered_search_recall() {
+            let dim = 64;
+            let n = 1000;
+            let vectors = random_vectors(n, dim, 42);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
+            let tmp = tempfile::TempDir::new().unwrap();
+            index.save(tmp.path()).unwrap();
+            let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+
+            let matches = |id: u64| id % 2 == 0; // even ids, ~50% selectivity
+            // A handful of matching ids spread across the set, used as walk seeds.
+            let seeds: Vec<u64> = (0..n as u64)
+                .filter(|&id| matches(id))
+                .step_by(64)
+                .collect();
+            let mut rng = StdRng::seed_from_u64(777);
+            let mut hits = 0;
+            let mut total = 0;
+            for _ in 0..50 {
+                let query: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+                // Ground truth: exact top-10 cosine over just the matching ids.
+                let mut scored: Vec<(f32, u64)> = (0..n as u64)
+                    .filter(|&id| matches(id))
+                    .map(|id| (cosine_f32(&query, row(&vectors, id as u32, dim)), id))
+                    .collect();
+                scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                let want: Vec<u64> = scored.iter().take(10).map(|&(_, id)| id).collect();
+
+                let got: Vec<u64> = disk
+                    .search_filtered(&query, 10, 0, &matches, &seeds, 0.5)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                assert!(
+                    got.iter().all(|&id| matches(id)),
+                    "filtered walk returned a non-matching id"
+                );
+                hits += got.iter().filter(|id| want.contains(id)).count();
+                total += want.len();
+            }
+            let recall = hits as f64 / total as f64;
+            assert!(
+                recall >= 0.90,
+                "filtered walk recall@10 = {recall:.4} (target >= 0.90)"
+            );
+        }
+
+        #[test]
+        fn disk_search_finds_exact_match() {
+            let dim = 48;
+            let n = 500;
+            let vectors = random_vectors(n, dim, 7);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
+            let tmp = tempfile::TempDir::new().unwrap();
+            index.save(tmp.path()).unwrap();
+            let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+
+            let query = row(&vectors, 222, dim).to_vec();
+            let hits = disk.search(&query, 5).unwrap();
+            assert_eq!(hits[0].0, 222, "exact match must rank first after re-rank");
+            assert!((hits[0].1 - 1.0).abs() < 1e-4);
+        }
+
+        #[test]
+        fn search_finds_exact_match() {
+            let dim = 16;
+            let n = 400;
+            let vectors = random_vectors(n, dim, 7);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
+            // Query equal to stored vector #137 must return it at cosine ~1.
+            let query = row(&vectors, 137, dim).to_vec();
+            let hits = index.search(&query, 5);
+            assert_eq!(hits[0].0, 137, "exact match must rank first");
+            assert!(
+                (hits[0].1 - 1.0).abs() < 1e-4,
+                "self-cosine ~1, got {}",
+                hits[0].1
+            );
+        }
+
+        #[test]
+        fn disk_open_with_pq_tier_searches() {
+            // dim divisible by m. The PQ tier drives the walk; the f32 re-rank
+            // then puts an exact-match query (a corpus vector, cosine 1.0) top-1.
+            let dim = 64;
+            let n = 1500;
+            let vectors = random_vectors(n, dim, 7);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
+            let tmp = tempfile::TempDir::new().unwrap();
+            index.save(tmp.path()).unwrap();
+
+            let disk = DiskVamanaIndex::open_with_tier(tmp.path(), QuantKind::Pq { m: 16, k: 64 })
+                .unwrap();
+            assert_eq!(disk.len(), n);
+
+            let probes: Vec<usize> = (0..n).step_by(50).collect();
+            let hits = probes
+                .iter()
+                .filter(|&&q| {
+                    let top = disk.search(row(&vectors, q as u32, dim), 1).unwrap();
+                    top.first().map(|&(id, _)| id) == Some(q as u64)
+                })
+                .count();
+            assert!(
+                hits + 2 >= probes.len(),
+                "PQ-tier walk found {hits}/{} exact matches",
+                probes.len()
+            );
+        }
+
+        #[test]
+        fn disk_open_with_turboquant_tier_searches() {
+            // Same shape as the PQ tier integration test, but the walk is driven
+            // by the TurboQuant proxy (4-bit). Top-1 still recovers exact matches
+            // for corpus vectors after the f32 re-rank.
+            let dim = 64;
+            let n = 1500;
+            let vectors = random_vectors(n, dim, 7);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
+            let tmp = tempfile::TempDir::new().unwrap();
+            index.save(tmp.path()).unwrap();
+
+            for bits in [1u8, 2, 4] {
+                let disk =
+                    DiskVamanaIndex::open_with_tier(tmp.path(), QuantKind::TurboQuant { bits })
+                        .unwrap();
+                assert_eq!(disk.len(), n);
+                let probes: Vec<usize> = (0..n).step_by(50).collect();
+                let hits = probes
+                    .iter()
+                    .filter(|&&q| {
+                        let top = disk.search(row(&vectors, q as u32, dim), 1).unwrap();
+                        top.first().map(|&(id, _)| id) == Some(q as u64)
+                    })
+                    .count();
+                // Allow 3 misses across 30 probes for the 1-bit tier (the
+                // coarsest); 4-bit lands near-perfect.
+                let allow = if bits == 1 { 3 } else { 2 };
+                assert!(
+                    hits + allow >= probes.len(),
+                    "TurboQuant {bits}-bit walk found {hits}/{} exact matches",
+                    probes.len()
+                );
+            }
+        }
+
+        #[test]
+        fn disk_flush_builds_a_run_and_stays_searchable() {
+            let (dim, n) = (16, 5000); // > FLUSH (4096): one flush fires
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+            let vectors = fill_past_flush(&mut disk, n, dim);
+
+            assert!(!disk.runs.is_empty(), "a flush must have built a run");
+            assert!(disk.delta.len() < 4096, "L0 stayed bounded after flushing");
+            assert_eq!(disk.len(), n, "every inserted vector is live");
+            let q = &vectors[100 * dim..101 * dim];
+            assert_eq!(
+                disk.search(q, 1).unwrap()[0].0,
+                100,
+                "a flushed vector is its own NN"
+            );
+        }
+
+        #[test]
+        fn disk_empty_index_searches_empty() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let disk = DiskVamanaIndex::create_empty(tmp.path(), 8, 64).unwrap();
+            assert!(disk.is_empty());
+            assert_eq!(disk.len(), 0);
+            assert!(disk.search(&[0.0; 8], 5).unwrap().is_empty());
+            assert!(disk.get(123).unwrap().is_none());
+        }
+
+        #[test]
+        fn search_k_larger_than_n_is_clamped() {
+            let dim = 24;
+            let vectors = random_vectors(10, dim, 4);
+            let ids: Vec<u64> = (0..10u64).collect();
+            let index = VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default());
+            let hits = index.search(&vec![0.2f32; dim], 100);
+            assert!(hits.len() <= 10, "k > n returns at most n results");
+        }
+
+        /// A repeated query must hit the semantic entry cache and return the
+        /// same results it returned cold.
+        #[test]
+        fn entry_cache_seeds_repeat_queries_without_changing_results() {
+            let dim = 16;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                tmp.path(),
+                dim,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            for (i, v) in random_vectors(3000, dim, 77).chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            if !entry_cache_enabled() {
+                return; // the suite also runs with SKEG_ENTRY_CACHE=0
+            }
+            let q: Vec<f32> = random_vectors(1, dim, 78);
+            let hits0 = skeg_telemetry::counter_value(skeg_telemetry::Counter::EntryCacheHits);
+            let cold = idx.search(&q, 10).unwrap();
+            let warm = idx.search(&q, 10).unwrap();
+            assert_eq!(
+                cold.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+                warm.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+                "seeded results differ from cold results"
+            );
+            assert!(
+                skeg_telemetry::counter_value(skeg_telemetry::Counter::EntryCacheHits) > hits0,
+                "the repeat query never hit the entry cache"
+            );
+        }
+    }
+
+    /// Flush, consolidate, run merge and delete-patch.
+    ///
+    /// Grouped here, unchanged, so the extraction that follows cuts one
+    /// contiguous block of tests instead of hunting them by compiler error.
+    mod lsm {
+        use super::*;
+
+        /// The documented precedence is `delta > flushing > runs > base`. The
+        /// synchronous `consolidate` collected survivors from `delta`, `runs` and
+        /// `base` only, so anything staged in `flushing` by an in-flight
+        /// `flush_begin` was outside the fold. `consolidate` then truncates the WAL
+        /// and reopens from disk, which drops the in-memory staging map.
+        ///
+        /// The window is reachable: `off_thread_maintenance` releases the write
+        /// lock while the flush builds off-thread, and the client command
+        /// `SKEG.VINDEX.CONSOLIDATE` takes that lock and calls this exact path.
+        #[test]
+        fn consolidate_keeps_vectors_staged_by_an_in_flight_flush() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-flush-consolidate");
+            let dim = 16;
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                dim,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            let vec_for = |id: u64| -> Vec<f32> {
+                (0..dim).map(|d| (id as f32 + d as f32) / 100.0).collect()
+            };
+            // A non-empty base first: otherwise the fold finds no survivors at all
+            // and `consolidate` returns early without truncating the WAL, which
+            // walks past the window this test is about.
+            for id in 0u64..200 {
+                idx.insert(id, &vec_for(id)).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            assert!(
+                idx.get(0).unwrap().is_some(),
+                "base did not survive its fold"
+            );
+
+            // Now stage a second batch for a flush, and consolidate before the
+            // flush lands. The staged ids live only in `flushing` and the WAL.
+            for id in 200u64..400 {
+                idx.insert(id, &vec_for(id)).unwrap();
+            }
+            let job = idx.flush_begin().unwrap().expect("delta is non-empty");
+            idx.consolidate().unwrap().expect_clean();
+            // Every id must still be retrievable. Before the fix the fold missed
+            // them, the WAL was truncated, and the reopen dropped the staging map.
+            for id in 0u64..400 {
+                assert!(
+                    idx.get(id).unwrap().is_some(),
+                    "id {id} was staged for flush and lost by consolidate",
+                );
+            }
+            drop(job);
+        }
+
+        /// The invariant a fold must never break, whichever route builds it: every
+        /// live id stays findable by its own vector, and a deleted id never comes
+        /// back. This is the harness that has to stay green when the fold flips
+        /// from "rebuild everything" to "keep the base edges, insert what is new".
+        ///
+        /// A wrong graph fails this loudly: a lost node stops answering for
+        /// itself, and a resurrected tombstone shows up in someone's results.
+        #[test]
+        fn incremental_fold_keeps_every_id_findable_and_no_resurrection() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-patched-fold");
+            let dim = 16;
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                dim,
+                200,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            // Deterministic, well-spread vectors: self-search must return self.
+            let vec_for = |id: u64| -> Vec<f32> {
+                use rand::Rng;
+                let mut rng = StdRng::seed_from_u64(0xF01D ^ id);
+                (0..dim).map(|_| rng.random_range(-1.0f32..1.0)).collect()
+            };
+
+            // First fold: empty base, so this exercises the full-build route and
+            // gives the second fold a base worth reusing.
+            for id in 0u64..2000 {
+                idx.insert(id, &vec_for(id)).unwrap();
+            }
+            let job = idx.consolidate_begin().unwrap().expect("work to fold");
+            let built = job.build(&vdir).unwrap();
+            assert!(!built.patched, "an empty base must take the full route");
+            idx.consolidate_finish(built).unwrap().expect_clean();
+
+            // Churn: delete some base ids, add new ones. The new mass is well under
+            // the live base, which is the regime the cheap route is for.
+            for id in (0u64..2000).step_by(40) {
+                assert!(idx.delete(id).unwrap(), "delete of {id} did not land");
+            }
+            for id in 2000u64..2600 {
+                idx.insert(id, &vec_for(id)).unwrap();
+            }
+            let job = idx.consolidate_begin().unwrap().expect("work to fold");
+            let built = job.build(&vdir).unwrap();
+            assert!(
+                built.patched,
+                "600 new rows against 1950 live base rows must take the patched route"
+            );
+            idx.consolidate_finish(built).unwrap().expect_clean();
+
+            // Every live id answers for itself...
+            let mut misses = Vec::new();
+            for id in 0u64..2600 {
+                let deleted = id < 2000 && id % 40 == 0;
+                if deleted {
+                    continue;
+                }
+                let hits = idx.search(&vec_for(id), 1).unwrap();
+                if hits.first().map(|&(hid, _)| hid) != Some(id) {
+                    misses.push(id);
+                }
+            }
+            assert!(
+                misses.is_empty(),
+                "{} ids no longer answer for themselves after the fold; first: {:?}",
+                misses.len(),
+                &misses[..misses.len().min(5)]
+            );
+            // ...and no tombstone rises.
+            for id in (0u64..2000).step_by(40) {
+                let hits = idx.search(&vec_for(id), 5).unwrap();
+                assert!(
+                    hits.iter().all(|&(hid, _)| hid != id),
+                    "deleted id {id} came back through the fold"
+                );
+            }
+
+            // Recall@10 against brute force on perturbed queries. Honest scope
+            // note: at dim 16 this does NOT falsify a degenerate build. A mutation
+            // that skipped inserting the new points entirely still passed, because
+            // `patch_connectivity` attaches each stranded node to its exact
+            // nearest neighbour and in low dimension that single edge is enough
+            // for full recall. Structural quality is guarded by the recall gate on
+            // real 100-dim embeddings (bench/inplace_gate.py), not here; this
+            // check only catches gross breakage.
+            let live: Vec<u64> = (0u64..2600)
+                .filter(|id| !(*id < 2000 && id % 40 == 0))
+                .collect();
+            let mut total_hits = 0usize;
+            let mut queries = 0usize;
+            for probe in (0..2600u64).step_by(26) {
+                let mut q = vec_for(probe);
+                for (j, v) in q.iter_mut().enumerate() {
+                    *v += ((probe as f32 + j as f32).sin()) * 0.05;
+                }
+                let mut truth: Vec<(OrderedFloat<f32>, u64)> = live
+                    .iter()
+                    .map(|&id| (OrderedFloat(dist(&q, &vec_for(id))), id))
+                    .collect();
+                truth.sort_unstable();
+                let want: AHashSet<u64> = truth[..10].iter().map(|&(_, id)| id).collect();
+                let got = idx.search(&q, 10).unwrap();
+                total_hits += got.iter().filter(|&&(id, _)| want.contains(&id)).count();
+                queries += 1;
+            }
+            let recall = total_hits as f64 / (queries * 10) as f64;
+            assert!(
+                recall >= 0.95,
+                "recall@10 vs brute force is {recall:.3} after the patched fold; \
+                 the graph is navigable but structurally degraded"
+            );
+        }
+
+        #[test]
+        fn disk_consolidate_preserves_live_set() {
+            let dim = 40;
+            let n = 300;
+            let vectors = random_vectors(n, dim, 5);
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let index = VamanaIndex::build(vectors.clone(), ids, dim, &VamanaConfig::default());
+            let tmp = tempfile::TempDir::new().unwrap();
+            index.save(tmp.path()).unwrap();
+            let mut disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+
+            // Insert 50 fresh vectors, delete 30 old ones, then consolidate.
+            let extra = random_vectors(50, dim, 99);
+            for j in 0..50usize {
+                disk.insert(10_000 + j as u64, &extra[j * dim..(j + 1) * dim])
+                    .unwrap();
+            }
+            for id in 0..30u64 {
+                disk.delete(id).unwrap();
+            }
+            let before = disk.len();
+            assert_eq!(before, n + 50 - 30);
+
+            disk.consolidate().unwrap().expect_clean();
+            assert_eq!(disk.len(), before, "consolidation preserves the live count");
+            assert_eq!(disk.delta_len(), 0, "delta is empty after consolidation");
+
+            // An inserted vector survives consolidation; a deleted id stays gone.
+            let hits = disk.search(&extra[0..dim], 1).unwrap();
+            assert_eq!(hits[0].0, 10_000, "inserted vector survives consolidation");
+            let deleted = disk.search(row(&vectors, 5, dim), 10).unwrap();
+            assert!(
+                deleted.iter().all(|&(id, _)| id != 5),
+                "deleted id stays gone"
+            );
+        }
+
+        #[test]
+        fn disk_reopen_accepts_legacy_wal_and_upgrades_on_consolidate() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let wal_path = tmp.path().join(DELTA_LOG_FILE);
+            {
+                let _disk = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
+            }
+            let mut legacy = vec![0];
+            legacy.extend_from_slice(&7u64.to_le_bytes());
+            for x in [1.0f32; 4] {
+                legacy.extend_from_slice(&x.to_le_bytes());
+            }
+            std::fs::write(&wal_path, legacy).unwrap();
+
+            let mut reopened = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert_eq!(reopened.get(7).unwrap(), Some(vec![1.0; 4]));
+            reopened.consolidate().unwrap().expect_clean();
+            assert!(
+                std::fs::read(wal_path)
+                    .unwrap()
+                    .starts_with(DELTA_WAL_V3_MAGIC),
+                "a successful consolidate migrates the legacy WAL"
+            );
+        }
+
+        #[test]
+        fn disk_consolidate_folds_runs_into_base() {
+            let (dim, n) = (16, 5000);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+            let vectors = fill_past_flush(&mut disk, n, dim);
+            disk.consolidate().unwrap().expect_clean();
+
+            assert!(disk.runs.is_empty(), "consolidate clears the runs");
+            assert_eq!(
+                disk.base.main_n as usize, n,
+                "all vectors folded into the base"
+            );
+            assert_eq!(disk.len(), n);
+            let run_dirs = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with("run-"))
+                .count();
+            assert_eq!(run_dirs, 0, "run directories are removed once folded in");
+            let q = &vectors[4500 * dim..4501 * dim];
+            assert_eq!(
+                disk.search(q, 1).unwrap()[0].0,
+                4500,
+                "search exact after consolidate"
+            );
+        }
+
+        /// The background split (begin/build/finish) must land on the same state as
+        /// the inline consolidate for the same operation history.
+        #[test]
+        fn background_consolidate_matches_inline() {
+            let dim = 16;
+            let n = 300;
+            let vecs = random_vectors(n, dim, 11);
+            let mk = |tmp: &std::path::Path| {
+                let mut idx = DiskVamanaIndex::create_empty(tmp, dim, 64).unwrap();
+                for (i, v) in vecs.chunks_exact(dim).enumerate() {
+                    idx.insert(i as u64, v).unwrap();
+                }
+                for id in 0..40u64 {
+                    idx.delete(id * 3).unwrap(); // scattered deletes
+                }
+                idx
+            };
+            let t_inline = tempfile::TempDir::new().unwrap();
+            let mut inline = mk(t_inline.path());
+            inline.consolidate().unwrap().expect_clean();
+
+            let t_bg = tempfile::TempDir::new().unwrap();
+            let mut bg = mk(t_bg.path());
+            let job = bg.consolidate_begin().unwrap().expect("non-empty");
+            let built = job.build(t_bg.path()).unwrap();
+            bg.consolidate_finish(built).unwrap().expect_clean();
+
+            assert_eq!(bg.len(), inline.len(), "same live count");
+            assert_eq!(bg.run_count(), 0, "runs folded");
+            assert_eq!(bg.delta_len(), 0, "no post-begin writes -> empty delta");
+            let q = &vecs[..dim];
+            let a = inline.search(q, 10).unwrap();
+            let b = bg.search(q, 10).unwrap();
+            assert_eq!(
+                a.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                b.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                "same top-k"
+            );
+        }
+
+        /// Delete-patch removes the tombstoned rows from the base graph in place
+        /// (O(deleted), no full rebuild) while keeping the survivors searchable.
+        #[test]
+        fn delete_patch_removes_deleted_and_preserves_search() {
+            let dim = 16;
+            let n = 400usize;
+            let vecs = random_vectors(n, dim, 31);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+            for (i, v) in vecs.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean(); // land every vector in the base
+            let base_before = idx.main_len();
+            assert_eq!(base_before, n, "all rows in base");
+
+            let deleted: Vec<u64> = (0..n as u64).step_by(5).collect();
+            for &id in &deleted {
+                idx.delete(id).unwrap();
+            }
+            let live_before = idx.len();
+
+            let job = idx
+                .delete_patch_begin()
+                .unwrap()
+                .expect("dead rows to reclaim");
+            let built = job.build(tmp.path()).unwrap();
+            idx.delete_patch_finish(built).unwrap().expect_clean();
+
+            assert_eq!(
+                idx.main_len(),
+                n - deleted.len(),
+                "base shrank by the deletes"
+            );
+            assert_eq!(idx.len(), live_before, "live set unchanged by the patch");
+            for &id in &deleted {
+                assert!(idx.get(id).unwrap().is_none(), "deleted id {id} stays gone");
+            }
+            // The rewired graph still reaches its survivors: top-1 self-match on a
+            // broad sample.
+            let mut self_hits = 0usize;
+            let survivors: Vec<u64> = (0..n as u64).filter(|id| id % 5 != 0).collect();
+            for &id in &survivors {
+                let q = &vecs[id as usize * dim..(id as usize + 1) * dim];
+                if idx.search(q, 1).unwrap().first().is_some_and(|h| h.0 == id) {
+                    self_hits += 1;
+                }
+            }
+            let frac = self_hits as f64 / survivors.len() as f64;
+            assert!(
+                frac >= 0.90,
+                "patched graph stays connected: {frac:.3} self-match"
+            );
+        }
+
+        // The staged delta stays searchable during the off-thread build, then lands
+        // in a run; the live set is unchanged and everything remains retrievable.
+        #[test]
+        fn off_thread_flush_stages_and_splices() {
+            let dim = 16;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                tmp.path(),
+                dim,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            let base = random_vectors(500, dim, 7);
+            for (i, v) in base.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            let more = random_vectors(300, dim, 8);
+            for (i, v) in more.chunks_exact(dim).enumerate() {
+                idx.insert(500 + i as u64, v).unwrap();
+            }
+            let live = idx.len();
+            assert_eq!(idx.delta_len(), 300);
+
+            let job = idx.flush_begin().unwrap().expect("delta to flush");
+            assert_eq!(idx.delta_len(), 0, "delta moved to staging");
+            // A staged entry is still found DURING the flush (search + get).
+            let x = 600u64;
+            let qv = &more[(x - 500) as usize * dim..(x - 500 + 1) as usize * dim];
+            assert_eq!(
+                idx.search(qv, 1).unwrap()[0].0,
+                x,
+                "staged searchable mid-flush"
+            );
+            assert!(idx.get(x).unwrap().is_some(), "staged get() mid-flush");
+
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            assert_eq!(idx.run_count(), 1, "flushed into one run");
+            assert_eq!(idx.len(), live, "live set unchanged");
+            assert_eq!(
+                idx.search(qv, 1).unwrap()[0].0,
+                x,
+                "searchable after finish"
+            );
+        }
+
+        /// The donor path must lose nothing the from-scratch path keeps.
+        ///
+        /// Both legs merge the same two runs - one reusing the donor's adjacency,
+        /// one rebuilding - and both must still answer probes drawn from either
+        /// source run. The timing it prints is a by-product; the assertion is the
+        /// point, which is why this runs by default now instead of sitting behind
+        /// `--ignored` at 20k x 256 dims where nobody ever ran it.
+        #[test]
+        fn merge_donor_keeps_every_id_from_both_runs() {
+            let dim = 16;
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+            let big = random_vectors(2_000, dim, 51);
+            for (i, v) in big.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            let built = idx
+                .flush_begin()
+                .unwrap()
+                .unwrap()
+                .build(tmp.path())
+                .unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            let small = random_vectors(300, dim, 52);
+            for (i, v) in small.chunks_exact(dim).enumerate() {
+                idx.insert(100_000 + i as u64, v).unwrap();
+            }
+            let built = idx
+                .flush_begin()
+                .unwrap()
+                .unwrap()
+                .build(tmp.path())
+                .unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+
+            let job = idx.merge_runs_begin().unwrap().unwrap();
+            assert!(job.patch.is_some());
+            // Leg B first (from-scratch): strip the patch off a clone of the state
+            // by rebuilding the job? Jobs are one-shot; run B on a second index
+            // with identical content instead.
+            let t0 = std::time::Instant::now();
+            let built = job.build(tmp.path()).unwrap();
+            let reuse = t0.elapsed();
+            idx.merge_runs_finish(built).unwrap().expect_clean();
+
+            let tmp2 = tempfile::TempDir::new().unwrap();
+            let mut idx2 =
+                DiskVamanaIndex::create_empty_with_tier(tmp2.path(), dim, 64, tier).unwrap();
+            idx2.set_auto_flush(false);
+            for (i, v) in big.chunks_exact(dim).enumerate() {
+                idx2.insert(i as u64, v).unwrap();
+            }
+            let built = idx2
+                .flush_begin()
+                .unwrap()
+                .unwrap()
+                .build(tmp2.path())
+                .unwrap();
+            idx2.flush_finish(built).unwrap().expect_clean();
+            for (i, v) in small.chunks_exact(dim).enumerate() {
+                idx2.insert(100_000 + i as u64, v).unwrap();
+            }
+            let built = idx2
+                .flush_begin()
+                .unwrap()
+                .unwrap()
+                .build(tmp2.path())
+                .unwrap();
+            idx2.flush_finish(built).unwrap().expect_clean();
+            let mut job2 = idx2.merge_runs_begin().unwrap().unwrap();
+            job2.patch = None;
+            job2.donor_seg = usize::MAX;
+            let t0 = std::time::Instant::now();
+            let built = job2.build(tmp2.path()).unwrap();
+            let scratch = t0.elapsed();
+            idx2.merge_runs_finish(built).unwrap().expect_clean();
+
+            eprintln!(
+                "merge 2k+300 dim16: reuse {:?} vs scratch {:?} ({:.2}x)",
+                reuse,
+                scratch,
+                scratch.as_secs_f64() / reuse.as_secs_f64()
+            );
+            // Both merged runs answer probes from both source runs.
+            for (which, ix) in [(1u8, &idx), (2u8, &idx2)] {
+                for probe in [0usize, 1_999] {
+                    let q = &big[probe * dim..(probe + 1) * dim];
+                    assert!(
+                        ix.search(q, 5).unwrap().iter().any(|h| h.0 == probe as u64),
+                        "leg {which}: donor id {probe} lost"
+                    );
+                }
+            }
+        }
+
+        /// The reported resident bytes must not DROP when a flush starts.
+        ///
+        /// `flush_begin` does `flushing = take(&mut delta)`, so a figure counting
+        /// only `delta` fell to nothing at the moment the process was holding the
+        /// most - the staging copy is still resident and still searched until
+        /// `flush_finish`. An operator watching for a memory problem saw the
+        /// number go down as the memory went up, and a budget derived from it
+        /// would admit against memory already committed.
+        #[test]
+        fn resident_bytes_counts_the_flush_staging_buffer() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(tmp.path(), 256, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+            for id in 0..512u64 {
+                idx.insert(id, &[id as f32; 256]).unwrap();
+            }
+            let with_delta = idx.resident_bytes();
+            // 512 vectors of 256 f32 is a megabyte of payload; the figure has to
+            // be in that neighbourhood, or it is not measuring the delta at all.
+            assert!(
+                with_delta > 512 * 256 * 4,
+                "the delta itself must be counted: {with_delta}"
+            );
+
+            // Between begin and finish the rows live in `flushing`, not `delta`.
+            let job = idx.flush_begin().unwrap().unwrap();
+            let staged = idx.resident_bytes();
+            assert!(
+                staged >= with_delta,
+                "resident bytes fell from {with_delta} to {staged} while the rows \
+                 were merely moved into the staging buffer"
+            );
+
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            assert!(
+                idx.resident_bytes() < staged,
+                "and it must come back down once the run replaces the staging"
+            );
+        }
+
+        /// ADVERSARIAL: a flush that completes DURING a fold's build.
+        ///
+        /// `flush` is deliberately exempt from the per-vindex heavy gate - it must
+        /// never be starved by a fold - and a fold holds no lock while it builds.
+        /// So this interleaving is reachable whenever an explicit
+        /// SKEG.VINDEX.CONSOLIDATE overlaps the maintenance loop's flush:
+        ///
+        ///     consolidate_begin   captures survivors, run set, and a WAL OFFSET
+        ///     (build, no lock)
+        ///     flush_finish        compact_wal REWRITES the WAL from scratch
+        ///     consolidate_finish  slices the new WAL at the old offset, and
+        ///                         discards every run up to the current run_seq -
+        ///                         including the one the flush just created
+        ///
+        /// The flushed rows would then be in no layer at all: not in the new base
+        /// (the fold never saw them), not in a run (deleted), not in the WAL
+        /// (compacted away, and the offset no longer means anything).
+        #[test]
+        fn a_flush_completing_during_a_fold_does_not_lose_its_rows() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(tmp.path(), 16, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+
+            // A base worth folding.
+            for id in 0..256u64 {
+                idx.insert(id, &[id as f32; 16]).unwrap();
+            }
+            let built = idx
+                .flush_begin()
+                .unwrap()
+                .unwrap()
+                .build(tmp.path())
+                .unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+
+            // The fold starts.
+            let job = idx.consolidate_begin().unwrap().unwrap();
+
+            // While it builds, new rows arrive AND a flush completes.
+            let late: Vec<u64> = (1000..1100).collect();
+            for &id in &late {
+                idx.insert(id, &[id as f32; 16]).unwrap();
+            }
+            let fbuilt = idx
+                .flush_begin()
+                .unwrap()
+                .unwrap()
+                .build(tmp.path())
+                .unwrap();
+            idx.flush_finish(fbuilt).unwrap().expect_clean();
+
+            // The fold finishes.
+            let b = job.build(tmp.path()).unwrap();
+            let _ = idx.consolidate_finish(b).unwrap();
+
+            for &id in &late {
+                assert!(
+                    idx.get(id).unwrap().is_some(),
+                    "id {id} was flushed during the fold and is now in no layer"
+                );
+            }
+            drop(idx);
+            let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+            for &id in &late {
+                assert!(
+                    re.get(id).unwrap().is_some(),
+                    "id {id} survived the process but not the reopen"
+                );
+            }
+        }
+
+        /// The INLINE fold must obey the same rules as the background one.
+        ///
+        /// `consolidate()` and `consolidate_finish()` publish the same thing and
+        /// were fixed apart: the background path got the post-commit ordering
+        /// while the inline path kept three `?` in a row. `discard_runs` clears
+        /// `runs` and `run_dirs` before it can fail, so returning early left the
+        /// OLD base in memory with no runs beside it - a live process serving
+        /// fewer rows than it holds, until a restart.
+        #[test]
+        fn the_inline_fold_realigns_memory_even_when_cleanup_fails() {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let (mut idx, doomed, live) = folded_fixture(tmp.path(), tier);
+
+            let run = tmp.path().join("run-0");
+            let saved = std::fs::metadata(&run).unwrap().permissions();
+            std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
+            let outcome = idx.consolidate().unwrap();
+            std::fs::set_permissions(&run, saved).unwrap();
+            assert!(
+                outcome.cleanup_error().is_some(),
+                "the fixture must actually fail the cleanup"
+            );
+
+            // The LIVE process, before any restart: it must serve the folded base.
+            assert_eq!(
+                idx.len(),
+                live,
+                "the inline fold left the process serving a stale base"
+            );
+            for &id in &doomed {
+                assert!(idx.get(id).unwrap().is_none(), "id {id} came back live");
+            }
+
+            // And across the boundary.
+            drop(idx);
+            let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+            assert_eq!(re.len(), live);
+            for &id in &doomed {
+                assert!(re.get(id).unwrap().is_none(), "id {id} came back on reopen");
+            }
+        }
+
+        /// A fold whose DIRECTORY removal fails must still stop the run from being
+        /// a layer after a restart.
+        ///
+        /// `open` rebuilds the layer set by enumerating `run-*` directories that
+        /// carry a `run.ok` marker, so a directory that would not unlink used to
+        /// come back as an ACTIVE run - on top of a base that had already folded
+        /// its rows in, and after the fold cleared the tombstones out of memory
+        /// and out of the rewritten WAL. Deleted data returned.
+        ///
+        /// The marker IS the durable membership, so retiring it is what the fold
+        /// must do; unlinking the directory is only reclaiming space. Here the
+        /// marker can be removed and the directory cannot.
+        ///
+        /// Honest about its own strength: this one does NOT discriminate against
+        /// the previous code, because `remove_dir_all` walks the directory and may
+        /// unlink `run.ok` before it reaches the entry it cannot remove - taking
+        /// the marker with it by accident. It pins the property; the test below is
+        /// the one that catches the bug.
+        #[test]
+        fn a_fold_retires_its_runs_even_when_the_directory_will_not_unlink() {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let (mut idx, doomed, live) = folded_fixture(tmp.path(), tier);
+
+            // A read-only SUBdirectory holding a file: `run-0` itself stays
+            // writable, so the marker can be unlinked, but `remove_dir_all` cannot
+            // empty the child.
+            let run = tmp.path().join("run-0");
+            let stuck = run.join("stuck");
+            std::fs::create_dir(&stuck).unwrap();
+            std::fs::write(stuck.join("f"), b"x").unwrap();
+            let saved = std::fs::metadata(&stuck).unwrap().permissions();
+            std::fs::set_permissions(&stuck, PermissionsExt::from_mode(0o555)).unwrap();
+
+            let job = idx.consolidate_begin().unwrap().unwrap();
+            let b = job.build(tmp.path()).unwrap();
+            let outcome = idx.consolidate_finish(b).unwrap();
+            assert!(
+                outcome.cleanup_error().is_some(),
+                "the fixture must actually fail the directory removal"
+            );
+            std::fs::set_permissions(&stuck, saved).unwrap();
+            assert_eq!(idx.run_count(), 0, "the live process drops the run");
+            drop(idx);
+
+            // THE BOUNDARY.
+            let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+            assert_eq!(
+                re.run_count(),
+                0,
+                "a retired run must not come back as a layer because its directory \
+                 survived"
+            );
+            assert_eq!(re.len(), live, "and the rows it deleted must stay deleted");
+            for &id in &doomed {
+                assert!(re.get(id).unwrap().is_none(), "id {id} came back");
+            }
+        }
+
+        /// And when even the MARKER cannot be retired, the fold must keep the WAL.
+        ///
+        /// The rewrite is what drops the folded operations, tombstones included.
+        /// If a marker survived, a reopen brings that run back with its pre-fold
+        /// rows, and the WAL is the only thing still masking the ones this fold
+        /// deleted - so rewriting it would resurrect deleted data at the next
+        /// start. Keeping it costs a replay and some RAM, and keeps every row
+        /// correct. The run reappearing is then acceptable; a deleted row
+        /// reappearing never is.
+        #[test]
+        fn a_fold_that_cannot_retire_a_run_keeps_the_wal_that_masks_it() {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let (mut idx, doomed, live) = folded_fixture(tmp.path(), tier);
+
+            // No write permission on `run-0` itself: the marker cannot be unlinked.
+            let run = tmp.path().join("run-0");
+            let saved = std::fs::metadata(&run).unwrap().permissions();
+            std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
+
+            let job = idx.consolidate_begin().unwrap().unwrap();
+            let b = job.build(tmp.path()).unwrap();
+            let outcome = idx.consolidate_finish(b).unwrap();
+            assert!(
+                outcome.cleanup_error().is_some(),
+                "the fixture must actually fail the retire"
+            );
+            std::fs::set_permissions(&run, saved).unwrap();
+            drop(idx);
+
+            // THE ASSERTION THAT MATTERS. The run may well come back - what must
+            // not is a row the fold deleted.
+            let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+            assert_eq!(re.len(), live, "live count changed across the reopen");
+            for &id in &doomed {
+                assert!(
+                    re.get(id).unwrap().is_none(),
+                    "id {id} was deleted before the fold and came back"
+                );
+            }
+        }
+
+        /// A healthy index reports nothing, and each corruption shape this
+        /// engine has actually produced is caught by name.
+        #[test]
+        fn check_is_quiet_when_healthy_and_names_each_corruption() {
+            let dim = 16;
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+            let vecs = random_vectors(500, dim, 61);
+            for (i, v) in vecs.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            // A run too, so the run checks have something to look at.
+            for (i, v) in random_vectors(100, dim, 62).chunks_exact(dim).enumerate() {
+                idx.insert(9000 + i as u64, v).unwrap();
+            }
+            let built = idx
+                .flush_begin()
+                .unwrap()
+                .unwrap()
+                .build(tmp.path())
+                .unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+
+            let clean = idx.check().unwrap();
+            assert!(clean.is_empty(), "healthy index reported: {clean:?}");
+
+            // 2. missing run.ok marker
+            let seq = *idx.run_dirs.first().expect("a run");
+            std::fs::remove_file(tmp.path().join(format!("run-{seq}")).join(RUN_OK_FILE)).unwrap();
+            let broken = idx.check().unwrap();
+            assert!(
+                broken.iter().any(|p| p.contains("marker")),
+                "missing run.ok not caught: {broken:?}"
+            );
+
+            // 3. CURRENT pointing at a slot with no graph
+            let slot = current_slot(tmp.path()).unwrap().expect("CURRENT");
+            std::fs::remove_file(tmp.path().join(slot.dir_name()).join(GRAPH_FILE)).unwrap();
+            let broken = idx.check().unwrap();
+            assert!(
+                broken.iter().any(|p| p.contains("CURRENT names")),
+                "bad CURRENT not caught: {broken:?}"
+            );
+        }
+
+        /// A CLEAN run must never be rewritten, however large it is.
+        ///
+        /// The vacuum first shipped triggering on `run_rows / live_rows >= 1.0`,
+        /// which is AMPLIFICATION, not garbage: a spotless run holding every live
+        /// row scores exactly 1.0 on it. So the vacuum rewrote a clean run, left
+        /// the ratio at 1.0, and rewrote it again on the next tick - forever. The
+        /// symptoms (merges tripled, RSS climbing while idle) were nearly
+        /// reported as a measurement of the engine.
+        #[test]
+        fn a_clean_run_is_never_vacuumed_however_big() {
+            let dim = 16;
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+            // One run holding every live row and nothing else: amplification 1.0,
+            // garbage 0.0.
+            let v = random_vectors(9000, dim, 81);
+            for (i, x) in v.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, x).unwrap();
+            }
+            let job = idx.flush_begin().unwrap().expect("delta to flush");
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            assert_eq!(idx.run_count(), 1);
+
+            // Twenty quiet ticks: not one of them may produce a rewrite.
+            for tick in 0..20 {
+                assert!(
+                    idx.merge_runs_begin().unwrap().is_none(),
+                    "tick {tick}: a clean run was scheduled for a rewrite"
+                );
+            }
+        }
+
+        /// A DIRTY run is vacuumed - once. Then it is clean, and stays untouched
+        /// until new writes make it dirty again.
+        #[test]
+        fn a_dirty_run_is_vacuumed_once_and_then_left_alone() {
+            let dim = 16;
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+            let v = random_vectors(12000, dim, 82);
+            for (i, x) in v.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, x).unwrap();
+            }
+            let job = idx.flush_begin().unwrap().expect("delta to flush");
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+
+            // Kill most of it: the run is now mostly garbage.
+            for id in 0..9000u64 {
+                idx.delete(id).unwrap();
+            }
+            let job = idx
+                .merge_runs_begin()
+                .unwrap()
+                .expect("a mostly-dead run must be vacuumed");
+            let built = job.build(tmp.path()).unwrap();
+            idx.merge_runs_finish(built).unwrap().expect_clean();
+
+            // The rewrite reclaimed the dead rows...
+            assert!(
+                idx.run_rows() <= 3200,
+                "vacuum kept {} rows for 3000 live ones",
+                idx.run_rows()
+            );
+            // ...and now nothing more is due, tick after tick.
+            for tick in 0..20 {
+                assert!(
+                    idx.merge_runs_begin().unwrap().is_none(),
+                    "tick {tick}: vacuumed run scheduled again - the loop is back"
+                );
+            }
+        }
+
+        /// UNFILTERED search must score an id on its NEWEST vector.
+        ///
+        /// Candidates are sorted by proxy across every segment and deduplicated
+        /// by first-encountered, so when the base still holds an id's old vector
+        /// and a run holds the new one, the OLD copy can win the dedup purely by
+        /// scoring better on the proxy - and the id is then re-ranked against a
+        /// vector it no longer has. The liveness filter does not catch it: it
+        /// checks tombstones, delta and flush staging, never "a newer RUN also
+        /// holds this id".
+        ///
+        /// The query sits on top of an OLD vector, which is where the failure is
+        /// most visible: the stale copy scores 1.0 and the correct answer does
+        /// not.
+        #[test]
+        fn unfiltered_search_scores_the_newest_version_not_the_best_proxy() {
+            let dim = 16;
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+
+            let a = random_vectors(400, dim, 71);
+            for (i, v) in a.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+
+            let b = random_vectors(400, dim, 72);
+            for (i, v) in b.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            let job = idx.flush_begin().unwrap().expect("delta to flush");
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            assert_eq!(idx.run_count(), 1);
+            assert_eq!(idx.delta_len(), 0);
+
+            let probe = 5usize;
+            let query = &a[probe * dim..(probe + 1) * dim];
+            let hits = idx.search(query, 20).unwrap();
+            if let Some((_, score)) = hits.iter().find(|(id, _)| *id == probe as u64) {
+                let want = cosine_f32(query, &b[probe * dim..(probe + 1) * dim]);
+                assert!(
+                    (score - want).abs() < 0.01,
+                    "id {probe} scored {score:.3}: that is its OLD vector \
+                     (current would be {want:.3})"
+                );
+            }
+        }
+
+        /// A point lookup must return the NEWEST version of a row, and a run is
+        /// newer than the base. `get` checked the base first - with a comment
+        /// claiming the opposite - so an acknowledged overwrite stayed invisible
+        /// to VGET until a consolidate folded its run into the base. Search was
+        /// unaffected (it walks runs newest-first), so recall stayed high while
+        /// point reads returned stale vectors: 3,534 of 60,000 on a settled
+        /// index holding a single run.
+        #[test]
+        fn a_point_read_prefers_the_run_over_the_older_base() {
+            let dim = 16;
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+
+            // Generation one, folded into the base.
+            let old = random_vectors(300, dim, 91);
+            for (i, v) in old.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            assert_eq!(
+                idx.run_count(),
+                0,
+                "setup: everything should be in the base"
+            );
+
+            // Generation two: overwrite every id, then flush into a RUN (not a
+            // consolidate). Base and run now both hold every id; the run is newer.
+            let new = random_vectors(300, dim, 92);
+            for (i, v) in new.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            let job = idx.flush_begin().unwrap().expect("delta to flush");
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            assert_eq!(
+                idx.run_count(),
+                1,
+                "setup: the overwrite must live in a run"
+            );
+            assert_eq!(idx.delta_len(), 0, "setup: the delta must be drained");
+
+            for probe in [0usize, 7, 150, 299] {
+                let got = idx.get(probe as u64).unwrap().expect("row present");
+                let want = &new[probe * dim..(probe + 1) * dim];
+                let stale = &old[probe * dim..(probe + 1) * dim];
+                let cos = |a: &[f32], b: &[f32]| cosine_f32(a, b);
+                assert!(
+                    cos(&got, want) > 0.999,
+                    "id {probe}: point read returned the pre-flush vector \
+                     (cos to new {:.3}, to old {:.3})",
+                    cos(&got, want),
+                    cos(&got, stale)
+                );
+            }
+        }
+
+        /// A runs-merge with a dominant donor run reuses its graph: every id
+        /// from BOTH runs must remain findable through the merged run.
+        #[test]
+        fn runs_merge_donor_reuse_keeps_every_id_findable() {
+            let dim = 16;
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+            // Donor run: 1200 rows (majority). Second run: 300.
+            let big = random_vectors(1200, dim, 41);
+            for (i, v) in big.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            let job = idx.flush_begin().unwrap().expect("flush 1");
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            let small = random_vectors(300, dim, 42);
+            for (i, v) in small.chunks_exact(dim).enumerate() {
+                idx.insert(10_000 + i as u64, v).unwrap();
+            }
+            let job = idx.flush_begin().unwrap().expect("flush 2");
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            assert_eq!(idx.run_count(), 2);
+            let job = idx.merge_runs_begin().unwrap().expect("merge job");
+            assert!(job.patch.is_some(), "donor path must engage (1200 of 1500)");
+            let built = job.build(tmp.path()).unwrap();
+            idx.merge_runs_finish(built).unwrap().expect_clean();
+            assert_eq!(idx.run_count(), 1);
+            for probe in [0usize, 600, 1199] {
+                let q = &big[probe * dim..(probe + 1) * dim];
+                let hits = idx.search(q, 5).unwrap();
+                assert!(
+                    hits.iter().any(|h| h.0 == probe as u64),
+                    "donor id {probe} lost"
+                );
+            }
+            for probe in [0usize, 299] {
+                let q = &small[probe * dim..(probe + 1) * dim];
+                let hits = idx.search(q, 5).unwrap();
+                assert!(
+                    hits.iter().any(|h| h.0 == 10_000 + probe as u64),
+                    "inserted id {} lost",
+                    10_000 + probe
+                );
+            }
+        }
+
+        /// A reopen must keep the flushed runs as runs, not replay them into the
+        /// delta.
+        ///
+        /// `clean_stale_runs` used to delete every run directory at open and
+        /// recover the whole WAL into RAM: correct, and O(everything-since-last-
+        /// fold). The demo restarted with 218k rows in the delta - 900 MB of RAM
+        /// and a flat scan on every search - because a growth's worth of runs
+        /// was thrown away and re-read. Runs are durable graphs on disk; a
+        /// reopen re-opens them and replays only the WAL suffix (the current
+        /// delta).
+        #[test]
+        fn reopen_keeps_flushed_runs_out_of_the_delta() {
+            let dim = 16;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+            let base = random_vectors(400, dim, 21);
+            for (i, v) in base.chunks_exact(dim).enumerate() {
+                idx.insert(i as u64, v).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            // Two flushed runs plus a small live delta.
+            for batch in 0..2u64 {
+                let more = random_vectors(200, dim, 22 + batch);
+                for (i, v) in more.chunks_exact(dim).enumerate() {
+                    idx.insert(1000 + batch * 1000 + i as u64, v).unwrap();
+                }
+                let job = idx.flush_begin().unwrap().expect("delta to flush");
+                let built = job.build(tmp.path()).unwrap();
+                idx.flush_finish(built).unwrap().expect_clean();
+            }
+            let tail = random_vectors(50, dim, 30);
+            for (i, v) in tail.chunks_exact(dim).enumerate() {
+                idx.insert(5000 + i as u64, v).unwrap();
+            }
+            let live = idx.len();
+            assert_eq!(idx.run_count(), 2);
+            drop(idx);
+
+            let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+            assert_eq!(re.len(), live, "live set survives the reopen");
+            assert_eq!(re.run_count(), 2, "flushed runs reopened as runs");
+            assert_eq!(re.delta_len(), 50, "only the WAL suffix lands in the delta");
+            // Every id from every location is still findable.
+            for id in [0u64, 399, 1000, 1199, 2000, 2199, 5000, 5049] {
+                assert!(re.get(id).unwrap().is_some(), "id {id} lost across reopen");
+            }
+            // And a fresh insert keeps working (run_seq must not collide).
+            let mut re = re;
+            re.insert(9000, &vec![0.25f32; dim]).unwrap();
+            let job = re.flush_begin().unwrap().expect("delta to flush");
+            let built = job.build(tmp.path()).unwrap();
+            re.flush_finish(built).unwrap().expect_clean();
+            assert_eq!(re.run_count(), 3, "post-reopen flush adds a new run");
+        }
     }
 }
