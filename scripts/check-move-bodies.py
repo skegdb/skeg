@@ -11,6 +11,10 @@ Perimeter, stated so a reviewer can reproduce the number:
     brace, with blank lines and `//` comments dropped
   - the visibility on the signature line is stripped before hashing: a move
     is allowed to widen `fn` to `pub(super) fn`, and only that
+  - formatting is normalised: whitespace collapses to one space, spaces
+    around brackets and commas are removed, and a trailing comma before a
+    closing bracket is dropped - so a signature rustfmt re-wraps after a
+    widening is the same body, while any change to the tokens is not
 
 Usage:
   check-move-bodies.py BEFORE_REV AFTER_REV FILE...
@@ -151,7 +155,16 @@ def method_bodies(source):
         body = [text.strip() for text in lines[index : end + 1]]
         body = [text for text in body if text and not text.startswith("//")]
         body[0] = VISIBILITY.sub("", body[0], count=1)
-        out[(impl_type, method.group(1))] = hashlib.sha256("\n".join(body).encode()).hexdigest()
+        # Formatting is normalised before hashing, so a signature rustfmt
+        # re-wraps - which widening to pub(super) does once the line crosses
+        # 100 columns - is not reported as a changed body. Whitespace collapses
+        # to one space, spaces around brackets and commas go, and the trailing
+        # comma rustfmt adds to a broken argument list goes with them. Tokens
+        # stay separated, so `a b` and `ab` still differ.
+        normalised = re.sub(r"\s+", " ", " ".join(body))
+        normalised = re.sub(r"\s*([(),<>\[\]])\s*", r"\1", normalised)
+        normalised = normalised.replace(",)", ")").replace(",>", ">").replace(",]", "]")
+        out[(impl_type, method.group(1))] = hashlib.sha256(normalised.encode()).hexdigest()
     return out
 
 

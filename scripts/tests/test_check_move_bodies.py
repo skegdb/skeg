@@ -158,6 +158,16 @@ impl Gamma {
             repo = self._repo_with(path, "fn free_only() -> u32 {\n    1\n}\n")
             self.assertEqual(self._run(repo, ["HEAD", "WT", str(path)]), 2)
 
+    def test_a_signature_rustfmt_rewrapped_is_not_a_change(self):
+        # Widening `fn` to `pub(super) fn` can push a signature past the width
+        # limit, and rustfmt then breaks it across lines. The body is the same.
+        rewrapped = BEFORE.replace(
+            "    fn only_here(&self) -> u32 {",
+            "    pub(super) fn only_here(\n        &self,\n    ) -> u32 {",
+        )
+        changed, lost, new = checker.compare(checker.method_bodies(BEFORE), checker.method_bodies(rewrapped))
+        self.assertEqual((changed, lost, new), ([], [], []))
+
     def _repo_with(self, path, content):
         repo = path.parent
         path.write_text(content)
