@@ -4815,16 +4815,7 @@ async fn process(
             }
         }
         ShardReq::CountTenantKeys(tenant) => {
-            // Read-only, so the streaming form pays off exactly as intended:
-            // the count never materialises a key.
-            let prefix = tenant.to_le_bytes();
-            let mut n = 0u64;
-            vlog.for_each_key(|k| {
-                if k.len() >= 16 && k[..16] == prefix {
-                    n += 1;
-                }
-            });
-            ShardResp::Count(n)
+            crate::shard::worker::kv::on_count_tenant_keys(cx, tenant).await
         }
         ShardReq::EraseTenant { tenant, durability } => {
             // Erasing tenant 0 is refused: its keys are stored unscoped (no
@@ -5756,110 +5747,28 @@ async fn process(
             }
         }
 
-        ShardReq::Get(key, tenant) => match vlog.tenant(tenant).get(&key).await {
-            Ok(v) => ShardResp::Value(v),
-            Err(e) => ShardResp::Err(e.to_string()),
-        },
+        ShardReq::Get(key, tenant) => crate::shard::worker::kv::on_get(cx, key, tenant).await,
         ShardReq::Set(key, val, dur, tenant, disk_limit) => {
-            let needed = val.len() as u64;
-            match vlog
-                .tenant(tenant)
-                .with_disk_limit(disk_limit)
-                .set(&key, &val, dur)
-                .await
-            {
-                Ok(()) => ShardResp::Done,
-                Err(skeg_core::Error::DiskQuota) => disk_quota_refused(tenant, disk_limit, needed),
-                Err(e) => ShardResp::Err(e.to_string()),
-            }
+            crate::shard::worker::kv::on_set(cx, key, val, dur, tenant, disk_limit).await
         }
         ShardReq::SetMany(pairs, dur, tenant, disk_limit) => {
-            // The sum of the batch's own values: not the exact padded
-            // on-disk total (which `set_many_with_disk_limit` computes
-            // internally, net of what each key already held), but an honest
-            // answer to "how much did this write ask for".
-            let needed: u64 = pairs.iter().map(|(_, v)| v.len() as u64).sum();
-            let refs: Vec<(&[u8], &[u8])> = pairs
-                .iter()
-                .map(|(k, v)| (k.as_ref(), v.as_ref()))
-                .collect();
-            match vlog
-                .set_many_with_disk_limit(&refs, dur, tenant, disk_limit)
-                .await
-            {
-                Ok(()) => ShardResp::Done,
-                Err(skeg_core::Error::DiskQuota) => disk_quota_refused(tenant, disk_limit, needed),
-                Err(e) => ShardResp::Err(e.to_string()),
-            }
+            crate::shard::worker::kv::on_set_many(cx, pairs, dur, tenant, disk_limit).await
         }
         ShardReq::Append(key, val, dur, tenant, disk_limit) => {
-            // The size of the increment, not the resulting value: the exact
-            // combined length lives inside `append_scoped`, which this call
-            // site does not see, and the increment is still an honest answer
-            // to "how much more did this write ask for".
-            let needed = val.len() as u64;
-            match vlog
-                .tenant(tenant)
-                .with_disk_limit(disk_limit)
-                .append(&key, &val, dur)
-                .await
-            {
-                Ok(len) => ShardResp::Len(len),
-                Err(skeg_core::Error::DiskQuota) => disk_quota_refused(tenant, disk_limit, needed),
-                Err(e) => ShardResp::Err(e.to_string()),
-            }
+            crate::shard::worker::kv::on_append(cx, key, val, dur, tenant, disk_limit).await
         }
-        ShardReq::Del(key, dur) => match vlog.del(&key, dur).await {
-            Ok(b) => ShardResp::Existed(b),
-            Err(e) => ShardResp::Err(e.to_string()),
-        },
+        ShardReq::Del(key, dur) => crate::shard::worker::kv::on_del(cx, key, dur).await,
         ShardReq::TenantCacheBytes(tenant) => {
-            ShardResp::CacheBytes(vlog.tenant_cache_bytes(tenant))
+            crate::shard::worker::kv::on_tenant_cache_bytes(cx, tenant).await
         }
         ShardReq::ValueSizes(items, tenant) => {
-            let view = vlog.tenant(tenant);
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, key) in items {
-                if let Some(size) = view.record_size(&key) {
-                    out.push((idx, size));
-                }
-            }
-            ShardResp::ValueSizes(out)
+            crate::shard::worker::kv::on_value_sizes(cx, items, tenant).await
         }
         ShardReq::MgetBounded(items, tenant) => {
-            let view = vlog.tenant(tenant);
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, key, max_record_bytes) in items {
-                match view.get_bounded(&key, max_record_bytes).await {
-                    // Counted HERE, at the fetch, and not in the handler that
-                    // decides whether to allow it: a counter maintained by
-                    // the code under test would be true by construction, and
-                    // what the B1 tests assert is precisely that this line
-                    // was not reached.
-                    Ok(got) => {
-                        if let skeg_core::BoundedGet::Found(v) = &got {
-                            skeg_telemetry::add_counter(
-                                skeg_telemetry::Counter::KvReadBytesFetched,
-                                v.len() as u64,
-                            );
-                        }
-                        out.push((idx, got));
-                    }
-                    Err(e) => return ShardResp::Err(e.to_string()),
-                }
-            }
-            ShardResp::MgetBounded(out)
+            crate::shard::worker::kv::on_mget_bounded(cx, items, tenant).await
         }
         ShardReq::MgetBatch(items, tenant) => {
-            let view = vlog.tenant(tenant);
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, key) in items {
-                match view.get(&key).await {
-                    Ok(v) => out.push((idx, v)),
-                    Err(e) => return ShardResp::Err(e.to_string()),
-                }
-            }
-            ShardResp::MgetBatch(out)
+            crate::shard::worker::kv::on_mget_batch(cx, items, tenant).await
         }
         ShardReq::Stats => {
             let (bytes, evictions, n_keys, budget) = vlog.cache_stats();

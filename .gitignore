@@ -82,3 +82,6 @@ __pycache__/
 .ipynb_checkpoints/
 .venv*/
 bench-results/
+
+# Qualification output: local, uploaded by CI as an artifact, never committed.
+evidence/

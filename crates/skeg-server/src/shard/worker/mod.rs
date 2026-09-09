@@ -1,6 +1,8 @@
 //! The shard worker: the context a request handler may touch. The loop and
 //! the handlers arrive here in later cuts of the process split.
 
+pub(super) mod kv;
+
 use std::path::Path;
 use std::sync::Arc;
 

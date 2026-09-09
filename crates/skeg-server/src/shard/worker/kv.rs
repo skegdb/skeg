@@ -1,0 +1,193 @@
+//! The KV request handlers: get, set, mset, mget, append, delete, sizes and
+//! the per-tenant counts. Each is the arm of `process` it came from, body
+//! unchanged, certified against ARM_BASE by `scripts/check-arm-bodies.py`.
+//! They touch `vlog` only.
+
+use bytes::Bytes;
+use skeg_core::Durability;
+
+use super::super::{ShardResp, disk_quota_refused};
+use super::WorkerCx;
+
+pub(in crate::shard) async fn on_get(cx: WorkerCx<'_>, key: Bytes, tenant: u128) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    match vlog.tenant(tenant).get(&key).await {
+        Ok(v) => ShardResp::Value(v),
+        Err(e) => ShardResp::Err(e.to_string()),
+    }
+}
+
+pub(in crate::shard) async fn on_set(
+    cx: WorkerCx<'_>,
+    key: Bytes,
+    val: Bytes,
+    dur: Durability,
+    tenant: u128,
+    disk_limit: Option<u64>,
+) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    let needed = val.len() as u64;
+    match vlog
+        .tenant(tenant)
+        .with_disk_limit(disk_limit)
+        .set(&key, &val, dur)
+        .await
+    {
+        Ok(()) => ShardResp::Done,
+        Err(skeg_core::Error::DiskQuota) => disk_quota_refused(tenant, disk_limit, needed),
+        Err(e) => ShardResp::Err(e.to_string()),
+    }
+}
+
+pub(in crate::shard) async fn on_set_many(
+    cx: WorkerCx<'_>,
+    pairs: Vec<(Bytes, Bytes)>,
+    dur: Durability,
+    tenant: u128,
+    disk_limit: Option<u64>,
+) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    // The sum of the batch's own values: not the exact padded
+    // on-disk total (which `set_many_with_disk_limit` computes
+    // internally, net of what each key already held), but an honest
+    // answer to "how much did this write ask for".
+    let needed: u64 = pairs.iter().map(|(_, v)| v.len() as u64).sum();
+    let refs: Vec<(&[u8], &[u8])> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_ref(), v.as_ref()))
+        .collect();
+    match vlog
+        .set_many_with_disk_limit(&refs, dur, tenant, disk_limit)
+        .await
+    {
+        Ok(()) => ShardResp::Done,
+        Err(skeg_core::Error::DiskQuota) => disk_quota_refused(tenant, disk_limit, needed),
+        Err(e) => ShardResp::Err(e.to_string()),
+    }
+}
+
+pub(in crate::shard) async fn on_append(
+    cx: WorkerCx<'_>,
+    key: Bytes,
+    val: Bytes,
+    dur: Durability,
+    tenant: u128,
+    disk_limit: Option<u64>,
+) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    // The size of the increment, not the resulting value: the exact
+    // combined length lives inside `append_scoped`, which this call
+    // site does not see, and the increment is still an honest answer
+    // to "how much more did this write ask for".
+    let needed = val.len() as u64;
+    match vlog
+        .tenant(tenant)
+        .with_disk_limit(disk_limit)
+        .append(&key, &val, dur)
+        .await
+    {
+        Ok(len) => ShardResp::Len(len),
+        Err(skeg_core::Error::DiskQuota) => disk_quota_refused(tenant, disk_limit, needed),
+        Err(e) => ShardResp::Err(e.to_string()),
+    }
+}
+
+pub(in crate::shard) async fn on_del(cx: WorkerCx<'_>, key: Bytes, dur: Durability) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    match vlog.del(&key, dur).await {
+        Ok(b) => ShardResp::Existed(b),
+        Err(e) => ShardResp::Err(e.to_string()),
+    }
+}
+
+pub(in crate::shard) async fn on_mget_batch(
+    cx: WorkerCx<'_>,
+    items: Vec<(usize, Bytes)>,
+    tenant: u128,
+) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    let view = vlog.tenant(tenant);
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, key) in items {
+        match view.get(&key).await {
+            Ok(v) => out.push((idx, v)),
+            Err(e) => return ShardResp::Err(e.to_string()),
+        }
+    }
+    ShardResp::MgetBatch(out)
+}
+
+pub(in crate::shard) async fn on_mget_bounded(
+    cx: WorkerCx<'_>,
+    items: Vec<(usize, Bytes, u32)>,
+    tenant: u128,
+) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    let view = vlog.tenant(tenant);
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, key, max_record_bytes) in items {
+        match view.get_bounded(&key, max_record_bytes).await {
+            // Counted HERE, at the fetch, and not in the handler that
+            // decides whether to allow it: a counter maintained by
+            // the code under test would be true by construction, and
+            // what the B1 tests assert is precisely that this line
+            // was not reached.
+            Ok(got) => {
+                if let skeg_core::BoundedGet::Found(v) = &got {
+                    skeg_telemetry::add_counter(
+                        skeg_telemetry::Counter::KvReadBytesFetched,
+                        v.len() as u64,
+                    );
+                }
+                out.push((idx, got));
+            }
+            Err(e) => return ShardResp::Err(e.to_string()),
+        }
+    }
+    ShardResp::MgetBounded(out)
+}
+
+pub(in crate::shard) async fn on_value_sizes(
+    cx: WorkerCx<'_>,
+    items: Vec<(usize, Bytes)>,
+    tenant: u128,
+) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    let view = vlog.tenant(tenant);
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, key) in items {
+        if let Some(size) = view.record_size(&key) {
+            out.push((idx, size));
+        }
+    }
+    ShardResp::ValueSizes(out)
+}
+
+pub(in crate::shard) async fn on_tenant_cache_bytes(cx: WorkerCx<'_>, tenant: u128) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    ShardResp::CacheBytes(vlog.tenant_cache_bytes(tenant))
+}
+
+pub(in crate::shard) async fn on_count_tenant_keys(cx: WorkerCx<'_>, tenant: u128) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    // Read-only, so the streaming form pays off exactly as intended:
+    // the count never materialises a key.
+    let prefix = tenant.to_le_bytes();
+    let mut n = 0u64;
+    vlog.for_each_key(|k| {
+        if k.len() >= 16 && k[..16] == prefix {
+            n += 1;
+        }
+    });
+    ShardResp::Count(n)
+}
