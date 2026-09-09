@@ -29,6 +29,7 @@ jobs:
       - run: python3 -m unittest discover -s scripts/tests
       - run: ruby scripts/check-release-graph.rb
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: bash scripts/check-rustdoc.sh
       - run: cargo test --workspace --release --locked -- --test-threads=1
       - name: tenant lifecycle 20 serial and 20 parallel runs
         run: python3 scripts/check-tenant-cli.py --profile release --output evidence/tenant-cli

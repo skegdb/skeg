@@ -155,8 +155,8 @@ impl Gamma {
         # Cargo.toml exists in both revisions and holds no impl: comparing it
         # used to certify nothing and exit 0.
         with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "x.rs"
-            repo = self._repo_with(path, "fn free_only() -> u32 {\n    1\n}\n")
+            path = Path(tmp) / "Cargo.toml"
+            repo = self._repo_with(path, '[package]\nname = "x"\n')
             self.assertEqual(self._run(repo, ["HEAD", "WT", str(path)]), 2)
 
     def test_a_signature_rustfmt_rewrapped_is_not_a_change(self):
@@ -256,10 +256,60 @@ impl Alpha {
     def _run(self, repo, args):
         return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=repo, capture_output=True).returncode
 
-    def test_free_functions_are_outside_the_perimeter(self):
+    def test_a_function_nested_in_a_module_is_outside_the_perimeter(self):
         bodies = checker.method_bodies(BEFORE)
-        self.assertNotIn(("Beta", "free_helper"), bodies, "a free function after an impl was attributed to it")
+        self.assertNotIn(("Beta", "free_helper"), bodies, "a function after an impl was attributed to it")
+        self.assertNotIn(("fn", "free_helper"), bodies, "a function inside `mod tests` is not a free function")
         self.assertEqual(len(bodies), 3)
+
+    # Free functions at column zero: in the perimeter since the process split,
+    # keyed ("fn", name), with their doc blocks, and never merged silently.
+
+    FREE = "fn helper(x: u32) -> u32 {\n    x + 1\n}\n"
+
+    def _two_files(self, tmp, before, after):
+        repo = Path(tmp)
+        for name, content in before.items():
+            (repo / name).write_text(content)
+        self._repo_with(repo / next(iter(before)), before[next(iter(before))])
+        for name in before:
+            if name not in after:
+                (repo / name).unlink()
+        for name, content in after.items():
+            (repo / name).write_text(content)
+        return repo
+
+    def test_a_free_function_moved_between_files_is_certified(self):
+        with TemporaryDirectory() as tmp:
+            repo = self._two_files(tmp, {"a.rs": self.FREE}, {"a.rs": "", "b.rs": self.FREE})
+            self.assertEqual(self._run(repo, ["HEAD", "WT", "a.rs", "b.rs"]), 0)
+
+    def test_a_free_function_whose_body_changed_fails(self):
+        with TemporaryDirectory() as tmp:
+            repo = self._two_files(tmp, {"a.rs": self.FREE}, {"a.rs": "", "b.rs": self.FREE.replace("x + 1", "x + 2")})
+            self.assertEqual(self._run(repo, ["HEAD", "WT", "a.rs", "b.rs"]), 1)
+
+    def test_a_free_function_and_a_method_of_the_same_name_are_distinct(self):
+        src = "fn go() -> u32 {\n    1\n}\nimpl S {\n    fn go(&self) -> u32 {\n        2\n    }\n}\n"
+        bodies = checker.method_bodies(src)
+        self.assertEqual(sorted(bodies), [("S", "go"), ("fn", "go")])
+        self.assertNotEqual(bodies[("S", "go")], bodies[("fn", "go")])
+
+    def test_a_free_functions_doc_block_that_stayed_behind_fails(self):
+        documented = "/// Adds one.\n" + self.FREE
+        with TemporaryDirectory() as tmp:
+            repo = self._two_files(tmp, {"a.rs": documented}, {"a.rs": "", "b.rs": self.FREE})
+            self.assertEqual(self._run(repo, ["HEAD", "WT", "a.rs", "b.rs"]), 1)
+
+    def test_the_same_free_function_in_two_files_is_a_tool_error(self):
+        with TemporaryDirectory() as tmp:
+            repo = self._two_files(tmp, {"a.rs": self.FREE}, {"a.rs": self.FREE, "b.rs": self.FREE})
+            run = subprocess.run([sys.executable, str(SCRIPT), "HEAD", "WT", "a.rs", "b.rs"],
+                                 cwd=repo, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("fn::helper", run.stderr, "the collision must be named, not hidden by a later update()")
+            self.assertIn("a.rs", run.stderr)
+            self.assertIn("b.rs", run.stderr)
 
 
 if __name__ == "__main__":

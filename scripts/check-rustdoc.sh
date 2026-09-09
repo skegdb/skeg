@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Rustdoc at -D warnings for every workspace member, default features and
+# --all-features, one crate at a time.
+#
+# Per crate and not --workspace: the crates enable different features, and
+# `cargo doc --workspace` collides the skeg-resp3 binary with the crate of
+# the same name. Both configurations because a link to a feature-gated item
+# resolves under --all-features and breaks in the published docs, which are
+# built with the defaults; failpoint.rs had three of those.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# The members come from cargo itself, so a crate added to the workspace is
+# documented without anyone editing this script.
+members=$(cargo metadata --locked --no-deps --format-version 1 \
+    | python3 -c 'import json, sys; print("\n".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"])))')
+[ -n "$members" ] || { echo "no workspace members from cargo metadata" >&2; exit 2; }
+
+failed=0
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
+for crate in $members; do
+    for features in "" "--all-features"; do
+        # shellcheck disable=SC2086
+        if ! RUSTDOCFLAGS="-D warnings" cargo doc -p "$crate" --no-deps --locked $features >/dev/null 2>"$err"; then
+            echo "rustdoc failed: $crate ${features:-default}" >&2
+            grep -E "^(error|warning)|-->" "$err" >&2 || true
+            failed=1
+        fi
+    done
+done
+[ "$failed" -eq 0 ] && echo "rustdoc: $(echo "$members" | wc -l | tr -d ' ') crates clean at -D warnings, default and --all-features"
+exit "$failed"

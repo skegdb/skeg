@@ -3,10 +3,14 @@
 
 Perimeter, stated so a reviewer can reproduce the number:
 
-  - only methods: `fn` items at four-space indentation inside an `impl` block;
-    free functions, nested modules and test modules are outside the perimeter
-  - keyed by (impl type, method name), so two methods with the same name on
+  - methods: `fn` items at four-space indentation inside an `impl` block,
+    keyed by (impl type, method name), so two methods with the same name on
     different types are two entries, never one
+  - free functions: `fn` items at column zero, keyed by ("fn", name); a
+    function nested in a module (test modules included) is outside the
+    perimeter, and a helper nested in a body is part of that body
+  - a key seen in two of the files given is an error, never a merge: the
+    last file would otherwise win silently
   - the body is the method's lines from the signature to its balanced closing
     brace, with blank lines and `//` comments dropped
   - the visibility on the signature line is stripped before hashing: a move
@@ -40,6 +44,7 @@ import sys
 IMPL = re.compile(r"^impl(?:<[^>]+>)?\s+(?:[A-Za-z_][\w:]*\s+for\s+)?([A-Za-z_][\w]*)")
 METHOD = re.compile(r"^    (?:pub(?:\([a-z()]+\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)")
 VISIBILITY = re.compile(r"^pub(?:\([a-z()]+\))?\s+")
+FREE_FN = re.compile(r"^(?:pub(?:\([a-z()]+\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)")
 
 
 class RevisionError(Exception):
@@ -159,8 +164,17 @@ def method_bodies(source):
     impl_type = None
     impl_depth = 0
     impl_opened = False
+    skip_until = -1
     for index, line in enumerate(lines):
+        if index <= skip_until:
+            continue
         if impl_type is None:
+            free = FREE_FN.match(line)
+            if free:
+                end = item_end(lines, index)
+                out[("fn", free.group(1))] = body_digest(lines, index, end)
+                skip_until = end
+                continue
             header = IMPL.match(line)
             if not header:
                 continue
@@ -178,22 +192,32 @@ def method_bodies(source):
         method = METHOD.match(line)
         if not method:
             continue
-        depth = 0
-        opened = False
-        end = index
-        for end in range(index, len(lines)):
-            delta, opens = brace_delta(lines[end])
-            depth += delta
-            if opens:
-                opened = True
-            if opened and depth <= 0:
-                break
-        body = [text.strip() for text in lines[index : end + 1]]
-        body = [text for text in body if text and not text.startswith("//")]
-        body[0] = VISIBILITY.sub("", body[0], count=1)
-        normalised = canonical_signature("\n".join(body))
-        out[(impl_type, method.group(1))] = hashlib.sha256(normalised.encode()).hexdigest()
+        end = item_end(lines, index)
+        out[(impl_type, method.group(1))] = body_digest(lines, index, end)
     return out
+
+
+def item_end(lines, index):
+    """Index of the line closing the item that starts at `index`."""
+    depth = 0
+    opened = False
+    end = index
+    for end in range(index, len(lines)):
+        delta, opens = brace_delta(lines[end])
+        depth += delta
+        if opens:
+            opened = True
+        if opened and depth <= 0:
+            break
+    return end
+
+
+def body_digest(lines, index, end):
+    body = [text.strip() for text in lines[index : end + 1]]
+    body = [text for text in body if text and not text.startswith("//")]
+    body[0] = VISIBILITY.sub("", body[0], count=1)
+    normalised = canonical_signature("\n".join(body))
+    return hashlib.sha256(normalised.encode()).hexdigest()
 
 
 def method_docs(source):
@@ -209,8 +233,16 @@ def method_docs(source):
     impl_type = None
     impl_depth = 0
     impl_opened = False
+    skip_until = -1
     for index, line in enumerate(lines):
+        if index <= skip_until:
+            continue
         if impl_type is None:
+            free = FREE_FN.match(line)
+            if free:
+                out[("fn", free.group(1))] = doc_block(lines, index)
+                skip_until = item_end(lines, index)
+                continue
             header = IMPL.match(line)
             if not header:
                 continue
@@ -225,12 +257,15 @@ def method_docs(source):
         method = METHOD.match(line)
         if not method:
             continue
-        start = index
-        while start > 0 and lines[start - 1].strip().startswith(("///", "#[")):
-            start -= 1
-        block = tuple(text.strip() for text in lines[start:index] if text.strip().startswith("///"))
-        out[(impl_type, method.group(1))] = block
+        out[(impl_type, method.group(1))] = doc_block(lines, index)
     return out
+
+
+def doc_block(lines, index):
+    start = index
+    while start > 0 and lines[start - 1].strip().startswith(("///", "#[")):
+        start -= 1
+    return tuple(text.strip() for text in lines[start:index] if text.strip().startswith("///"))
 
 
 def compare_docs(before, after):
@@ -254,6 +289,7 @@ def main(argv):
     before_rev, after_rev, files = argv[1], argv[2], argv[3:]
     before, after = {}, {}
     docs_before, docs_after = {}, {}
+    origin = {"before": {}, "after": {}}
     try:
         for path in files:
             texts = (read(before_rev, path), read(after_rev, path))
@@ -265,8 +301,14 @@ def main(argv):
             if not found_before and not found_after:
                 raise RevisionError(f"{path} has no methods in the perimeter on either side: "
                                     "there is nothing this checker can certify about it")
-            before.update(found_before)
-            after.update(found_after)
+            for side, found, into in (("before", found_before, before), ("after", found_after, after)):
+                collisions = sorted(set(found) & set(into))
+                if collisions:
+                    names = ", ".join(f"{impl}::{name} (in {origin[side][key]} and {path})"
+                                      for key in collisions for impl, name in [key])
+                    raise RevisionError(f"{names} on the {side} side: two definitions certify nothing")
+                into.update(found)
+                origin[side].update(dict.fromkeys(found, path))
             docs_before.update(method_docs(texts[0] or ""))
             docs_after.update(method_docs(texts[1] or ""))
     except (RevisionError, UnsupportedSource) as error:
