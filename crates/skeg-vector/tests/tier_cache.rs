@@ -12,7 +12,6 @@
 //! index it claims to describe.
 
 use skeg_vector::{DiskVamanaIndex, QuantKind, VamanaConfig, VamanaIndex};
-use std::time::Instant;
 
 const DIM: usize = 128;
 const N: usize = 800;
@@ -57,22 +56,35 @@ fn first_open_writes_the_cache() {
 }
 
 #[test]
-fn second_open_reuses_the_cache_and_is_faster() {
+fn second_open_reuses_the_cache_without_rewriting_it() {
+    // This used to assert "warm is at least 2x faster than cold". At 800
+    // vectors a cold open is about a millisecond, and the serial
+    // qualification of 619e16b measured cold 1.13 ms against warm 0.87 ms:
+    // a clock, not the cache. What a warm open observably does is leave the
+    // cache alone. A rebuild writes it through a temporary file and a
+    // rename, which gives the path a new inode; a reuse never touches it.
+    use std::os::unix::fs::MetadataExt;
     let tmp = tempfile::TempDir::new().unwrap();
     build(tmp.path());
+    let cache = tmp.path().join("tier.cache.bin");
 
-    let t0 = Instant::now();
     let cold = open(tmp.path());
-    let cold_ms = t0.elapsed();
+    let written = cache.metadata().unwrap();
+    let bytes = std::fs::read(&cache).unwrap();
 
-    let t1 = Instant::now();
     let warm = open(tmp.path());
-    let warm_ms = t1.elapsed();
+    let after = cache.metadata().unwrap();
 
     assert_eq!(cold.len(), warm.len(), "same number of vectors");
-    assert!(
-        warm_ms * 2 < cold_ms,
-        "a warm open must be at least 2x faster: cold {cold_ms:?}, warm {warm_ms:?}"
+    assert_eq!(
+        (written.ino(), written.len()),
+        (after.ino(), after.len()),
+        "a warm open must reuse the cache, not rebuild and rewrite it"
+    );
+    assert_eq!(
+        bytes,
+        std::fs::read(&cache).unwrap(),
+        "the cache bytes are the first open's"
     );
 }
 
