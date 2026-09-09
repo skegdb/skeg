@@ -2,6 +2,7 @@
 //! the handlers arrive here in later cuts of the process split.
 
 pub(super) mod kv;
+pub(super) mod vindex;
 
 use std::path::Path;
 use std::sync::Arc;
