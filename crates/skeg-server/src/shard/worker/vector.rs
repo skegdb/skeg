@@ -1,8 +1,8 @@
 //! The vector data path handlers: vset, vdel, vsearch, vget, the version
 //! probe, the samples the coordinator takes to train a router, live ids,
 //! and the two collections a reshard reads. Each is the arm of `process`
-//! it came from, body unchanged, certified against ARM_BASE by
-//! `scripts/check-arm-bodies.py`. The rule on not awaiting while the entry's
+//! it came from, body unchanged, certified against 4dad6de in the commit
+//! that cut it. The rule on not awaiting while the entry's
 //! RefCell is borrowed travels with each body that had it.
 
 use std::sync::Arc;

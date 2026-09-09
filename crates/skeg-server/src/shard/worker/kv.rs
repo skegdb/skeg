@@ -1,6 +1,6 @@
 //! The KV request handlers: get, set, mset, mget, append, delete, sizes and
 //! the per-tenant counts. Each is the arm of `process` it came from, body
-//! unchanged, certified against ARM_BASE by `scripts/check-arm-bodies.py`.
+//! unchanged, certified against 4dad6de in the commit that cut it.
 //! They touch `vlog` only.
 
 use bytes::Bytes;

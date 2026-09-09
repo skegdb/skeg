@@ -2,9 +2,8 @@
 //! parser, the live-row set an open shard computes, the reclaim of blobs no
 //! live row names, the exact-name sweep and the prefix sweep.
 //!
-//! Moved out of `shard/mod.rs` as text and certified by
-//! `scripts/check-move-bodies.py` (functions) and
-//! `scripts/check-region-move.py` (the whole region, types included). Items
+//! Moved out of `shard/mod.rs` as text; the commit that cut it (4f9b4ee)
+//! records the certificate, functions and the whole region alike. Items
 //! the worker and the tenant handlers use are `pub(super)`.
 
 use std::collections::{BTreeSet, HashMap};

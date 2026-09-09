@@ -3,9 +3,9 @@
 //! budget that admits the off-thread builds, and the begin/build/finish
 //! protocol that keeps the shard thread free while a build runs.
 //!
-//! Moved out of `shard/mod.rs` as text: the functions and the `LsmState`
-//! impl are certified identical by `scripts/check-move-bodies.py`; the
-//! types travel with them. Items the parent and its siblings use are
+//! Moved out of `shard/mod.rs` as text; the commit that cut it (5c05739)
+//! records the certificate: functions and the `LsmState` impl identical,
+//! the whole region line for line. Items the parent and its siblings use are
 //! `pub(super)` and re-imported in the parent, so `super::*` in the tests
 //! still sees them.
 

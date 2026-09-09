@@ -1,7 +1,7 @@
 //! The tenant handlers: erasure by tenant and by prefix, the reclaim that
 //! follows, the payload blob count, and the shard's own stats. Each is the
 //! arm of `process` it came from, body unchanged, certified against
-//! ARM_BASE by `scripts/check-arm-bodies.py`.
+//! 4dad6de in the commit that cut it.
 
 use std::collections::BTreeSet;
 

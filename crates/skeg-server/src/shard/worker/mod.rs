@@ -22,7 +22,7 @@
 //!
 //! The bodies are the arms of `process` as they were before the split,
 //! certified byte-exact or rustfmt-equal against the commit named in
-//! `scripts/arm-base` by `scripts/check-arm-bodies.py`.
+//! 4dad6de; each cut's commit records the certificate.
 
 pub(super) mod kv;
 pub(super) mod tenant;

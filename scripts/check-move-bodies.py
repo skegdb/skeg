@@ -16,12 +16,13 @@ Perimeter, stated so a reviewer can reproduce the number:
   - the visibility on the signature line is stripped before hashing: a move
     is allowed to widen `fn` to `pub(super) fn` or `pub(in crate::shard) fn`,
     and only that
-  - only the signature's parameter list is normalised - whitespace collapsed
-    and one trailing comma at depth zero dropped, which is what rustfmt does
-    when a widening pushes the line past 100 columns and it re-wraps the
-    arguments. The return type, the body and every literal in it are
-    compared byte-exact after the per-line trim: "a, b" is not "a,b" and
-    (1,) is not (1)
+  - only the signature is normalised, and only its code: whitespace between
+    tokens collapses in the parameter list and in the return type, and one
+    trailing comma at depth zero of the parameter list is dropped, which is
+    what rustfmt does when a widening pushes the line past 100 columns and
+    it re-wraps the arguments. Literals and comments inside the signature,
+    the body, and every literal in it are compared byte-exact after the
+    per-line trim: "a, b" is not "a,b" and (1,) is not (1)
 
 Usage:
   check-move-bodies.py BEFORE_REV AFTER_REV FILE...

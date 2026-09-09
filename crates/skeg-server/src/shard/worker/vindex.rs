@@ -2,7 +2,7 @@
 //! evict, the registry snapshot, and the three small questions the
 //! coordinator asks (wants IVF, payload loaded, index stats). Each is the
 //! arm of `process` it came from, body unchanged, certified against
-//! ARM_BASE by `scripts/check-arm-bodies.py`.
+//! 4dad6de in the commit that cut it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
