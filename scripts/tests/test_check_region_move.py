@@ -58,6 +58,38 @@ class RegionMoveTests(unittest.TestCase):
         diff, _ = checker.compare(REGION, moved)
         self.assertTrue(diff)
 
+    def test_a_signature_rewrapped_by_the_widening_is_identical_after_rustfmt(self):
+        # Measured on the blobs move: sweep_prefix's signature crossed 100
+        # columns once it gained pub(super), and rustfmt put one parameter
+        # per line. The move checker certifies that; this checker must not
+        # call it a difference. Both sides go through rustfmt at unlimited
+        # width, which joins the rewrapped signature back, then the strict
+        # rule applies.
+        region = [
+            "async fn sweep(vlog: &VLog, prefix: &[u8], durability: Durability) -> Result<u64, String> {",
+            "    Ok(0)",
+            "}",
+        ]
+        moved = [
+            "pub(super) async fn sweep(",
+            "    vlog: &VLog,",
+            "    prefix: &[u8],",
+            "    durability: Durability,",
+            ") -> Result<u64, String> {",
+            "    Ok(0)",
+            "}",
+        ]
+        diff, widened, reflowed = checker.compare_modulo_rustfmt(region, moved)
+        self.assertEqual(diff, [])
+        self.assertEqual(len(widened), 1)
+        self.assertTrue(reflowed)
+
+    def test_rustfmt_does_not_hide_a_token_in_a_string(self):
+        region = ['fn f() -> &str {', '    "x"', "}"]
+        moved = ['fn f() -> &str {', '    "pub(super) x"', "}"]
+        diff, _, _ = checker.compare_modulo_rustfmt(region, moved)
+        self.assertTrue(diff)
+
     def test_the_prologue_is_skipped(self):
         new = ["//! header", "", "use std::x;", "use super::{", "    A,", "};", ""] + REGION + [""]
         self.assertEqual(checker.body_after_prologue(new), REGION)

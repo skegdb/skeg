@@ -9,7 +9,11 @@ the body of <new-file> in the worktree: everything after its leading `//!`
 header and the `use` prologue that follows it. A line must be identical to
 its counterpart, or be it with `pub(super) ` inserted right after the
 indentation and nothing else; those lines are listed. The token anywhere
-else, or a visibility removed, is a difference. The move checker certifies function
+else, or a visibility removed, is a difference. When the strict comparison
+differs, both sides are re-emitted by rustfmt at unlimited width and
+compared strictly again: a signature rustfmt wrapped only because the
+widening pushed it past 100 columns is joined back, and nothing else is
+normalised. The move checker certifies function
 and method bodies; this covers the structs, enums, constants and impl
 blocks that travel with them, which it does not see.
 
@@ -18,6 +22,8 @@ Exit 0 identical, 1 different, 2 tool error.
 import difflib
 import importlib.util
 from pathlib import Path
+import re
+import subprocess
 import sys
 
 MOVE = Path(__file__).resolve().parent / "check-move-bodies.py"
@@ -67,6 +73,41 @@ def compare(region, body):
     return diff, gained
 
 
+def rustfmt_unwrapped(lines):
+    """`lines` re-emitted by rustfmt at unlimited width: a signature that
+    rustfmt wrapped only because a widening pushed it past 100 columns is
+    joined back, so the strict rule can see the one token it gained. The
+    same formatter runs on both sides; strings and comments are not its
+    business, so a token hidden in one stays a difference."""
+    manifest = Path("Cargo.toml")
+    edition = re.search(r'^edition\s*=\s*"(\d+)"', manifest.read_text(), re.M) if manifest.exists() else None
+    try:
+        run = subprocess.run(
+            ["rustfmt", "--edition", edition.group(1) if edition else "2024",
+             "--config", "max_width=100000", "--emit", "stdout"],
+            input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=30,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("rustfmt is not on PATH")
+    if run.returncode != 0:
+        raise RuntimeError(f"rustfmt refused the text: {run.stderr.strip()[:200]}")
+    out = run.stdout.split("\n")
+    while out and not out[-1]:
+        out.pop()
+    return out
+
+
+def compare_modulo_rustfmt(region, body):
+    """(differences, widened lines, whether rustfmt was needed). Strict
+    first; only when that differs are both sides reformatted at unlimited
+    width and compared strictly again."""
+    diff, gained = compare(region, body)
+    if not diff:
+        return diff, gained, False
+    diff, gained = compare(rustfmt_unwrapped(region), rustfmt_unwrapped(body))
+    return diff, gained, True
+
+
 def main(argv):
     if len(argv) != 6:
         print(__doc__, file=sys.stderr)
@@ -86,8 +127,13 @@ def main(argv):
         return 2
     region = lines[start - 1 : end]
     body = body_after_prologue(Path(new).read_text().split("\n"))
-    diff, widened = compare(region, body)
+    try:
+        diff, widened, reflowed = compare_modulo_rustfmt(region, body)
+    except RuntimeError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     print(f"region: {len(region)} lines at {rev}:{source}:{start}-{end}   body: {len(body)} lines in {new}")
+    print("compared: " + ("after rustfmt at unlimited width (a widened signature was rewrapped)" if reflowed else "byte for byte"))
     print(f"differences beyond a pub(super) widening: {len(diff)}")
     for line in diff[:20]:
         print("  " + line)
