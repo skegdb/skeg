@@ -48,7 +48,7 @@ record_op(Op::VSearch, shard_id, t0.elapsed());
 For the HTTP exporter:
 
 ```rust
-skeg_telemetry::http::spawn("127.0.0.1:9090".parse().unwrap())?;
+let (bound, _handle) = skeg_telemetry::http::spawn("127.0.0.1:9090".parse().unwrap())?;
 ```
 
 For the RESP3 `STATS` command body:

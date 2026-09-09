@@ -24,7 +24,16 @@ use crate::stats;
 /// std::thread::spawn(|| skeg_telemetry::http::serve_blocking("127.0.0.1:9090".parse().unwrap()));
 /// ```
 pub fn serve_blocking(addr: SocketAddr) -> std::io::Result<()> {
-    let server = Server::http(addr).map_err(|e| std::io::Error::other(e.to_string()))?;
+    serve(bind(addr)?)
+}
+
+/// Bind the listener where the caller can see the outcome: an occupied
+/// port is an error here, and port 0 resolves to the port it became.
+fn bind(addr: SocketAddr) -> std::io::Result<Server> {
+    Server::http(addr).map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+fn serve(server: Server) -> std::io::Result<()> {
     let ct_metrics = Header::from_bytes(&b"Content-Type"[..], &b"text/plain; version=0.0.4"[..])
         .expect("header is valid ASCII");
     let ct_html = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
@@ -56,12 +65,25 @@ pub fn serve_blocking(addr: SocketAddr) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Convenience: spawn `serve_blocking` on a named thread and return the
-/// join handle.
-pub fn spawn(addr: SocketAddr) -> std::io::Result<thread::JoinHandle<std::io::Result<()>>> {
-    thread::Builder::new()
+/// Bind `addr` on the calling thread, then serve it on a named thread.
+///
+/// Returns the address actually bound (port 0 resolved) and the join
+/// handle. Binding here and not in the thread is the point: an occupied
+/// port is an `Err` the caller sees, not one inside a handle nobody joins,
+/// and the caller can announce a port that exists.
+pub fn spawn(
+    addr: SocketAddr,
+) -> std::io::Result<(SocketAddr, thread::JoinHandle<std::io::Result<()>>)> {
+    let server = bind(addr)?;
+    let bound = match server.server_addr() {
+        tiny_http::ListenAddr::IP(addr) => addr,
+        #[cfg(unix)]
+        tiny_http::ListenAddr::Unix(_) => unreachable!("bound from a SocketAddr"),
+    };
+    let handle = thread::Builder::new()
         .name("skeg-telemetry-http".into())
-        .spawn(move || serve_blocking(addr))
+        .spawn(move || serve(server))?;
+    Ok((bound, handle))
 }
 
 const LANDING: &str = r#"<!doctype html>

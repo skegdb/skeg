@@ -119,9 +119,9 @@ fn spawn_metrics_exporter(port: u16) {
     {
         let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
         match skeg_telemetry::http::spawn(addr) {
-            Ok(_handle) => {
+            Ok((bound, _handle)) => {
                 tracing::info!(
-                    "--metrics-port {port}: Prometheus exporter on http://{addr}/metrics"
+                    "--metrics-port {port}: Prometheus exporter on http://{bound}/metrics"
                 );
             }
             Err(e) => {
