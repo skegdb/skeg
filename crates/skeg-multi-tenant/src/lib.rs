@@ -42,7 +42,7 @@
 //! multiplexing.
 //!
 //! Opt-in: live `skeg-server-tenant` attach is available behind the
-//! `live-attach` feature. See [`LiveAttachRoot`] when enabled.
+//! `live-attach` feature. See `LiveAttachRoot` when enabled.
 
 use skeg_rigging::TenantId as RiggingTenantId;
 

@@ -614,7 +614,7 @@ impl VLog {
     /// GET a key, refusing to allocate for a record larger than
     /// `max_record_bytes` instead of reading it.
     ///
-    /// The guard a caller that reserved memory from [`record_size`] needs, and
+    /// The guard a caller that reserved memory from [`record_size`](Self::record_size) needs, and
     /// the reason it is HERE rather than in the caller: between a caller's
     /// size probe and its fetch, another writer on this shard can overwrite
     /// the key with a larger value, and a bound checked in the caller would be
@@ -921,7 +921,7 @@ impl VLog {
     /// tenant's charge, not a per-pair check. `tenant`/`disk_limit` decide
     /// only whether the write is REFUSED; every pair's bytes are still
     /// credited to its own key-derived tenant unconditionally, exactly as
-    /// [`set_scoped`](Self::set_scoped) does, so a caller with no limit to
+    /// `set_scoped` does, so a caller with no limit to
     /// enforce (`disk_limit: None`) is byte-for-byte [`set_many`](Self::set_many).
     ///
     /// # Errors

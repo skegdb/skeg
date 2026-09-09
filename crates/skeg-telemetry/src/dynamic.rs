@@ -117,7 +117,7 @@ impl Default for DynHistogram {
 
 /// A counter + histogram pair, the idiomatic "operation" handle.
 ///
-/// Construct via the [`register_op!`] macro, which derives the two
+/// Construct via the [`register_op!`](crate::register_op) macro, which derives the two
 /// metric names from a single base (`<base>_total` and
 /// `<base>_duration_seconds`) at compile time.
 #[derive(Copy, Clone)]
@@ -209,7 +209,7 @@ pub fn counter_total(row: &CounterRow) -> u64 {
     row.iter().map(|a| a.load(Ordering::Relaxed)).sum()
 }
 
-/// Snapshot helpers used by [`dump_text`].
+/// Snapshot helpers used by `dump_text`.
 pub fn hist_bucket(h: &DynHistogram, idx: usize) -> u64 {
     h.buckets[idx].load(Ordering::Relaxed)
 }

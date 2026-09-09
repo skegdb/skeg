@@ -63,7 +63,7 @@ enum Msg {
 /// On a [`DurabilityModel::DeviceGlobal`] platform (macOS, default),
 /// every `sync_durable` is a device-wide barrier, so per-shard
 /// committers serialize on the hardware. The dispatch routes through
-/// the process-wide [`SharedCommitter`] which aggregates writes from
+/// the process-wide `SharedCommitter` which aggregates writes from
 /// every shard on the device into a single `sync_durable` per batch.
 ///
 /// Cloneable: handles share the underlying background task / entry.

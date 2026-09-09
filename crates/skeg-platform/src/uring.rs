@@ -15,10 +15,10 @@
 //!
 //! 1. **The seam.** [`BatchReader`] has two implementations.
 //!    [`BlockingBatchReader`] (one `pread` per request) is always available
-//!    and is what every current caller gets. [`UringBatchReader`] exists only
+//!    and is what every current caller gets. `UringBatchReader` exists only
 //!    behind the `uring` feature, off by default.
 //! 2. **The probe.** Even with the feature on, [`best_batch_reader`] opens a
-//!    real ring and registers a [`register::Probe`] for `IORING_OP_READ`,
+//!    real ring and registers a `register::Probe` for `IORING_OP_READ`,
 //!    falling back to [`BlockingBatchReader`] on any failure: old kernel, no
 //!    permission, `io_uring_disabled` sysctl, seccomp.
 //!
@@ -72,7 +72,7 @@ impl BatchReader for BlockingBatchReader {
 ///
 /// With the `uring` feature enabled on Linux, this opens a ring and probes
 /// for `IORING_OP_READ` support; on success it returns an
-/// [`UringBatchReader`], on any failure it falls back to
+/// `UringBatchReader`, on any failure it falls back to
 /// [`BlockingBatchReader`]. Without the feature (or on any other platform)
 /// it always returns [`BlockingBatchReader`].
 #[must_use]

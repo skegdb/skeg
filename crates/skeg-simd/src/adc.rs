@@ -156,7 +156,7 @@ fn code_index<const BITS: usize>(code: &[u8], i: usize) -> usize {
 ///
 /// Panics unless the input is exactly representable: `q_rot.len() == dim`,
 /// `dim` a multiple of `8 / BITS`, and `code.len() == dim * BITS / 8`. See
-/// [`assert_adc_layout`].
+/// `assert_adc_layout`.
 #[must_use]
 pub fn adc_i8_scalar<const BITS: usize>(
     code: &[u8],
@@ -231,7 +231,7 @@ unsafe fn unpack_indices_neon<const BITS: usize>(
 ///
 /// Panics unless the input is exactly representable: `q_rot.len() == dim`,
 /// `dim` a multiple of `8 / BITS`, and `code.len() == dim * BITS / 8`. See
-/// [`assert_adc_layout`].
+/// `assert_adc_layout`.
 #[cfg(target_arch = "aarch64")]
 #[must_use]
 pub fn adc_i8_neon<const BITS: usize>(
@@ -425,7 +425,7 @@ unsafe fn unpack_indices_avx2<const BITS: usize>(
 ///
 /// Panics unless the input is exactly representable: `q_rot.len() == dim`,
 /// `dim` a multiple of `8 / BITS`, and `code.len() == dim * BITS / 8`. See
-/// [`assert_adc_layout`].
+/// `assert_adc_layout`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[must_use]
@@ -588,7 +588,7 @@ unsafe fn unpack_tail_indices_avx512<const BITS: usize>(
 ///
 /// Panics unless the input is exactly representable: `q_rot.len() == dim`,
 /// `dim` a multiple of `8 / BITS`, and `code.len() == dim * BITS / 8`. See
-/// [`assert_adc_layout`].
+/// `assert_adc_layout`.
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,ssse3")]
 #[must_use]

@@ -777,7 +777,7 @@ fn sync_durable_sync_inner(file: &File, size_fixed: bool) -> io::Result<()> {
 /// cannot matter.
 const SMALL_FILE_MAX: u64 = 4096;
 
-/// Read a small sidecar file, reading at most [`SMALL_FILE_MAX`] bytes.
+/// Read a small sidecar file, reading at most `SMALL_FILE_MAX` bytes.
 ///
 /// `std::fs::read` and `read_to_string` allocate the WHOLE file before the
 /// caller can look at its size, which makes the size of an allocation a
