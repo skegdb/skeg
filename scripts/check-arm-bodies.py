@@ -22,8 +22,13 @@ What is compared, and only this:
     starts with `let WorkerCx {` up to and including the `;` that closes
     it, however many lines rustfmt gave it, and one blank line after it.
     Dedented the same way
-  - byte-exact after that. Strings and comments are read only to keep the
-    brace walk honest; they are never normalised
+  - byte-exact after that, or failing that, equal after both sides have
+    been through rustfmt as the body of a function at the same depth: an
+    arm at twelve columns wraps lines that fit at four, and rustfmt drops
+    the braces of a match arm whose body became one expression. rustfmt
+    is the project's formatter with the project's edition; nothing else
+    rewrites a body, and the report says how many matches were byte-exact
+    and how many needed rustfmt. rustfmt missing is a tool error
 
 Exit 0 when every arm has a handler with the same body and every handler
 has an arm; 1 when a body changed, a handler is missing or has no arm;
@@ -38,6 +43,7 @@ Variant to handler: CamelCase to snake_case with `on_` in front, so
 import importlib.util
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 MOVE = Path(__file__).resolve().parent / "check-move-bodies.py"
@@ -203,6 +209,25 @@ def skip_destructure(body):
     raise ToolError("a `let WorkerCx {` statement that never ends")
 
 
+def rustfmt(body):
+    """`body` re-emitted by rustfmt as the body of a function, dedented.
+    The edition comes from the workspace manifest so the two sides are
+    formatted the way the tree is."""
+    manifest = Path("Cargo.toml")
+    edition = re.search(r'^edition\s*=\s*"(\d+)"', manifest.read_text(), re.M) if manifest.exists() else None
+    source = "async fn f() {\n" + "\n".join(("    " + l) if l else "" for l in body.split("\n")) + "\n}\n"
+    try:
+        run = subprocess.run(["rustfmt", "--edition", edition.group(1) if edition else "2024", "--emit", "stdout"],
+                             input=source, capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        raise ToolError("rustfmt is not on PATH; bodies cannot be compared modulo formatting")
+    if run.returncode != 0:
+        raise ToolError(f"rustfmt refused a body: {run.stderr.strip()[:200]}")
+    lines = run.stdout.split("\n")
+    inner = lines[1 : max(i for i, l in enumerate(lines) if l == "}")]
+    return "\n".join(dedent(inner)).rstrip()
+
+
 def main(argv):
     allow_missing = "--allow-missing" in argv
     argv = [a for a in argv if a != "--allow-missing"]
@@ -219,12 +244,21 @@ def main(argv):
     except (RevisionError, ToolError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    identical = sorted(v for v in arms if v in handlers and handlers[v][0] == arms[v])
-    changed = sorted(v for v in arms if v in handlers and handlers[v][0] != arms[v])
+    exact = sorted(v for v in arms if v in handlers and handlers[v][0] == arms[v])
+    reflowed, changed = [], []
+    try:
+        for v in sorted(arms):
+            if v in handlers and v not in exact:
+                (reflowed if rustfmt(arms[v]) == rustfmt(handlers[v][0]) else changed).append(v)
+    except ToolError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     missing = sorted(v for v in arms if v not in handlers)
     extra = sorted(v for v in handlers if v not in arms)
     print(f"arms at {base_rev}: {len(arms)}   handlers in WT: {len(handlers)}")
-    print(f"identical: {len(identical)}")
+    print(f"identical: {len(exact) + len(reflowed)} ({len(exact)} byte-exact, {len(reflowed)} after rustfmt)")
+    if reflowed:
+        print("after rustfmt: " + ", ".join(reflowed))
     print("changed: " + (", ".join(changed) if changed else "none"))
     if missing and allow_missing:
         print(f"missing handler: {len(missing)} (allowed)")

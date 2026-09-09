@@ -130,13 +130,13 @@ class ArmCheckerTests(unittest.TestCase):
         self.handler("kv", ON_GET + "\n" + ON_SET + "\n" + ON_LIVE_IDS + "\n" + ON_VSET)
         code, out = self.run_checker()
         self.assertEqual(code, 0, out)
-        self.assertIn("identical: 4", out)
+        self.assertIn("identical: 4 (4 byte-exact, 0 after rustfmt)", out)
 
     def test_expression_arm_moved_verbatim_passes(self):
         self.handler("kv", ON_GET)
         code, out = self.run_checker("--allow-missing")
         self.assertEqual(code, 0, out)
-        self.assertIn("identical: 1", out)
+        self.assertIn("identical: 1 (1 byte-exact, 0 after rustfmt)", out)
 
     def test_a_changed_line_inside_a_body_fails_and_names_the_variant(self):
         self.handler("kv", ON_GET + "\n" + ON_SET.replace("Ok(()) => ShardResp::Done", "Ok(()) => ShardResp::Ok")
@@ -170,7 +170,7 @@ class ArmCheckerTests(unittest.TestCase):
         self.handler("vector", ON_LIVE_IDS)
         code, out = self.run_checker("--allow-missing")
         self.assertEqual(code, 0, out)
-        self.assertIn("identical: 1", out)
+        self.assertIn("identical: 1 (1 byte-exact, 0 after rustfmt)", out)
 
     def test_a_destructure_that_is_not_the_first_statement_is_body(self):
         # The destructure after the first statement is body, and the body
@@ -216,7 +216,7 @@ class ArmCheckerTests(unittest.TestCase):
         self.handler("vector", ON_VSET)
         code, out = self.run_checker("--allow-missing")
         self.assertEqual(code, 0, out)
-        self.assertIn("identical: 1", out)
+        self.assertIn("identical: 1 (1 byte-exact, 0 after rustfmt)", out)
         self.handler("vector", ON_VSET.replace("let n = vector.len();", "let n = 0;"))
         code, out = self.run_checker("--allow-missing")
         self.assertEqual(code, 1, out)
@@ -261,6 +261,29 @@ class ArmCheckerTests(unittest.TestCase):
         code, out = self.run_checker("--allow-missing")
         self.assertEqual(code, 0, out)
         self.assertIn("handlers in WT: 1", out)
+
+    def test_a_body_rustfmt_reflowed_at_the_shallower_depth_is_identical_after_rustfmt(self):
+        # Measured on the vindex cut: an arm at twelve columns wraps a line
+        # that fits at four, and rustfmt drops the braces of a match arm
+        # whose body became one expression. Both sides go through rustfmt
+        # at the same depth; the report says which matches needed that.
+        wrapped = ON_SET.replace(
+            "    let needed = val.len() as u64;\n",
+            "    let needed =\n        val.len() as u64;\n",
+        ).replace(
+            "        Ok(()) => ShardResp::Done,\n",
+            "        Ok(()) => {\n            ShardResp::Done\n        }\n",
+        )
+        self.handler("kv", wrapped)
+        code, out = self.run_checker("--allow-missing")
+        self.assertEqual(code, 0, out)
+        self.assertIn("identical: 1 (0 byte-exact, 1 after rustfmt)", out)
+
+    def test_a_token_change_is_still_a_change_after_rustfmt(self):
+        self.handler("kv", ON_SET.replace("let needed = val.len() as u64;", "let needed = val.len() as u64 + 1;"))
+        code, out = self.run_checker("--allow-missing")
+        self.assertEqual(code, 1, out)
+        self.assertIn("changed: Set", out)
 
     def test_camel_case_variant_maps_to_snake_case_handler(self):
         self.assertEqual(checker.handler_name("LiveIds"), "on_live_ids")
