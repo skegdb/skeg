@@ -21,6 +21,18 @@ the typical one shifts the line up. The workspace also includes the deliberate
 FDs. Reserve another 1,024 descriptors for that workload, independent of
 test thread count. A 256-FD shell cannot honestly qualify this whole suite.
 
+The suite builds and runs in its own CARGO_TARGET_DIR, target/qualify, and
+refuses to run a test binary that bakes a manifest path from another
+checkout under a known root (CHECKOUT_ROOTS): env!() values are compile-time,
+and a shared target directory can hand a run binaries built for a tree that
+no longer exists. The provenance is read again after the run; a source that
+changed meanwhile fails the run.
+
+Evidence certifies a commit. Provenance - the SHA and whether the checkout
+differs from it - is read before anything is written, and a dirty checkout is
+refused unless --allow-dirty says the run is not meant as evidence. The
+runner's own earlier output under --output is not counted as dirt.
+
 Beyond the budget it collects what a hang or a leak would need: peak
 descriptors per process, surviving process-group members, and leftover
 fixture directories in a TMPDIR owned by this run alone. Processes that
@@ -30,6 +42,8 @@ detector's coverage.
 import argparse
 import json
 import os
+import re
+import resource
 from pathlib import Path
 import signal
 import subprocess
@@ -59,7 +73,6 @@ def threads_within(limit):
 
 
 def choose_threads(requested, serial, soft, cpus):
-    import resource
     if requested < 0 or (serial and requested not in (0, 1)):
         raise ValueError("invalid or conflicting thread count")
     capacity = cpus if soft == resource.RLIM_INFINITY else threads_within(soft)
@@ -178,6 +191,90 @@ class Sampler(threading.Thread):
                 return
 
 
+def provenance(output):
+    """The commit under test and whether the checkout differs from it.
+
+    Read before the run writes anything. Untracked (`??`) entries under
+    `output` are not dirt: they are this runner's own earlier evidence, and
+    counting them would make every second run report a dirty source. A
+    tracked file modified under `output` is dirt like any other: an
+    `--output crates` must not launder a source change."""
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                         capture_output=True, text=True, check=True, timeout=3).stdout.strip()
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT,
+                            capture_output=True, text=True, check=True, timeout=3).stdout
+    try:
+        own = output.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        own = None
+    dirty = False
+    for line in status.splitlines():
+        path = line[3:].strip()
+        untracked = line.startswith("??")
+        if untracked and own and (path == own or path.startswith(own + "/") or own.startswith(path.rstrip("/") + "/")):
+            continue
+        dirty = True
+        break
+    return sha, dirty
+
+
+def foreign_test_binaries(command, environment):
+    """Build the test binaries and return those baking a manifest path outside
+    this checkout: (binary, baked path) pairs. Empty when every binary is ours."""
+    built = subprocess.run([*command, "--no-run", "--message-format=json"], cwd=ROOT,
+                           env=environment, capture_output=True, text=True, check=True)
+    root = str(ROOT.resolve())
+    foreign = []
+    for line in built.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        executable = event.get("executable")
+        if not executable:
+            continue
+        baked = baked_foreign_path(Path(executable).read_bytes(), root)
+        if baked:
+            foreign.append((Path(executable), baked))
+    return foreign
+
+
+# Where a checkout can live on macOS or Linux. Anchoring here keeps a
+# relative path packed after some other literal - measured:
+# "...vendor/skeg-rigging/crates/skeg-rigging" from file!() - out of the match.
+# This is the scan's contract: a checkout under one of these roots is seen,
+# one elsewhere is not. The dedicated target directory is the primary
+# defense; the scan names the contamination it can see.
+CHECKOUT_ROOTS = ("Users", "Volumes", "home", "private", "tmp", "var", "opt",
+                  "mnt", "srv", "root", "workspace", "work", "build", "data")
+BAKED_MANIFEST = re.compile(
+    rb"(/(?:" + b"|".join(r.encode() for r in CHECKOUT_ROOTS) + rb")/[\x21-\x7e]*?/crates/[a-z0-9_-]+)"
+)
+
+
+def baked_foreign_path(data, root):
+    """The first `.../crates/<name>` path in `data` under one of CHECKOUT_ROOTS
+    that does not contain `root` as a path component, or None. Test binaries carry these from
+    env!("CARGO_MANIFEST_DIR"); one from another checkout means the binary
+    was not built for this tree."""
+    # Rust packs string literals back to back, so a match may start inside
+    # the literal before the path (measured: the cargo binary path, then
+    # "-p<crate>", then our manifest dir, in one run of bytes). A path is
+    # ours when this checkout's root appears anywhere in the run; a foreign
+    # path never contains it.
+    # The root must appear as a whole path component, slash included, so a
+    # sibling checkout such as <root>-old/crates/x is foreign. Limit: the
+    # literals are packed without separators, so the match may begin before
+    # the path; a foreign path that contains this checkout's absolute path
+    # as a component (a cache mirroring it, say) is not told apart from
+    # that packing and passes as ours.
+    for match in BAKED_MANIFEST.finditer(data):
+        baked = match.group(1).decode(errors="replace")
+        if root.rstrip("/") + "/" not in baked:
+            return baked
+    return None
+
+
 def leftovers(tmpdir):
     """Fixture directories still in our private TMPDIR once the suite is done."""
     return sorted(p.name for p in Path(tmpdir).iterdir())
@@ -188,13 +285,21 @@ def main():
     parser.add_argument("--threads", type=int, default=0,
                         help="test threads; default: the most the FD limit allows, capped at CPUs")
     parser.add_argument("--serial", action="store_true", help="one test thread (the pre-push shape)")
-    parser.add_argument("--output", default="evidence/parallel-suite", help="where the evidence goes")
+    parser.add_argument("--output", default="evidence/parallel-suite",
+                        help="where the evidence goes; must be under evidence/")
     parser.add_argument("--profile", default="release", choices=("debug", "release"))
     parser.add_argument("--deadline", type=float, default=1800,
                         help="suite deadline in seconds, including compilation")
+    parser.add_argument("--allow-dirty", action="store_true",
+                        help="run on a dirty checkout; the evidence then certifies no commit")
     args = parser.parse_args()
+    # Untracked files under --output are exempt from the dirtiness check, so
+    # the output must not be able to point at the sources.
+    try:
+        Path(args.output).resolve().relative_to((ROOT / "evidence").resolve())
+    except ValueError:
+        parser.error(f"--output must be under {ROOT / 'evidence'}: {args.output}")
 
-    import resource
     soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     cpus = os.cpu_count() or 1
     if not 0 < args.deadline < float("inf"):
@@ -205,13 +310,41 @@ def main():
         parser.error(str(exc))
     needed = fd_budget(wanted)
 
+    # Provenance is taken BEFORE anything is written: the evidence directory
+    # itself, if it sits inside the checkout and is not ignored, would show
+    # up as untracked and mark the source dirty by the runner's own doing.
+    # Then the rule: evidence certifies a commit, so a dirty source is
+    # refused unless the caller says the run is not meant to certify one.
+    source_sha, source_dirty = provenance(Path(args.output))
+    if source_dirty and not args.allow_dirty:
+        print(f"error: the checkout at {source_sha[:12]} has uncommitted changes; "
+              "evidence from it certifies no commit. Commit first, or pass --allow-dirty "
+              "for a run that is not meant as evidence", file=sys.stderr)
+        return 2
+
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
     tmpdir = tempfile.mkdtemp(prefix="skeg-suite-")
-    environment = dict(os.environ, TMPDIR=tmpdir, TMP=tmpdir, TEMP=tmpdir)
+    # A target directory of its own. Test binaries bake env!("CARGO_MANIFEST_DIR")
+    # and env!("CARGO") in at compile time; a target shared with another
+    # checkout - a review worktree pointing CARGO_TARGET_DIR here - hands this
+    # run binaries whose paths belong to a tree that may no longer exist.
+    # Measured: three NotFound failures in tests that read the repo or spawn
+    # cargo, from four binaries compiled under /private/tmp/skeg-*-verify.
+    target = ROOT / "target" / "qualify"
+    environment = dict(os.environ, TMPDIR=tmpdir, TMP=tmpdir, TEMP=tmpdir,
+                       CARGO_TARGET_DIR=str(target))
     command = ["cargo", "test", "--workspace", "--locked", "--no-fail-fast"]
     if args.profile == "release":
         command.append("--release")
+    foreign = foreign_test_binaries(command, environment)
+    if foreign:
+        print("error: test binaries compiled in another checkout would run here:", file=sys.stderr)
+        for path, baked in foreign:
+            print(f"  {path.name}: bakes {baked}", file=sys.stderr)
+        print(f"remove {target} or the binaries above; a shared target directory is not evidence",
+              file=sys.stderr)
+        return 2
     command += ["--", f"--test-threads={wanted}"]
 
     print(f"fixture budget: {wanted} threads need {needed} descriptors "
@@ -231,18 +364,24 @@ def main():
     failed = sum(int(line.split()[5]) for line in output.splitlines()
                  if line.startswith("test result:"))
 
+    # The source is read again after the run: a commit or an edit during the
+    # minutes the suite takes would otherwise be certified by evidence that
+    # names the commit from before it.
+    sha_after, dirty_after = provenance(Path(args.output))
+    source_changed = sha_after != source_sha or dirty_after != source_dirty
+
     evidence = {
         **result,
         "threads": wanted, "profile": args.profile, "elapsed_seconds": elapsed,
         "mode": "serial" if wanted == 1 else "parallel",
         "fd_budget": needed, "fd_soft_limit_before": soft, "fd_soft_limit_raised_to": None,
-        "cpus": cpus, "tmpdir": tmpdir,
+        "cpus": cpus, "tmpdir": tmpdir, "cargo_target_dir": str(target),
         "tests_passed": passed, "tests_failed": failed,
         "surviving_processes": survivors, "leftover_fixtures": residue,
-        "source_sha": subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
-                                     capture_output=True, text=True, check=True, timeout=3).stdout.strip(),
-        "source_dirty": bool(subprocess.run(["git", "status", "--porcelain"], cwd=ROOT,
-                             capture_output=True, text=True, check=True, timeout=3).stdout.strip()),
+        "source_sha": source_sha,
+        "source_dirty": source_dirty or dirty_after,
+        "source_sha_after": sha_after,
+        "source_changed_during_run": source_changed,
     }
     (out / f"suite-{wanted}-threads.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
@@ -267,6 +406,9 @@ def main():
         problems.append(f"{len(residue)} fixture directories left in TMPDIR: {residue}")
     if result["fd_peak_observed"] > needed:
         problems.append(f"peak {result['fd_peak_observed']} descriptors exceeded the {needed} budgeted")
+    if source_changed:
+        problems.append(f"source changed during the run: {source_sha[:12]} dirty={source_dirty} "
+                        f"before, {sha_after[:12]} dirty={dirty_after} after")
 
     if problems:
         for problem in problems:
