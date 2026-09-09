@@ -19,7 +19,7 @@
 //! | this file | the types, open and recovery, and the write path |
 //!
 //! `DiskVamanaIndex`'s inherent impl is deliberately spread across several of
-//! these: Rust allows that within a crate, and it costs no indirection — the
+//! these: Rust allows that within a crate, and it costs no indirection - the
 //! methods in `search.rs` are the same methods on the same type. The split
 //! introduced no trait, no wrapper and no dynamic dispatch of its own; the
 //! `&dyn VectorSource` and `&dyn Fn` parameters in these signatures are the
@@ -46,7 +46,7 @@
 //! (`read_exact_at`), which the monolith imported once for everybody and which
 //! the split now declares in each file that uses it. The tests additionally
 //! use `PermissionsExt` to make a directory unwritable. So a Windows port
-//! would have to answer positioned reads twice and the test fixtures once —
+//! would have to answer positioned reads twice and the test fixtures once -
 //! not the single import an earlier draft of this note claimed.
 
 mod build;

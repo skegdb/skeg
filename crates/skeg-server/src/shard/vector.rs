@@ -3,7 +3,7 @@
 //! sample a benchmark uses to report placement.
 //!
 //! Split out of the `ShardSet` impl; these are the same methods on the same
-//! type. This group receives no calls from the rest of the impl — it is the
+//! type. This group receives no calls from the rest of the impl - it is the
 //! top of the call graph, orchestrating placement, tenant scoping and the
 //! per-shard workers beneath it.
 

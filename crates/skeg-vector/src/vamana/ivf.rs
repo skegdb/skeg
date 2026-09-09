@@ -3,7 +3,7 @@
 //! range queries.
 //!
 //! Split out of the `DiskVamanaIndex` impl; these are the same methods on the
-//! same type. The router itself lives in `crate::ivf_router` — this file is
+//! same type. The router itself lives in `crate::ivf_router` - this file is
 //! only the segment's side of that relationship.
 
 use std::io;
