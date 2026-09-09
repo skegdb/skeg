@@ -102,6 +102,31 @@ pub type VecId = u32;
 /// Maximum out-degree the `Node` can physically hold.
 const MAX_R: usize = 64;
 
+/// The largest search list length an index may be created with or opened
+/// at. `L` sizes the walk's candidate list, a `SmallVec::with_capacity(L + 1)`
+/// per segment per search; a request-side clamp bounded what a query could
+/// ask for, but an index's own `L`, persisted in its header, bypassed it:
+/// `VSEARCH` with `l_search = 0` takes the header's value, and a header of
+/// `u32::MAX` sized a beam of tens of GiB on the first search. One ceiling,
+/// here, checked on the create's argument and on the header at open,
+/// because the header is persisted input too.
+pub const MAX_L_SEARCH: usize = 8_192;
+
+/// The one check behind [`MAX_L_SEARCH`]: a create's argument, a header at
+/// open, a search override, a build's config and a save all go through
+/// here, so no path can build, persist or walk with an `L` another path
+/// would refuse. `zero_means_default` admits `0` where it stands for the
+/// index's own `L` (a search override); everywhere else `0` is no list.
+fn check_l_search(l_search: usize, zero_means_default: bool) -> io::Result<()> {
+    if (l_search == 0 && !zero_means_default) || l_search > MAX_L_SEARCH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("l_search must be between 1 and {MAX_L_SEARCH}, got {l_search}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Vamana distance: `1 - cosine`, so smaller means closer.
 fn dist(a: &[f32], b: &[f32]) -> f32 {
     1.0 - cosine_f32(a, b)
@@ -519,8 +544,9 @@ impl VamanaIndex {
     ///
     /// # Panics
     ///
-    /// Panics if `dim == 0`, if `vectors.len()` is not `ids.len() * dim`, or if
-    /// `ids` is empty.
+    /// Panics if `dim == 0`, if `vectors.len()` is not `ids.len() * dim`, if
+    /// `ids` is empty, or if `config.l_search` is outside `1..=MAX_L_SEARCH`
+    /// ([`try_build`](Self::try_build) returns that last one instead).
     #[must_use]
     pub fn build(
         vectors: Vec<f32>,
@@ -528,8 +554,31 @@ impl VamanaIndex {
         dim: usize,
         config: &VamanaConfig,
     ) -> VamanaIndex {
+        VamanaIndex::try_build(vectors, ids, dim, config).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`build`](Self::build) that returns the configuration error instead
+    /// of panicking: `config.l_search` outside `1..=`[`MAX_L_SEARCH`] is
+    /// `InvalidInput` before anything is built, so an index this crate
+    /// builds is always one it will [`open`](DiskVamanaIndex::open).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when `config.l_search` is outside `1..=MAX_L_SEARCH`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dim == 0`, if `vectors.len()` is not `ids.len() * dim`, or if
+    /// `ids` is empty.
+    pub fn try_build(
+        vectors: Vec<f32>,
+        ids: Vec<u64>,
+        dim: usize,
+        config: &VamanaConfig,
+    ) -> io::Result<VamanaIndex> {
+        check_l_search(config.l_search, false)?;
         let source = InMemoryVectorSource::new(vectors, dim);
-        VamanaIndex::build_from_source(Box::new(source), ids, config)
+        VamanaIndex::try_build_from_source_with_metric(Box::new(source), None, ids, config)
     }
 
     /// QuIVer build for the 1-bit TurboQuant tier: construct the graph on the
@@ -537,6 +586,13 @@ impl VamanaIndex {
     /// follow its edges, while keeping the f32 `vectors` for rerank. Falls back
     /// to identical topology as [`build`](Self::build) only in the sense that
     /// storage is unchanged; the edges differ (that is the point).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `config.l_search` is outside `1..=MAX_L_SEARCH`, before the
+    /// dataset is read, and for the inputs
+    /// [`build_from_source_with_metric`](Self::build_from_source_with_metric)
+    /// rejects.
     #[must_use]
     pub fn build_quiver_tq1(
         vectors: Vec<f32>,
@@ -544,6 +600,9 @@ impl VamanaIndex {
         dim: usize,
         config: &VamanaConfig,
     ) -> VamanaIndex {
+        // The shared check runs again in the root build; here it runs before
+        // the metric pass rotates and sign-quantises the whole dataset.
+        check_l_search(config.l_search, false).unwrap_or_else(|e| panic!("{e}"));
         let metric = crate::quant::tq1_sign_metric_vectors(&vectors, ids.len(), dim);
         let storage: Box<dyn VectorSource> = Box::new(InMemoryVectorSource::new(vectors, dim));
         let metric_src: Box<dyn VectorSource> = Box::new(InMemoryVectorSource::new(metric, dim));
@@ -557,7 +616,8 @@ impl VamanaIndex {
     ///
     /// # Panics
     ///
-    /// Panics if `ids` is empty or `source.len()` does not equal `ids.len()`.
+    /// Panics if `ids` is empty, if `source.len()` does not equal `ids.len()`,
+    /// or if `config.l_search` is outside `1..=MAX_L_SEARCH`.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)] // a >4-billion-vector index is out of scope
     pub fn build_from_source(
@@ -575,14 +635,41 @@ impl VamanaIndex {
     /// uses `metric`. This is the hook for QuIVer (build on the 1-bit popcount
     /// metric via [`build_quiver_tq1`](Self::build_quiver_tq1)); passing `None`
     /// reproduces the exact-f32 build.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ids` is empty, if the sources' lengths differ from
+    /// `ids.len()`, or if `config.l_search` is outside `1..=MAX_L_SEARCH`.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn build_from_source_with_metric(
         vectors: Box<dyn VectorSource>,
         metric: Option<Box<dyn VectorSource>>,
         ids: Vec<u64>,
         config: &VamanaConfig,
     ) -> VamanaIndex {
+        VamanaIndex::try_build_from_source_with_metric(vectors, metric, ids, config)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`build_from_source_with_metric`](Self::build_from_source_with_metric)
+    /// that returns the configuration error instead of panicking; the root
+    /// every build goes through.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when `config.l_search` is outside `1..=MAX_L_SEARCH`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ids` is empty or `source.len()` does not equal `ids.len()`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn try_build_from_source_with_metric(
+        vectors: Box<dyn VectorSource>,
+        metric: Option<Box<dyn VectorSource>>,
+        ids: Vec<u64>,
+        config: &VamanaConfig,
+    ) -> io::Result<VamanaIndex> {
+        check_l_search(config.l_search, false)?;
         assert!(!ids.is_empty(), "Vamana needs at least one vector");
         assert_eq!(vectors.len(), ids.len(), "source/ids length mismatch");
         if let Some(m) = &metric {
@@ -628,7 +715,7 @@ impl VamanaIndex {
         patch_connectivity(&mut nodes, metric_src, n, medoid, config.r);
         drop(metric);
 
-        VamanaIndex {
+        Ok(VamanaIndex {
             dim,
             n,
             vectors,
@@ -637,7 +724,7 @@ impl VamanaIndex {
             medoid,
             r: config.r,
             l_search: config.l_search,
-        }
+        })
     }
 
     /// Vector dimension.
@@ -743,6 +830,10 @@ impl VamanaIndex {
     ///
     /// Returns an I/O error if the directory or files cannot be written.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
+        // Every constructor checks this; the header is the only place the
+        // value outlives the process, so the writer checks it too, before
+        // it creates anything.
+        check_l_search(self.l_search, false)?;
         std::fs::create_dir_all(dir)?;
         // Write into the live base slot (or dir itself for the legacy flat
         // layout), so `save` and `open` agree on where the base lives.
@@ -1219,6 +1310,12 @@ fn open_segment(
     let dim = read_u32(&graph_bytes, 12) as usize;
     let medoid = read_u32(&graph_bytes, 16);
     let l_search = read_u32(&graph_bytes, 24) as usize;
+    if let Err(e) = check_l_search(l_search, false) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt graph.vmn: {e}; refusing to size a search beam from it"),
+        ));
+    }
 
     // Every field below is read straight off disk. Validate up front so a
     // truncated or crafted file becomes a clean `InvalidData`, not an
@@ -2780,6 +2877,7 @@ impl DiskVamanaIndex {
         l_search: usize,
         tier: QuantKind,
     ) -> io::Result<DiskVamanaIndex> {
+        check_l_search(l_search, false)?;
         if dim == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2854,6 +2952,17 @@ impl DiskVamanaIndex {
     #[must_use]
     pub fn l_search(&self) -> usize {
         self.l_search
+    }
+
+    /// The list length a search walks the base segment with: the request's
+    /// `l_search`, or this index's own `L` when the request passes `0`.
+    #[must_use]
+    pub fn effective_l_search(&self, l_search: usize) -> usize {
+        if l_search == 0 {
+            self.l_search
+        } else {
+            l_search
+        }
     }
 
     /// The graph's maximum out-degree (`R`), a build-time constant of this

@@ -120,12 +120,15 @@ pub enum Command {
     SkegVindexShards {
         args: Vec<Bytes>,
     },
-    /// `SKEG.VINDEX.CREATE name dim [kind] backend`. The parser checks
-    /// arity (3 or 4 args; 3 omits `kind` and takes the server default)
-    /// and forwards the raw bytes; inner argument
-    /// parsing (UTF-8 name, u32 dim, kind/backend label) stays in the
-    /// dispatcher because the error strings embed per-argument labels
-    /// the existing clients rely on.
+    /// `SKEG.VINDEX.CREATE name dim [kind] backend`, or the keyword form
+    /// `SKEG.VINDEX.CREATE name dim [KIND kind] BACKEND backend [L n]
+    /// [IFNOTEXISTS]`. The parser checks arity (3 or 4 args positional; 3
+    /// omits `kind` and takes the server default; a keyword in third
+    /// position or more than four arguments selects the keyword form, up
+    /// to [`VINDEX_CREATE_KEYWORDS`]) and forwards the raw bytes; inner
+    /// argument parsing (UTF-8 name, u32 dim, kind/backend label, the
+    /// keyword pairs) stays in the dispatcher because the error strings
+    /// embed per-argument labels the existing clients rely on.
     SkegVindexCreate {
         args: Vec<Bytes>,
     },

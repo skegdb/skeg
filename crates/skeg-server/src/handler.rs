@@ -270,6 +270,13 @@ fn shard_err_to_response(req_id: u64, e: &ShardError) -> Bytes {
             crate::admission::log_invalid_request(msg);
             (ErrCode::InvalidRequest, msg.clone())
         }
+        // A name that exists is the caller's mistake, not the server's
+        // fault: the same class as an invalid request.
+        ShardError::AlreadyExists(_) => {
+            let msg = e.to_string();
+            crate::admission::log_invalid_request(&msg);
+            (ErrCode::InvalidRequest, msg)
+        }
         ShardError::Unavailable => {
             warn!("shard error: {e}");
             (ErrCode::Internal, e.to_string())

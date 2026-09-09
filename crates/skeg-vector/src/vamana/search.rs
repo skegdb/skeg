@@ -236,6 +236,9 @@ impl DiskVamanaIndex {
                 format!("query has {} dims, index has {}", query.len(), self.dim),
             ));
         }
+        // Before the empty-index return and before any list is sized: an
+        // override past the ceiling is refused whatever the index holds.
+        super::check_l_search(l_search, true)?;
         let filtered = matches.is_some();
         if self.live_count == 0 || k == 0 {
             return Ok(Vec::new());
@@ -299,11 +302,7 @@ impl DiskVamanaIndex {
             // query latency flat as runs accumulate, instead of paying a full
             // l_search beam per run.
             let walk_base = if seg_idx == 0 {
-                if l_search == 0 {
-                    self.l_search
-                } else {
-                    l_search
-                }
+                self.effective_l_search(l_search)
             } else {
                 (k * 4).max(16)
             };

@@ -1530,15 +1530,21 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
                     return Err(Frame::Error("ERR SKEG.VINDEX.CREATE L given twice".into()));
                 }
                 let l = parse_u32_arg(value("L")?, "L")?;
-                if l == 0 {
-                    return Err(Frame::Error(
-                        "ERR SKEG.VINDEX.CREATE L must be at least 1".into(),
-                    ));
+                if l == 0 || l as usize > skeg_vector::MAX_L_SEARCH {
+                    return Err(Frame::Error(format!(
+                        "ERR SKEG.VINDEX.CREATE L must be at least 1 and at most {}, got {l}",
+                        skeg_vector::MAX_L_SEARCH
+                    )));
                 }
                 l_search = Some(l);
                 i += 2;
             }
             "IFNOTEXISTS" => {
+                if if_not_exists {
+                    return Err(Frame::Error(
+                        "ERR SKEG.VINDEX.CREATE IFNOTEXISTS given twice".into(),
+                    ));
+                }
                 if_not_exists = true;
                 i += 1;
             }
@@ -1598,9 +1604,9 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
         .await
     {
         Ok(()) => Frame::ok(),
-        // Two IFNOTEXISTS creates racing: the loser sees "exists" and asks
-        // the same question the winner would have answered.
-        Err(e) if spec.if_not_exists && e.to_string().contains("exists") => {
+        // Two IFNOTEXISTS creates racing: the loser sees the typed refusal
+        // and asks the same question the winner would have answered.
+        Err(e @ crate::shard::ShardError::AlreadyExists(_)) if spec.if_not_exists => {
             match shards.vindex_info_scoped(&scoped).await {
                 Ok(Some(existing)) => same_or_divergent(&spec, &existing),
                 Ok(None) => shard_error(&e),
@@ -2856,6 +2862,13 @@ fn shard_error(e: &crate::shard::ShardError) -> Frame {
         crate::shard::ShardError::InvalidRequest(msg) => {
             crate::admission::debug_assert_not_a_smuggled_refusal(msg);
             crate::admission::log_invalid_request(msg);
+            Frame::Error(format!("ERR {msg}"))
+        }
+        // A name that exists is the caller's mistake, not the server's
+        // fault: the same class as an invalid request.
+        crate::shard::ShardError::AlreadyExists(_) => {
+            let msg = e.to_string();
+            crate::admission::log_invalid_request(&msg);
             Frame::Error(format!("ERR {msg}"))
         }
         crate::shard::ShardError::Unavailable => {
@@ -5114,6 +5127,16 @@ mod tests {
                 "twice",
             ),
             (
+                "L past the engine's ceiling",
+                vec!["docs", "4", "BACKEND", "disk", "L", "4294967295"],
+                "at most",
+            ),
+            (
+                "IFNOTEXISTS twice",
+                vec!["docs", "4", "BACKEND", "disk", "IFNOTEXISTS", "IFNOTEXISTS"],
+                "twice",
+            ),
+            (
                 "unknown keyword",
                 vec!["docs", "4", "BACKEND", "disk", "R", "64"],
                 "R",
@@ -5241,6 +5264,76 @@ mod tests {
         assert!(
             matches!(reply, Frame::Error(ref m) if m.contains("backend")),
             "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_identical_ifnotexists_creates_racing_both_succeed_with_one_incarnation() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        let form = args(&[
+            "docs",
+            "4",
+            "KIND",
+            "tq2",
+            "BACKEND",
+            "disk",
+            "L",
+            "37",
+            "IFNOTEXISTS",
+        ]);
+        let (a, b) = tokio::join!(
+            skeg_vindex_create(&form, &shards, tenant),
+            skeg_vindex_create(&form, &shards, tenant),
+        );
+        assert!(matches!(a, Frame::Simple(ref s) if s == "OK"), "{a:?}");
+        assert!(matches!(b, Frame::Simple(ref s) if s == "OK"), "{b:?}");
+        let info = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(int(&info["l"]), 37);
+        assert_eq!(int(&info["count"]), 0);
+    }
+
+    #[tokio::test]
+    async fn two_divergent_ifnotexists_creates_racing_have_one_winner_and_an_error_naming_it() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        let with_37 = args(&[
+            "docs",
+            "4",
+            "KIND",
+            "tq2",
+            "BACKEND",
+            "disk",
+            "L",
+            "37",
+            "IFNOTEXISTS",
+        ]);
+        let with_38 = args(&[
+            "docs",
+            "4",
+            "KIND",
+            "tq2",
+            "BACKEND",
+            "disk",
+            "L",
+            "38",
+            "IFNOTEXISTS",
+        ]);
+        let (a, b) = tokio::join!(
+            skeg_vindex_create(&with_37, &shards, tenant),
+            skeg_vindex_create(&with_38, &shards, tenant),
+        );
+        let winner_l = int(&info_map(&skeg_vindex_info(b"docs", &shards, tenant).await)["l"]);
+        let (ok, err) = match (&a, &b) {
+            (Frame::Simple(s), Frame::Error(e)) if s == "OK" => (37, e.clone()),
+            (Frame::Error(e), Frame::Simple(s)) if s == "OK" => (38, e.clone()),
+            other => panic!("one winner and one error: {other:?}"),
+        };
+        assert_eq!(winner_l, ok, "the index is the winner's");
+        let loser = if ok == 37 { 38 } else { 37 };
+        assert!(
+            err.contains("different l") && err.contains(&format!("expected {loser}, found {ok}")),
+            "the loser's error is consistent with the winner: {err}"
         );
     }
 

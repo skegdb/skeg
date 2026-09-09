@@ -110,7 +110,12 @@ impl ShardSet {
             ));
         }
         let l_search = match l_search {
-            Some(0) => return Err(ShardError::Storage("L must be at least 1".to_owned())),
+            Some(l) if l == 0 || l as usize > skeg_vector::MAX_L_SEARCH => {
+                return Err(ShardError::InvalidRequest(format!(
+                    "L must be between 1 and {}, got {l}",
+                    skeg_vector::MAX_L_SEARCH
+                )));
+            }
             Some(l) => l as usize,
             None => super::VAMANA_L_SEARCH,
         };
@@ -152,9 +157,7 @@ impl ShardSet {
             match self.call(shard, req).await? {
                 ShardResp::VindexExists(VindexPresence::Absent) => {}
                 ShardResp::VindexExists(VindexPresence::Present) => {
-                    return Err(ShardError::Storage(format!(
-                        "vindex '{name}' already exists"
-                    )));
+                    return Err(ShardError::AlreadyExists(name));
                 }
                 ShardResp::VindexExists(VindexPresence::Unreadable(why)) => {
                     return Err(ShardError::Storage(format!("shard {shard}: {why}")));

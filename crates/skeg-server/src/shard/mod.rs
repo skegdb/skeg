@@ -123,7 +123,9 @@ fn now_ms() -> u64 {
 /// set and rerank pool. Generous enough for any real query, low enough that a
 /// single request cannot drive a multi-GiB allocation into `panic=abort`.
 pub(crate) const MAX_VSEARCH_K: usize = 4_096;
-const MAX_VSEARCH_L_SEARCH: u32 = 8_192;
+/// The request-side clamp is the engine's own ceiling: the same number
+/// bounds what a query asks for and what an index may be created with.
+const MAX_VSEARCH_L_SEARCH: u32 = skeg_vector::MAX_L_SEARCH as u32;
 
 /// How often each shard checks whether a segment needs compacting.
 const COMPACTION_INTERVAL: Duration = Duration::from_secs(60);
@@ -1069,6 +1071,11 @@ pub enum ShardError {
     /// makes it the control row of the parity table.
     #[error("{0}")]
     InvalidRequest(String),
+    /// A create named an index that already exists. Typed, so the one
+    /// caller that has something to do about it, `IFNOTEXISTS`, matches on
+    /// the variant and not on the words of a message.
+    #[error("vindex '{0}' already exists")]
+    AlreadyExists(String),
 }
 
 // ── Channel protocol ──────────────────────────────────────────────────────────
