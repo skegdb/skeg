@@ -2972,28 +2972,6 @@ fn remove_vindex_dir(dir: &Path, name: &str) {
     }
 }
 
-/// Delete every payload blob belonging to exactly this vindex.
-///
-/// Without this, a recreated index reusing the same name and id resurfaces a
-/// stale blob under the same reserved key.
-///
-/// Selected by EXACT name, not by prefix. Nothing separates the name from the
-/// fixed-width tail that follows it, so `starts_with` on the name would also
-/// take the blobs of every index whose name this one prefixes - dropping `ev`
-/// would eat `ev2`. Requiring the key to be the head plus exactly the tail is
-/// what makes it exact, and it is checked for both key shapes: the
-/// pre-generation one and the generation-and-version one.
-///
-/// EVERY generation of the name, not only the live one. A blob left by an
-/// earlier incarnation is precisely what this is for - the generation stops it
-/// being SERVED, and the sweep is what stops it being stored for ever.
-///
-/// Enumerating keys rather than the index's own `live_ids` is deliberate: it
-/// needs no open index, so the orphan path reclaims blobs too, and it catches
-/// blobs an earlier partial failure left behind. Deletes run
-/// `buffer_unordered` so they share the group committer's flushes - awaiting
-/// each in turn put one record per batch and paid a flush per key (~1.4 ms
-/// each, ~14 s per 10k).
 /// A payload blob key, taken apart.
 ///
 /// One parser, so "what does this key say" has a single answer. The sweep, the
@@ -3205,6 +3183,28 @@ fn count_payload_blobs(vlog: &VLog, tenant: u128, name: &str) -> u64 {
     n
 }
 
+/// Delete every payload blob belonging to exactly this vindex.
+///
+/// Without this, a recreated index reusing the same name and id resurfaces a
+/// stale blob under the same reserved key.
+///
+/// Selected by EXACT name, not by prefix. Nothing separates the name from the
+/// fixed-width tail that follows it, so `starts_with` on the name would also
+/// take the blobs of every index whose name this one prefixes - dropping `ev`
+/// would eat `ev2`. Requiring the key to be the head plus exactly the tail is
+/// what makes it exact, and it is checked for both key shapes: the
+/// pre-generation one and the generation-and-version one.
+///
+/// EVERY generation of the name, not only the live one. A blob left by an
+/// earlier incarnation is precisely what this is for - the generation stops it
+/// being SERVED, and the sweep is what stops it being stored for ever.
+///
+/// Enumerating keys rather than the index's own `live_ids` is deliberate: it
+/// needs no open index, so the orphan path reclaims blobs too, and it catches
+/// blobs an earlier partial failure left behind. Deletes run
+/// `buffer_unordered` so they share the group committer's flushes - awaiting
+/// each in turn put one record per batch and paid a flush per key (~1.4 ms
+/// each, ~14 s per 10k).
 async fn sweep_payload_blobs(vlog: &VLog, tenant: u128, name: &str) -> Result<u64, String> {
     // The sweep runs AFTER the catalogue has stopped naming the index, so its
     // failure is the state the generation exists to survive: blobs on disk
