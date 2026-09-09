@@ -13,8 +13,8 @@ use tokio::sync::oneshot;
 use crate::payload::Filter;
 
 use super::{
-    ShardError, ShardMsg, ShardReq, ShardResp, ShardSet, VMSET_INFLIGHT, probe_default, shard_for,
-    vmset_inflight,
+    ShardError, ShardMsg, ShardReq, ShardResp, ShardSearchStats, ShardSet, VMSET_INFLIGHT,
+    probe_default, shard_for, vmset_inflight,
 };
 
 impl ShardSet {
@@ -551,6 +551,74 @@ impl ShardSet {
         filter: Option<Filter>,
         probe: usize,
     ) -> Result<Vec<(u64, f32, Option<Bytes>)>, ShardError> {
+        self.vsearch_explained(
+            name,
+            query,
+            k,
+            l_search,
+            tenant,
+            want_payload,
+            filter,
+            probe,
+            false,
+        )
+        .await
+        .map(|(hits, _)| hits)
+    }
+
+    /// [`vsearch`](Self::vsearch) with the probes back: the hits and one
+    /// [`SearchExplain`] for the whole search.
+    ///
+    /// # Errors
+    ///
+    /// As [`vsearch`](Self::vsearch).
+    pub async fn vsearch_explain(
+        &self,
+        name: &str,
+        query: Vec<f32>,
+        k: usize,
+        l_search: u32,
+        tenant: u128,
+        want_payload: bool,
+        filter: Option<Filter>,
+    ) -> Result<(Vec<(u64, f32, Option<Bytes>)>, SearchExplain), ShardError> {
+        self.vsearch_explained(
+            name,
+            query,
+            k,
+            l_search,
+            tenant,
+            want_payload,
+            filter,
+            probe_default(),
+            true,
+        )
+        .await
+    }
+
+    /// [`vsearch_with_probe`](Self::vsearch_with_probe) that also returns
+    /// what the search did: when `explain` is set, one [`ShardSearchStats`]
+    /// per shard that answered, in the order they were asked, plus the
+    /// merge's own time; without it, no shard stats. The same scatter, the
+    /// same deadline, the same merge; nothing about the search changes with
+    /// `explain`, only whether the probes come back.
+    ///
+    /// # Errors
+    ///
+    /// As [`vsearch`](Self::vsearch).
+    #[allow(clippy::too_many_arguments)] // vsearch's params plus the probe and the flag
+    pub async fn vsearch_explained(
+        &self,
+        name: &str,
+        query: Vec<f32>,
+        k: usize,
+        l_search: u32,
+        tenant: u128,
+        want_payload: bool,
+        filter: Option<Filter>,
+        probe: usize,
+        explain: bool,
+    ) -> Result<(Vec<(u64, f32, Option<Bytes>)>, SearchExplain), ShardError> {
         // Armed only by a test. Saturating the real pool from a socket test
         // means racing its semaphore against the search that is supposed to
         // find it full, which is not a thing a deterministic test can do.
@@ -626,6 +694,7 @@ impl ShardSet {
                 tenant,
                 want_payload,
                 filter: filter.clone(),
+                explain,
             };
             match tokio::time::timeout_at(deadline, sender.send(ShardMsg { req, reply: tx })).await
             {
@@ -638,6 +707,7 @@ impl ShardSet {
         // prefer the COMMITTED copy rather than the best-scoring one.
         // (id, cosine, payload, answering shard, version)
         let mut merged: Vec<(u64, f32, Option<Bytes>, usize, u64)> = Vec::new();
+        let mut per_shard: Vec<(usize, ShardSearchStats)> = Vec::new();
         let mut first_err = None;
         // Same deadline on the replies. Fail closed on expiry, for the reason
         // written below the loop: a top-k missing one shard is a wrong answer
@@ -648,8 +718,11 @@ impl ShardSet {
                 Err(_) => return Err(expired(shard, "answer")),
             };
             match reply {
-                ShardResp::Vsearch(hits) => {
+                ShardResp::Vsearch(hits, stats) => {
                     merged.extend(hits.into_iter().map(|(id, s, p, v)| (id, s, p, shard, v)));
+                    if let Some(stats) = stats {
+                        per_shard.push((shard, stats));
+                    }
                 }
                 ShardResp::Err(e) => {
                     first_err.get_or_insert(e);
@@ -677,6 +750,7 @@ impl ShardSet {
         if let Some(e) = first_err {
             return Err(ShardError::Storage(e));
         }
+        let t_merge = std::time::Instant::now();
         // Dedup by id, preferring the copy the OWNER MAP calls live.
         //
         // Best-score-wins was not enough. A duplicate exists on purpose
@@ -736,10 +810,29 @@ impl ShardSet {
             .into_iter()
             .map(|(id, s, p, _, _)| (id, s, p))
             .collect();
+        let merge_ns = t_merge.elapsed().as_nanos() as u64;
         // Shard 0 by convention: a scattered op belongs to no single shard.
         skeg_telemetry::record_op(skeg_telemetry::Op::VSearch, 0, started.elapsed());
-        Ok(merged)
+        let explained = SearchExplain {
+            shards: per_shard,
+            merge_ns,
+            wall_ns: started.elapsed().as_nanos() as u64,
+        };
+        Ok((merged, explained))
     }
+}
+
+/// What a whole search did, for `EXPLAIN`: every shard's probes and the
+/// coordinator's own merge. `shards` is empty when the search did not ask
+/// for the probes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchExplain {
+    /// `(shard, its stats)` for every shard that answered, in scatter order.
+    pub shards: Vec<(usize, ShardSearchStats)>,
+    /// The global top-k merge.
+    pub merge_ns: u64,
+    /// From the scatter's start to the merged answer, inside the shard set.
+    pub wall_ns: u64,
 }
 
 #[cfg(test)]

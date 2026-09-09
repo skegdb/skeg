@@ -526,6 +526,7 @@ pub(in crate::shard) async fn on_vsearch(
     tenant: u128,
     want_payload: bool,
     filter: Option<Filter>,
+    explain: bool,
 ) -> ShardResp {
     let WorkerCx {
         vlog,
@@ -595,7 +596,7 @@ pub(in crate::shard) async fn on_vsearch(
         // Fetch a payload per local hit; some get trimmed by the global
         // top-k merge, but k is small. Route the final-k by id if it
         // ever bites.
-        Ok(hits) => {
+        Ok((hits, mut stats)) => {
             // One lookup per local hit, k of them, off the walk and
             // before any await: the merge upstream cannot rank two
             // copies of an id without them.
@@ -618,13 +619,18 @@ pub(in crate::shard) async fn on_vsearch(
                 .zip(versions.iter().copied())
                 .map(|((id, score), version)| (id, score, version))
                 .collect();
+            let t_payload = std::time::Instant::now();
             match attach_payloads(vlog, scope, hits, want_payload).await {
-                Ok(out) => ShardResp::Vsearch(
-                    out.into_iter()
-                        .zip(versions)
-                        .map(|((id, score, blob), version)| (id, score, blob, version))
-                        .collect(),
-                ),
+                Ok(out) => {
+                    stats.payload_ns = want_payload.then(|| t_payload.elapsed().as_nanos() as u64);
+                    ShardResp::Vsearch(
+                        out.into_iter()
+                            .zip(versions)
+                            .map(|((id, score, blob), version)| (id, score, blob, version))
+                            .collect(),
+                        explain.then_some(stats),
+                    )
+                }
                 Err(e) => ShardResp::Err(e),
             }
         }

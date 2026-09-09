@@ -743,6 +743,7 @@ async fn process(
             tenant,
             want_payload,
             filter,
+            explain,
         } => {
             crate::shard::worker::vector::on_vsearch(
                 cx,
@@ -753,6 +754,7 @@ async fn process(
                 tenant,
                 want_payload,
                 filter,
+                explain,
             )
             .await
         }

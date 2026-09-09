@@ -8,6 +8,8 @@
 use std::io;
 use std::time::Instant;
 
+use super::stats::{EntryCache, SearchPlan, SearchStats};
+
 use ahash::AHashSet;
 use ordered_float::OrderedFloat;
 use smallvec::SmallVec;
@@ -56,6 +58,23 @@ impl DiskVamanaIndex {
         k: usize,
         l_search: usize,
     ) -> io::Result<Vec<(u64, f32)>> {
+        self.search_with_l_stats(query, k, l_search).map(|(h, _)| h)
+    }
+
+    /// [`search_with_l`](Self::search_with_l) with what the search did: the
+    /// same walk, the same hits, and the [`SearchStats`] the telemetry
+    /// counters were published from.
+    ///
+    /// # Errors
+    /// `InvalidInput` for a query of the wrong dimension or an `l_search`
+    /// past [`MAX_L_SEARCH`](crate::MAX_L_SEARCH); I/O error if a re-rank
+    /// read fails.
+    pub fn search_with_l_stats(
+        &self,
+        query: &[f32],
+        k: usize,
+        l_search: usize,
+    ) -> io::Result<(Vec<(u64, f32)>, SearchStats)> {
         self.search_inner(query, k, l_search, None, &[], 1.0, None, None)
     }
 
@@ -82,6 +101,7 @@ impl DiskVamanaIndex {
     ) -> io::Result<Vec<(u64, f32)>> {
         let rr = (rerank != 0).then_some(rerank);
         self.search_inner(query, k, l_search, None, &[], 1.0, rr, None)
+            .map(|(h, _)| h)
     }
 
     /// Enable the online tq1 proxy controller (no-op unless the tier is tq1).
@@ -139,10 +159,10 @@ impl DiskVamanaIndex {
             return self.search(query, k);
         };
         // Serve the query at full quality in the current mode (one walk).
-        let served = self.search_inner(query, k, 0, None, &[], 1.0, None, Some(mode))?;
+        let (served, _) = self.search_inner(query, k, 0, None, &[], 1.0, None, Some(mode))?;
         if shadow && k > 0 {
             // Cheap measurement: two short walks, compared, fed to the controller.
-            let sh = self.search_inner(
+            let (sh, _) = self.search_inner(
                 query,
                 k,
                 SHADOW_L,
@@ -152,7 +172,7 @@ impl DiskVamanaIndex {
                 None,
                 Some(Tq1ProxyMode::Hybrid),
             )?;
-            let sa = self.search_inner(
+            let (sa, _) = self.search_inner(
                 query,
                 k,
                 SHADOW_L,
@@ -204,6 +224,7 @@ impl DiskVamanaIndex {
             None,
             None,
         )
+        .map(|(h, _)| h)
     }
 
     /// Shared search core. `matches == None` is the plain ANN search; `Some`
@@ -222,7 +243,7 @@ impl DiskVamanaIndex {
         selectivity: f32,
         rerank_override: Option<usize>,
         tq1_mode: Option<Tq1ProxyMode>,
-    ) -> io::Result<Vec<(u64, f32)>> {
+    ) -> io::Result<(Vec<(u64, f32)>, SearchStats)> {
         /// Frontier blow-up for a SPARSE filtered walk, so the post-filter still
         /// leaves enough matching candidates. Capped at the main graph size.
         const FILTER_OVERSAMPLE: usize = 4;
@@ -240,8 +261,15 @@ impl DiskVamanaIndex {
         // override past the ceiling is refused whatever the index holds.
         super::check_l_search(l_search, true)?;
         let filtered = matches.is_some();
+        let mut stats = SearchStats {
+            plan: SearchPlan::Walk,
+            filtered,
+            l_effective: self.effective_l_search(l_search),
+            ..SearchStats::default()
+        };
         if self.live_count == 0 || k == 0 {
-            return Ok(Vec::new());
+            // Nothing ran: nothing to publish, and the stats say so.
+            return Ok((Vec::new(), stats));
         }
         let mut scored: Vec<(OrderedFloat<f32>, u64)> = Vec::new();
 
@@ -282,11 +310,8 @@ impl DiskVamanaIndex {
             // a measurement moves it.
             (k * rerank_mult()).max(rerank_floor())
         };
-        if filtered {
-            skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchFiltered);
-        }
+        stats.rerank_budget = rerank as u64;
         let sketch = query_sketch(query);
-        skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchInner);
         let phase_t0 = Instant::now();
         let mut all_cand: Vec<(f32, usize, VecId)> = Vec::new();
         // One normalize per search, not one per segment plus one for the IVF
@@ -296,6 +321,7 @@ impl DiskVamanaIndex {
             if seg.main_n == 0 {
                 continue;
             }
+            stats.segments += 1;
             let code = seg.quant.quantize_query_with_mode(&qn, tq1_mode);
             // The base (segment 0) carries the deep beam. Runs are small and only
             // feed the global re-rank, so they walk a shallow list - this keeps
@@ -336,10 +362,10 @@ impl DiskVamanaIndex {
             {
                 match cache.lock().expect("entry cache poisoned").get(sketch) {
                     Some(rows) => {
-                        skeg_telemetry::tick_counter(skeg_telemetry::Counter::EntryCacheHits);
+                        stats.entry_cache = EntryCache::Hit;
                         seed_rows.extend(rows.iter().copied().filter(|&r| r < seg.main_n));
                     }
-                    None => skeg_telemetry::tick_counter(skeg_telemetry::Counter::EntryCacheMisses),
+                    None => stats.entry_cache = EntryCache::Miss,
                 }
             }
             // Prototype nav: exact f32 (read from disk) steers the walk when
@@ -364,7 +390,7 @@ impl DiskVamanaIndex {
             // is losing rows that the index really holds.
             let debt_fallback = seg_idx > 0 && self.run_debt_ratio() >= RUN_DEBT_FALLBACK;
             if debt_fallback {
-                skeg_telemetry::tick_counter(skeg_telemetry::Counter::RunScanFallback);
+                stats.run_scan_fallbacks += 1;
             }
             if debt_fallback {
                 // L0 flat run: exact proxy scan of every row - no graph to
@@ -437,10 +463,7 @@ impl DiskVamanaIndex {
             // budget below. Re-score the survivors with the asymmetric proxy
             // (in-RAM, no disk) so the reads land on the best candidates. Other
             // modes keep the walk's proxy value at zero extra cost.
-            skeg_telemetry::add_counter(
-                skeg_telemetry::Counter::VsearchWalkHops,
-                visited.count_set() as u64,
-            );
+            stats.visited += visited.count_set() as u64;
             let hybrid = code.is_tq1_hybrid();
             for (proxy, row) in cand {
                 let score = if hybrid {
@@ -451,10 +474,8 @@ impl DiskVamanaIndex {
                 all_cand.push((score, seg_idx, row));
             }
         }
-        skeg_telemetry::add_counter(
-            skeg_telemetry::Counter::VsearchWalkNanos,
-            phase_t0.elapsed().as_nanos() as u64,
-        );
+        stats.walk_ns = phase_t0.elapsed().as_nanos() as u64;
+        stats.candidates = all_cand.len() as u64;
         let phase_t0 = Instant::now();
         // Global re-rank: best-by-proxy first across every segment, bounded disk
         // reads, dedup by id (a later segment can re-surface the same id).
@@ -557,9 +578,7 @@ impl DiskVamanaIndex {
                     Some(g) => {
                         let margin = c * (1.0 - g * g).max(0.0).sqrt();
                         if cos_est + margin < tau {
-                            skeg_telemetry::tick_counter(
-                                skeg_telemetry::Counter::RerankAdaptiveSkips,
-                            );
+                            stats.adaptive_skips += 1;
                             continue;
                         }
                     }
@@ -570,9 +589,7 @@ impl DiskVamanaIndex {
                     None => {
                         let margin = c * (1024.0 / self.dim as f32).sqrt();
                         if cos_est + margin < tau {
-                            skeg_telemetry::tick_counter(
-                                skeg_telemetry::Counter::RerankAdaptiveSkips,
-                            );
+                            stats.adaptive_skips += 1;
                             break;
                         }
                     }
@@ -590,14 +607,8 @@ impl DiskVamanaIndex {
             scored.push((OrderedFloat(c), id));
         }
         rerank_span.record("disk_reads", disk_reads);
-        skeg_telemetry::add_counter(
-            skeg_telemetry::Counter::VsearchRerankNanos,
-            phase_t0.elapsed().as_nanos() as u64,
-        );
-        skeg_telemetry::add_counter(
-            skeg_telemetry::Counter::VsearchRerankReads,
-            disk_reads as u64,
-        );
+        stats.rerank_ns = phase_t0.elapsed().as_nanos() as u64;
+        stats.rerank_reads = disk_reads as u64;
         let phase_t0 = Instant::now();
 
         // Flat scan of the delta (small, in RAM). Delta entries are always live.
@@ -614,10 +625,7 @@ impl DiskVamanaIndex {
             }
         }
 
-        skeg_telemetry::add_counter(
-            skeg_telemetry::Counter::VsearchDeltaNanos,
-            phase_t0.elapsed().as_nanos() as u64,
-        );
+        stats.delta_ns = phase_t0.elapsed().as_nanos() as u64;
         scored.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
         scored.truncate(k);
         // Remember where this query landed: its base-row winners become the
@@ -635,10 +643,14 @@ impl DiskVamanaIndex {
                     .put(sketch, rows);
             }
         }
-        Ok(scored
-            .into_iter()
-            .map(|(s, id)| (id, s.into_inner()))
-            .collect())
+        stats.record();
+        Ok((
+            scored
+                .into_iter()
+                .map(|(s, id)| (id, s.into_inner()))
+                .collect(),
+            stats,
+        ))
     }
 
     /// A uniform sample of the base graph for visual exploration: up to
@@ -790,6 +802,25 @@ impl DiskVamanaIndex {
         k: usize,
         rerank: usize,
     ) -> io::Result<Vec<(u64, f32)>> {
+        self.search_filtered_hybrid_stats(query, s, k, rerank)
+            .map(|(h, _)| h)
+    }
+
+    /// [`search_filtered_hybrid`](Self::search_filtered_hybrid) with what
+    /// the planner did: the plan it chose ([`SearchPlan::ExactScan`] or
+    /// [`SearchPlan::IvfRoute`]), the rows it scored, the f32 rows it read,
+    /// and the phase times, the same [`SearchStats`] the telemetry counters
+    /// were published from.
+    ///
+    /// # Errors
+    /// I/O error if a re-rank read fails.
+    pub fn search_filtered_hybrid_stats(
+        &self,
+        query: &[f32],
+        s: &[u64],
+        k: usize,
+        rerank: usize,
+    ) -> io::Result<(Vec<(u64, f32)>, SearchStats)> {
         /// Below this many matches, an exact scan of `s` is cheaper than the
         /// IVF route. The compiled default was measured BEFORE the sdot
         /// kernels made scanning 3,6x cheaper, and the demo's default filter
@@ -809,8 +840,19 @@ impl DiskVamanaIndex {
         /// Candidate budget the router narrows `s` down to before scoring.
         const SHORTLIST: usize = 4_096;
         if k == 0 || s.is_empty() {
-            return Ok(Vec::new());
+            let idle = SearchStats {
+                plan: SearchPlan::ExactScan,
+                ..SearchStats::default()
+            };
+            return Ok((Vec::new(), idle));
         }
+        // One record per search, here, after the plan's own phases are in.
+        let published = |r: io::Result<(Vec<(u64, f32)>, SearchStats)>| {
+            r.map(|(h, st)| {
+                st.record();
+                (h, st)
+            })
+        };
         match &self.ivf {
             Some(router) if s.len() > scan_max() => {
                 // Map external ids -> base rows (skip ids not in the base: delta
@@ -823,14 +865,16 @@ impl DiskVamanaIndex {
                     .iter()
                     .filter_map(|id| self.base.id_to_main_row.get(id).map(|&r| u64::from(r)))
                     .collect();
-                skeg_telemetry::add_counter(
-                    skeg_telemetry::Counter::VsearchHybridMapNanos,
-                    t_map.elapsed().as_nanos() as u64,
-                );
+                let map_ns = t_map.elapsed().as_nanos() as u64;
                 if s_rows.len() < s.len() {
                     // Some matches are outside the base (delta): can't route them
                     // reliably, so scan all of `s` exactly.
-                    return self.score_ids_quantized(query, s, k, rerank);
+                    return published(self.score_ids_quantized_stats(query, s, k, rerank).map(
+                        |(h, mut st)| {
+                            st.map_ns = map_ns;
+                            (h, st)
+                        },
+                    ));
                 }
                 // NOTE (bounded, transient): a match that IS in the base but was
                 // re-inserted into a run/delta is routed here by its stale base
@@ -842,10 +886,15 @@ impl DiskVamanaIndex {
                 let q = normalized(query);
                 let t_route = Instant::now();
                 let short_rows = router.probe(&q, &s_rows, SHORTLIST.max(rerank));
-                skeg_telemetry::add_counter(
-                    skeg_telemetry::Counter::VsearchHybridRouteNanos,
-                    t_route.elapsed().as_nanos() as u64,
-                );
+                let route_ns = t_route.elapsed().as_nanos() as u64;
+                let routed = |r: io::Result<(Vec<(u64, f32)>, SearchStats)>| {
+                    published(r.map(|(h, mut st)| {
+                        st.plan = SearchPlan::IvfRoute;
+                        st.map_ns = map_ns;
+                        st.route_ns = route_ns;
+                        (h, st)
+                    }))
+                };
                 // In the folded steady state score the rows straight: the
                 // row -> id -> hash -> row round trip cost more than the
                 // kernel it fed.
@@ -860,15 +909,15 @@ impl DiskVamanaIndex {
                     // the arithmetic, and a sort is the cheapest way to ask
                     // for it back.
                     rows.sort_unstable();
-                    return self.score_base_rows_quantized(query, &rows, k, rerank);
+                    return routed(self.score_base_rows_quantized(query, &rows, k, rerank));
                 }
                 let shortlist: Vec<u64> = short_rows
                     .iter()
                     .map(|&r| self.base.ids[r as usize])
                     .collect();
-                self.score_ids_quantized(query, &shortlist, k, rerank)
+                routed(self.score_ids_quantized_stats(query, &shortlist, k, rerank))
             }
-            _ => self.score_ids_quantized(query, s, k, rerank),
+            _ => published(self.score_ids_quantized_stats(query, s, k, rerank)),
         }
     }
 

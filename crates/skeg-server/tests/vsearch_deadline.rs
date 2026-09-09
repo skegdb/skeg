@@ -210,3 +210,49 @@ async fn a_saturated_mailbox_does_not_hold_searches_past_the_deadline() {
          test did not exercise the path it exists for"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_changes_nothing_about_the_deadline() {
+    // `EXPLAIN` asks for the probes back; it must not add a path around the
+    // deadline: a shard that never answers fails the explained search the
+    // same way, with the same error, in the same time.
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let shards = ShardSet::open_mode_with_workers(dir.path(), 2, false, QuantKind::Int8, 1)
+        .expect("a two-shard store");
+    shards
+        .vindex_create("explained", 4, 0, 0)
+        .await
+        .expect("create");
+    shards
+        .vset("explained", 1, vec![1.0; 4], 0, None, None)
+        .await
+        .expect("one row");
+
+    shards.set_vsearch_deadline(DEADLINE);
+    arm_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "explained");
+
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(
+        TEST_BOUND,
+        shards.vsearch_explain("explained", vec![1.0; 4], 1, 16, 0, false, None),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    release_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "explained");
+    assert!(
+        fired_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "explained"),
+        "the gate never parked a worker, so this test proved nothing"
+    );
+    let outcome = outcome.expect("the explained search did not return within the test bound");
+    match outcome {
+        Err(ShardError::Storage(message)) => assert!(
+            message.contains("did not answer") && message.contains("200ms"),
+            "the same error as without EXPLAIN: {message}"
+        ),
+        other => panic!("an explained search must fail closed like a plain one: {other:?}"),
+    }
+    assert!(
+        elapsed < DEADLINE * 5,
+        "the deadline is {DEADLINE:?} but the explained search returned after {elapsed:?}"
+    );
+}

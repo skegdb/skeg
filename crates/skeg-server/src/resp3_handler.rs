@@ -2473,10 +2473,11 @@ fn parse_qos_limit(b: &Bytes) -> Result<Option<u32>, Frame> {
     ),
 )]
 async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
-    if !(4..=7).contains(&args.len()) {
+    let started = Instant::now();
+    if !(4..=8).contains(&args.len()) {
         return Frame::Error(
             "ERR wrong number of arguments for 'SKEG.VSEARCH'; want name k l_search vector \
-             [WITHPAYLOAD] [FILTER expr]"
+             [WITHPAYLOAD] [FILTER expr] [EXPLAIN]"
                 .into(),
         );
     }
@@ -2496,13 +2497,22 @@ async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fr
         Ok(v) => v,
         Err(e) => return Frame::Error(format!("ERR {e}")),
     };
-    // Optional tail: `WITHPAYLOAD` and/or `FILTER <expr>`, in either order.
+    // Optional tail: `WITHPAYLOAD`, `FILTER <expr>` and/or `EXPLAIN`, in
+    // any order. `EXPLAIN` twice is refused here, like every other argument
+    // the tail does not expect, before any shard is asked.
     let mut want_payload = false;
     let mut filter = None;
+    let mut explain = false;
     let mut i = 4;
     while i < args.len() {
         if args[i].eq_ignore_ascii_case(b"WITHPAYLOAD") {
             want_payload = true;
+            i += 1;
+        } else if args[i].eq_ignore_ascii_case(b"EXPLAIN") {
+            if explain {
+                return Frame::Error("ERR SKEG.VSEARCH EXPLAIN given twice".into());
+            }
+            explain = true;
             i += 1;
         } else if args[i].eq_ignore_ascii_case(b"FILTER") {
             let Some(expr) = args.get(i + 1) else {
@@ -2519,7 +2529,8 @@ async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fr
             i += 2;
         } else {
             return Frame::Error(format!(
-                "ERR unexpected SKEG.VSEARCH argument; want WITHPAYLOAD or FILTER, got '{}'",
+                "ERR unexpected SKEG.VSEARCH argument; want WITHPAYLOAD, FILTER or EXPLAIN, got \
+                 '{}'",
                 String::from_utf8_lossy(&args[i])
             ));
         }
@@ -2533,19 +2544,35 @@ async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fr
         Ok(s) => s,
         Err(e) => return e,
     };
-    match shards
-        .vsearch(
-            &scoped,
-            query,
-            k,
-            l_search,
-            tenant_u128(tenant),
-            want_payload,
-            filter,
-        )
-        .await
-    {
-        Ok(hits) => {
+    let searched = if explain {
+        shards
+            .vsearch_explain(
+                &scoped,
+                query,
+                k,
+                l_search,
+                tenant_u128(tenant),
+                want_payload,
+                filter,
+            )
+            .await
+            .map(|(hits, explained)| (hits, Some(explained)))
+    } else {
+        shards
+            .vsearch(
+                &scoped,
+                query,
+                k,
+                l_search,
+                tenant_u128(tenant),
+                want_payload,
+                filter,
+            )
+            .await
+            .map(|hits| (hits, None))
+    };
+    match searched {
+        Ok((hits, explained)) => {
             span.record("hits", hits.len());
             // Default: flat [id, score, ...] pairs (unchanged). WITHPAYLOAD:
             // [id, score, payload, ...] triples, where payload is a bulk string
@@ -2559,10 +2586,231 @@ async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fr
                     out.push(payload.map_or(Frame::Null, Frame::Bulk));
                 }
             }
-            Frame::Array(out)
+            let hits = Frame::Array(out);
+            match explained {
+                // EXPLAIN: the hits exactly as above, then the text. An
+                // Array and not a Map so a client that reads hits today
+                // takes element 0 and changes nothing else.
+                Some(explained) => Frame::Array(vec![
+                    hits,
+                    Frame::Bulk(Bytes::from(render_explain(
+                        raw_name,
+                        l_search,
+                        &explained,
+                        started.elapsed(),
+                    ))),
+                ]),
+                None => hits,
+            }
         }
         Err(e) => shard_error(&e),
     }
+}
+
+/// The `EXPLAIN` text: a profile of the search that just ran, one block
+/// per shard and a total, human-readable and declared unstable on its
+/// first line. Composed here and nowhere else; the probes come from
+/// [`SearchExplain`](crate::shard::SearchExplain) untouched.
+///
+/// A line that is absent is a phase that did not run, not a zero: a flat
+/// index has no `walk` and no `rerank`, a query without `FILTER` has no
+/// `filter`. Counts in the total are sums over the shards; times in the
+/// total are the slowest shard's, because the shards run in parallel and a
+/// sum would not be a duration anything waited for.
+fn render_explain(
+    name: &str,
+    l_requested: u32,
+    explained: &crate::shard::SearchExplain,
+    wall: Duration,
+) -> String {
+    use crate::shard::SearchBackend;
+    use skeg_vector::{EntryCache, SearchPlan};
+    use std::fmt::Write;
+
+    fn ms(ns: u64) -> String {
+        format!("{:.2}ms", ns as f64 / 1_000_000.0)
+    }
+    fn plan_name(plan: SearchPlan) -> &'static str {
+        match plan {
+            SearchPlan::Walk => "walk",
+            SearchPlan::ExactScan => "exact-scan",
+            SearchPlan::IvfRoute => "ivf-route",
+            SearchPlan::FlatScan => "flat-scan",
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "skeg explain v0 (unstable: lines, names and units may change between releases; not for \
+         programs)"
+    );
+    let Some((_, first)) = explained.shards.first() else {
+        let _ = writeln!(out, "index {name} shards 0");
+        let _ = writeln!(out, "total:");
+        let _ = writeln!(
+            out,
+            "  time merge {} wall {}",
+            ms(explained.merge_ns),
+            ms(wall.as_nanos() as u64)
+        );
+        return out;
+    };
+    let kind = QuantKind::from_wire(first.kind)
+        .and_then(|k| k.wire_name())
+        .unwrap_or("?");
+    let backend = match first.backend {
+        SearchBackend::Flat => "flat",
+        SearchBackend::Disk => "disk",
+    };
+    let _ = write!(out, "index {name} kind {kind} backend {backend}");
+    // Only a walk has an L; a scan, a route or a flat index says nothing.
+    if let Some(l) = first.l_used {
+        let _ = write!(out, " l {l}");
+        if l_requested == 0 {
+            let _ = write!(out, " (index default)");
+        } else if l != l_requested {
+            let _ = write!(out, " (clamped)");
+        }
+    }
+    let _ = writeln!(out, " k {} shards {}", first.k_used, explained.shards.len());
+
+    // Sums and maxima for the total. A phase no shard ran stays absent.
+    let (mut visited, mut reads, mut matched, mut candidates) = (0u64, 0u64, 0u64, 0u64);
+    let (mut t_filter, mut t_cand, mut t_rerank, mut t_delta, mut t_payload) =
+        (None::<u64>, 0u64, None::<u64>, None::<u64>, None::<u64>);
+    for (shard, st) in &explained.shards {
+        let _ = writeln!(out, "shard {shard}:");
+        let plan = st.engine.map(|e| e.plan);
+        if let Some(e) = st.engine {
+            match e.plan {
+                SearchPlan::Walk => {
+                    let cache = match e.entry_cache {
+                        EntryCache::Hit => "hit",
+                        EntryCache::Miss => "miss",
+                        EntryCache::NotConsulted => "off",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  walk visited {} segments {} candidates {} entry_cache {cache} \
+                         run_scan_fallback {}",
+                        e.visited, e.segments, e.candidates, e.run_scan_fallbacks
+                    );
+                }
+                SearchPlan::FlatScan => {
+                    let _ = write!(out, "  scan rows {}", e.candidates);
+                    if st.filter.is_none() {
+                        let _ = write!(out, " plan flat-scan");
+                    }
+                    let _ = writeln!(out);
+                }
+                SearchPlan::ExactScan | SearchPlan::IvfRoute => {}
+            }
+            if e.plan != SearchPlan::FlatScan {
+                let _ = writeln!(
+                    out,
+                    "  rerank reads {} budget {} adaptive_skips {}",
+                    e.rerank_reads, e.rerank_budget, e.adaptive_skips
+                );
+            }
+            visited += e.visited;
+            reads += e.rerank_reads;
+            candidates += e.candidates;
+        }
+        if let Some(f) = st.filter {
+            let share = if st.rows == 0 {
+                0.0
+            } else {
+                f.matched as f64 * 100.0 / st.rows as f64
+            };
+            let _ = write!(
+                out,
+                "  filter matched {} of {} ({share:.1}%) bytes {}",
+                f.matched,
+                st.rows,
+                f.matched * 8
+            );
+            if let Some(p) = plan {
+                let _ = write!(out, " plan {}", plan_name(p));
+            }
+            if let Some(e) = st.engine
+                && e.plan == SearchPlan::IvfRoute
+            {
+                let _ = write!(out, " shortlist {}", e.candidates);
+            }
+            let _ = writeln!(out);
+            matched += f.matched;
+        } else if plan == Some(SearchPlan::Walk) {
+            let _ = writeln!(out, "  plan walk");
+        }
+        let _ = write!(out, "  time");
+        if let Some(f) = st.filter {
+            let _ = write!(out, " filter {}", ms(f.eval_ns));
+            t_filter = Some(t_filter.unwrap_or(0).max(f.eval_ns));
+        }
+        if let Some(e) = st.engine {
+            // The candidate phase: the graph walk, or the scan of the match
+            // set (with the router's map and probe on the route).
+            let cand_ns = e.walk_ns + e.map_ns + e.route_ns + e.score_ns;
+            let phase = if e.plan == SearchPlan::Walk {
+                "walk"
+            } else {
+                "scan"
+            };
+            let _ = write!(out, " {phase} {}", ms(cand_ns));
+            t_cand = t_cand.max(cand_ns);
+            if e.plan != SearchPlan::FlatScan {
+                let _ = write!(out, " rerank {} delta {}", ms(e.rerank_ns), ms(e.delta_ns));
+                t_rerank = Some(t_rerank.unwrap_or(0).max(e.rerank_ns));
+                t_delta = Some(t_delta.unwrap_or(0).max(e.delta_ns));
+            }
+        }
+        if let Some(p) = st.payload_ns {
+            let _ = write!(out, " payload {}", ms(p));
+            t_payload = Some(t_payload.unwrap_or(0).max(p));
+        }
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(out, "total:");
+    // The counts follow the phases: no walk anywhere, no `visited`; no
+    // re-rank, no `rerank_reads`; no filter, no `matched`.
+    let _ = write!(out, " ");
+    if explained
+        .shards
+        .iter()
+        .any(|(_, st)| st.engine.is_some_and(|e| e.plan == SearchPlan::Walk))
+    {
+        let _ = write!(out, " visited {visited}");
+    }
+    let _ = write!(out, " candidates {candidates}");
+    if t_rerank.is_some() {
+        let _ = write!(out, " rerank_reads {reads}");
+    }
+    if t_filter.is_some() {
+        let _ = write!(out, " matched {matched}");
+    }
+    let _ = writeln!(out);
+    let _ = write!(out, "  time");
+    if let Some(t) = t_filter {
+        let _ = write!(out, " filter {}", ms(t));
+    }
+    let _ = write!(out, " candidates {}", ms(t_cand));
+    if let Some(t) = t_rerank {
+        let _ = write!(out, " rerank {}", ms(t));
+    }
+    if let Some(t) = t_delta {
+        let _ = write!(out, " delta {}", ms(t));
+    }
+    if let Some(t) = t_payload {
+        let _ = write!(out, " payload {}", ms(t));
+    }
+    let _ = writeln!(
+        out,
+        " merge {} wall {}",
+        ms(explained.merge_ns),
+        ms(wall.as_nanos() as u64)
+    );
+    out
 }
 
 /// `SKEG.VINDEX.INFO name`: the effective configuration of one index, as a
@@ -5937,5 +6185,387 @@ mod tests {
             }
             other => panic!("expected one filtered hit, got {other:?}"),
         }
+    }
+
+    // ── SKEG.VSEARCH ... EXPLAIN ─────────────────────────────────────────
+
+    /// An index with three payloaded rows, `L 37`, on the given backend.
+    async fn explain_fixture(backend: &str) -> (TempDir, ShardSet) {
+        let (dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        let mut form = vec!["docs", "4", "KIND", "tq2", "BACKEND", backend];
+        if backend == "disk" {
+            form.extend(["L", "37"]);
+        }
+        let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
+        assert!(
+            matches!(created, Frame::Simple(ref s) if s == "OK"),
+            "{created:?}"
+        );
+        for (id, payload) in [
+            (1, "lang=en topic=db"),
+            (2, "lang=it topic=db"),
+            (3, "lang=en"),
+        ] {
+            let set = skeg_vset(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from(id.to_string()),
+                    vec_arg(&[1.0, 0.0, 0.0, id as f32]),
+                    Bytes::from_static(b"PAYLOAD"),
+                    Bytes::from(payload),
+                ],
+                &shards,
+                tenant,
+                None,
+            )
+            .await;
+            assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
+        }
+        (dir, shards)
+    }
+
+    /// The two halves of an EXPLAIN reply: the hits and the text.
+    fn split_explain(reply: &Frame) -> (&Frame, String) {
+        let Frame::Array(parts) = reply else {
+            panic!("EXPLAIN answers an Array of two, got {reply:?}");
+        };
+        assert_eq!(parts.len(), 2, "hits and the text: {parts:?}");
+        let Frame::Bulk(text) = &parts[1] else {
+            panic!("the text is a Bulk string, got {:?}", parts[1]);
+        };
+        (&parts[0], String::from_utf8(text.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn explain_returns_the_same_hits_as_the_query_without_it() {
+        let (_dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        let q = vec_arg(&[1.0, 0.0, 0.0, 2.0]);
+        let forms: [Vec<Bytes>; 3] = [
+            vec![
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                q.clone(),
+            ],
+            vec![
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                q.clone(),
+                Bytes::from_static(b"WITHPAYLOAD"),
+            ],
+            vec![
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                q.clone(),
+                Bytes::from_static(b"FILTER"),
+                Bytes::from_static(b"lang=en"),
+                Bytes::from_static(b"WITHPAYLOAD"),
+            ],
+        ];
+        for form in &forms {
+            let plain = skeg_vsearch(form, &shards, tenant).await;
+            assert!(matches!(plain, Frame::Array(_)), "{plain:?}");
+            let mut with = form.clone();
+            with.push(Bytes::from_static(b"EXPLAIN"));
+            let explained = skeg_vsearch(&with, &shards, tenant).await;
+            let (hits, text) = split_explain(&explained);
+            assert_eq!(*hits, plain, "the hits are the query's own: {text}");
+            assert!(
+                text.starts_with("skeg explain v0 (unstable"),
+                "the first line declares the text unstable: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_says_which_l_the_walk_used_and_why() {
+        let (_dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        let q = vec_arg(&[1.0, 0.0, 0.0, 2.0]);
+        let form = |l: &'static str| {
+            vec![
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(l.as_bytes()),
+                q.clone(),
+                Bytes::from_static(b"EXPLAIN"),
+            ]
+        };
+        let (_, by_default) = split_explain(&skeg_vsearch(&form("0"), &shards, tenant).await);
+        assert!(by_default.contains(" l 37 (index default)"), "{by_default}");
+        let (_, explicit) = split_explain(&skeg_vsearch(&form("50"), &shards, tenant).await);
+        assert!(explicit.contains(" l 50 "), "{explicit}");
+        assert!(!explicit.contains("(index default)"), "{explicit}");
+        let (_, clamped) = split_explain(&skeg_vsearch(&form("9000"), &shards, tenant).await);
+        assert!(clamped.contains(" l 8192 (clamped)"), "{clamped}");
+    }
+
+    #[tokio::test]
+    async fn explain_names_the_plan_and_the_match_set_of_a_filter() {
+        let (_dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        let (_, text) = split_explain(
+            &skeg_vsearch(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from_static(b"3"),
+                    Bytes::from_static(b"0"),
+                    vec_arg(&[1.0, 0.0, 0.0, 2.0]),
+                    Bytes::from_static(b"FILTER"),
+                    Bytes::from_static(b"lang=en"),
+                    Bytes::from_static(b"EXPLAIN"),
+                ],
+                &shards,
+                tenant,
+            )
+            .await,
+        );
+        assert!(
+            text.contains("filter matched 2 of 3 (66.7%) bytes 16 plan exact-scan"),
+            "{text}"
+        );
+        assert!(text.contains("index docs kind tq2 backend disk"), "{text}");
+        assert!(text.contains("shards 1"), "{text}");
+        assert!(text.contains("\ntotal:\n"), "{text}");
+        assert!(text.contains(" wall "), "{text}");
+    }
+
+    #[tokio::test]
+    async fn explain_on_a_flat_index_has_no_walk_and_no_rerank_line() {
+        let (_dir, shards) = explain_fixture("flat").await;
+        let tenant = TenantId::ZERO;
+        let (_, text) = split_explain(
+            &skeg_vsearch(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from_static(b"3"),
+                    Bytes::from_static(b"0"),
+                    vec_arg(&[1.0, 0.0, 0.0, 2.0]),
+                    Bytes::from_static(b"EXPLAIN"),
+                ],
+                &shards,
+                tenant,
+            )
+            .await,
+        );
+        assert!(text.contains("backend flat"), "{text}");
+        assert!(text.contains("plan flat-scan"), "{text}");
+        assert!(
+            !text.contains("\n  walk "),
+            "a flat index has no walk: {text}"
+        );
+        assert!(
+            !text.contains("\n  rerank "),
+            "a flat index has no rerank: {text}"
+        );
+        assert!(
+            !text.contains("\n  filter "),
+            "no FILTER, no filter line: {text}"
+        );
+        assert!(
+            !text.contains("(index default)"),
+            "L does not apply to flat: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explain_twice_or_before_an_unknown_argument_is_refused_before_any_shard() {
+        // No index named `nope` exists: a refusal that reached a shard would
+        // say "not found" instead of naming the argument.
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        let q = vec_arg(&[1.0, 0.0, 0.0, 0.0]);
+        let twice = skeg_vsearch(
+            &[
+                Bytes::from_static(b"nope"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                q.clone(),
+                Bytes::from_static(b"EXPLAIN"),
+                Bytes::from_static(b"EXPLAIN"),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        let Frame::Error(message) = twice else {
+            panic!("EXPLAIN twice must be refused, got {twice:?}");
+        };
+        assert!(
+            message.contains("EXPLAIN") && message.contains("twice"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("not found"),
+            "refused before the shards: {message}"
+        );
+        let unknown = skeg_vsearch(
+            &[
+                Bytes::from_static(b"nope"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                q,
+                Bytes::from_static(b"EXPLAIN"),
+                Bytes::from_static(b"VERBOSE"),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        let Frame::Error(message) = unknown else {
+            panic!("an unknown argument must be refused, got {unknown:?}");
+        };
+        assert!(message.contains("VERBOSE"), "{message}");
+        assert!(
+            !message.contains("not found"),
+            "refused before the shards: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explain_on_a_filtered_search_does_not_claim_an_l() {
+        // Reported on 34fc6ca: the filtered path ignores l_search, yet the
+        // text said "l 8192 (clamped)" during an exact-scan. No walk, no L.
+        let (_dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        let (_, text) = split_explain(
+            &skeg_vsearch(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from_static(b"3"),
+                    Bytes::from_static(b"9000"),
+                    vec_arg(&[1.0, 0.0, 0.0, 2.0]),
+                    Bytes::from_static(b"FILTER"),
+                    Bytes::from_static(b"lang=en"),
+                    Bytes::from_static(b"EXPLAIN"),
+                ],
+                &shards,
+                tenant,
+            )
+            .await,
+        );
+        assert!(text.contains("plan exact-scan"), "{text}");
+        assert!(!text.contains(" l "), "a scan uses no L: {text}");
+        assert!(!text.contains("(clamped)"), "{text}");
+        assert!(!text.contains("(index default)"), "{text}");
+    }
+
+    #[test]
+    fn explain_render_claims_no_l_on_an_ivf_route_and_no_payload_unless_attached() {
+        // The route is the other plan with no walk; a 14k-row fixture is
+        // the engine's test, the renderer is exercised on its input.
+        use crate::shard::{FilterStats, SearchBackend, SearchExplain, ShardSearchStats};
+        use skeg_vector::{SearchPlan, SearchStats};
+        let engine = SearchStats {
+            plan: SearchPlan::IvfRoute,
+            candidates: 4096,
+            rerank_budget: 80,
+            rerank_reads: 80,
+            l_effective: 37,
+            ..SearchStats::default()
+        };
+        let shard = ShardSearchStats {
+            kind: 2,
+            backend: SearchBackend::Disk,
+            l_index: 37,
+            l_used: None,
+            k_used: 10,
+            rows: 14_000,
+            engine: Some(engine),
+            filter: Some(FilterStats {
+                matched: 14_000,
+                eval_ns: 400_000,
+            }),
+            payload_ns: None,
+        };
+        let explained = SearchExplain {
+            shards: vec![(0, shard)],
+            merge_ns: 50_000,
+            wall_ns: 5_000_000,
+        };
+        let text = render_explain("docs", 9000, &explained, Duration::from_millis(6));
+        assert!(text.contains("plan ivf-route shortlist 4096"), "{text}");
+        assert!(!text.contains(" l "), "a route uses no L: {text}");
+        assert!(
+            !text.contains("payload"),
+            "no WITHPAYLOAD, no payload phase: {text}"
+        );
+        let attached = SearchExplain {
+            shards: vec![(
+                0,
+                ShardSearchStats {
+                    payload_ns: Some(120_000),
+                    ..shard
+                },
+            )],
+            ..explained
+        };
+        let text = render_explain("docs", 9000, &attached, Duration::from_millis(6));
+        assert!(
+            text.contains(
+                "  time filter 0.40ms scan 0.00ms rerank 0.00ms delta 0.00ms payload 0.12ms\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(" payload 0.12ms merge 0.05ms wall 6.00ms\n"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explain_reports_the_payload_phase_only_with_withpayload() {
+        let (_dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        let q = vec_arg(&[1.0, 0.0, 0.0, 2.0]);
+        let plain = vec![
+            Bytes::from_static(b"docs"),
+            Bytes::from_static(b"3"),
+            Bytes::from_static(b"0"),
+            q.clone(),
+            Bytes::from_static(b"EXPLAIN"),
+        ];
+        let (_, without) = split_explain(&skeg_vsearch(&plain, &shards, tenant).await);
+        assert!(!without.contains("payload"), "{without}");
+        let mut with = plain.clone();
+        with.insert(4, Bytes::from_static(b"WITHPAYLOAD"));
+        let (_, attached) = split_explain(&skeg_vsearch(&with, &shards, tenant).await);
+        assert_eq!(
+            attached.matches(" payload ").count(),
+            2,
+            "one per shard and one in the total: {attached}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explain_profiles_a_flat_scan_with_its_rows_and_its_time() {
+        // Reported on 34fc6ca: the flat backend had a plan name and nothing
+        // else. A scan has a size and a duration.
+        let (_dir, shards) = explain_fixture("flat").await;
+        let tenant = TenantId::ZERO;
+        let (_, text) = split_explain(
+            &skeg_vsearch(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from_static(b"3"),
+                    Bytes::from_static(b"0"),
+                    vec_arg(&[1.0, 0.0, 0.0, 2.0]),
+                    Bytes::from_static(b"EXPLAIN"),
+                ],
+                &shards,
+                tenant,
+            )
+            .await,
+        );
+        assert!(text.contains("  scan rows 3 plan flat-scan\n"), "{text}");
+        assert!(text.contains("  time scan "), "{text}");
+        assert!(
+            !text.contains("rerank"),
+            "a flat scan has no rerank: {text}"
+        );
     }
 }

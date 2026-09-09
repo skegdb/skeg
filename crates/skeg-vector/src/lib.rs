@@ -102,9 +102,9 @@ pub use tq1_control::{SHADOW_EVERY, Tq1ProxyController};
 pub use turboquant::{FastRotation, Rotation, TurboQuant1, TurboQuant2, TurboQuant4};
 pub use vamana::{
     ConsolidateBuilt, ConsolidateJob, ConsolidatePace, DeletePatchBuilt, DeletePatchJob,
-    DiskVamanaIndex, FinishOutcome, FinishResult, FlushBuilt, FlushJob, IvfBuilt, IvfJob,
-    LiveSample, MAX_L_SEARCH, MaintenanceKind, PayloadRef, RunMergeBuilt, RunMergeJob,
-    SpeedAlreadySet, VamanaConfig, VamanaIndex, build_phase_times_ns, reset_build_phase_times,
-    run_vacuum_debt, set_speed_enabled,
+    DiskVamanaIndex, EntryCache, FinishOutcome, FinishResult, FlushBuilt, FlushJob, IvfBuilt,
+    IvfJob, LiveSample, MAX_L_SEARCH, MaintenanceKind, PayloadRef, RunMergeBuilt, RunMergeJob,
+    SearchPlan, SearchStats, SpeedAlreadySet, VamanaConfig, VamanaIndex, build_phase_times_ns,
+    reset_build_phase_times, run_vacuum_debt, set_speed_enabled,
 };
 pub use visited::VisitedBitset;

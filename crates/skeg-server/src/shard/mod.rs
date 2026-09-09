@@ -98,6 +98,7 @@ use registry::{VINDEX_REGISTRY, VINDEX_REGISTRY_V2_MAGIC, write_registry};
 mod reshard;
 mod tenant;
 mod vector;
+pub use vector::SearchExplain;
 mod vindex;
 mod worker;
 use parking_lot::{Mutex, RwLock};
@@ -501,6 +502,9 @@ enum VectorBackend {
     Flat(Box<FlatIndex>),
     Disk(Box<DiskVamanaIndex>),
 }
+
+/// A backend search's answer: the hits and, on disk, the engine's probes.
+type BackendHits = std::io::Result<(Vec<(u64, f32)>, Option<skeg_vector::SearchStats>)>;
 
 impl VectorBackend {
     fn dim(&self) -> usize {
@@ -906,13 +910,7 @@ impl VectorBackend {
     /// quantized scan of `s`; a larger one is IVF-routed to the query-nearest
     /// matching cells (sub-linear, scales to 1M/10M), then f32-reranked. Both
     /// bound the disk reads to `k*8`, unlike a raw scan that goes O(|s|).
-    fn filtered_search(
-        &self,
-        query: &[f32],
-        k: usize,
-        _l_search: u32,
-        s: &[u64],
-    ) -> std::io::Result<Vec<(u64, f32)>> {
+    fn filtered_search(&self, query: &[f32], k: usize, _l_search: u32, s: &[u64]) -> BackendHits {
         const RERANK: usize = 8;
         let k = k.min(MAX_VSEARCH_K);
         let rerank = (k * RERANK).max(64);
@@ -924,24 +922,28 @@ impl VectorBackend {
                         format!("query has {} dims, index has {}", query.len(), i.dim()),
                     ));
                 }
-                Ok(i.score_ids(query, s, k))
+                let t0 = std::time::Instant::now();
+                let hits = i.score_ids(query, s, k);
+                Ok((hits, Some(flat_scan_stats(s.len(), t0))))
             }
-            VectorBackend::Disk(i) => i.search_filtered_hybrid(query, s, k, rerank),
+            VectorBackend::Disk(i) => i
+                .search_filtered_hybrid_stats(query, s, k, rerank)
+                .map(|(h, st)| (h, Some(st))),
         }
     }
 
-    fn search(
-        &mut self,
-        query: &[f32],
-        k: usize,
-        l_search: u32,
-    ) -> std::io::Result<Vec<(u64, f32)>> {
-        // `k` and `l_search` are attacker-controlled wire fields. On the Disk
-        // backend `l_search` becomes the beam width, sized straight into a
-        // `SmallVec::with_capacity`, so an unclamped `u32::MAX` requests tens of
-        // GiB and (panic=abort) takes down the whole server on one packet.
-        let k = k.min(MAX_VSEARCH_K);
-        let l_search = l_search.min(MAX_VSEARCH_L_SEARCH);
+    /// The `(k, l_search)` a search runs with: the wire fields clamped to
+    /// what one request may ask for. `k` and `l_search` are
+    /// attacker-controlled; on the Disk backend `l_search` becomes the beam
+    /// width, sized straight into a `SmallVec::with_capacity`, so an
+    /// unclamped `u32::MAX` requests tens of GiB and (panic=abort) takes
+    /// down the whole server on one packet.
+    fn clamp_search(k: usize, l_search: u32) -> (usize, u32) {
+        (k.min(MAX_VSEARCH_K), l_search.min(MAX_VSEARCH_L_SEARCH))
+    }
+
+    fn search(&mut self, query: &[f32], k: usize, l_search: u32) -> BackendHits {
+        let (k, l_search) = Self::clamp_search(k, l_search);
         match self {
             // Flat is brute-force: no search-list, l_search does not apply.
             VectorBackend::Flat(i) => {
@@ -951,10 +953,25 @@ impl VectorBackend {
                         format!("query has {} dims, index has {}", query.len(), i.dim()),
                     ));
                 }
-                Ok(i.search(query, k))
+                let t0 = std::time::Instant::now();
+                let hits = i.search(query, k);
+                Ok((hits, Some(flat_scan_stats(i.len(), t0))))
             }
-            VectorBackend::Disk(i) => i.search_with_l(query, k, l_search as usize),
+            VectorBackend::Disk(i) => i
+                .search_with_l_stats(query, k, l_search as usize)
+                .map(|(h, st)| (h, Some(st))),
         }
+    }
+}
+
+/// The probes of a flat scan: the rows it compared and how long it took.
+/// The flat backend has no walk and no re-rank, so nothing else applies.
+fn flat_scan_stats(rows: usize, started: std::time::Instant) -> skeg_vector::SearchStats {
+    skeg_vector::SearchStats {
+        plan: skeg_vector::SearchPlan::FlatScan,
+        candidates: rows as u64,
+        score_ns: started.elapsed().as_nanos() as u64,
+        ..skeg_vector::SearchStats::default()
     }
 }
 
@@ -1348,7 +1365,57 @@ enum ShardReq {
         /// Optional payload filter. When set, the search is the exact
         /// brute-force over the matching id set instead of the ANN walk.
         filter: Option<Filter>,
+        /// Report what the search did, for `EXPLAIN`. The probes are
+        /// taken either way; this only asks for them back.
+        explain: bool,
     },
+}
+
+/// What one shard's fragment of a search did, for `EXPLAIN`. Read off the
+/// same [`skeg_vector::SearchStats`] the telemetry counters are published
+/// from, plus the two phases the worker owns: the filter's evaluation and
+/// the payload attach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShardSearchStats {
+    /// The index's effective tier (wire code, see `QuantKind::from_wire`).
+    pub kind: u8,
+    pub backend: SearchBackend,
+    /// The index's own `L` (disk only).
+    pub l_index: u32,
+    /// The `L` the walk ran with: the request's after the request-side
+    /// clamp, or the index's own when the request passed `0`. `None` when
+    /// no walk ran: a filtered scan or route, a flat index, an empty one.
+    pub l_used: Option<u32>,
+    /// The `k` the shard searched with after the request-side clamp.
+    pub k_used: usize,
+    /// Rows the shard holds for this index.
+    pub rows: u64,
+    /// The engine's probes: the walk or the hybrid plan on disk, the
+    /// timed scan on flat. `None` only when the search returned before
+    /// running (no rows, `k` of zero).
+    pub engine: Option<skeg_vector::SearchStats>,
+    pub filter: Option<FilterStats>,
+    /// Attaching the hits' payload blobs; `None` without `WITHPAYLOAD`,
+    /// when no blob is read.
+    pub payload_ns: Option<u64>,
+}
+
+/// Which backend answered a search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchBackend {
+    #[default]
+    Flat,
+    Disk,
+}
+
+/// The filter phase of a search on one shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterStats {
+    /// Ids the filter matched: the match set the search then scored, held
+    /// in RAM as a sorted `Vec<u64>` (`matched * 8` bytes).
+    pub matched: u64,
+    /// Evaluating the filter over the payload index.
+    pub eval_ns: u64,
 }
 
 /// Who gives a tenant its vector-quota slots back when an index is dropped.
@@ -1623,8 +1690,9 @@ enum ShardResp {
     /// VSEARCH result for this shard's fragment: `(vec_id, cosine, payload,
     /// version)` hits. `payload` is `Some` only when the request set
     /// `want_payload`; otherwise always `None`, so the non-payload path
-    /// encodes identically.
-    Vsearch(Vec<VsearchHit>),
+    /// encodes identically. The stats are `Some` only when the request asked
+    /// for `explain`.
+    Vsearch(Vec<VsearchHit>, Option<ShardSearchStats>),
     /// Evict result: `true` if an entry was present and removed, `false` if it
     /// was already absent (evicted or never open) on this shard.
     Evicted(bool),
@@ -1660,7 +1728,7 @@ struct ShardMsg {
     reply: oneshot::Sender<ShardResp>,
 }
 
-type VsearchResult = Result<Vec<(u64, f32)>, String>;
+type VsearchResult = Result<(Vec<(u64, f32)>, ShardSearchStats), String>;
 type VsearchTask = Box<dyn FnOnce() -> VsearchResult + Send>;
 
 struct VsearchJob {
@@ -2247,7 +2315,7 @@ fn search_vindex(
     k: usize,
     l_search: u32,
     filter: &Option<Filter>,
-) -> Result<Vec<(u64, f32)>, String> {
+) -> Result<(Vec<(u64, f32)>, ShardSearchStats), String> {
     if idx.backend.dim() != query.len() {
         return Err(format!(
             "vindex '{name}' dim {} but query has {}",
@@ -2255,16 +2323,51 @@ fn search_vindex(
             query.len()
         ));
     }
-    if let Some(f) = filter {
+    let (k_used, l_clamped) = VectorBackend::clamp_search(k, l_search);
+    let (backend, l_index) = match &idx.backend {
+        VectorBackend::Flat(_) => (SearchBackend::Flat, 0),
+        VectorBackend::Disk(i) => (SearchBackend::Disk, i.l_search() as u32),
+    };
+    let mut stats = ShardSearchStats {
+        kind: idx.kind,
+        backend,
+        l_index,
+        l_used: None,
+        k_used,
+        rows: idx.backend.len() as u64,
+        engine: None,
+        filter: None,
+        payload_ns: None,
+    };
+    let (hits, engine) = if let Some(f) = filter {
+        let t0 = std::time::Instant::now();
         let s = f.evaluate(&idx.payload);
+        stats.filter = Some(FilterStats {
+            matched: s.len() as u64,
+            eval_ns: t0.elapsed().as_nanos() as u64,
+        });
         idx.backend
             .filtered_search(query, k, l_search, &s)
-            .map_err(|e| format!("vsearch failed: {e}"))
+            .map_err(|e| format!("vsearch failed: {e}"))?
     } else {
         idx.backend
             .search(query, k, l_search)
-            .map_err(|e| format!("vsearch failed: {e}"))
-    }
+            .map_err(|e| format!("vsearch failed: {e}"))?
+    };
+    // Only a walk uses an L; the engine says which one it resolved to,
+    // and the request-side clamp is visible from `l_clamped`. A scan, a
+    // route or a flat index claims none.
+    stats.l_used = engine
+        .filter(|e| e.plan == skeg_vector::SearchPlan::Walk)
+        .map(|e| e.l_effective as u32);
+    debug_assert!(
+        stats
+            .l_used
+            .is_none_or(|l| l == if l_clamped == 0 { l_index } else { l_clamped }),
+        "the engine's L is the request's after the clamp"
+    );
+    stats.engine = engine;
+    Ok((hits, stats))
 }
 
 /// Attach each hit's stored payload when `want_payload`, else leave it `None`.
@@ -4104,13 +4207,17 @@ mod tests {
             .submit(move || {
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
-                Ok(Vec::new())
+                Ok((Vec::new(), ShardSearchStats::default()))
             })
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
-        let second = pool.submit(|| Ok(Vec::new())).unwrap();
-        let err = pool.submit(|| Ok(Vec::new())).unwrap_err();
+        let second = pool
+            .submit(|| Ok((Vec::new(), ShardSearchStats::default())))
+            .unwrap();
+        let err = pool
+            .submit(|| Ok((Vec::new(), ShardSearchStats::default())))
+            .unwrap_err();
         assert_eq!(err, "vsearch queue is full");
 
         release_tx.send(()).unwrap();
@@ -4132,7 +4239,7 @@ mod tests {
                 pool.submit(move || {
                     entered_tx.send(()).unwrap();
                     barrier.wait();
-                    Ok(Vec::new())
+                    Ok((Vec::new(), ShardSearchStats::default()))
                 })
                 .unwrap(),
             );

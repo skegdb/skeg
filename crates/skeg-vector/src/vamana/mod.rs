@@ -54,6 +54,7 @@ mod format;
 mod ivf;
 mod lsm;
 mod search;
+pub mod stats;
 mod wal;
 
 pub use build::{build_phase_times_ns, reset_build_phase_times};
@@ -71,6 +72,7 @@ use format::{
     write_tier_cache,
 };
 
+pub use stats::{EntryCache, SearchPlan, SearchStats};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
@@ -3164,12 +3166,13 @@ impl DiskVamanaIndex {
         rows: &[VecId],
         k: usize,
         rerank: usize,
-    ) -> io::Result<Vec<(u64, f32)>> {
-        skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchHybrid);
-        skeg_telemetry::add_counter(
-            skeg_telemetry::Counter::VsearchHybridScored,
-            rows.len() as u64,
-        );
+    ) -> io::Result<(Vec<(u64, f32)>, SearchStats)> {
+        let mut stats = SearchStats {
+            plan: SearchPlan::ExactScan,
+            candidates: rows.len() as u64,
+            rerank_budget: rerank.max(k) as u64,
+            ..SearchStats::default()
+        };
         let phase_t0 = Instant::now();
         let base_code = self.base.quant.quantize_query(query);
         let mut cand: Vec<(i32, VecId)> = Vec::with_capacity(rows.len());
@@ -3177,30 +3180,23 @@ impl DiskVamanaIndex {
             let p = self.base.quant.proxy_rescore(row as usize, &base_code);
             cand.push((p, row));
         }
-        skeg_telemetry::add_counter(
-            skeg_telemetry::Counter::VsearchHybridScoreNanos,
-            phase_t0.elapsed().as_nanos() as u64,
-        );
+        stats.score_ns = phase_t0.elapsed().as_nanos() as u64;
         let phase_t0 = Instant::now();
         let take = rerank.max(k);
         if cand.len() > take {
             cand.select_nth_unstable_by(take, |a, b| b.0.cmp(&a.0));
             cand.truncate(take);
         }
-        let rerank_rows = cand.len() as u64;
+        stats.rerank_reads = cand.len() as u64;
         let mut scored: Vec<(f32, u64)> = Vec::with_capacity(cand.len());
         for (_p, row) in cand {
             let v = self.read_vector(&self.base, row)?;
             scored.push((cosine_f32(query, &v), self.base.ids[row as usize]));
         }
-        skeg_telemetry::add_counter(
-            skeg_telemetry::Counter::VsearchHybridRerankNanos,
-            phase_t0.elapsed().as_nanos() as u64,
-        );
-        skeg_telemetry::add_counter(skeg_telemetry::Counter::VsearchHybridReads, rerank_rows);
+        stats.rerank_ns = phase_t0.elapsed().as_nanos() as u64;
         scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         scored.truncate(k);
-        Ok(scored.into_iter().map(|(s, id)| (id, s)).collect())
+        Ok((scored.into_iter().map(|(s, id)| (id, s)).collect(), stats))
     }
 
     pub fn score_ids_quantized(
@@ -3210,14 +3206,34 @@ impl DiskVamanaIndex {
         k: usize,
         rerank: usize,
     ) -> io::Result<Vec<(u64, f32)>> {
-        if k == 0 {
-            return Ok(Vec::new());
+        let (hits, stats) = self.score_ids_quantized_stats(query, ids, k, rerank)?;
+        if k != 0 {
+            stats.record();
         }
-        skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchHybrid);
-        skeg_telemetry::add_counter(
-            skeg_telemetry::Counter::VsearchHybridScored,
-            ids.len() as u64,
-        );
+        Ok(hits)
+    }
+
+    /// [`score_ids_quantized`](Self::score_ids_quantized) with the
+    /// [`SearchStats`] of the scan, NOT yet published: the caller that
+    /// composes a plan around it (the hybrid router) adds its own phases
+    /// and records once.
+    fn score_ids_quantized_stats(
+        &self,
+        query: &[f32],
+        ids: &[u64],
+        k: usize,
+        rerank: usize,
+    ) -> io::Result<(Vec<(u64, f32)>, SearchStats)> {
+        let mut stats = SearchStats {
+            plan: SearchPlan::ExactScan,
+            candidates: ids.len() as u64,
+            rerank_budget: rerank.max(k) as u64,
+            ..SearchStats::default()
+        };
+        if k == 0 {
+            stats.candidates = 0;
+            return Ok((Vec::new(), stats));
+        }
         let phase_t0 = Instant::now();
         // Per-segment query code; proxy_rescore gives the asym-quality ordering.
         let base_code = self.base.quant.quantize_query(query);
@@ -3272,10 +3288,7 @@ impl DiskVamanaIndex {
                 }
             }
         }
-        skeg_telemetry::add_counter(
-            skeg_telemetry::Counter::VsearchHybridScoreNanos,
-            phase_t0.elapsed().as_nanos() as u64,
-        );
+        stats.score_ns = phase_t0.elapsed().as_nanos() as u64;
         let phase_t0 = Instant::now();
         // Keep the top `rerank` by proxy (higher = closer), then f32-rerank them.
         let take = rerank.max(k);
@@ -3283,7 +3296,7 @@ impl DiskVamanaIndex {
             cand.select_nth_unstable_by(take, |a, b| b.0.cmp(&a.0));
             cand.truncate(take);
         }
-        let rerank_rows = cand.len() as u64;
+        stats.rerank_reads = cand.len() as u64;
         for (_p, seg_idx, row) in cand {
             let seg = if seg_idx == 0 {
                 &self.base
@@ -3293,14 +3306,10 @@ impl DiskVamanaIndex {
             let v = self.read_vector(seg, row)?;
             scored.push((cosine_f32(query, &v), seg.ids[row as usize]));
         }
-        skeg_telemetry::add_counter(
-            skeg_telemetry::Counter::VsearchHybridRerankNanos,
-            phase_t0.elapsed().as_nanos() as u64,
-        );
-        skeg_telemetry::add_counter(skeg_telemetry::Counter::VsearchHybridReads, rerank_rows);
+        stats.rerank_ns = phase_t0.elapsed().as_nanos() as u64;
         scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         scored.truncate(k);
-        Ok(scored.into_iter().map(|(s, id)| (id, s)).collect())
+        Ok((scored.into_iter().map(|(s, id)| (id, s)).collect(), stats))
     }
 
     /// Insert or overwrite the vector for `id`. The vector lands in the in-RAM

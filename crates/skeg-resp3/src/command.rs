@@ -175,8 +175,9 @@ pub enum Command {
     SkegVdel {
         args: Vec<Bytes>,
     },
-    /// `SKEG.VSEARCH name k l_search vector [WITHPAYLOAD] [FILTER expr]`.
-    /// Arity 4 to 7; the handler validates the optional tail tokens.
+    /// `SKEG.VSEARCH name k l_search vector [WITHPAYLOAD] [FILTER expr]
+    /// [EXPLAIN]`. Arity 4 to 8; the handler validates the optional tail
+    /// tokens.
     SkegVsearch {
         args: Vec<Bytes>,
     },
@@ -561,13 +562,13 @@ fn parse_skeg(verb: &str, args: Vec<Bytes>, raw_name: String) -> Result<Command,
             Ok(Command::SkegVget { args })
         }
         "VSEARCH" => {
-            // `name k l_search vector` plus optional trailing `WITHPAYLOAD`
-            // and/or `FILTER <expr>` (in either order); the handler validates
-            // the tail tokens.
-            if !(4..=7).contains(&args.len()) {
+            // `name k l_search vector` plus optional trailing `WITHPAYLOAD`,
+            // `FILTER <expr>` and/or `EXPLAIN` (in any order); the handler
+            // validates the tail tokens.
+            if !(4..=8).contains(&args.len()) {
                 return Err(CommandError::WrongAritySkeg {
                     command: "SKEG.VSEARCH",
-                    want: "name k l_search vector [WITHPAYLOAD] [FILTER expr]",
+                    want: "name k l_search vector [WITHPAYLOAD] [FILTER expr] [EXPLAIN]",
                 });
             }
             Ok(Command::SkegVsearch { args })
@@ -1715,11 +1716,46 @@ mod tests {
     }
 
     #[test]
+    fn skeg_vsearch_takes_up_to_eight_arguments_for_explain() {
+        let eight = arr(&[
+            b"SKEG.VSEARCH",
+            b"docs",
+            b"5",
+            b"0",
+            b"\x00\x00\x80\x3f",
+            b"WITHPAYLOAD",
+            b"FILTER",
+            b"lang=en",
+            b"EXPLAIN",
+        ]);
+        assert!(matches!(
+            parse_command(eight),
+            Ok(Command::SkegVsearch { .. })
+        ));
+        let nine = arr(&[
+            b"SKEG.VSEARCH",
+            b"docs",
+            b"5",
+            b"0",
+            b"\x00\x00\x80\x3f",
+            b"WITHPAYLOAD",
+            b"FILTER",
+            b"lang=en",
+            b"EXPLAIN",
+            b"EXPLAIN",
+        ]);
+        assert!(matches!(
+            parse_command(nine),
+            Err(CommandError::WrongAritySkeg { .. })
+        ));
+    }
+
+    #[test]
     fn skeg_vsearch_wrong_arity_error_string() {
         let err = parse_command(arr(&[b"SKEG.VSEARCH", b"x"])).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "wrong number of arguments for 'SKEG.VSEARCH'; want name k l_search vector [WITHPAYLOAD] [FILTER expr]"
+            "wrong number of arguments for 'SKEG.VSEARCH'; want name k l_search vector [WITHPAYLOAD] [FILTER expr] [EXPLAIN]"
         );
     }
 
