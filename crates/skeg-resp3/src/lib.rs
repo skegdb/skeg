@@ -29,7 +29,7 @@ pub mod handlers;
 pub mod parser;
 pub mod version;
 
-pub use command::{Command, CommandError, HelloArgs, parse_command};
+pub use command::{Command, CommandError, HelloArgs, VINDEX_CREATE_KEYWORDS, parse_command};
 pub use connection::ConnectionState;
 pub use decoder::FrameDecoder;
 pub use encoder::encode_frame;

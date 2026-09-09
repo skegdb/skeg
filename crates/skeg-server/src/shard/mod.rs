@@ -108,6 +108,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+#[cfg(test)]
+pub(crate) use worker::vindex::generation_millis;
 
 /// Monotonic milliseconds since process start. Cheap; used to stamp a vindex's
 /// `last_access` for the tiering controller's LRU ordering.
@@ -374,7 +376,7 @@ type VectorEntry = Arc<RwLock<Vindex>>;
 type VindexSet = HashMap<String, VectorEntry>;
 
 /// Query-time search list size for a disk Vamana index.
-const VAMANA_L_SEARCH: usize = 100;
+pub(crate) const VAMANA_L_SEARCH: usize = 100;
 
 /// A VINDEX is backed either by an in-RAM `FlatIndex` or by an on-disk
 /// Vamana graph (`DiskVamanaIndex`) - f32 vectors on disk, graph + int8
@@ -621,6 +623,24 @@ impl VectorBackend {
         match self {
             VectorBackend::Flat(i) => i.live_ids_with_versions(),
             VectorBackend::Disk(i) => i.live_ids_with_versions(),
+        }
+    }
+
+    /// Whether the maintenance ladder still owes this index work; a flat
+    /// index has no ladder and nothing to fold.
+    fn has_unfolded_state(&self) -> bool {
+        match self {
+            VectorBackend::Flat(_) => false,
+            VectorBackend::Disk(i) => i.has_unfolded_state(),
+        }
+    }
+
+    /// A bounded sample of live ids; see the disk index's method for the
+    /// contract on what is visited.
+    fn sample_live_ids_with_versions(&self, limit: usize) -> skeg_vector::LiveSample {
+        match self {
+            VectorBackend::Flat(i) => i.sample_live_ids_with_versions(limit),
+            VectorBackend::Disk(i) => i.sample_live_ids_with_versions(limit),
         }
     }
 
@@ -1055,6 +1075,13 @@ pub enum ShardError {
 
 enum ShardReq {
     /// Observe readiness without loading anything or using process-global telemetry.
+    /// Run one maintenance tick for the index with a flush threshold of one
+    /// row: a test's deterministic flush, off the idle timer. Answers
+    /// `Count(1)` when a flush ran, `Count(0)` otherwise.
+    #[cfg(test)]
+    FlushNow {
+        name: String,
+    },
     #[cfg(test)]
     PayloadLoaded {
         name: String,
@@ -1115,6 +1142,9 @@ enum ShardReq {
         dim: usize,
         kind: QuantKind,
         disk: bool,
+        /// The search list length written into the index's header; the
+        /// default unless the create said `L`.
+        l_search: usize,
         /// Which incarnation of this name is being created. Minted ONCE, by
         /// the coordinator, so every shard records the same one: a
         /// per-shard mint would give the same logical index a different
@@ -1141,6 +1171,19 @@ enum ShardReq {
     /// Enumerate VINDEXes known to this shard. Replicated across all
     /// shards so callers can ask any one shard.
     VindexList,
+    /// Whether this shard holds the index, resident or in its registry,
+    /// without opening it: the probe a create runs before it fans out.
+    VindexExists {
+        name: String,
+    },
+    /// The effective configuration of one index on this shard, with this
+    /// shard's share of the payload sample budget (rows and bytes), so the
+    /// whole INFO stays within one budget however many shards there are.
+    VindexInfo {
+        name: String,
+        sample_rows: usize,
+        sample_bytes: usize,
+    },
     /// Integrity report for one vindex (the operator's fsck).
     VindexCheck {
         name: String,
@@ -1328,6 +1371,74 @@ enum DropCredit {
     Coordinator,
 }
 
+/// One shard's reading of `SKEG.VINDEX.INFO`; the coordinator sums the
+/// counts and sizes across shards, checks that the configuration agrees,
+/// and unions the payload samples.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VindexInfoRow {
+    pub dim: u32,
+    pub kind: u8,
+    pub backend: u8,
+    /// Graph max out-degree and search list length; 0 for a flat index.
+    pub r: u32,
+    pub l: u32,
+    /// The generation this shard holds the index under; every shard must
+    /// hold the same one.
+    pub generation: u128,
+    pub count: u64,
+    pub delta: u64,
+    pub runs: u64,
+    pub tombs: u64,
+    pub base: u64,
+    /// The engine's own answer to "is there anything left to fold": delta,
+    /// a flush in flight, runs, tombstones. Not derived from the counts
+    /// above, which cannot see a flush between its begin and its finish.
+    pub dirty: bool,
+    /// Bytes of the index's files on this shard; `None` when the walk could
+    /// not read every entry, so that a partial figure is never a figure.
+    pub bytes_disk: Option<u64>,
+    pub bytes_ram: u64,
+    /// Unix milliseconds the index's generation was minted; 0 for a legacy
+    /// generation recorded before generations existed.
+    pub created_ms: u64,
+    /// Unix milliseconds of the live base graph's last write, a filesystem
+    /// timestamp; 0 while there is no base with rows in it.
+    pub base_written_ms: u64,
+    /// Live rows the sample looked at, and how many of those had a payload
+    /// blob read. A row with no payload counts in the first and not the
+    /// second; a read the store refused sets `sample_incomplete` instead.
+    pub rows_considered: u64,
+    pub payload_rows: u64,
+    /// A payload read failed, or the byte budget stopped the sample early:
+    /// the figures below describe less than `rows_considered` says.
+    pub sample_incomplete: bool,
+    /// Payload fields observed in the sample: (field, the distinct values
+    /// seen, capped at `INFO_MAX_VALUES_PER_FIELD`, whether the cap was hit).
+    pub fields: Vec<(String, Vec<String>, bool)>,
+    /// More fields were observed than `INFO_MAX_FIELDS` and are not listed.
+    pub fields_truncated: bool,
+}
+
+/// Whether a shard holds an index, from its resident map and its registry
+/// and nothing else: no open, no reopen. `Unreadable` is a registry that
+/// will not parse, which is not "absent".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VindexPresence {
+    Absent,
+    Present,
+    Unreadable(String),
+}
+
+/// What a shard answers to `SKEG.VINDEX.INFO`. Three answers, because two
+/// of them look alike from outside and must not: an index this shard was
+/// never told about, and one it was told about and cannot open.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VindexInfoAnswer {
+    Absent,
+    Present(Box<VindexInfoRow>),
+    Unreadable(String),
+}
+
 /// One VINDEX row as the shards report it: identity plus the LSM debt the
 /// maintenance ladder acts on. `n_vectors`/`delta`/`run_rows`/`tombs`/`base`
 /// sum across shards; `runs` sums too (total run segments held).
@@ -1486,6 +1597,8 @@ enum ShardResp {
     Stats(u64, u64, u64, u64),
     /// `(name, dim, kind_wire_byte, backend_wire_byte, n_vectors)` per VINDEX.
     VindexList(Vec<VindexRow>),
+    VindexInfo(VindexInfoAnswer),
+    VindexExists(VindexPresence),
     /// Flattened row-major sample rows plus their dim.
     Sample(Vec<f32>, u32),
     /// A reshard batch: (id, vector, payload, owner, version) plus the resume

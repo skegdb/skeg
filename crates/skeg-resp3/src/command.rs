@@ -100,6 +100,10 @@ pub enum Command {
     // ── SKEG.* vector namespace ─────────────────────────────────────
     /// `SKEG.VINDEX.LIST` - enumerate vindexes for the calling tenant.
     SkegVindexList,
+    /// `SKEG.VINDEX.INFO name` - the effective configuration of one index.
+    SkegVindexInfo {
+        name: Bytes,
+    },
     /// `SKEG.CHECK <index>` - integrity report for one index.
     SkegCheck {
         args: Vec<Bytes>,
@@ -236,6 +240,17 @@ pub struct HelloArgs {
     pub auth: Option<(String, String)>,
     /// Client name from the `SETNAME` clause.
     pub setname: Option<String>,
+}
+
+/// The keywords of `SKEG.VINDEX.CREATE`'s pair form, case-insensitive. One
+/// list, here, so the arity check and the dispatcher agree on what tells
+/// the two forms apart.
+pub const VINDEX_CREATE_KEYWORDS: [&str; 4] = ["KIND", "BACKEND", "L", "IFNOTEXISTS"];
+
+fn is_vindex_create_keyword(arg: &[u8]) -> bool {
+    VINDEX_CREATE_KEYWORDS
+        .iter()
+        .any(|k| arg.eq_ignore_ascii_case(k.as_bytes()))
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -395,14 +410,36 @@ fn parse_skeg(verb: &str, args: Vec<Bytes>, raw_name: String) -> Result<Command,
             }
             Ok(Command::SkegVindexList)
         }
+        "VINDEX.INFO" => {
+            if args.len() != 1 {
+                return Err(CommandError::WrongArity {
+                    command: "SKEG.VINDEX.INFO",
+                });
+            }
+            Ok(Command::SkegVindexInfo {
+                name: args.into_iter().next().expect("one argument"),
+            })
+        }
         "VINDEX.CREATE" => {
-            // 3 args omits `kind` and takes the server's default tier; 4 sets it
-            // explicitly. Arity (not token shape) disambiguates, because kind and
-            // backend share the numeric aliases 0 and 1.
-            if args.len() != 3 && args.len() != 4 {
+            // Two forms. Positional: 3 args omits `kind` and takes the server's
+            // default tier, 4 sets it explicitly; arity (not token shape)
+            // disambiguates, because kind and backend share the numeric aliases
+            // 0 and 1. Keyword: `name dim` followed by pairs, told apart by a
+            // known keyword in third position or by more than four arguments;
+            // the dispatcher parses the pairs. The positional forms stay the
+            // fast path and are not touched.
+            let keyword_form =
+                args.len() > 4 || args.get(2).is_some_and(|a| is_vindex_create_keyword(a));
+            if !keyword_form && args.len() != 3 && args.len() != 4 {
                 return Err(CommandError::WrongAritySkeg {
                     command: "SKEG.VINDEX.CREATE",
-                    want: "name dim [kind] backend",
+                    want: "name dim [kind] backend, or name dim [KIND k] BACKEND b [L n] [IFNOTEXISTS]",
+                });
+            }
+            if keyword_form && args.len() < 3 {
+                return Err(CommandError::WrongAritySkeg {
+                    command: "SKEG.VINDEX.CREATE",
+                    want: "name dim [KIND k] BACKEND b [L n] [IFNOTEXISTS]",
                 });
             }
             Ok(Command::SkegVindexCreate { args })
@@ -1368,6 +1405,31 @@ mod tests {
     }
 
     #[test]
+    fn skeg_vindex_info_takes_one_name() {
+        let cmd = parse_command(arr(&[b"SKEG.VINDEX.INFO", b"docs"])).unwrap();
+        assert_eq!(
+            cmd,
+            Command::SkegVindexInfo {
+                name: Bytes::from_static(b"docs")
+            }
+        );
+        for bad in [
+            vec![&b"SKEG.VINDEX.INFO"[..]],
+            vec![&b"SKEG.VINDEX.INFO"[..], b"a", b"b"],
+        ] {
+            assert!(
+                matches!(
+                    parse_command(arr(&bad)),
+                    Err(CommandError::WrongArity {
+                        command: "SKEG.VINDEX.INFO"
+                    })
+                ),
+                "arity 1 and only 1: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn skeg_subject_erase_takes_one_prefix() {
         let cmd = parse_command(arr(&[b"SKEG.SUBJECT.ERASE", b"user:42/"])).unwrap();
         assert_eq!(
@@ -1460,11 +1522,72 @@ mod tests {
     }
 
     #[test]
+    fn skeg_vindex_create_keyword_form_is_told_apart_by_a_keyword_or_by_arity() {
+        for form in [
+            &[
+                &b"SKEG.VINDEX.CREATE"[..],
+                b"docs",
+                b"4",
+                b"KIND",
+                b"tq2",
+                b"BACKEND",
+                b"disk",
+            ][..],
+            &[b"SKEG.VINDEX.CREATE", b"docs", b"4", b"backend", b"disk"],
+            &[
+                b"SKEG.VINDEX.CREATE",
+                b"docs",
+                b"4",
+                b"BACKEND",
+                b"disk",
+                b"L",
+                b"37",
+                b"IFNOTEXISTS",
+            ],
+        ] {
+            let Command::SkegVindexCreate { args } = parse_command(arr(form)).unwrap() else {
+                panic!("{form:?}");
+            };
+            assert_eq!(
+                args.len(),
+                form.len() - 1,
+                "the pairs reach the dispatcher intact"
+            );
+        }
+        // Positional forms are untouched: 3 and 4 arguments with no keyword.
+        assert!(parse_command(arr(&[b"SKEG.VINDEX.CREATE", b"docs", b"4", b"disk"])).is_ok());
+        assert!(
+            parse_command(arr(&[
+                b"SKEG.VINDEX.CREATE",
+                b"docs",
+                b"4",
+                b"tq2",
+                b"disk"
+            ]))
+            .is_ok()
+        );
+        // Five positional-looking arguments are the keyword form, which the
+        // dispatcher then refuses on its unknown "keyword".
+        assert!(
+            parse_command(arr(&[
+                b"SKEG.VINDEX.CREATE",
+                b"a",
+                b"4",
+                b"tq2",
+                b"disk",
+                b"x"
+            ]))
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn skeg_vindex_create_wrong_arity_error_string() {
         let err = parse_command(arr(&[b"SKEG.VINDEX.CREATE", b"x"])).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "wrong number of arguments for 'SKEG.VINDEX.CREATE'; want name dim [kind] backend"
+            "wrong number of arguments for 'SKEG.VINDEX.CREATE'; want name dim [kind] backend, \
+             or name dim [KIND k] BACKEND b [L n] [IFNOTEXISTS]"
         );
     }
 

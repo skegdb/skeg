@@ -359,9 +359,15 @@ pub(super) fn build_patched_graph(
     }
 }
 
-pub(super) fn disk_build_config() -> VamanaConfig {
+/// The build configuration for one index's graphs: the disk build width,
+/// and the index's own `L` for the header, so a rewrite of the base keeps
+/// the `L` the index was created with instead of the default. Measured
+/// before this argument existed: the first consolidate put every index
+/// back to 100.
+pub(super) fn disk_build_config(l_search: usize) -> VamanaConfig {
     let mut cfg = VamanaConfig {
         l_build: 48,
+        l_search,
         ..Default::default()
     };
     if let Some(l) = std::env::var("SKEG_L_BUILD")

@@ -22,6 +22,17 @@ pub enum Value {
     Int(i64),
 }
 
+impl std::fmt::Display for Value {
+    /// The token as it was written: a keyword as itself, an integer in
+    /// decimal. What `SKEG.VINDEX.INFO` unions across shards.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::Keyword(s) => f.write_str(s),
+            Value::Int(n) => write!(f, "{n}"),
+        }
+    }
+}
+
 impl Value {
     fn parse(tok: &str) -> Value {
         match tok.parse::<i64>() {

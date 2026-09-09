@@ -335,6 +335,26 @@ impl FlatIndex {
             .collect()
     }
 
+    /// Up to `limit` live ids with their versions, after at most `limit`
+    /// rows visited, dead ones included; `visited` is the receipt. The same
+    /// contract as the disk index's, so a caller sampling either pays the
+    /// same bounded price and may get fewer ids than the bound.
+    #[must_use]
+    pub fn sample_live_ids_with_versions(&self, limit: usize) -> crate::LiveSample {
+        let mut ids = Vec::with_capacity(limit.min(1024));
+        let mut visited = 0usize;
+        for (row, &id) in self.ids.iter().enumerate() {
+            if visited >= limit {
+                break;
+            }
+            visited += 1;
+            if self.live.contains(row) {
+                ids.push((id, VectorVersion::new(self.versions[row])));
+            }
+        }
+        crate::LiveSample { ids, visited }
+    }
+
     /// Top-`k` `(id, cosine)` matches for `query`, highest cosine first.
     ///
     /// # Panics

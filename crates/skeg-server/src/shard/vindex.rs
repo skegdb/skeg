@@ -10,9 +10,25 @@ use skeg_vector::QuantKind;
 use tracing::error;
 
 use super::{
-    DropCredit, ShardError, ShardReq, ShardResp, ShardSet, VindexRow, mint_generation,
-    reject_scope_separator, unscope_key, validate_vindex_name,
+    DropCredit, ShardError, ShardReq, ShardResp, ShardSet, VindexInfoAnswer, VindexInfoRow,
+    VindexPresence, VindexRow, mint_generation, reject_scope_separator, unscope_key,
+    validate_vindex_name,
 };
+
+/// The payload sample budget of one `SKEG.VINDEX.INFO`, for the whole
+/// index across every shard: rows the sample looks at and bytes of blobs it
+/// reads. Split evenly across the shards by the coordinator.
+pub(crate) const INFO_SAMPLE_ROWS: usize = 64;
+pub(crate) const INFO_SAMPLE_BYTES: usize = 1 << 20;
+
+/// Shard `shard`'s share of a budget of `total` split over `shards`: the
+/// quotient to every shard and the remainder to the first ones, so the
+/// shares add up to `total` exactly. `ceil(total / shards)` to every shard
+/// added up to 93 rows over 31 shards for a budget of 64.
+pub(crate) fn sample_quota(total: usize, shards: usize, shard: usize) -> usize {
+    let shards = shards.max(1);
+    total / shards + usize::from(shard < total % shards)
+}
 
 impl ShardSet {
     /// Create a vector index across all shards from a RAW, client-supplied
@@ -66,7 +82,38 @@ impl ShardSet {
         kind: u8,
         backend: u8,
     ) -> Result<(), ShardError> {
+        self.vindex_create_scoped_with_l(name, dim, kind, backend, None)
+            .await
+    }
+
+    /// [`vindex_create_scoped`](Self::vindex_create_scoped) with the search
+    /// list length `L` of the new index, `None` for the default. `L` is a
+    /// property of a disk index's graph, written into its header and read
+    /// back at open; on a flat index it means nothing and is refused before
+    /// any shard is touched.
+    ///
+    /// # Errors
+    ///
+    /// As `vindex_create_scoped`, and if `L` is given for a flat index.
+    pub async fn vindex_create_scoped_with_l(
+        &self,
+        name: &str,
+        dim: u32,
+        kind: u8,
+        backend: u8,
+        l_search: Option<u32>,
+    ) -> Result<(), ShardError> {
         validate_vindex_name(name)?;
+        if l_search.is_some() && backend == 0 {
+            return Err(ShardError::Storage(
+                "L applies to a disk index: a flat index walks no graph".to_owned(),
+            ));
+        }
+        let l_search = match l_search {
+            Some(0) => return Err(ShardError::Storage("L must be at least 1".to_owned())),
+            Some(l) => l as usize,
+            None => super::VAMANA_L_SEARCH,
+        };
         if dim == 0 {
             return Err(ShardError::Storage(
                 "vindex dim must be positive".to_owned(),
@@ -95,6 +142,29 @@ impl ShardSet {
         let root = self.inner.root.clone();
         let intent = |e: std::io::Error| ShardError::Storage(format!("catalogue intent: {e}"));
 
+        // An existing name is refused HERE, before the fan-out, under the
+        // catalogue lock. It used to be refused by the shards, and the undo
+        // of the "partly created" index that followed dropped the existing
+        // one on every shard: a refused CREATE destroyed the index it
+        // refused to overwrite. Measured on the A2 branch.
+        for shard in 0..self.inner.n {
+            let req = ShardReq::VindexExists { name: name.clone() };
+            match self.call(shard, req).await? {
+                ShardResp::VindexExists(VindexPresence::Absent) => {}
+                ShardResp::VindexExists(VindexPresence::Present) => {
+                    return Err(ShardError::Storage(format!(
+                        "vindex '{name}' already exists"
+                    )));
+                }
+                ShardResp::VindexExists(VindexPresence::Unreadable(why)) => {
+                    return Err(ShardError::Storage(format!("shard {shard}: {why}")));
+                }
+                ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                ShardResp::Refused(e) => return Err(e),
+                _ => return Err(ShardError::Unavailable),
+            }
+        }
+
         // A name left in flight by an earlier fan-out is not a name to build
         // on: recreating it is exactly how one name ended up with two dims,
         // because the shard that failed the first time is the one free to
@@ -121,6 +191,7 @@ impl ShardSet {
                 dim,
                 kind,
                 disk,
+                l_search,
                 generation,
             })
             .await
@@ -335,6 +406,156 @@ impl ShardSet {
             .await
     }
 
+    /// `SKEG.VINDEX.INFO` for an already SCOPED name.
+    ///
+    /// Fail-closed, like `vindex_list` and VSEARCH: a shard that cannot
+    /// read the index is an error, not a shard left out of a sum; an index
+    /// that some shards hold and others do not is an error, because a
+    /// create lands on every shard and a partial presence is a create that
+    /// failed partway; and a configuration that differs between shards
+    /// (dim, kind, backend, r, l, generation) is an error naming the two
+    /// readings. `Ok(None)` only when EVERY shard says absent.
+    ///
+    /// Across shards counts and sizes sum, `bytes_disk` is `None` as soon
+    /// as one shard's is, `created` is the earliest mint, `base_written`
+    /// the latest rewrite, and the payload samples are unioned on their
+    /// values, so a value seen on two shards is counted once. The sample
+    /// budget is one budget for the whole INFO, `INFO_SAMPLE_ROWS` rows and
+    /// `INFO_SAMPLE_BYTES` bytes, split evenly across the shards; the field
+    /// and value caps are applied to the union, so an INFO over thirty-two
+    /// shards holds no more than one over one.
+    ///
+    /// # Errors
+    ///
+    /// As above, and if a shard is unavailable.
+    pub async fn vindex_info_scoped(
+        &self,
+        scoped: &str,
+    ) -> Result<Option<VindexInfoRow>, ShardError> {
+        let mut rows: Vec<(usize, VindexInfoRow)> = Vec::new();
+        let mut absent: Vec<usize> = Vec::new();
+        for shard in 0..self.inner.n {
+            let req = ShardReq::VindexInfo {
+                name: scoped.to_owned(),
+                sample_rows: sample_quota(INFO_SAMPLE_ROWS, self.inner.n, shard),
+                sample_bytes: sample_quota(INFO_SAMPLE_BYTES, self.inner.n, shard),
+            };
+            match self.call(shard, req).await? {
+                ShardResp::VindexInfo(VindexInfoAnswer::Present(row)) => rows.push((shard, *row)),
+                ShardResp::VindexInfo(VindexInfoAnswer::Absent) => absent.push(shard),
+                ShardResp::VindexInfo(VindexInfoAnswer::Unreadable(why)) => {
+                    return Err(ShardError::Storage(format!("shard {shard}: {why}")));
+                }
+                ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                ShardResp::Refused(e) => return Err(e),
+                _ => return Err(ShardError::Unavailable),
+            }
+        }
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        if !absent.is_empty() {
+            return Err(ShardError::Storage(format!(
+                "vindex '{scoped}' is held by {} of {} shards (absent on {absent:?}): a partial \
+                 index is not reported as a whole one",
+                rows.len(),
+                self.inner.n
+            )));
+        }
+        Self::merge_info(rows)
+    }
+
+    /// Test-only: flush the index's delta on every shard now. `Ok(true)`
+    /// when at least one shard flushed.
+    #[cfg(test)]
+    pub(crate) async fn vindex_flush_scoped(&self, scoped: &str) -> Result<bool, ShardError> {
+        let mut any = false;
+        for shard in 0..self.inner.n {
+            let req = ShardReq::FlushNow {
+                name: scoped.to_owned(),
+            };
+            match self.call(shard, req).await? {
+                ShardResp::Count(n) => any |= n > 0,
+                ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                ShardResp::Refused(e) => return Err(e),
+                _ => return Err(ShardError::Unavailable),
+            }
+        }
+        Ok(any)
+    }
+
+    /// The merge of `vindex_info_scoped`, separable for its tests: every
+    /// shard present, configurations checked, sums and unions taken, and
+    /// the field and value caps applied to the union so they hold for the
+    /// whole INFO and not per shard.
+    pub(crate) fn merge_info(
+        rows: Vec<(usize, VindexInfoRow)>,
+    ) -> Result<Option<VindexInfoRow>, ShardError> {
+        let mut rows = rows.into_iter();
+        let Some((first_shard, mut acc)) = rows.next() else {
+            return Ok(None);
+        };
+        let mut values: std::collections::BTreeMap<
+            String,
+            (std::collections::BTreeSet<String>, bool),
+        > = acc
+            .fields
+            .drain(..)
+            .map(|(f, vs, t)| (f, (vs.into_iter().collect(), t)))
+            .collect();
+        for (shard, row) in rows {
+            let config = |r: &VindexInfoRow| (r.dim, r.kind, r.backend, r.r, r.l, r.generation);
+            if config(&row) != config(&acc) {
+                return Err(ShardError::Storage(format!(
+                    "vindex configuration differs between shards: shard {first_shard} reads \
+                     (dim, kind, backend, r, l, generation) = {:?}, shard {shard} reads {:?}",
+                    config(&acc),
+                    config(&row)
+                )));
+            }
+            acc.count = acc.count.saturating_add(row.count);
+            acc.delta = acc.delta.saturating_add(row.delta);
+            acc.runs = acc.runs.saturating_add(row.runs);
+            acc.tombs = acc.tombs.saturating_add(row.tombs);
+            acc.base = acc.base.saturating_add(row.base);
+            acc.dirty |= row.dirty;
+            acc.bytes_disk = match (acc.bytes_disk, row.bytes_disk) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                _ => None,
+            };
+            acc.bytes_ram = acc.bytes_ram.saturating_add(row.bytes_ram);
+            acc.created_ms = match (acc.created_ms, row.created_ms) {
+                (0, b) | (b, 0) => b,
+                (x, y) => x.min(y),
+            };
+            acc.base_written_ms = acc.base_written_ms.max(row.base_written_ms);
+            acc.rows_considered = acc.rows_considered.saturating_add(row.rows_considered);
+            acc.payload_rows = acc.payload_rows.saturating_add(row.payload_rows);
+            acc.sample_incomplete |= row.sample_incomplete;
+            acc.fields_truncated |= row.fields_truncated;
+            for (field, vs, truncated) in row.fields {
+                let slot = values.entry(field).or_default();
+                slot.0.extend(vs);
+                slot.1 |= truncated;
+            }
+        }
+        // The caps, again, on the union: per shard they bounded what each
+        // sent; here they bound what INFO returns.
+        if values.len() > crate::shard::worker::vindex::INFO_MAX_FIELDS {
+            acc.fields_truncated = true;
+        }
+        acc.fields = values
+            .into_iter()
+            .take(crate::shard::worker::vindex::INFO_MAX_FIELDS)
+            .map(|(f, (vs, t))| {
+                let cap = crate::shard::worker::vindex::INFO_MAX_VALUES_PER_FIELD;
+                let truncated = t || vs.len() > cap;
+                (f, vs.into_iter().take(cap).collect(), truncated)
+            })
+            .collect();
+        Ok(Some(acc))
+    }
+
     /// List every VINDEX. `(name, dim, kind_byte, backend_byte, n_vectors)`
     /// per index, with `n_vectors` summed across shards (VINDEX is
     /// replicated per shard, but VSET routes by vec_id so each shard
@@ -394,6 +615,32 @@ impl ShardSet {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+
+    #[test]
+    fn a_sample_budget_splits_into_shares_that_add_up_exactly() {
+        // Reproduced by the reviewer on 25fc53f: ceil(64 / 31) to each of 31
+        // shards is 93 visits for a budget of 64.
+        for shards in 1..=crate::layout_manifest::MAX_SHARDS {
+            let shares: Vec<usize> = (0..shards)
+                .map(|s| super::sample_quota(super::INFO_SAMPLE_ROWS, shards, s))
+                .collect();
+            assert_eq!(
+                shares.iter().sum::<usize>(),
+                super::INFO_SAMPLE_ROWS,
+                "{shards} shards: {shares:?}"
+            );
+            let ceil = super::INFO_SAMPLE_ROWS.div_ceil(shards);
+            assert!(
+                shares.iter().all(|&s| s <= ceil),
+                "{shards} shards: {shares:?}"
+            );
+            let bytes: usize = (0..shards)
+                .map(|s| super::sample_quota(super::INFO_SAMPLE_BYTES, shards, s))
+                .sum();
+            assert_eq!(bytes, super::INFO_SAMPLE_BYTES);
+        }
+    }
+
     use parking_lot::RwLock;
     use skeg_core::Durability;
     use tempfile::TempDir;

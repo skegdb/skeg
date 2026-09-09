@@ -50,7 +50,13 @@ impl DiskVamanaIndex {
         let seq = self.run_seq;
         let run_dir = self.dir.join(format!("run-{seq}"));
         self.run_seq += 1;
-        let rebuilt = build_disk_graph(self.tier, vectors, ids, self.dim, &disk_build_config());
+        let rebuilt = build_disk_graph(
+            self.tier,
+            vectors,
+            ids,
+            self.dim,
+            &disk_build_config(self.l_search),
+        );
         save_segment(&rebuilt, &run_dir, &versions)?;
         // Open the run with this index's tier and keep only its base segment; the
         // rest of the opened index (an empty delta/WAL over the run dir) is dropped.
@@ -301,7 +307,7 @@ impl DiskVamanaIndex {
         // before optimizing it. Off unless SKEG_CONSOLIDATE_TIMING is set.
         let timing = std::env::var("SKEG_CONSOLIDATE_TIMING").is_ok();
         let t = std::time::Instant::now();
-        let rebuilt = build_disk_graph(tier, vectors, ids, dim, &disk_build_config());
+        let rebuilt = build_disk_graph(tier, vectors, ids, dim, &disk_build_config(self.l_search));
         let build_ms = t.elapsed().as_millis();
         // Build the new generation BESIDE the live one, then publish it with a
         // single rename - the same protocol the background fold uses, and the
@@ -473,6 +479,7 @@ impl DiskVamanaIndex {
             survivors,
             seg_files,
             dim: self.dim,
+            l_search: self.l_search,
             tier: self.tier,
             run_seq_high: self.run_seq,
             wal_epoch: self.wal_epoch,
@@ -951,6 +958,7 @@ impl DiskVamanaIndex {
             versions,
             seg_files,
             dim: self.dim,
+            l_search: self.l_search,
             tier: self.tier,
             merged_seq,
             n_merged,
@@ -1056,6 +1064,7 @@ impl DiskVamanaIndex {
             ids,
             versions,
             dim: self.dim,
+            l_search: self.l_search,
             tier: self.tier,
             seq,
         }))

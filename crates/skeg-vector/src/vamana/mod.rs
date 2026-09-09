@@ -1637,6 +1637,8 @@ pub struct ConsolidateJob {
     /// the inode, so the snapshot stays readable.
     seg_files: Vec<File>,
     dim: usize,
+    /// The index's own `L`, written into the header of what this builds.
+    l_search: usize,
     tier: QuantKind,
     run_seq_high: u64,
     wal_epoch: u64,
@@ -1715,6 +1717,7 @@ impl ConsolidateJob {
             survivors,
             seg_files,
             dim,
+            l_search,
             tier,
             run_seq_high,
             wal_epoch,
@@ -1765,7 +1768,7 @@ impl ConsolidateJob {
             versions.push(version);
         }
         let t_read = phase_start.elapsed();
-        let cfg = disk_build_config();
+        let cfg = disk_build_config(l_search);
         // Cap the build's rayon parallelism. The consolidate runs off the request
         // path on a background thread, but `build_disk_graph` fans out over the
         // GLOBAL rayon pool (all cores), so while it runs it starves the
@@ -1875,6 +1878,8 @@ pub struct RunMergeJob {
     /// Duped vectors.bin fds for the folded runs (O(1) each at begin).
     seg_files: Vec<File>,
     dim: usize,
+    /// The index's own `L`, written into the header of what this builds.
+    l_search: usize,
     tier: QuantKind,
     merged_seq: u64,
     n_merged: usize,
@@ -1912,6 +1917,7 @@ impl RunMergeJob {
             versions,
             seg_files,
             dim,
+            l_search,
             tier,
             merged_seq,
             n_merged,
@@ -1936,7 +1942,7 @@ impl RunMergeJob {
             );
             base_origin.push(if seg == donor_seg { row } else { u32::MAX });
         }
-        let cfg = disk_build_config();
+        let cfg = disk_build_config(l_search);
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
         let build = move || match patch {
@@ -2028,6 +2034,8 @@ pub struct FlushJob {
     /// Version per row of `ids`, carried into the run's version column.
     versions: Vec<u64>,
     dim: usize,
+    /// The index's own `L`, written into the header of what this builds.
+    l_search: usize,
     tier: QuantKind,
     seq: u64,
 }
@@ -2094,12 +2102,13 @@ impl FlushJob {
             ids,
             versions,
             dim,
+            l_search,
             tier,
             seq,
         } = self;
         let dir = index_dir.join(format!("run-{seq}"));
         let build_dir = BuildDirGuard::prepare(dir.clone())?;
-        let cfg = disk_build_config();
+        let cfg = disk_build_config(l_search);
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
         let rebuilt = match consolidate_thread_cap(ConsolidatePace::Serving)
@@ -2175,7 +2184,7 @@ impl DeletePatchJob {
         } = self;
         // O(live) vector read, OFF-THREAD (was on the shard thread in begin).
         let vectors = read_f32_rows_sequential(&seg_file, 0, n_rows, dim)?;
-        let cfg = disk_build_config();
+        let cfg = disk_build_config(l_search);
         // Same rayon cap as the consolidate: keep a background patch from
         // starving the foreground of every core while it runs.
         let patched = match consolidate_thread_cap(ConsolidatePace::Serving)
@@ -2202,6 +2211,14 @@ impl DeletePatchJob {
         build_dir.preserve();
         Ok(built)
     }
+}
+
+/// What [`DiskVamanaIndex::sample_live_ids_with_versions`] returns: the ids
+/// found and the number of ids the walk examined to find them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSample {
+    pub ids: Vec<(u64, VectorVersion)>,
+    pub visited: usize,
 }
 
 pub struct DiskVamanaIndex {
@@ -2832,6 +2849,20 @@ impl DiskVamanaIndex {
         self.dim
     }
 
+    /// The search list length this index walks with (`L`); what
+    /// `SKEG.VINDEX.INFO` reports as `l`.
+    #[must_use]
+    pub fn l_search(&self) -> usize {
+        self.l_search
+    }
+
+    /// The graph's maximum out-degree (`R`), a build-time constant of this
+    /// format; what `SKEG.VINDEX.INFO` reports as `r`.
+    #[must_use]
+    pub fn max_degree(&self) -> usize {
+        MAX_R
+    }
+
     /// Number of live vectors (main + delta, minus tombstones).
     #[must_use]
     pub fn len(&self) -> usize {
@@ -3392,6 +3423,83 @@ impl DiskVamanaIndex {
             .into_iter()
             .map(|id| (id, self.version_of(id)))
             .collect()
+    }
+
+    /// When the LIVE base graph was last written, as the filesystem records
+    /// it: the modification time of `graph.vmn` in the slot `CURRENT` names,
+    /// and of nothing else. A flush writes a run's graph, not this one, so
+    /// the time moves only when the base is rewritten. It is a filesystem
+    /// timestamp, approximate by nature: a copy, a restore or a `touch` moves
+    /// it without a consolidate having run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of reading `CURRENT` or the graph's metadata;
+    /// `Ok(None)` when there is no base graph at all.
+    pub fn base_graph_modified(&self) -> io::Result<Option<std::time::SystemTime>> {
+        // With `CURRENT`, the live slot's graph; without it, the legacy
+        // layout that keeps the base at the directory root.
+        let graph = match current_slot(&self.dir)? {
+            Some(slot) => self.dir.join(slot.dir_name()).join(GRAPH_FILE),
+            None => self.dir.join(GRAPH_FILE),
+        };
+        match std::fs::metadata(graph) {
+            Ok(meta) => meta.modified().map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the ladder still owes this index work: rows in the delta, a
+    /// flush in flight (`flushing`, which holds the delta between
+    /// `flush_begin` and `flush_finish`), runs not merged into the base, or
+    /// rows deleted from the base and not yet patched out. One definition,
+    /// here, so no caller has to restate it and miss a layer: the server's
+    /// `dirty` read delta, runs and tombstones and was false for the whole
+    /// of an off-thread flush build.
+    #[must_use]
+    pub fn has_unfolded_state(&self) -> bool {
+        !self.delta.is_empty()
+            || !self.flushing.is_empty()
+            || !self.runs.is_empty()
+            || !self.tombstones.is_empty()
+    }
+
+    /// Up to `limit` live ids with their versions, and how many ids the walk
+    /// looked at to find them.
+    ///
+    /// The walk is over the layers in storage order, base then runs then
+    /// delta then flushing, skipping tombstones and ids already taken, and it
+    /// stops after `limit` VISITS: a caller that asks for sixty-four pays
+    /// for sixty-four lookups whatever lies in the way, and gets fewer ids
+    /// back when dead or duplicate rows were among them. Never the whole
+    /// index, never the live set materialised. The sample is biased towards
+    /// the base, the oldest rows; it is a sample, not a draw, and `visited`
+    /// is the receipt.
+    #[must_use]
+    pub fn sample_live_ids_with_versions(&self, limit: usize) -> LiveSample {
+        let mut out = Vec::with_capacity(limit.min(1024));
+        let mut taken: AHashSet<u64> = AHashSet::with_capacity(limit.min(1024));
+        let mut visited = 0usize;
+        let layers = self
+            .base
+            .ids
+            .iter()
+            .copied()
+            .chain(self.runs.iter().flat_map(|r| r.ids.iter().copied()))
+            .chain(self.delta.keys().copied())
+            .chain(self.flushing.keys().copied());
+        for id in layers {
+            if visited >= limit {
+                break;
+            }
+            visited += 1;
+            if self.tombstones.contains_key(&id) || !taken.insert(id) {
+                continue;
+            }
+            out.push((id, self.version_of(id)));
+        }
+        LiveSample { ids: out, visited }
     }
 
     /// Turn the inline auto-flush on (default) or off. With it off, the delta

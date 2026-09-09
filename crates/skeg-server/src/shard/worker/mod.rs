@@ -556,6 +556,8 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
     match req {
         #[cfg(test)]
         ShardReq::PayloadLoaded { .. } => None,
+        #[cfg(test)]
+        ShardReq::FlushNow { .. } => None,
         ShardReq::Get(..) | ShardReq::MgetBatch(..) | ShardReq::MgetBounded(..) => Some(Op::Get),
         // The size probe is not an operation a client asked for: it is the
         // first half of the `MgetBounded` that follows it, and counting both
@@ -583,6 +585,8 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::GraphSample { .. }
         | ShardReq::VindexCreate { .. }
         | ShardReq::VindexList
+        | ShardReq::VindexInfo { .. }
+        | ShardReq::VindexExists { .. }
         | ShardReq::VindexCheck { .. }
         | ShardReq::WantsIvf { .. }
         | ShardReq::VindexDrop { .. }
@@ -610,11 +614,16 @@ async fn process(
             dim,
             kind,
             disk,
+            l_search,
             generation,
         } => {
-            crate::shard::worker::vindex::on_vindex_create(cx, name, dim, kind, disk, generation)
-                .await
+            crate::shard::worker::vindex::on_vindex_create(
+                cx, name, dim, kind, disk, l_search, generation,
+            )
+            .await
         }
+        #[cfg(test)]
+        ShardReq::FlushNow { name } => crate::shard::worker::vindex::on_flush_now(cx, name).await,
         #[cfg(test)]
         ShardReq::PayloadLoaded { name } => {
             crate::shard::worker::vindex::on_payload_loaded(cx, name).await
@@ -624,6 +633,16 @@ async fn process(
             crate::shard::worker::vindex::on_vindex_check(cx, name).await
         }
         ShardReq::VindexList => crate::shard::worker::vindex::on_vindex_list(cx).await,
+        ShardReq::VindexExists { name } => {
+            crate::shard::worker::vindex::on_vindex_exists(cx, name).await
+        }
+        ShardReq::VindexInfo {
+            name,
+            sample_rows,
+            sample_bytes,
+        } => {
+            crate::shard::worker::vindex::on_vindex_info(cx, name, sample_rows, sample_bytes).await
+        }
         ShardReq::SnapshotAndPayloadIndexes => {
             crate::shard::worker::vindex::on_snapshot_and_payload_indexes(cx).await
         }

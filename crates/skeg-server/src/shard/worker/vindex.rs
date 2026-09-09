@@ -11,11 +11,230 @@ use parking_lot::RwLock;
 use skeg_vector::{DiskVamanaIndex, FlatIndex, QuantKind};
 
 use super::super::{
-    DropCredit, IndexGeneration, MaintenanceOutcome, ShardError, ShardResp, VAMANA_L_SEARCH,
-    VectorBackend, Vindex, VindexRow, drop_vindex, get_or_reopen, persist_registry, read_registry,
-    snapshot_and_payload_indexes, try_off_thread_maintenance,
+    BlobScope, DropCredit, IndexGeneration, MaintenanceOutcome, ShardError, ShardResp,
+    VectorBackend, Vindex, VindexInfoAnswer, VindexInfoRow, VindexPresence, VindexRow, drop_vindex,
+    get_or_reopen, persist_registry, read_payload_blob, read_registry,
+    snapshot_and_payload_indexes, tenant_of_scoped_index, try_off_thread_maintenance,
 };
 use super::WorkerCx;
+
+/// Fields and distinct values per field one shard's sample keeps; the
+/// coordinator applies the same caps to the union, so they are global. Past
+/// them the row says truncated, never a smaller number.
+pub(in crate::shard) const INFO_MAX_FIELDS: usize = 64;
+pub(in crate::shard) const INFO_MAX_VALUES_PER_FIELD: usize = 256;
+/// Entries a directory walk for `bytes_disk` will read before giving up:
+/// an index directory holds slots, runs and a handful of files, and a walk
+/// on the blocking pool must not be one an operator cannot bound.
+const INFO_WALK_MAX_ENTRIES: usize = 4096;
+
+/// Does this shard hold `name`? Resident, or named by the registry; read
+/// without opening anything, so a create can ask every shard before it
+/// fans out and refuse an existing name without touching it.
+pub(in crate::shard) async fn on_vindex_exists(cx: WorkerCx<'_>, name: String) -> ShardResp {
+    let WorkerCx { vindexes, dir, .. } = cx;
+    if vindexes.read().contains_key(&name) {
+        return ShardResp::VindexExists(VindexPresence::Present);
+    }
+    ShardResp::VindexExists(match read_registry(dir) {
+        Ok(entries) if entries.iter().any(|e| e.name == name) => VindexPresence::Present,
+        Ok(_) => VindexPresence::Absent,
+        Err(e) => VindexPresence::Unreadable(format!(
+            "vindex registry unreadable, so whether '{name}' is here is unknown: {e}"
+        )),
+    })
+}
+
+/// `SKEG.VINDEX.INFO` on this shard.
+///
+/// Every number is read off what already exists: the open index, its files
+/// on disk, the generation it was minted with (whose high 64 bits are the
+/// mint time), and a bounded sample of its payload blobs. Nothing is
+/// recorded for this command and no format changes. The read lock is held
+/// only for the in-memory reads; the directory walk runs on the blocking
+/// pool and the blob reads after the lock is gone.
+pub(in crate::shard) async fn on_vindex_info(
+    cx: WorkerCx<'_>,
+    name: String,
+    sample_rows: usize,
+    sample_bytes: usize,
+) -> ShardResp {
+    let WorkerCx {
+        vlog,
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    let Some(arc) = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await
+    else {
+        // Absent, or present and unopenable? The catalogue decides, the
+        // same way a drop and LiveIds decide it: `get_or_reopen` gives the
+        // same `None` for both, and only one of them is "not found".
+        return ShardResp::VindexInfo(match read_registry(dir) {
+            Ok(entries) if entries.iter().any(|e| e.name == name) => VindexInfoAnswer::Unreadable(
+                format!("vindex '{name}' is registered on this shard and did not open"),
+            ),
+            Ok(_) => VindexInfoAnswer::Absent,
+            Err(e) => VindexInfoAnswer::Unreadable(format!(
+                "vindex registry unreadable, so whether '{name}' is here is unknown: {e}"
+            )),
+        });
+    };
+    let (mut row, generation, sample, base_written) = {
+        let idx = arc.read();
+        let backend = &idx.backend;
+        let (r, l, base_written) = match backend {
+            VectorBackend::Disk(d) => (
+                d.max_degree() as u32,
+                d.l_search() as u32,
+                d.base_graph_modified(),
+            ),
+            VectorBackend::Flat(_) => (0, 0, Ok(None)),
+        };
+        let row = VindexInfoRow {
+            dim: backend.dim() as u32,
+            kind: idx.kind,
+            backend: backend.backend_byte(),
+            r,
+            l,
+            generation: idx.generation.get(),
+            count: backend.len() as u64,
+            delta: backend.delta_len() as u64,
+            runs: backend.run_count() as u64,
+            tombs: backend.tombstone_count() as u64,
+            base: backend.main_len() as u64,
+            dirty: backend.has_unfolded_state(),
+            bytes_disk: None,
+            bytes_ram: backend.approx_ram_bytes(),
+            created_ms: generation_millis(idx.generation),
+            base_written_ms: 0,
+            rows_considered: 0,
+            payload_rows: 0,
+            sample_incomplete: false,
+            fields: Vec::new(),
+            fields_truncated: false,
+        };
+        let sample = backend.sample_live_ids_with_versions(sample_rows);
+        (row, idx.generation, sample, base_written)
+    };
+
+    // The live base graph's write time: a consolidate rewrites it, a flush
+    // writes a run's graph instead and is not consulted. A base with no rows
+    // has nothing to date. A filesystem timestamp, reported as such: a copy,
+    // a restore or an offline build sets it without a consolidate.
+    row.base_written_ms = match base_written {
+        Ok(Some(t)) if row.base > 0 => t
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+        Ok(_) => 0,
+        Err(e) => {
+            return ShardResp::VindexInfo(VindexInfoAnswer::Unreadable(format!(
+                "vindex '{name}': the base graph's metadata cannot be read: {e}"
+            )));
+        }
+    };
+
+    // The directory walk is I/O over every file of the index: off the
+    // shard thread. A walk that could not read every entry yields no
+    // figure rather than a smaller one.
+    let vdir = dir.join(format!("vindex-{name}"));
+    let flat = row.backend == 0;
+    row.bytes_disk = match tokio::task::spawn_blocking(move || disk_bytes(&vdir)).await {
+        Ok(Ok(bytes)) => Some(bytes),
+        // A flat index has no directory: nothing on disk is a figure.
+        Ok(Err(e)) if flat && e.kind() == std::io::ErrorKind::NotFound => Some(0),
+        Ok(Err(_)) | Err(_) => None,
+    };
+
+    let tenant = tenant_of_scoped_index(&name);
+    let scope = BlobScope {
+        tenant,
+        generation,
+        name: &name,
+    };
+    let mut distinct: std::collections::BTreeMap<
+        String,
+        (std::collections::BTreeSet<String>, bool),
+    > = Default::default();
+    let mut budget = sample_bytes;
+    row.rows_considered = sample.ids.len() as u64;
+    for (id, version) in sample.ids {
+        let blob = match read_payload_blob(vlog, scope, id, version.get()).await {
+            Ok(Some(blob)) => blob,
+            // No payload on this row: considered, not read, and complete.
+            Ok(None) => continue,
+            Err(_) => {
+                row.sample_incomplete = true;
+                continue;
+            }
+        };
+        if blob.len() > budget {
+            // The rest of the sample is not read; say so rather than
+            // presenting the part as the whole.
+            row.sample_incomplete = true;
+            break;
+        }
+        budget -= blob.len();
+        row.payload_rows += 1;
+        for (field, value) in crate::payload::parse_fields(&blob) {
+            if !distinct.contains_key(&field) && distinct.len() >= INFO_MAX_FIELDS {
+                row.fields_truncated = true;
+                continue;
+            }
+            let slot = distinct.entry(field).or_default();
+            if slot.0.len() >= INFO_MAX_VALUES_PER_FIELD {
+                if !slot.0.contains(&value.to_string()) {
+                    slot.1 = true;
+                }
+                continue;
+            }
+            slot.0.insert(value.to_string());
+        }
+    }
+    row.fields = distinct
+        .into_iter()
+        .map(|(field, (values, truncated))| (field, values.into_iter().collect(), truncated))
+        .collect();
+    ShardResp::VindexInfo(VindexInfoAnswer::Present(Box::new(row)))
+}
+
+/// Unix milliseconds a generation was minted, from its high 64 bits; 0 for
+/// the legacy generation, which predates the mint.
+pub(crate) fn generation_millis(generation: IndexGeneration) -> u64 {
+    let nanos = (generation.get() >> 64) as u64;
+    nanos / 1_000_000
+}
+
+/// Total bytes of the files under `vdir`, or the first error met: a walk
+/// that skipped an entry has no total to report, and a tree with more than
+/// `INFO_WALK_MAX_ENTRIES` entries is not one this walk will finish.
+fn disk_bytes(vdir: &std::path::Path) -> std::io::Result<u64> {
+    fn walk(dir: &std::path::Path, seen: &mut usize) -> std::io::Result<u64> {
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(dir)? {
+            *seen += 1;
+            if *seen > INFO_WALK_MAX_ENTRIES {
+                return Err(std::io::Error::other(format!(
+                    "more than {INFO_WALK_MAX_ENTRIES} entries under the index directory"
+                )));
+            }
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                total = total.saturating_add(walk(&entry.path(), seen)?);
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        Ok(total)
+    }
+    walk(vdir, &mut 0)
+}
 
 pub(in crate::shard) async fn on_vindex_create(
     cx: WorkerCx<'_>,
@@ -23,6 +242,7 @@ pub(in crate::shard) async fn on_vindex_create(
     dim: usize,
     kind: QuantKind,
     disk: bool,
+    l_search: usize,
     generation: IndexGeneration,
 ) -> ShardResp {
     let WorkerCx {
@@ -69,8 +289,7 @@ pub(in crate::shard) async fn on_vindex_create(
                         _ => QuantKind::Int8,
                     };
                     let kind = tier.to_wire().expect("disk tier has a VINDEX wire kind");
-                    match DiskVamanaIndex::create_empty_with_tier(&vdir, dim, VAMANA_L_SEARCH, tier)
-                    {
+                    match DiskVamanaIndex::create_empty_with_tier(&vdir, dim, l_search, tier) {
                         Ok(mut idx) => {
                             idx.set_auto_flush(false); // flushed off-thread by the loop
                             e.insert(Arc::new(RwLock::new(Vindex::new_at(
@@ -398,6 +617,29 @@ pub(in crate::shard) async fn on_index_stats(cx: WorkerCx<'_>) -> ShardResp {
     ShardResp::IndexStats(rows)
 }
 
+/// Test-only: one maintenance tick with a flush threshold of one row, so a
+/// test can put a run on disk when it wants one instead of waiting for
+/// the idle timer.
+#[cfg(test)]
+pub(in crate::shard) async fn on_flush_now(cx: WorkerCx<'_>, name: String) -> ShardResp {
+    let WorkerCx {
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+    let Some(arc) = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await
+    else {
+        return ShardResp::Err(format!("missing index: {name}"));
+    };
+    let vdir = dir.join(format!("vindex-{name}"));
+    let ran = super::super::maintenance_tick_at(&arc, &vdir, 0, false, 1).await;
+    ShardResp::Count(u64::from(ran == Some(super::super::Rung::Flush)))
+}
+
 /// Test-only, like the request it answers: readiness without loading.
 #[cfg(test)]
 pub(in crate::shard) async fn on_payload_loaded(cx: WorkerCx<'_>, name: String) -> ShardResp {
@@ -407,5 +649,34 @@ pub(in crate::shard) async fn on_payload_loaded(cx: WorkerCx<'_>, name: String) 
     match vs.get(&name) {
         Some(entry) => ShardResp::Count(u64::from(entry.read().payload_loaded)),
         None => ShardResp::Err(format!("missing index: {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INFO_WALK_MAX_ENTRIES, disk_bytes};
+
+    /// The walk's bound is on entries read, the index's own included: one
+    /// past it is no total, exactly at it is.
+    #[test]
+    fn the_disk_walk_gives_up_one_entry_past_its_bound() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let junk = dir.path().join("junk");
+        std::fs::create_dir(&junk).unwrap();
+        // The top directory's one entry (`junk`) plus this many files.
+        for i in 0..INFO_WALK_MAX_ENTRIES - 1 {
+            std::fs::write(junk.join(format!("f{i}")), b"x").unwrap();
+        }
+        assert_eq!(
+            disk_bytes(dir.path()).unwrap(),
+            (INFO_WALK_MAX_ENTRIES - 1) as u64,
+            "exactly at the bound the walk finishes with a total"
+        );
+        std::fs::write(junk.join("one-more"), b"x").unwrap();
+        let err = disk_bytes(dir.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("entries"),
+            "one past the bound is no total, and says why: {err}"
+        );
     }
 }

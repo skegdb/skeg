@@ -788,7 +788,7 @@ fn command_kind(cmd: &Command) -> CommandKind {
         }
         Command::SkegVindexDrop { .. } => CommandKind::VindexDrop,
         Command::SkegVindexConsolidate { .. } => CommandKind::VindexConsolidate,
-        Command::SkegVindexList => CommandKind::VindexList,
+        Command::SkegVindexList | Command::SkegVindexInfo { .. } => CommandKind::VindexList,
         Command::SkegCheck { .. } => CommandKind::VindexList,
         Command::SkegVowner { .. } => CommandKind::VindexList,
         Command::SkegHealth { .. } => CommandKind::VindexList,
@@ -1103,6 +1103,7 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
         | Command::SkegStats
         | Command::SkegShards
         | Command::SkegVindexList
+        | Command::SkegVindexInfo { .. }
         | Command::SkegCheck { .. }
         | Command::SkegVowner { .. }
         | Command::SkegHealth { .. }
@@ -1313,6 +1314,7 @@ async fn dispatch_command(
         Command::SkegWhoami => skeg_whoami(*tenant, tenant_backend.is_some()),
         Command::SkegAuth { args } => skeg_auth(&args),
         Command::SkegVindexList => skeg_vindex_list(shards, *tenant).await,
+        Command::SkegVindexInfo { name } => skeg_vindex_info(&name, shards, *tenant).await,
         Command::SkegCheck { args } => skeg_check(args.as_slice(), shards, *tenant).await,
         Command::SkegVowner { args } => skeg_vowner(args.as_slice(), shards, *tenant).await,
         Command::SkegHealth { args } => skeg_health(args.as_slice(), shards, *tenant).await,
@@ -1430,53 +1432,234 @@ fn parse_backend_arg(b: &Bytes) -> Result<u8, Frame> {
 /// `parse_kind_arg`'s `"tq2" => 4`.
 const DEFAULT_KIND_TQ2: u8 = 4;
 
-async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
-    // `name dim [kind] backend`: kind is optional and defaults to tq2. Arity (not
-    // token shape) disambiguates - kind and backend share numeric aliases (0/1),
-    // so a 3-arg call is always [name, dim, backend].
-    let (kind_arg, backend_arg) = match args.len() {
-        4 => (Some(&args[2]), &args[3]),
-        3 => (None, &args[2]),
-        _ => {
-            return Frame::Error(
-                "ERR wrong number of arguments for 'SKEG.VINDEX.CREATE'; want name dim [kind] backend"
-                    .into(),
-            );
+/// What a `SKEG.VINDEX.CREATE` asks for, whichever form it was written in.
+struct VindexCreateSpec {
+    raw_name: String,
+    dim: u32,
+    kind: u8,
+    backend: u8,
+    /// `L`, the search list length; `None` takes the default.
+    l_search: Option<u32>,
+    if_not_exists: bool,
+}
+
+/// Parse either form of `SKEG.VINDEX.CREATE`:
+///
+/// - positional, `name dim [kind] backend`: arity tells kind from backend,
+///   because they share the numeric aliases 0 and 1; the fast path, unchanged;
+/// - keyword, `name dim [KIND k] BACKEND b [L n] [IFNOTEXISTS]`: pairs in any
+///   order, each at most once, `BACKEND` required. Told from the positional
+///   form by a known keyword in third position or by more than four
+///   arguments, the same rule the command parser applies.
+///
+/// Every refusal names what was wrong and happens before any shard is
+/// touched: an unknown keyword, a keyword given twice or without its value,
+/// a value that does not parse, `L` on a flat index, `L` of zero.
+fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
+    let keyword_at = |i: usize| {
+        args.get(i)
+            .map(|a| {
+                skeg_resp3::VINDEX_CREATE_KEYWORDS
+                    .iter()
+                    .any(|k| a.eq_ignore_ascii_case(k.as_bytes()))
+            })
+            .unwrap_or(false)
+    };
+    let keyword_form = args.len() > 4 || keyword_at(2);
+    if args.len() < 3 {
+        return Err(Frame::Error(
+            "ERR wrong number of arguments for 'SKEG.VINDEX.CREATE'; want name dim [kind] backend"
+                .into(),
+        ));
+    }
+    let raw_name = parse_utf8_arg(&args[0], "name")?.to_owned();
+    let dim = parse_u32_arg(&args[1], "dim")?;
+    if !keyword_form {
+        let (kind_arg, backend_arg) = match args.len() {
+            4 => (Some(&args[2]), &args[3]),
+            3 => (None, &args[2]),
+            _ => {
+                return Err(Frame::Error(
+                    "ERR wrong number of arguments for 'SKEG.VINDEX.CREATE'; want name dim [kind] backend"
+                        .into(),
+                ));
+            }
+        };
+        let kind = match kind_arg {
+            Some(b) => parse_kind_arg(b)?,
+            None => DEFAULT_KIND_TQ2,
+        };
+        return Ok(VindexCreateSpec {
+            raw_name,
+            dim,
+            kind,
+            backend: parse_backend_arg(backend_arg)?,
+            l_search: None,
+            if_not_exists: false,
+        });
+    }
+    let (mut kind, mut backend, mut l_search, mut if_not_exists) = (None, None, None, false);
+    let mut i = 2;
+    while i < args.len() {
+        let word = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
+        let value = |what: &str| -> Result<&Bytes, Frame> {
+            args.get(i + 1)
+                .ok_or_else(|| Frame::Error(format!("ERR SKEG.VINDEX.CREATE {what} needs a value")))
+        };
+        match word.as_str() {
+            "KIND" => {
+                if kind.is_some() {
+                    return Err(Frame::Error(
+                        "ERR SKEG.VINDEX.CREATE KIND given twice".into(),
+                    ));
+                }
+                kind = Some(parse_kind_arg(value("KIND")?)?);
+                i += 2;
+            }
+            "BACKEND" => {
+                if backend.is_some() {
+                    return Err(Frame::Error(
+                        "ERR SKEG.VINDEX.CREATE BACKEND given twice".into(),
+                    ));
+                }
+                backend = Some(parse_backend_arg(value("BACKEND")?)?);
+                i += 2;
+            }
+            "L" => {
+                if l_search.is_some() {
+                    return Err(Frame::Error("ERR SKEG.VINDEX.CREATE L given twice".into()));
+                }
+                let l = parse_u32_arg(value("L")?, "L")?;
+                if l == 0 {
+                    return Err(Frame::Error(
+                        "ERR SKEG.VINDEX.CREATE L must be at least 1".into(),
+                    ));
+                }
+                l_search = Some(l);
+                i += 2;
+            }
+            "IFNOTEXISTS" => {
+                if_not_exists = true;
+                i += 1;
+            }
+            other => {
+                return Err(Frame::Error(format!(
+                    "ERR SKEG.VINDEX.CREATE unknown keyword '{other}'; expected KIND, BACKEND, L or IFNOTEXISTS"
+                )));
+            }
         }
+    }
+    let Some(backend) = backend else {
+        return Err(Frame::Error(
+            "ERR SKEG.VINDEX.CREATE needs BACKEND flat|disk".into(),
+        ));
     };
-    let raw_name = match parse_utf8_arg(&args[0], "name") {
+    if l_search.is_some() && backend == 0 {
+        return Err(Frame::Error(
+            "ERR SKEG.VINDEX.CREATE L applies to BACKEND disk: a flat index walks no graph".into(),
+        ));
+    }
+    Ok(VindexCreateSpec {
+        raw_name,
+        dim,
+        kind: kind.unwrap_or(DEFAULT_KIND_TQ2),
+        backend,
+        l_search,
+        if_not_exists,
+    })
+}
+
+async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
+    let spec = match parse_vindex_create(args) {
+        Ok(spec) => spec,
+        Err(e) => return e,
+    };
+    let scoped = match scope_vindex_or_reject(tenant, &spec.raw_name) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let dim = match parse_u32_arg(&args[1], "dim") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let kind = match kind_arg {
-        Some(b) => match parse_kind_arg(b) {
-            Ok(v) => v,
-            Err(e) => return e,
-        },
-        None => DEFAULT_KIND_TQ2,
-    };
-    let backend = match parse_backend_arg(backend_arg) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let scoped = match scope_vindex_or_reject(tenant, raw_name) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+    // IFNOTEXISTS: the idempotence is decided here, on the server, against
+    // the index's effective configuration, because on a client it would be
+    // a race between an INFO and a CREATE. Identical is a no-op; divergent
+    // names the field, so the caller learns which of its assumptions the
+    // existing index breaks.
+    if spec.if_not_exists {
+        match shards.vindex_info_scoped(&scoped).await {
+            Ok(Some(existing)) => return same_or_divergent(&spec, &existing),
+            Ok(None) => {}
+            Err(e) => return shard_error(&e),
+        }
+    }
     // `scoped` came out of `scope_vindex_or_reject`, which refused the
     // separator in the raw name and then wrote the prefix itself, so this is
     // the pre-scoped door rather than the raw one.
     match shards
-        .vindex_create_scoped(&scoped, dim, kind, backend)
+        .vindex_create_scoped_with_l(&scoped, spec.dim, spec.kind, spec.backend, spec.l_search)
         .await
     {
         Ok(()) => Frame::ok(),
+        // Two IFNOTEXISTS creates racing: the loser sees "exists" and asks
+        // the same question the winner would have answered.
+        Err(e) if spec.if_not_exists && e.to_string().contains("exists") => {
+            match shards.vindex_info_scoped(&scoped).await {
+                Ok(Some(existing)) => same_or_divergent(&spec, &existing),
+                Ok(None) => shard_error(&e),
+                Err(e) => shard_error(&e),
+            }
+        }
         Err(e) => shard_error(&e),
     }
+}
+
+/// `OK` when the existing index is what the CREATE asked for, else an error
+/// naming the first field that differs, expected and found.
+fn same_or_divergent(spec: &VindexCreateSpec, existing: &crate::shard::VindexInfoRow) -> Frame {
+    let wanted_l = spec
+        .l_search
+        .unwrap_or(crate::shard::VAMANA_L_SEARCH as u32);
+    let checks: [(&str, u64, u64); 4] = [
+        ("dim", u64::from(spec.dim), u64::from(existing.dim)),
+        ("kind", u64::from(spec.kind), u64::from(existing.kind)),
+        (
+            "backend",
+            u64::from(spec.backend),
+            u64::from(existing.backend),
+        ),
+        // A flat index has no L; comparing it would refuse every flat
+        // IFNOTEXISTS on a field that does not exist.
+        (
+            "l",
+            if spec.backend == 1 {
+                u64::from(wanted_l)
+            } else {
+                0
+            },
+            if existing.backend == 1 {
+                u64::from(existing.l)
+            } else {
+                0
+            },
+        ),
+    ];
+    for (field, wanted, found) in checks {
+        if wanted != found {
+            let render = |v: u64| match field {
+                "kind" => QuantKind::from_wire(v as u8)
+                    .and_then(|k| k.wire_name())
+                    .unwrap_or("?")
+                    .to_owned(),
+                "backend" => (if v == 0 { "flat" } else { "disk" }).to_owned(),
+                _ => v.to_string(),
+            };
+            return Frame::Error(format!(
+                "ERR vindex '{}' exists with a different {field}: expected {}, found {}",
+                spec.raw_name,
+                render(wanted),
+                render(found)
+            ));
+        }
+    }
+    Frame::ok()
 }
 
 /// `SKEG.VINDEX.DROP name`. Name is scoped per tenant.
@@ -2376,15 +2559,101 @@ async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fr
     }
 }
 
-/// Enumerate VINDEXes visible to `tenant`. Returns one bulk-string line
-/// per VINDEX in `name=<n> dim=<d> kind=<k> backend=<b> n_vectors=<n>`
-/// form. Tenant scoping:
+/// `SKEG.VINDEX.INFO name`: the effective configuration of one index, as a
+/// RESP3 map (a flat array of pairs on RESP2, the encoder's degrade).
 ///
-/// * `TenantId::ZERO` (anonymous or single-tenant): shows only names
-///   without a `<hex>::` prefix.
-/// * Authenticated tenant: shows only names with the matching
-///   `<tenant_hex>::` prefix, with the prefix stripped from the output
-///   so the wire form stays the same as single-tenant.
+/// Every value is read off what exists at INFO time; nothing is recorded
+/// for it. `payload_fields` comes from one bounded read-side sample over
+/// the whole index and says what was observed in it: `rows_considered` is
+/// what the sample looked at, `payload_rows` how many of those had a blob
+/// read, `sample_incomplete` whether a read failed or the byte budget cut
+/// it short, `sample_coverage` the sample's share of the index. No count
+/// is extrapolated from the sample: a boolean field seen twice in
+/// sixty-four rows is two values, not two scaled to the index.
+/// `base_written_at` is the filesystem write time of the live base graph:
+/// a consolidate moves it, a flush does not, and so does an offline build
+/// or a restore, which is why it is not called last_consolidate.
+async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> Frame {
+    let Ok(raw_name) = std::str::from_utf8(name) else {
+        return Frame::Error("ERR SKEG.VINDEX.INFO name must be UTF-8".into());
+    };
+    let scoped = match scope_vindex_or_reject(tenant, raw_name) {
+        Ok(s) => s,
+        Err(frame) => return frame,
+    };
+    let row = match shards.vindex_info_scoped(&scoped).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return Frame::Error(format!(
+                "ERR vindex '{raw_name}' not found; SKEG.VINDEX.LIST lists the indexes you can see"
+            ));
+        }
+        Err(e) => return shard_error(&e),
+    };
+    let kind = match QuantKind::from_wire(row.kind).and_then(|k| k.wire_name()) {
+        Some(k) => k,
+        None => return Frame::Error(format!("ERR unexpected kind byte {} from shard", row.kind)),
+    };
+    let backend = match row.backend {
+        0 => "flat",
+        1 => "disk",
+        other => return Frame::Error(format!("ERR unexpected backend byte {other} from shard")),
+    };
+    let key = |k: &str| Frame::Simple(k.to_owned());
+    let int = |n: u64| Frame::Integer(i64::try_from(n).unwrap_or(i64::MAX));
+    let optional_ms = |ms: u64| if ms == 0 { Frame::Null } else { int(ms) };
+    // Per field, what was observed and over how many rows: a distinct count
+    // inside a sample is a fact; a count extrapolated from it is not, and
+    // none is offered. A field whose values hit the cap says so.
+    let fields: Vec<(Frame, Frame)> = row
+        .fields
+        .iter()
+        .map(|(field, values, truncated)| {
+            let mut entry = vec![
+                (key("observed_distinct"), int(values.len() as u64)),
+                (key("payload_rows"), int(row.payload_rows)),
+            ];
+            if *truncated {
+                entry.push((key("truncated"), Frame::Boolean(true)));
+            }
+            (key(field), Frame::Map(entry))
+        })
+        .collect();
+    let coverage = if row.count == 0 {
+        0.0
+    } else {
+        row.rows_considered as f64 / row.count as f64
+    };
+    Frame::Map(vec![
+        (key("dim"), int(u64::from(row.dim))),
+        (key("kind"), key(kind)),
+        (key("backend"), key(backend)),
+        (key("r"), int(u64::from(row.r))),
+        (key("l"), int(u64::from(row.l))),
+        (key("count"), int(row.count)),
+        (key("bytes_disk"), row.bytes_disk.map_or(Frame::Null, int)),
+        (key("bytes_ram"), int(row.bytes_ram)),
+        (key("created_at"), optional_ms(row.created_ms)),
+        (key("base_written_at"), optional_ms(row.base_written_ms)),
+        // The engine's own answer, any shard: delta, a flush in flight,
+        // runs, tombstones. Restating it here from the counts missed the
+        // flush in flight.
+        (key("dirty"), Frame::Boolean(row.dirty)),
+        (key("rows_considered"), int(row.rows_considered)),
+        (key("payload_rows"), int(row.payload_rows)),
+        (
+            key("sample_incomplete"),
+            Frame::Boolean(row.sample_incomplete),
+        ),
+        (key("sample_coverage"), Frame::Double(coverage)),
+        (key("payload_fields"), Frame::Map(fields)),
+        (
+            key("payload_fields_truncated"),
+            Frame::Boolean(row.fields_truncated),
+        ),
+    ])
+}
+
 async fn skeg_vindex_list(shards: &ShardSet, tenant: TenantId) -> Frame {
     let prefix = if tenant.is_zero() {
         None
@@ -4065,6 +4334,914 @@ mod tests {
         // An 8-aligned dim is accepted.
         let ok = skeg_vindex_create(&args(&["good", "128", "tq1", "disk"]), &shards, t).await;
         assert!(matches!(ok, Frame::Simple(ref s) if s == "OK"));
+    }
+
+    /// The map as `SKEG.VINDEX.INFO` returns it, keyed by field name, for
+    /// assertions that name what they read.
+    fn info_map(frame: &Frame) -> std::collections::BTreeMap<String, Frame> {
+        let Frame::Map(pairs) = frame else {
+            panic!("VINDEX.INFO must answer with a RESP3 map, got {frame:?}");
+        };
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                let Frame::Simple(key) = k else {
+                    panic!("map keys are simple strings, got {k:?}");
+                };
+                (key.clone(), v.clone())
+            })
+            .collect()
+    }
+
+    fn int(frame: &Frame) -> i64 {
+        let Frame::Integer(n) = frame else {
+            panic!("expected an integer, got {frame:?}");
+        };
+        *n
+    }
+
+    fn text(frame: &Frame) -> String {
+        match frame {
+            Frame::Simple(s) => s.clone(),
+            Frame::Bulk(b) => String::from_utf8_lossy(b).into_owned(),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn vindex_info_reports_every_field_of_the_effective_configuration() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let created =
+            skeg_vindex_create(&args(&["docs", "4", "tq2", "disk"]), &shards, tenant).await;
+        assert!(matches!(created, Frame::Simple(ref s) if s == "OK"));
+        for (id, payload) in [
+            (1, "lang=en topic=db"),
+            (2, "lang=it topic=db"),
+            (3, "lang=en"),
+        ] {
+            let set = skeg_vset(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from(id.to_string()),
+                    vec_arg(&[1.0, 0.0, 0.0, id as f32]),
+                    Bytes::from_static(b"PAYLOAD"),
+                    Bytes::from(payload),
+                ],
+                &shards,
+                tenant,
+                None,
+            )
+            .await;
+            assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
+        }
+
+        let info = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(int(&info["dim"]), 4);
+        assert_eq!(text(&info["kind"]), "tq2");
+        assert_eq!(text(&info["backend"]), "disk");
+        assert!(
+            int(&info["r"]) > 0,
+            "r is the graph's max degree: {:?}",
+            info["r"]
+        );
+        assert!(
+            int(&info["l"]) > 0,
+            "l is the search list length: {:?}",
+            info["l"]
+        );
+        assert_eq!(int(&info["count"]), 3);
+        assert!(int(&info["bytes_disk"]) > 0, "the index has files on disk");
+        assert!(
+            int(&info["bytes_ram"]) > 0,
+            "the index holds something in RAM"
+        );
+        let created_at = int(&info["created_at"]);
+        assert!(
+            created_at >= before && created_at <= before + 60_000,
+            "created_at is unix milliseconds of this create: {created_at} vs {before}"
+        );
+        assert!(
+            matches!(info["base_written_at"], Frame::Null | Frame::Integer(_)),
+            "base_written_at is a unix millisecond or null while the base holds no rows: {:?}",
+            info["base_written_at"]
+        );
+        assert_eq!(
+            info["dirty"],
+            Frame::Boolean(true),
+            "three rows sit in the delta, unflushed: the index is dirty"
+        );
+        // payload_fields: what a bounded read-side sample observed, and over
+        // how many rows. No count is extrapolated from it.
+        assert_eq!(int(&info["rows_considered"]), 3);
+        assert_eq!(info["sample_coverage"], Frame::Double(1.0));
+        let fields = info_map(&info["payload_fields"]);
+        assert_eq!(fields.len(), 2, "lang and topic were observed: {fields:?}");
+        let lang = info_map(&fields["lang"]);
+        assert_eq!(int(&lang["observed_distinct"]), 2);
+        assert_eq!(int(&lang["payload_rows"]), 3);
+        assert!(!lang.contains_key("truncated"));
+        assert_eq!(int(&info_map(&fields["topic"])["observed_distinct"]), 1);
+    }
+
+    /// Create `docs` and write `n` rows with a payload `lang=<id mod 2>`.
+    async fn docs_with_rows(shards: &ShardSet, n: u64, backend: &str) {
+        let tenant = TenantId::ZERO;
+        let created =
+            skeg_vindex_create(&args(&["docs", "4", "tq2", backend]), shards, tenant).await;
+        assert!(
+            matches!(created, Frame::Simple(ref s) if s == "OK"),
+            "{created:?}"
+        );
+        for id in 1..=n {
+            let set = skeg_vset(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from(id.to_string()),
+                    vec_arg(&[1.0, 0.5, 0.25, id as f32]),
+                    Bytes::from_static(b"PAYLOAD"),
+                    Bytes::from(format!("lang={}", id % 2)),
+                ],
+                shards,
+                tenant,
+                None,
+            )
+            .await;
+            assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vindex_info_samples_a_bounded_number_of_rows_and_says_so() {
+        let (_dir, shards) = fresh_shards().await;
+        docs_with_rows(&shards, 300, "disk").await;
+        let info = info_map(&skeg_vindex_info(b"docs", &shards, TenantId::ZERO).await);
+        assert_eq!(int(&info["count"]), 300);
+        assert_eq!(
+            int(&info["rows_considered"]),
+            64,
+            "the sample is the bound, not the index"
+        );
+        let Frame::Double(coverage) = info["sample_coverage"] else {
+            panic!("coverage is a double: {:?}", info["sample_coverage"]);
+        };
+        assert!(
+            (coverage - 64.0 / 300.0).abs() < 1e-9,
+            "coverage {coverage}"
+        );
+        let lang = info_map(&info_map(&info["payload_fields"])["lang"]);
+        assert_eq!(
+            int(&lang["observed_distinct"]),
+            2,
+            "two values, and no scaling to 300"
+        );
+        assert_eq!(int(&lang["payload_rows"]), 64);
+    }
+
+    #[tokio::test]
+    async fn vindex_info_on_a_flat_index_has_no_graph_and_nothing_on_disk() {
+        let (_dir, shards) = fresh_shards().await;
+        docs_with_rows(&shards, 5, "flat").await;
+        let info = info_map(&skeg_vindex_info(b"docs", &shards, TenantId::ZERO).await);
+        assert_eq!(text(&info["backend"]), "flat");
+        assert_eq!(int(&info["r"]), 0);
+        assert_eq!(int(&info["l"]), 0);
+        assert_eq!(
+            int(&info["bytes_disk"]),
+            0,
+            "a flat index has no directory: nothing on disk"
+        );
+        assert_eq!(info["base_written_at"], Frame::Null);
+        assert_eq!(int(&info["count"]), 5);
+        assert_eq!(int(&info["rows_considered"]), 5);
+    }
+
+    #[tokio::test]
+    async fn vindex_info_survives_a_restart_and_an_evict() {
+        let dir = TempDir::new().unwrap();
+        let tenant = TenantId::ZERO;
+        let before = {
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            docs_with_rows(&shards, 20, "disk").await;
+            info_map(&skeg_vindex_info(b"docs", &shards, tenant).await)
+        };
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let after = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        for k in [
+            "dim",
+            "kind",
+            "backend",
+            "r",
+            "l",
+            "count",
+            "created_at",
+            "rows_considered",
+        ] {
+            assert_eq!(before[k], after[k], "{k} differs across a restart");
+        }
+        assert!(
+            shards.control_handle().evict(0, "docs").await.unwrap(),
+            "the index was resident"
+        );
+        let evicted = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(
+            after["count"], evicted["count"],
+            "INFO reopens an evicted index"
+        );
+        assert_eq!(after["created_at"], evicted["created_at"]);
+    }
+
+    #[tokio::test]
+    async fn vindex_info_fails_closed_when_one_shard_cannot_open_the_index() {
+        let dir = TempDir::new().unwrap();
+        let tenant = TenantId::ZERO;
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        docs_with_rows(&shards, 20, "disk").await;
+        assert!(shards.control_handle().evict(0, "docs").await.unwrap());
+        // Corrupt shard 0's base graph so the reopen fails; shard 1 is fine.
+        let graphs: Vec<_> = walkdir(&dir.path().join("shard-0").join("vindex-docs"))
+            .into_iter()
+            .filter(|p| p.file_name().is_some_and(|f| f == "graph.vmn"))
+            .collect();
+        assert!(!graphs.is_empty(), "shard 0 has a graph to corrupt");
+        for g in &graphs {
+            std::fs::write(g, b"not a graph").unwrap();
+        }
+        let reply = skeg_vindex_info(b"docs", &shards, tenant).await;
+        let Frame::Error(message) = reply else {
+            panic!("a shard that cannot open the index must fail INFO closed, got {reply:?}");
+        };
+        assert!(
+            message.contains("shard 0") && message.contains("did not open"),
+            "the error names the shard and the cause: {message}"
+        );
+    }
+
+    fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    out.extend(walkdir(&p));
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn vindex_info_keeps_base_written_at_across_a_flush() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        docs_with_rows(&shards, 10, "disk").await;
+        let folded = skeg_vindex_consolidate(&args(&["docs"]), &shards, tenant).await;
+        assert!(matches!(folded, Frame::Simple(ref s) if s == "OK"));
+        let stamp =
+            info_map(&skeg_vindex_info(b"docs", &shards, tenant).await)["base_written_at"].clone();
+        assert!(matches!(stamp, Frame::Integer(ms) if ms > 0));
+        // A second's worth of clock so a rewrite would be visible, then rows
+        // and a flush: a run's graph is written, the base's is not.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        for id in 100..110u64 {
+            skeg_vset(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from(id.to_string()),
+                    vec_arg(&[0.0, 1.0, 0.0, id as f32]),
+                ],
+                &shards,
+                tenant,
+                None,
+            )
+            .await;
+        }
+        let flushed = shards.vindex_flush_scoped("docs").await;
+        assert!(flushed.unwrap(), "the ten rows were flushed into a run");
+        let info = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(
+            info["base_written_at"], stamp,
+            "a flush is not a consolidate"
+        );
+        assert_eq!(info["dirty"], Frame::Boolean(true), "the run is not folded");
+    }
+
+    #[test]
+    fn vindex_info_merge_refuses_a_divergent_configuration() {
+        let row = |dim: u32, generation: u128| crate::shard::VindexInfoRow {
+            dim,
+            kind: 2,
+            backend: 1,
+            r: 64,
+            l: 100,
+            generation,
+            count: 1,
+            delta: 0,
+            runs: 0,
+            tombs: 0,
+            base: 1,
+            bytes_disk: Some(10),
+            bytes_ram: 10,
+            created_ms: 5,
+            base_written_ms: 0,
+            dirty: false,
+            rows_considered: 1,
+            payload_rows: 1,
+            sample_incomplete: false,
+            fields: vec![("lang".into(), vec!["en".into()], false)],
+            fields_truncated: false,
+        };
+        let err = ShardSet::merge_info(vec![(0, row(4, 7)), (1, row(8, 7))]).unwrap_err();
+        assert!(err.to_string().contains("differs between shards"), "{err}");
+        let err = ShardSet::merge_info(vec![(0, row(4, 7)), (1, row(4, 9))]).unwrap_err();
+        assert!(err.to_string().contains("generation"), "{err}");
+        // Same configuration: sums, and a value seen on both shards once.
+        let mut b = row(4, 7);
+        b.fields = vec![("lang".into(), vec!["en".into(), "it".into()], false)];
+        b.bytes_disk = None;
+        let merged = ShardSet::merge_info(vec![(0, row(4, 7)), (1, b)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.count, 2);
+        assert_eq!(
+            merged.bytes_disk, None,
+            "one unknown makes the total unknown"
+        );
+        assert_eq!(
+            merged.fields,
+            vec![("lang".into(), vec!["en".into(), "it".into()], false)]
+        );
+        // The caps are one INFO's, not one shard's: two shards each within
+        // them can add up past them, and the union is capped and says so.
+        let wide = |from: usize| {
+            let mut r = row(4, 7);
+            r.fields = (from..from + 40)
+                .map(|i| {
+                    (
+                        format!("f{i}"),
+                        (0..200).map(|v| format!("{from}-{v}")).collect(),
+                        false,
+                    )
+                })
+                .collect();
+            r
+        };
+        let merged = ShardSet::merge_info(vec![(0, wide(0)), (1, wide(40))])
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.fields.len(), 64, "80 fields observed, 64 listed");
+        assert!(
+            merged.fields_truncated,
+            "and the list says it is not complete"
+        );
+        let capped = |f: &str| merged.fields.iter().find(|(n, _, _)| n == f).unwrap();
+        assert_eq!(
+            capped("f0").1.len(),
+            200,
+            "one shard's 200 values are under the cap"
+        );
+        // A field both shards saw, with disjoint values: 400 observed, 256 kept.
+        let both = |from: usize| {
+            let mut r = row(4, 7);
+            r.fields = vec![(
+                "lang".into(),
+                (0..200).map(|v| format!("{from}-{v}")).collect(),
+                false,
+            )];
+            r
+        };
+        let merged = ShardSet::merge_info(vec![(0, both(0)), (1, both(1))])
+            .unwrap()
+            .unwrap();
+        let lang = &merged.fields[0];
+        assert_eq!(lang.1.len(), 256);
+        assert!(
+            lang.2,
+            "256 of 400 values kept, and the field says truncated"
+        );
+    }
+
+    #[tokio::test]
+    async fn vindex_info_is_dirty_after_a_delete_from_the_base_until_it_is_folded() {
+        // Reproduced by the reviewer on 3da2c4e: consolidate, then VDEL a
+        // base row; no delta and no run, one tombstone, and dirty said false
+        // while the ladder still had a delete-patch to run.
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        docs_with_rows(&shards, 10, "disk").await;
+        let folded = skeg_vindex_consolidate(&args(&["docs"]), &shards, tenant).await;
+        assert!(matches!(folded, Frame::Simple(ref s) if s == "OK"));
+        let clean = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(clean["dirty"], Frame::Boolean(false));
+        let deleted = skeg_vdel(&args(&["docs", "3"]), &shards, tenant).await;
+        assert!(matches!(deleted, Frame::Integer(1)), "{deleted:?}");
+        let after_delete = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(int(&after_delete["count"]), 9);
+        assert_eq!(
+            after_delete["dirty"],
+            Frame::Boolean(true),
+            "a tombstone is work the ladder owes"
+        );
+        let folded = skeg_vindex_consolidate(&args(&["docs"]), &shards, tenant).await;
+        assert!(matches!(folded, Frame::Simple(ref s) if s == "OK"));
+        let refolded = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(refolded["dirty"], Frame::Boolean(false));
+        assert_eq!(int(&refolded["count"]), 9);
+    }
+
+    #[tokio::test]
+    async fn vindex_info_tells_rows_without_a_payload_from_rows_it_could_not_read() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        skeg_vindex_create(&args(&["docs", "4", "tq2", "disk"]), &shards, tenant).await;
+        for id in 1..=5u64 {
+            skeg_vset(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from(id.to_string()),
+                    vec_arg(&[1.0, 0.0, 0.0, id as f32]),
+                ],
+                &shards,
+                tenant,
+                None,
+            )
+            .await;
+        }
+        let info = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(int(&info["rows_considered"]), 5, "every row was looked at");
+        assert_eq!(int(&info["payload_rows"]), 0, "none had a payload");
+        assert_eq!(
+            info["sample_incomplete"],
+            Frame::Boolean(false),
+            "and nothing failed"
+        );
+        assert_eq!(info["sample_coverage"], Frame::Double(1.0));
+        assert!(info_map(&info["payload_fields"]).is_empty());
+        assert_eq!(info["payload_fields_truncated"], Frame::Boolean(false));
+    }
+
+    #[test]
+    fn vindex_info_legacy_generation_has_no_created_at() {
+        assert_eq!(
+            crate::shard::generation_millis(crate::shard::IndexGeneration::new(0)),
+            0,
+            "the legacy generation predates the mint and dates nothing"
+        );
+        let minted = crate::shard::IndexGeneration::new((1_700_000_000_000_000_000u128) << 64 | 1);
+        assert_eq!(crate::shard::generation_millis(minted), 1_700_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn vindex_info_payload_sample_stops_at_its_byte_budget() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        skeg_vindex_create(&args(&["docs", "4", "tq2", "disk"]), &shards, tenant).await;
+        // Payloads near the 1 MiB ceiling: the byte budget admits one, and
+        // payload_rows says how many were read, not how many exist.
+        let big = "k=v ".repeat((MAX_PAYLOAD_BYTES - 64) / 4);
+        for id in 1..=3u64 {
+            let set = skeg_vset(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from(id.to_string()),
+                    vec_arg(&[1.0, 0.0, 0.0, id as f32]),
+                    Bytes::from_static(b"PAYLOAD"),
+                    Bytes::from(big.clone()),
+                ],
+                &shards,
+                tenant,
+                None,
+            )
+            .await;
+            assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
+        }
+        let info = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(int(&info["count"]), 3);
+        assert_eq!(
+            int(&info["rows_considered"]),
+            3,
+            "the sample looked at every row"
+        );
+        assert_eq!(
+            int(&info["payload_rows"]),
+            1,
+            "one blob fits the budget, the second would cross it"
+        );
+        assert_eq!(
+            info["sample_incomplete"],
+            Frame::Boolean(true),
+            "and INFO says the sample stopped short"
+        );
+    }
+
+    #[tokio::test]
+    async fn vindex_info_dates_the_consolidate_and_clears_dirty_after_it() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        skeg_vindex_create(&args(&["docs", "4", "tq2", "disk"]), &shards, tenant).await;
+        for id in 1..=3u64 {
+            skeg_vset(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from(id.to_string()),
+                    vec_arg(&[1.0, 0.0, 0.0, id as f32]),
+                ],
+                &shards,
+                tenant,
+                None,
+            )
+            .await;
+        }
+        let before = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(
+            before["base_written_at"],
+            Frame::Null,
+            "nothing consolidated yet"
+        );
+        assert_eq!(before["dirty"], Frame::Boolean(true));
+
+        let folded = skeg_vindex_consolidate(&args(&["docs"]), &shards, tenant).await;
+        assert!(
+            matches!(folded, Frame::Simple(ref s) if s == "OK"),
+            "{folded:?}"
+        );
+
+        let after = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert!(
+            matches!(after["base_written_at"], Frame::Integer(ms) if ms > 0),
+            "the base was rewritten now: {:?}",
+            after["base_written_at"]
+        );
+        assert_eq!(
+            after["dirty"],
+            Frame::Boolean(false),
+            "delta and runs folded into the base"
+        );
+        assert_eq!(int(&after["count"]), 3);
+    }
+
+    #[tokio::test]
+    async fn vindex_info_on_a_missing_index_names_the_index_and_the_way_to_list_them() {
+        let (_dir, shards) = fresh_shards().await;
+        let reply = skeg_vindex_info(b"nope", &shards, TenantId::ZERO).await;
+        let Frame::Error(message) = reply else {
+            panic!("a missing index is an error, got {reply:?}");
+        };
+        assert!(
+            message.contains("vindex 'nope' not found") && message.contains("SKEG.VINDEX.LIST"),
+            "the error names the index and how to list them: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vindex_info_degrades_to_a_flat_array_on_resp2() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        skeg_vindex_create(&args(&["docs", "4", "tq2", "disk"]), &shards, tenant).await;
+        let info = skeg_vindex_info(b"docs", &shards, tenant).await;
+        let Frame::Map(pairs) = &info else {
+            panic!("{info:?}");
+        };
+        let mut out = bytes::BytesMut::new();
+        skeg_resp3::encode_frame(&info, skeg_resp3::ProtoVersion::Resp2, &mut out);
+        let mut decoder = skeg_resp3::FrameDecoder::new();
+        decoder.feed(&out);
+        let Some(Frame::Array(items)) = decoder.decode().unwrap() else {
+            panic!("RESP2 sees an array of key/value pairs: {out:?}");
+        };
+        assert_eq!(
+            items.len(),
+            pairs.len() * 2,
+            "one key and one value per field"
+        );
+        for (i, (k, _)) in pairs.iter().enumerate() {
+            assert_eq!(&items[2 * i], k, "keys alternate with values, in order");
+        }
+        let at = |name: &str| {
+            let i = pairs
+                .iter()
+                .position(|(k, _)| *k == Frame::Simple(name.into()))
+                .unwrap();
+            &items[2 * i + 1]
+        };
+        assert_eq!(at("dirty"), &Frame::Integer(0), "a boolean degrades to 0/1");
+        assert_eq!(
+            at("base_written_at"),
+            &Frame::Null,
+            "null degrades to the RESP2 null"
+        );
+        assert!(
+            matches!(at("payload_fields"), Frame::Array(_)),
+            "the nested map degrades to a nested array: {:?}",
+            at("payload_fields")
+        );
+        assert!(
+            matches!(at("sample_coverage"), Frame::Bulk(_)),
+            "a double degrades to a bulk"
+        );
+        let mut out3 = bytes::BytesMut::new();
+        skeg_resp3::encode_frame(&info, skeg_resp3::ProtoVersion::Resp3, &mut out3);
+        assert!(out3.starts_with(b"%"), "RESP3 sees a map: {out3:?}");
+    }
+
+    /// The shard directories of `docs` that exist, and whether the registry
+    /// names it: what a refused CREATE must have left untouched.
+    fn docs_footprint(root: &std::path::Path) -> (usize, bool) {
+        let dirs = walkdir(root)
+            .into_iter()
+            .filter(|p| p.components().any(|c| c.as_os_str() == "vindex-docs"))
+            .count();
+        let registered = walkdir(root).into_iter().any(|p| {
+            p.file_name().is_some_and(|f| f == "vindexes.registry")
+                && std::fs::read(&p)
+                    .map(|b| b.windows(4).any(|w| w == b"docs"))
+                    .unwrap_or(false)
+        });
+        (dirs, registered)
+    }
+
+    #[tokio::test]
+    async fn a_refused_create_of_an_existing_name_leaves_the_index_and_its_rows_alone() {
+        // Found writing the IFNOTEXISTS test on the A2 branch: a CREATE of an
+        // existing name fanned out, every shard answered "already exists",
+        // and the coordinator's undo of a "partly created" index dropped the
+        // existing one on every shard. The caller heard "already exists" and
+        // the data was gone.
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        docs_with_rows(&shards, 5, "disk").await;
+        let before = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(int(&before["count"]), 5);
+        for form in [vec!["docs", "4", "tq2", "disk"], vec!["docs", "8", "flat"]] {
+            let again = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            assert!(
+                matches!(again, Frame::Error(ref m) if m.contains("already exists")),
+                "{form:?}: {again:?}"
+            );
+            let after = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+            assert_eq!(
+                after["count"], before["count"],
+                "{form:?}: the rows are still there"
+            );
+            assert_eq!(
+                after["created_at"], before["created_at"],
+                "{form:?}: the same incarnation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vindex_create_keyword_form_sets_l_and_info_reads_it_back_across_a_restart() {
+        let dir = TempDir::new().unwrap();
+        let tenant = TenantId::ZERO;
+        {
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            let created = skeg_vindex_create(
+                &args(&["docs", "4", "KIND", "tq2", "BACKEND", "disk", "L", "37"]),
+                &shards,
+                tenant,
+            )
+            .await;
+            assert!(
+                matches!(created, Frame::Simple(ref s) if s == "OK"),
+                "{created:?}"
+            );
+            let info = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+            assert_eq!(int(&info["l"]), 37);
+            assert_eq!(text(&info["kind"]), "tq2");
+            assert_eq!(text(&info["backend"]), "disk");
+            for id in 1..=3u64 {
+                skeg_vset(
+                    &[
+                        Bytes::from_static(b"docs"),
+                        Bytes::from(id.to_string()),
+                        vec_arg(&[1.0, 0.0, 0.0, id as f32]),
+                    ],
+                    &shards,
+                    tenant,
+                    None,
+                )
+                .await;
+            }
+            let folded = skeg_vindex_consolidate(&args(&["docs"]), &shards, tenant).await;
+            assert!(matches!(folded, Frame::Simple(ref s) if s == "OK"));
+            let info = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+            assert_eq!(int(&info["l"]), 37, "a consolidate keeps the index's L");
+        }
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let info = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(
+            int(&info["l"]),
+            37,
+            "a restart reads L back from the header"
+        );
+        assert!(shards.control_handle().evict(0, "docs").await.unwrap());
+        let info = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(int(&info["l"]), 37, "and so does the reopen after an evict");
+    }
+
+    #[tokio::test]
+    async fn vindex_create_positional_forms_are_unchanged_and_default_l_is_the_default() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        for (name, form) in [
+            ("a", vec!["a", "4", "disk"]),
+            ("b", vec!["b", "4", "tq4", "disk"]),
+        ] {
+            let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            assert!(
+                matches!(created, Frame::Simple(ref s) if s == "OK"),
+                "{form:?}: {created:?}"
+            );
+            let info = info_map(&skeg_vindex_info(name.as_bytes(), &shards, tenant).await);
+            assert_eq!(
+                int(&info["l"]),
+                crate::shard::VAMANA_L_SEARCH as i64,
+                "{form:?}"
+            );
+        }
+        assert_eq!(
+            text(&info_map(&skeg_vindex_info(b"a", &shards, tenant).await)["kind"]),
+            "tq2"
+        );
+        assert_eq!(
+            text(&info_map(&skeg_vindex_info(b"b", &shards, tenant).await)["kind"]),
+            "tq4"
+        );
+        // The keyword form without KIND takes the same default as the 3-arg one.
+        let created =
+            skeg_vindex_create(&args(&["c", "4", "BACKEND", "flat"]), &shards, tenant).await;
+        assert!(
+            matches!(created, Frame::Simple(ref s) if s == "OK"),
+            "{created:?}"
+        );
+        assert_eq!(
+            text(&info_map(&skeg_vindex_info(b"c", &shards, tenant).await)["kind"]),
+            "tq2"
+        );
+    }
+
+    #[tokio::test]
+    async fn vindex_create_refuses_a_bad_keyword_form_before_touching_disk_or_registry() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let tenant = TenantId::ZERO;
+        let refused: Vec<(&str, Vec<&str>, &str)> = vec![
+            (
+                "L on a flat index",
+                vec!["docs", "4", "BACKEND", "flat", "L", "37"],
+                "flat",
+            ),
+            (
+                "L that is not a number",
+                vec!["docs", "4", "BACKEND", "disk", "L", "many"],
+                "L",
+            ),
+            (
+                "L zero",
+                vec!["docs", "4", "BACKEND", "disk", "L", "0"],
+                "L",
+            ),
+            (
+                "L twice",
+                vec!["docs", "4", "BACKEND", "disk", "L", "37", "L", "38"],
+                "twice",
+            ),
+            (
+                "unknown keyword",
+                vec!["docs", "4", "BACKEND", "disk", "R", "64"],
+                "R",
+            ),
+            (
+                "keyword without value",
+                vec!["docs", "4", "BACKEND", "disk", "L"],
+                "L",
+            ),
+            ("no BACKEND", vec!["docs", "4", "KIND", "tq2"], "BACKEND"),
+            (
+                "KIND twice",
+                vec!["docs", "4", "KIND", "tq2", "KIND", "tq4", "BACKEND", "disk"],
+                "twice",
+            ),
+        ];
+        for (case, form, names) in refused {
+            let reply = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            let Frame::Error(message) = reply else {
+                panic!("{case}: must be refused, got {reply:?}");
+            };
+            assert!(
+                message.contains(names),
+                "{case}: the refusal names the problem: {message}"
+            );
+            assert_eq!(
+                docs_footprint(dir.path()),
+                (0, false),
+                "{case}: nothing was created"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vindex_create_ifnotexists_is_a_no_op_on_an_identical_index_and_an_error_on_a_divergent_one()
+     {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        let form = [
+            "docs",
+            "4",
+            "KIND",
+            "tq2",
+            "BACKEND",
+            "disk",
+            "L",
+            "37",
+            "IFNOTEXISTS",
+        ];
+        let first = skeg_vindex_create(&args(&form), &shards, tenant).await;
+        assert!(
+            matches!(first, Frame::Simple(ref s) if s == "OK"),
+            "{first:?}"
+        );
+        let created = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        let again = skeg_vindex_create(&args(&form), &shards, tenant).await;
+        assert!(
+            matches!(again, Frame::Simple(ref s) if s == "OK"),
+            "identical: a no-op, {again:?}"
+        );
+        let after = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
+        assert_eq!(
+            created["created_at"], after["created_at"],
+            "the same incarnation"
+        );
+        // Without IFNOTEXISTS an existing name is still an error.
+        let plain = skeg_vindex_create(&args(&form[..8]), &shards, tenant).await;
+        assert!(matches!(plain, Frame::Error(_)), "{plain:?}");
+        // Divergent in one field: an error that names the field.
+        for (field, divergent) in [
+            (
+                "dim",
+                [
+                    "docs",
+                    "8",
+                    "KIND",
+                    "tq2",
+                    "BACKEND",
+                    "disk",
+                    "L",
+                    "37",
+                    "IFNOTEXISTS",
+                ],
+            ),
+            (
+                "kind",
+                [
+                    "docs",
+                    "4",
+                    "KIND",
+                    "tq4",
+                    "BACKEND",
+                    "disk",
+                    "L",
+                    "37",
+                    "IFNOTEXISTS",
+                ],
+            ),
+            (
+                "l",
+                [
+                    "docs",
+                    "4",
+                    "KIND",
+                    "tq2",
+                    "BACKEND",
+                    "disk",
+                    "L",
+                    "38",
+                    "IFNOTEXISTS",
+                ],
+            ),
+        ] {
+            let reply = skeg_vindex_create(&args(&divergent), &shards, tenant).await;
+            let Frame::Error(message) = reply else {
+                panic!("{field}: divergent must be an error, got {reply:?}");
+            };
+            assert!(
+                message.contains(field),
+                "{field}: the error names the field: {message}"
+            );
+        }
+        let backend_diverges = ["docs", "4", "KIND", "tq2", "BACKEND", "flat", "IFNOTEXISTS"];
+        let reply = skeg_vindex_create(&args(&backend_diverges), &shards, tenant).await;
+        assert!(
+            matches!(reply, Frame::Error(ref m) if m.contains("backend")),
+            "{reply:?}"
+        );
     }
 
     #[tokio::test]

@@ -68,6 +68,22 @@
 {"id": "vindex.list.confirms.the.default.tier", "cmd": ["SKEG.VINDEX.LIST"], "want": {"bulk_contains": ["name=cfidxdef dim=8 kind=tq2"]}, "note": "proves the 3-arg form actually lands on tq2, not just that it parses"}
 {"id": "vindex.list.reports.default.tier", "cmd": ["SKEG.VINDEX.LIST"], "want": {"bulk_contains": ["name=cfidxtq2", "kind=tq2"]}}
 {"id": "vindex.list.reports.each.tier", "cmd": ["SKEG.VINDEX.LIST"], "want": {"bulk_contains": ["name=cfidxtq4", "kind=tq4", "dim=8", "backend=", "n_vectors="]}}
+{"id": "vindex.info.reports.the.effective.configuration", "cmd": ["SKEG.VINDEX.INFO", "cfidxtq4"], "want": {"map_has": ["dim", "kind", "backend", "r", "l", "count", "bytes_disk", "bytes_ram", "created_at", "base_written_at", "dirty", "rows_considered", "payload_rows", "sample_incomplete", "sample_coverage", "payload_fields", "payload_fields_truncated"]}, "note": "a RESP3 map; the RESP2 degrade to a flat array is the encoder's and is tested there"}
+{"id": "vindex.info.fields.agree.with.list", "cmd": ["SKEG.VINDEX.INFO", "cfidxtq4"], "want": {"map_field": {"dim": 8, "kind": "tq4", "backend": "disk"}}}
+{"id": "vindex.info.default.tier.is.tq2", "cmd": ["SKEG.VINDEX.INFO", "cfidxdef"], "want": {"map_field": {"kind": "tq2", "backend": "flat", "r": 0, "l": 0}}, "note": "a flat index has no graph: r and l are 0"}
+{"id": "vindex.info.missing.index.names.it.and.list", "cmd": ["SKEG.VINDEX.INFO", "cfnope"], "want": {"error_contains": "vindex 'cfnope' not found; SKEG.VINDEX.LIST"}}
+{"id": "vindex.info.arity", "cmd": ["SKEG.VINDEX.INFO"], "want": {"error_contains": "wrong number of arguments"}}
+{"id": "vindex.create.keyword.form", "cmd": ["SKEG.VINDEX.CREATE", "cfkw", "8", "KIND", "tq2", "BACKEND", "disk", "L", "37"], "want": {"simple": "OK"}}
+{"id": "vindex.create.keyword.form.sets.l", "cmd": ["SKEG.VINDEX.INFO", "cfkw"], "want": {"map_field": {"dim": 8, "kind": "tq2", "backend": "disk", "l": 37}}}
+{"id": "vindex.create.keyword.form.without.kind.defaults.to.tq2", "cmd": ["SKEG.VINDEX.CREATE", "cfkw2", "8", "BACKEND", "flat"], "want": {"simple": "OK"}}
+{"id": "vindex.create.keyword.form.without.kind.reads.tq2", "cmd": ["SKEG.VINDEX.INFO", "cfkw2"], "want": {"map_field": {"kind": "tq2", "backend": "flat"}}}
+{"id": "vindex.create.ifnotexists.identical.is.a.no.op", "cmd": ["SKEG.VINDEX.CREATE", "cfkw", "8", "KIND", "tq2", "BACKEND", "disk", "L", "37", "IFNOTEXISTS"], "want": {"simple": "OK"}}
+{"id": "vindex.create.ifnotexists.divergent.names.the.field", "cmd": ["SKEG.VINDEX.CREATE", "cfkw", "8", "KIND", "tq2", "BACKEND", "disk", "L", "99", "IFNOTEXISTS"], "want": {"error_contains": "different l: expected 99, found 37"}}
+{"id": "vindex.create.existing.without.ifnotexists.is.an.error", "cmd": ["SKEG.VINDEX.CREATE", "cfkw", "8", "KIND", "tq2", "BACKEND", "disk", "L", "37"], "want": {"error_contains": "already exists"}}
+{"id": "vindex.create.existing.is.still.there.after.the.refusal", "cmd": ["SKEG.VINDEX.INFO", "cfkw"], "want": {"map_field": {"l": 37}}, "note": "a refused create used to drop the existing index on every shard"}
+{"id": "vindex.create.l.on.a.flat.index.is.refused", "cmd": ["SKEG.VINDEX.CREATE", "cfkw3", "8", "BACKEND", "flat", "L", "37"], "want": {"error_contains": "L applies to BACKEND disk"}}
+{"id": "vindex.create.unknown.keyword.is.refused", "cmd": ["SKEG.VINDEX.CREATE", "cfkw3", "8", "BACKEND", "disk", "R", "64"], "want": {"error_contains": "unknown keyword"}}
+{"id": "vindex.create.l.twice.is.refused", "cmd": ["SKEG.VINDEX.CREATE", "cfkw3", "8", "BACKEND", "disk", "L", "1", "L", "2"], "want": {"error_contains": "L given twice"}}
 {"id": "vindex.create.numeric.kind.alias", "cmd": ["SKEG.VINDEX.CREATE", "cfidxnum", "8", "1", "flat"], "want": {"simple": "OK"}}
 {"id": "vindex.create.numeric.backend.alias", "cmd": ["SKEG.VINDEX.CREATE", "cfidxnumb", "8", "int8", "0"], "want": {"simple": "OK"}}
 {"id": "vindex.create.unknown.kind", "cmd": ["SKEG.VINDEX.CREATE", "cfidxbad", "8", "pq", "flat"], "want": {"error_contains": "expected f32 | int8 | binary | tq1 | tq2 | tq4"}}
