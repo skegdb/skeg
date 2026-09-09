@@ -1,7 +1,8 @@
-//! Integration coverage for the P0.6 fix: the single-tenant binaries
-//! (`skeg`, `skeg-resp3`) have no authentication, so a non-loopback
-//! `--addr` must be refused unless `--allow-unauthenticated-network` is
-//! passed. This spawns the real binaries end to end.
+//! Integration coverage for the P0.6 fix: without `--tenant-auth
+//! --tenant-strict` the server has no authentication on either wire, so a
+//! non-loopback `--addr` must be refused unless
+//! `--allow-unauthenticated-network` is passed. This spawns the real binary
+//! end to end, once per wire.
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -45,13 +46,14 @@ fn run_and_wait(bin_exe: &str, extra_args: &[&str]) -> (bool, String) {
 /// against a scratch data dir and poll its output for the "listening on"
 /// line within a bounded timeout. Always kills the child before
 /// returning.
-fn assert_starts_with_flag(bin_exe: &str) {
+fn assert_starts_with_flag(bin_exe: &str, extra_args: &[&str]) {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cmd = Command::new(bin_exe);
     cmd.arg("--addr")
         .arg("0.0.0.0:0")
         .arg("--data-dir")
         .arg(dir.path())
+        .args(extra_args)
         .arg("--allow-unauthenticated-network")
         .env_remove(ALLOW_ENV)
         .env("RUST_LOG", "info")
@@ -110,7 +112,17 @@ fn assert_starts_with_flag(bin_exe: &str) {
 }
 
 #[test]
-fn skeg_refuses_unauthenticated_network_bind_by_default() {
+fn the_native_wire_refuses_an_unauthenticated_network_bind_by_default() {
+    let (success, stderr) = run_and_wait(env!("CARGO_BIN_EXE_skeg"), &["--protocol", "native"]);
+    assert!(!success, "expected non-zero exit; stderr: {stderr}");
+    assert!(
+        stderr.contains("--allow-unauthenticated-network"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn the_resp3_wire_refuses_an_unauthenticated_network_bind_by_default() {
     let (success, stderr) = run_and_wait(env!("CARGO_BIN_EXE_skeg"), &[]);
     assert!(!success, "expected non-zero exit; stderr: {stderr}");
     assert!(
@@ -120,21 +132,11 @@ fn skeg_refuses_unauthenticated_network_bind_by_default() {
 }
 
 #[test]
-fn skeg_resp3_refuses_unauthenticated_network_bind_by_default() {
-    let (success, stderr) = run_and_wait(env!("CARGO_BIN_EXE_skeg-resp3"), &[]);
-    assert!(!success, "expected non-zero exit; stderr: {stderr}");
-    assert!(
-        stderr.contains("--allow-unauthenticated-network"),
-        "stderr: {stderr}"
-    );
+fn the_native_wire_starts_with_the_allow_flag() {
+    assert_starts_with_flag(env!("CARGO_BIN_EXE_skeg"), &["--protocol", "native"]);
 }
 
 #[test]
-fn skeg_starts_with_allow_flag() {
-    assert_starts_with_flag(env!("CARGO_BIN_EXE_skeg"));
-}
-
-#[test]
-fn skeg_resp3_starts_with_allow_flag() {
-    assert_starts_with_flag(env!("CARGO_BIN_EXE_skeg-resp3"));
+fn the_resp3_wire_starts_with_the_allow_flag() {
+    assert_starts_with_flag(env!("CARGO_BIN_EXE_skeg"), &[]);
 }

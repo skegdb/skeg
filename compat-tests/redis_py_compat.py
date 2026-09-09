@@ -1,7 +1,7 @@
 """End-to-end RESP3 compatibility test against a real Redis client SDK.
 
-Spins skeg-resp3 on an ephemeral port, drives every typed command from
-`skeg-resp3` through `redis-py`, and asserts both the result shape AND
+Spins skeg (RESP3 wire) on an ephemeral port, drives every typed command from
+`skeg` through `redis-py`, and asserts both the result shape AND
 the byte-exact error strings the parser was designed to preserve.
 
 Run:
@@ -34,7 +34,7 @@ except ImportError:
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SKEG_RESP3_BIN = REPO_ROOT / "target" / "release" / "skeg-resp3"
+SKEG_RESP3_BIN = REPO_ROOT / "target" / "release" / "skeg"
 
 
 def free_port() -> int:
@@ -89,7 +89,7 @@ def spawn_server() -> tuple[subprocess.Popen, int, Path]:
     if not wait_tcp(port):
         proc.terminate()
         proc.wait(timeout=5)
-        sys.exit("skeg-resp3 failed to start within 10s")
+        sys.exit("skeg failed to start within 10s")
     return proc, port, data_dir
 
 

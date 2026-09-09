@@ -49,7 +49,7 @@ jobs:
         run: |
           cargo build --release --locked \
             --target ${{ matrix.target }} \
-            --bin skeg --bin skeg-resp3 -p skeg-server --features tenant-auth
+            --bin skeg -p skeg-server --features tenant-auth
       - name: package
         id: pkg
         env:
@@ -60,7 +60,7 @@ jobs:
           SHA="${GITHUB_SHA::7}"
           NAME="skeg-${SUFFIX}-${SHA}-${{ matrix.target }}"
           cd target/${{ matrix.target }}/release
-          COPYFILE_DISABLE=1 tar -czf "${NAME}.tar.gz" skeg skeg-resp3
+          COPYFILE_DISABLE=1 tar -czf "${NAME}.tar.gz" skeg
           shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
           echo "name=${NAME}" >> "$GITHUB_OUTPUT"
       - name: stateful artifact smoke

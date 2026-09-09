@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Validate the conformance cases against a live skeg-resp3 server.
+"""Validate the conformance cases against a live skeg server (RESP3 wire).
 
 This is the maintenance tool for the case files, not a client runner: it
 speaks the wire directly so a case can never be "proved" by the same client
 bug it is meant to catch. Each client repo ships its own runner that drives
 its own SDK over these same cases.
 
-    python3 validate.py --bin /path/to/skeg-resp3 [--profile anon]
+    python3 validate.py --bin /path/to/skeg [--profile anon]
 
 Exits 0 when every case of the profile matches, 1 otherwise.
 """
@@ -229,7 +229,7 @@ def wait_tcp(port: int, timeout: float = 30.0) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True, help="path to the skeg-resp3 binary")
+    ap.add_argument("--bin", required=True, help="path to the skeg binary")
     ap.add_argument("--cases", default=str(HERE / "resp3-cases.jsonl"))
     ap.add_argument("--profile", default="anon", help="run cases of this profile (plus unlabelled ones)")
     ap.add_argument("--verbose", action="store_true")

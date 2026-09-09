@@ -1,7 +1,7 @@
 //! Refuse to bind a non-loopback address without authentication.
 //!
-//! The single-tenant binaries (`skeg`, `skeg-resp3`) have no auth layer at
-//! all - anyone who can reach the listening port can read, write and drop
+//! Without `--tenant-auth --tenant-strict` the server has no auth layer at
+//! all, on either wire - anyone who can reach the listening port can read, write and drop
 //! indices. Binding loopback is always fine (only local processes can
 //! reach it); binding anything else - including the commonly-used
 //! `0.0.0.0` / `::` "all interfaces" address - is refused unless the

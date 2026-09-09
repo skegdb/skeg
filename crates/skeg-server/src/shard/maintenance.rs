@@ -1,0 +1,681 @@
+//! The LSM ladder: one maintenance decision per vindex per tick, cheapest
+//! rung first (flush, delete-patch, runs-merge, consolidate), the fold
+//! budget that admits the off-thread builds, and the begin/build/finish
+//! protocol that keeps the shard thread free while a build runs.
+//!
+//! Moved out of `shard/mod.rs` as text: the functions and the `LsmState`
+//! impl are certified identical by `scripts/check-move-bodies.py`; the
+//! types travel with them. Items the parent and its siblings use are
+//! `pub(super)` and re-imported in the parent, so `super::*` in the tests
+//! still sees them.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use tracing::error;
+
+use super::{
+    DELETE_PATCH_DEAD_DIVISOR, DELETE_PATCH_MIN_BASE, FLUSH_ROWS, IDLE_CONSOLIDATE_MIN,
+    RUNS_MERGE_TRIGGER, VectorBackend, VectorEntry,
+};
+
+/// One maintenance decision for one vindex, off the request path.
+///
+/// Priority, cheapest first, and the order is the whole point:
+///   1. flush (L0), delta past `FLUSH_ROWS`. The common case under ingest; it
+///      keeps the flat delta scan small and builds no graph on the shard thread.
+///   2. delete-patch (L3), dead base rows past the tombstone threshold. Reuses
+///      the surviving edges; measured 10,6x the fold at 1% dead, 4,5x at 3%.
+///   3. runs-merge (L2), runs piling up while the base is fine. O(runs), the
+///      base is never touched.
+///   4. consolidate, only when the runs have really grown to base size. Folds
+///      everything into a fresh base and truncates the WAL. This is the one
+///      that costs O(live), so it goes last.
+///
+/// The fold used to be checked second, which meant that whenever it was due the
+/// two cheap paths never got a turn. It also had an idle clause, so a store
+/// going quiet with 4096 pending rows rebuilt itself entirely; a quiet store
+/// does not need that, it needs its runs not to pile up, which is (3).
+///
+/// The fold stays for the regime the verdicts measured it winning in: above
+/// roughly a quarter of the base dead, delete-patch loses (0,3x at 40%), and
+/// once the runs have grown to base size there is nothing left to reuse.
+///
+/// One operation per vindex per tick. Returns whether a consolidate ran, which
+/// is what tells the caller to reset this vindex's idle tracking.
+///
+/// This is a named function rather than a block inside the idle loop because
+/// it decides flush against consolidate against merge against patch, which
+/// makes it the code most likely to be read during a memory or latency
+/// incident. Inlined, it appeared in traces as `run_shard::{{closure}}::{{closure}}`.
+pub(super) async fn maintenance_tick(
+    arc: &VectorEntry,
+    vdir: &Path,
+    shard_id: usize,
+    idle: bool,
+) -> Option<Rung> {
+    maintenance_tick_at(arc, vdir, shard_id, idle, FLUSH_ROWS).await
+}
+
+/// The LSM state one tick decides from, read once under one lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LsmState {
+    pub(super) delta: usize,
+    pub(super) wal_records: usize,
+    pub(super) runs: usize,
+    pub(super) run_rows: usize,
+    pub(super) tombs: usize,
+    pub(super) base: usize,
+    /// Consecutive ticks a due merge has lost to the flush.
+    pub(super) flush_streak: u64,
+}
+
+/// One rung of the maintenance ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rung {
+    RunsMerge,
+    Flush,
+    DeletePatch,
+    Consolidate,
+}
+
+impl LsmState {
+    /// Count OR mass. The count alone left a single fat dirty run untouched
+    /// forever - one run is not "four runs" however much garbage it holds. A
+    /// lone run is only OFFERED; whether it is dirty enough to rewrite is
+    /// decided in `merge_runs_begin`, from the survivor set, where the number
+    /// is exact.
+    fn merge_due(&self) -> bool {
+        self.runs >= RUNS_MERGE_TRIGGER || (self.runs >= 1 && self.tombs > 0)
+    }
+
+    /// Past roughly a quarter of the base dead, delete-patch is in its
+    /// measured losing regime (0.3x at 40%), so a heavy-dead base goes
+    /// straight to the full fold. Without this arm nothing would ever reclaim
+    /// a heavily-tombstoned base: the geometric trigger only watches runs.
+    fn heavy_dead(&self) -> bool {
+        self.base >= DELETE_PATCH_MIN_BASE && self.tombs * 4 > self.base
+    }
+
+    fn consolidate_due(&self) -> bool {
+        self.run_rows >= self.base.max(IDLE_CONSOLIDATE_MIN) || self.heavy_dead()
+    }
+
+    fn delete_patch_due(&self) -> bool {
+        self.base >= DELETE_PATCH_MIN_BASE
+            && self.tombs >= self.base / DELETE_PATCH_DEAD_DIVISOR
+            && self.tombs * 4 <= self.base
+    }
+}
+
+/// The rungs due this tick, in the order to attempt them. PURE: no I/O, no
+/// lock, no clock.
+///
+/// Separated from the doing for two reasons, both paid for.
+///
+/// The decision is what the tests care about, and testing it through real
+/// maintenance walks ONE trajectory through the state space at the cost of a
+/// graph build per step. Against a function the space itself can be swept.
+///
+/// And a list cannot repeat itself by accident. The ladder used to reach
+/// `runs-merge` from two places: once as the anti-starvation attempt, and
+/// again further down where `runs >= RUNS_MERGE_TRIGGER` was still true. The
+/// second was reachable ONLY as a duplicate - `runs >= RUNS_MERGE_TRIGGER`
+/// implies `merge_due`, and getting past the flush rung requires `!flush_due`,
+/// which is exactly when the first attempt already fired. So it re-ran an
+/// operation that had just declined, and that refusal costs a full survivor
+/// set - one hash insert per row of every run - under the write lock.
+///
+/// Cheap first, expensive last. The fold rebuilds the whole base and costs
+/// O(live); the other three are proportional to what changed. Checking the
+/// fold first meant that whenever it was due the cheap paths never got a turn,
+/// which is why the project's own note says the delete-patch plus runs-merge
+/// cycle was never closed as a replacement for it.
+pub(super) fn ladder_plan(s: &LsmState, flush_rows: usize) -> Vec<Rung> {
+    let mut plan = Vec::with_capacity(2);
+    // Cardinality bounds query cost; WAL record count bounds recovery and
+    // disk cost. Repeatedly overwriting fewer than `flush_rows` ids grows the
+    // latter without changing the former, so either kind of debt must flush.
+    let flush_due = s.delta >= flush_rows || (s.delta > 0 && s.wal_records >= flush_rows);
+    let merge_due = s.merge_due();
+
+    // Flush and merge ALTERNATE when both are due.
+    //
+    // Every rung ends the tick, so a permanently hot rung starves every rung
+    // below it. Under sustained write churn the delta is ALWAYS over the flush
+    // threshold, so the tick took the flush branch forever - and each flush
+    // adds a run. Measured on the churn gate: runs climbed 0 -> 33 over ten
+    // turnovers and never merged, and recall fell 0.9925 -> 0.7180 alongside.
+    //
+    // The MECHANISM of that fall was never isolated, and this comment used to
+    // assert one: that run graphs are walked with a short beam. Two defects found
+    // later explain it at least as well - unfiltered search scored candidates
+    // against SUPERSEDED vectors, so a shortlist drawn from many runs was
+    // contaminated by stale copies. Run debt certainly exposed the defect;
+    // calling it the cause is a claim nobody measured. What the gate does show
+    // is the correlation and that the fix holds, and the store stayed correct
+    // throughout (0/120 stale) - starvation, not corruption.
+    //
+    // A ceiling alone was NOT enough, and the measurement said so: run counts
+    // an operator reads are SUMMED across shards, so the "33 runs" were four
+    // per shard - under any per-shard ceiling worth having, and already at the
+    // ordinary merge trigger. The rung was due every tick and lost every tick.
+    //
+    // So the flush still wins normally, but it cannot win TWICE in a row while
+    // a merge is due. Under sustained churn that gives the merge every other
+    // tick, which keeps the count flat, and needs no threshold guessed right.
+    let starved = s.flush_streak >= 1;
+    if merge_due && (!flush_due || starved) {
+        plan.push(Rung::RunsMerge);
+    }
+    if flush_due {
+        plan.push(Rung::Flush);
+    }
+    if s.delete_patch_due() {
+        plan.push(Rung::DeletePatch);
+    }
+    if s.consolidate_due() {
+        plan.push(Rung::Consolidate);
+    }
+    plan
+}
+
+/// The tick with the flush threshold as a parameter.
+///
+/// The invariant worth protecting here is the LADDER'S CHOICE, not the work
+/// it schedules - and driving real maintenance past a 4096-row threshold
+/// twenty times takes half an hour, which is how the starvation test ended up
+/// too slow to run and therefore protecting nothing. With the threshold as an
+/// argument the same decision sequence is exercised in seconds.
+///
+/// Returns the rung that actually did work this tick, or `None`. Only
+/// `Some(Rung::Consolidate)` means a fold happened, which is what the shard
+/// loop's idle tracking asks; a flush or a patch is work too, and a test
+/// asserting which of them ran reads it here rather than from a process-wide
+/// counter another test may be moving.
+pub(super) async fn maintenance_tick_at(
+    arc: &VectorEntry,
+    vdir: &Path,
+    shard_id: usize,
+    idle: bool,
+    flush_rows: usize,
+) -> Option<Rung> {
+    let state = {
+        let g = arc.read();
+        LsmState {
+            delta: g.backend.delta_len(),
+            wal_records: g.backend.wal_records(),
+            runs: g.backend.run_count(),
+            run_rows: g.backend.run_rows(),
+            tombs: g.backend.tombstone_count(),
+            base: g.backend.main_len(),
+            flush_streak: g.flush_streak.load(Ordering::Relaxed),
+        }
+    };
+    let merge_due = state.merge_due();
+
+    for rung in ladder_plan(&state, flush_rows) {
+        let d = vdir.to_path_buf();
+        match rung {
+            Rung::RunsMerge => {
+                let outcome = off_thread_maintenance(
+                    arc,
+                    "runs-merge",
+                    shard_id,
+                    |b| b.merge_runs_begin(),
+                    move |job| job.build(&d),
+                    |b, built| b.merge_runs_finish(built),
+                )
+                .await;
+                // ONLY a merge that actually ran consumes the tick.
+                //
+                // `NotNeeded` means the exact check said there is nothing worth
+                // rewriting - a clean run offered by a coarse trigger - and
+                // treating that as work done left a run past the consolidate
+                // threshold sitting there tick after tick. `BudgetBusy` and
+                // `Failed` must not stop the flush either: that would trade the
+                // starvation this removes for the one below it.
+                if outcome == MaintenanceOutcome::Ran {
+                    arc.read().flush_streak.store(0, Ordering::Relaxed);
+                    return Some(Rung::RunsMerge);
+                }
+            }
+            Rung::Flush => {
+                // WITH the abort: a flush that fails before its commit has
+                // already moved the delta into the `flushing` staging buffer,
+                // and without giving it back the rows are searched but never
+                // re-flushed. The other rungs have nothing to hand back.
+                let outcome = off_thread_maintenance_with_abort(
+                    arc,
+                    "flush",
+                    shard_id,
+                    |b| b.flush_begin(),
+                    move |job| job.build(&d),
+                    |b, built| b.flush_finish(built),
+                    VectorBackend::flush_abort,
+                )
+                .await;
+                if merge_due {
+                    arc.read().flush_streak.fetch_add(1, Ordering::Relaxed);
+                }
+                return (outcome == MaintenanceOutcome::Ran).then_some(Rung::Flush);
+            }
+            Rung::DeletePatch => {
+                let outcome = off_thread_maintenance(
+                    arc,
+                    "delete-patch",
+                    shard_id,
+                    |b| b.delete_patch_begin(),
+                    move |job| job.build(&d),
+                    |b, built| b.delete_patch_finish(built),
+                )
+                .await;
+                return (outcome == MaintenanceOutcome::Ran).then_some(Rung::DeletePatch);
+            }
+            Rung::Consolidate => {
+                // The pace depends on WHY we are folding, and the engine knows
+                // which. Triggered by quiet there is no traffic to protect and
+                // finishing sooner is better; triggered by churn there are live
+                // queries and every core taken is one they do not get.
+                let pace = if idle {
+                    skeg_vector::ConsolidatePace::Idle
+                } else {
+                    skeg_vector::ConsolidatePace::Serving
+                };
+                let ran = off_thread_maintenance(
+                    arc,
+                    "consolidate",
+                    shard_id,
+                    |b| b.consolidate_begin(),
+                    move |job| job.build_with_threads(&d, pace),
+                    |b, built| b.consolidate_finish(built),
+                )
+                .await;
+                if ran == MaintenanceOutcome::Ran && arc.read().backend.wants_ivf() {
+                    // Base changed: rebuild the IVF router off the request path
+                    // AND off the write lock. `begin` dups the fd, `build` runs
+                    // k-means off-thread, `finish` swaps under a short lock.
+                    off_thread_maintenance(
+                        arc,
+                        "ivf",
+                        shard_id,
+                        |b| b.ivf_begin(),
+                        |job| job.build(),
+                        |b, built| b.ivf_finish(built),
+                    )
+                    .await;
+                }
+                // `Ran`, not just "attempted": with the fold budget a due
+                // consolidate can skip its tick, and reporting it as done would
+                // reset the caller's idle tracking over work that never
+                // happened. The retry is the next tick.
+                return (ran == MaintenanceOutcome::Ran).then_some(Rung::Consolidate);
+            }
+        }
+    }
+    None
+}
+
+/// Process-wide budget on concurrent HEAVY maintenance builds.
+///
+/// The per-fold thread cap does not compose: an explicit consolidate
+/// broadcasts to every shard, and eight folds at two capped threads each
+/// still took the whole machine (measured 947-977% CPU on 10 cores, searches
+/// at p50 158 / p99 534 ms for the duration). The cap protects against one
+/// fold; this protects against the broadcast, by letting at most
+/// `SKEG_FOLD_CONCURRENCY` heavy builds run at once and queueing the rest.
+///
+/// Flushes are exempt from this CPU/concurrency gate: they are frequent,
+/// cheap, and gating them behind a parked fold would stall ingest. They still
+/// reserve their complete working set in the byte governor. The trade is
+/// explicit: a gated broadcast takes longer wall-clock (shards serialise),
+/// and in exchange the queries keep most of the machine. Waiting is safe here
+/// because both concurrency permits are acquired before `begin`, while no
+/// vindex lock or snapshot is held.
+fn fold_budget() -> &'static tokio::sync::Semaphore {
+    static BUDGET: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    BUDGET.get_or_init(|| {
+        let n = std::env::var("SKEG_FOLD_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            // In the test binary dozens of tests fold in parallel and two
+            // process-wide permits would be contended for the whole run,
+            // starving every tick-outcome assertion. The parking behaviour is
+            // still proven by the test that drains all permits explicitly.
+            .unwrap_or(if cfg!(test) { 64 } else { 2 });
+        tokio::sync::Semaphore::new(n)
+    })
+}
+
+/// Which maintenance kinds count against the fold budget.
+///
+/// Everything that rebuilds or rewrites a graph does; the flush only stacks
+/// the delta into a run and must never wait behind a fold.
+pub(super) fn is_budgeted(label: &str) -> bool {
+    matches!(label, "consolidate" | "runs-merge" | "delete-patch" | "ivf")
+}
+
+/// The three phases (begin under a short lock, build off the lock, finish under
+/// a short lock), with the error propagated rather than only logged.
+///
+/// Automatic maintenance can afford to log and retry on the next tick; an
+/// explicit command cannot: it has to tell the client what went wrong. One
+/// implementation for both: it is the same dance.
+///
+/// `Ok(false)` means there was nothing to do (begin returned None).
+/// What a maintenance attempt actually did. "Nothing to do" and "the budget
+/// was busy" used to be the same `false`, which is how a priority rung could
+/// consume a tick without doing anything AND without letting the rung below
+/// it run: starvation traded for starvation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MaintenanceOutcome {
+    /// The job ran to completion.
+    Ran,
+    /// The backend had nothing to do.
+    NotNeeded,
+    /// The process-wide fold budget, or this vindex's heavy gate, was taken;
+    /// retry next tick. The caller MUST consider running a cheaper rung
+    /// instead of returning.
+    BudgetBusy,
+    /// The job ran and FAILED. Distinct from `NotNeeded`, which used to
+    /// swallow it: a failed merge reported as "nothing to do" hides a real
+    /// problem from every signal above it, and made the anti-starvation
+    /// comment ("only a merge that actually ran consumes the tick") untrue.
+    Failed,
+}
+
+/// All resources held by a maintenance build. They travel INTO the blocking
+/// task and back out with its result: dropping the async caller cannot release
+/// a byte/concurrency permit while an already-started `spawn_blocking` job is
+/// still allocating (Tokio cannot cancel such a job). A panic drops them while
+/// unwinding on the build thread; an ordinary result keeps them through
+/// `finish`.
+struct MaintenanceGuards {
+    _heavy: Option<tokio::sync::OwnedSemaphorePermit>,
+    _fold: Option<tokio::sync::SemaphorePermit<'static>>,
+    _memory: Option<crate::memory::MemoryReservation>,
+}
+
+pub(super) async fn try_off_thread_maintenance<T, B>(
+    arc: &VectorEntry,
+    label: &str,
+    wait_for_budget: bool,
+    begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
+    build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
+    finish: impl FnOnce(&mut VectorBackend, B) -> skeg_vector::FinishResult,
+) -> Result<MaintenanceOutcome, String>
+where
+    T: Send + 'static,
+    B: Send + 'static,
+{
+    try_off_thread_maintenance_with_abort(arc, label, wait_for_budget, begin, build, finish, |_| {})
+        .await
+}
+
+pub(super) async fn try_off_thread_maintenance_with_abort<T, B>(
+    arc: &VectorEntry,
+    label: &str,
+    wait_for_budget: bool,
+    begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
+    build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
+    finish: impl FnOnce(&mut VectorBackend, B) -> skeg_vector::FinishResult,
+    abort: impl FnOnce(&mut VectorBackend),
+) -> Result<MaintenanceOutcome, String>
+where
+    T: Send + 'static,
+    B: Send + 'static,
+{
+    try_off_thread_maintenance_with_abort_and_budget(
+        arc,
+        label,
+        wait_for_budget,
+        begin,
+        build,
+        finish,
+        abort,
+        fold_budget(),
+    )
+    .await
+}
+
+pub(super) async fn try_off_thread_maintenance_with_abort_and_budget<T, B>(
+    arc: &VectorEntry,
+    label: &str,
+    wait_for_budget: bool,
+    begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
+    build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
+    finish: impl FnOnce(&mut VectorBackend, B) -> skeg_vector::FinishResult,
+    abort: impl FnOnce(&mut VectorBackend),
+    fold_budget: &'static tokio::sync::Semaphore,
+) -> Result<MaintenanceOutcome, String>
+where
+    T: Send + 'static,
+    B: Send + 'static,
+{
+    let mut abort = Some(abort);
+    // The PER-VINDEX heavy gate comes FIRST, the global budget second.
+    //
+    // The other order wastes the scarcer resource: a second job on the same
+    // index would take a global permit and then park on the local gate,
+    // holding a machine-wide permit away from every OTHER index while doing
+    // nothing. Taking the local gate first means a permit is only ever held
+    // by a job that can proceed. Safe now that the flush is explicitly
+    // exempt from both.
+    //
+    // Cloned under a brief read lock and acquired holding nothing.
+    let heavy_sem = if is_budgeted(label) {
+        Some(Arc::clone(&arc.read().heavy))
+    } else {
+        None
+    };
+    let heavy = match heavy_sem {
+        Some(s) if wait_for_budget => Some(
+            s.acquire_owned()
+                .await
+                .expect("per-vindex heavy semaphore is never closed"),
+        ),
+        Some(s) => match s.try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                // Another heavy job owns this vindex. Same contract as a busy
+                // global budget: do not consume the tick, let the flush run.
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+                return Ok(MaintenanceOutcome::BudgetBusy);
+            }
+        },
+        None => None,
+    };
+    // Then the global budget - still before the snapshot. `begin` is not free -
+    // a runs-merge dups file descriptors, builds the survivor map and bumps
+    // run_seq - and taking the permit afterwards meant throwing all of that
+    // away, descriptors and sequence gap included, whenever the budget
+    // happened to be busy.
+    //
+    // Waiting here holds NO lock, so reads and writes proceed normally.
+    let fold = if is_budgeted(label) {
+        if wait_for_budget {
+            skeg_telemetry::incr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
+            let p = fold_budget.acquire().await;
+            skeg_telemetry::decr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
+            Some(p.expect("fold budget semaphore is never closed"))
+        } else {
+            match fold_budget.try_acquire() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+                    return Ok(MaintenanceOutcome::BudgetBusy);
+                }
+            }
+        }
+    } else {
+        None
+    };
+    // Reserve bytes while the state used for the estimate is still protected,
+    // BEFORE `begin`: begin itself copies the adjacency/survivor maps and can
+    // be the first large allocation. There is no await under this lock.
+    let (job, memory_permit) = {
+        let mut g = arc.write();
+        let bytes = g.backend.maintenance_working_set_bytes(label);
+        let memory_permit = if bytes == 0 {
+            None
+        } else {
+            match g.governor.try_reserve(bytes) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+                    tracing::warn!(job = label, bytes, error = %e, "maintenance byte budget busy");
+                    return Ok(MaintenanceOutcome::BudgetBusy);
+                }
+            }
+        };
+        match begin(&mut g.backend) {
+            Ok(Some(j)) => (j, memory_permit),
+            Ok(None) => return Ok(MaintenanceOutcome::NotNeeded),
+            Err(e) => return Err(format!("{label} begin failed: {e}")),
+        }
+    };
+    // NO lock is held here: this is what lets reads proceed while the graph
+    // is rebuilt. Heavy kinds also respect the process-wide budget, and HOW
+    // they respect it depends on who asked. An explicit client request parks
+    // and waits its turn. The maintenance loop must NEVER park: it runs one
+    // op per vindex per tick, sequentially, so a parked runs-merge froze the
+    // whole shard's maintenance behind an explicit broadcast - no flushes for
+    // eight minutes, the delta grew unbounded, and every search paid a flat
+    // scan over it. That was measured, not imagined: flush_total stayed 0
+    // across 233k writes while folds_waiting read 6. If there is no permit
+    // now, maintenance skips and retries next tick; the flush always gets its
+    // turn.
+    let guards = MaintenanceGuards {
+        _heavy: heavy,
+        _fold: fold,
+        _memory: memory_permit,
+    };
+    let (built, guards) = match tokio::task::spawn_blocking(move || {
+        let result = build(job);
+        (result, guards)
+    })
+    .await
+    {
+        Ok((Ok(b), guards)) => (b, guards),
+        result => {
+            {
+                let mut g = arc.write();
+                abort
+                    .take()
+                    .expect("abort callback is consumed only on failure")(
+                    &mut g.backend
+                );
+            }
+            return match result {
+                Ok((Err(e), _guards)) => Err(format!("{label} build failed: {e}")),
+                Err(e) => Err(format!("{label} build task panicked: {e}")),
+                Ok((Ok(_), _)) => unreachable!("the successful build arm returned above"),
+            };
+        }
+    };
+    let cleanup = {
+        let mut g = arc.write();
+        match finish(&mut g.backend, built) {
+            Ok(outcome) => outcome,
+            // BEFORE the commit point: nothing took effect, so undoing is
+            // both safe and required.
+            Err(e) => {
+                abort
+                    .take()
+                    .expect("abort callback is consumed only on failure")(
+                    &mut g.backend
+                );
+                return Err(format!("{label} finish failed: {e}"));
+            }
+        }
+    };
+    // AFTER it: the job is done and visible. Rolling back here would undo a
+    // change the store has already published, and reporting failure would
+    // have the ladder retry work that happened - so this is `Ran`, with the
+    // leftovers reported as leftovers.
+    if let Some(e) = cleanup.cleanup_error() {
+        skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceCleanupFailures);
+        tracing::error!(
+            job = label,
+            error = %e,
+            "{label} committed but could not reclaim what it replaced: the \
+             change stands, something was left on disk"
+        );
+    }
+    drop(guards);
+    Ok(MaintenanceOutcome::Ran)
+}
+
+/// Which counter a maintenance label belongs to.
+///
+/// Counted here, at the single point every kind passes through, rather than at
+/// four call sites that could drift apart.
+fn maintenance_counter(label: &str) -> Option<skeg_telemetry::Counter> {
+    use skeg_telemetry::Counter;
+    match label {
+        "flush" => Some(Counter::MaintenanceFlush),
+        "consolidate" => Some(Counter::MaintenanceConsolidate),
+        "runs-merge" => Some(Counter::MaintenanceRunsMerge),
+        "delete-patch" => Some(Counter::MaintenanceDeletePatch),
+        _ => None,
+    }
+}
+
+/// Run one off-thread maintenance op on a vindex: `begin` under a short write
+/// lock, `build` on the blocking pool with NO lock held (so queries to this
+/// vindex do not stall for the whole rebuild), `finish` under a short write
+/// lock. `begin` returning `None` means nothing to do. Best-effort: errors are
+/// logged, not propagated. Returns true if an op actually ran.
+///
+/// No lock is held across the `.await` (the guards are confined to the sync
+/// blocks), so the shard thread is free during the build.
+pub(super) async fn off_thread_maintenance<T, B>(
+    arc: &VectorEntry,
+    label: &str,
+    shard_id: usize,
+    begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
+    build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
+    finish: impl FnOnce(&mut VectorBackend, B) -> skeg_vector::FinishResult,
+) -> MaintenanceOutcome
+where
+    T: Send + 'static,
+    B: Send + 'static,
+{
+    off_thread_maintenance_with_abort(arc, label, shard_id, begin, build, finish, |_| {}).await
+}
+
+async fn off_thread_maintenance_with_abort<T, B>(
+    arc: &VectorEntry,
+    label: &str,
+    shard_id: usize,
+    begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
+    build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
+    finish: impl FnOnce(&mut VectorBackend, B) -> skeg_vector::FinishResult,
+    abort: impl FnOnce(&mut VectorBackend),
+) -> MaintenanceOutcome
+where
+    T: Send + 'static,
+    B: Send + 'static,
+{
+    match try_off_thread_maintenance_with_abort(arc, label, false, begin, build, finish, abort)
+        .await
+    {
+        Ok(outcome) => {
+            if outcome == MaintenanceOutcome::Ran
+                && let Some(c) = maintenance_counter(label)
+            {
+                skeg_telemetry::tick_counter(c);
+            }
+            outcome
+        }
+        Err(e) => {
+            // Automatic maintenance retries on the next tick - but the caller
+            // is told it FAILED, not that there was nothing to do.
+            error!("shard {shard_id}: {e}");
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceFailures);
+            MaintenanceOutcome::Failed
+        }
+    }
+}

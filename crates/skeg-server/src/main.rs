@@ -1,5 +1,15 @@
 #![deny(unsafe_code)]
 
+//! skeg: the one server executable. It speaks the RESP3 wire by default and
+//! the native binary wire with `--protocol native`; exports Prometheus
+//! metrics on either; serves the single-tenant profile with no tenant flags
+//! and the authenticated multi-tenant profile with `--tenant-auth`.
+//!
+//! Until 0.8.0 there were two binaries with disjoint capabilities: the RESP3
+//! one could authenticate but had no metrics exporter, the native one had
+//! metrics and no authentication, and the two disagreed on defaults in
+//! silence (the tier, measured). One main, one config, one set of defaults.
+
 use skeg_server::Server;
 use skeg_vector::QuantKind;
 use tracing_subscriber::EnvFilter;
@@ -46,7 +56,12 @@ USAGE:
     skeg [OPTIONS]
 
 OPTIONS:
-    --addr <HOST:PORT>     Listen address. Default 127.0.0.1:7379. Env: SKEG_ADDR.
+    --protocol <WIRE>      'resp3' (default; Redis-compatible, use redis-cli,
+                             redis-py, etc.) or 'native' (the binary wire).
+                             Env: SKEG_PROTOCOL.
+    --addr <HOST:PORT>     Listen address. Default 127.0.0.1:6379 under resp3,
+                             127.0.0.1:7379 under native. Env: SKEG_ADDR
+                             (SKEG_RESP3_ADDR is still read under resp3).
     --data-dir <PATH>      Data directory. Default ./data. Env: SKEG_DATA_DIR.
     --mode <MODE>          'rw' (default) or 'serve' (read-only, mmap tier).
     --tier <KIND>          Quantizer tier (read-write and serve):
@@ -61,22 +76,36 @@ OPTIONS:
     --tier-mmap            mmap the TurboQuant tier (tier.cache.bin) instead of
                              holding it in RAM. Also: SKEG_TIER_MMAP=1.
     --graph-mmap           mmap the Vamana graph Node array. Also: SKEG_GRAPH_MMAP=1.
-    --metrics-port <PORT>  Bind a Prometheus /metrics exporter on 127.0.0.1:PORT.
-                            Requires the binary to be built with the
-                            `metrics-http` cargo feature. Default: off.
-                            Env: SKEG_METRICS_PORT.
+    --metrics-port <PORT>  Bind a Prometheus /metrics exporter on 127.0.0.1:PORT,
+                            under either protocol. A port that cannot be bound
+                            is a startup error: the server does not run without
+                            the exporter it was asked for. Requires the
+                            `metrics-http` cargo feature (on by default).
+                            Default: off. Env: SKEG_METRICS_PORT.
+    --tenant-auth <PATH>   Serve the multi-tenant profile against this auth.kdb.
+                            Clients pick their tenant with HELLO 3 AUTH. RESP3
+                            only: with --protocol native this is a startup
+                            error, the native wire has no authentication step.
+                            Env: SKEG_TENANT_AUTH.
+    --tenant-strict        Reject an anonymous HELLO 3. Without it an
+                            unauthenticated client is tenant ZERO, which is not
+                            a multi-tenant deployment: the bind guard below
+                            still applies. Env: SKEG_TENANT_STRICT=1.
+    --admin-tenant <NAME>  The one tenant allowed to run SKEG.QUOTA.SET/GET.
+                            Env: SKEG_ADMIN_TENANT.
     --allow-unauthenticated-network
-                            This server has no authentication. By default a
-                            non-loopback --addr is refused. Pass this flag (or
-                            set SKEG_ALLOW_UNAUTHENTICATED_NETWORK=1) to accept
-                            the risk and bind it anyway. Loopback addresses
+                            Without --tenant-auth --tenant-strict this server
+                            has no authentication, and a non-loopback --addr is
+                            refused. Pass this flag (or set
+                            SKEG_ALLOW_UNAUTHENTICATED_NETWORK=1) to accept the
+                            risk and bind it anyway. Loopback addresses
                             (127.0.0.1, ::1) never need this flag.
     -h, --help             Print this help.
     -V, --version          Print the version.
 
-PROTOCOL: native binary on the listen port. Use skeg-resp3 for the recommended
-          RESP3 / Redis-compatible application API. Native v1 supports f32,
-          int8, binary; native v2 adds tq1, tq2, tq4 after NativeHello.
+ENV:      SKEG_SHARDS=<N> overrides the shard count (default: performance cores).
+WIRES:    resp3 is the application API. native v1 supports f32, int8, binary;
+          native v2 adds tq1, tq2, tq4 after NativeHello.
 DOCS:     https://github.com/skegdb/skeg
 "
 );
@@ -108,34 +137,28 @@ fn init_tracing() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Spawn the Prometheus exporter on `127.0.0.1:port`.
+/// Spawn the Prometheus exporter on `127.0.0.1:port`, or say why not.
 ///
-/// Feature-gated: when the binary is built without `metrics-http`, the
-/// function logs a warning and returns without spawning anything · the
-/// flag is parsed in either build but only effective when the feature
-/// is enabled.
-fn spawn_metrics_exporter(port: u16) {
+/// An operator who asks for the exporter asks for the alarms: a server
+/// that started without it would be the "alarms not reachable from what
+/// ships" failure, so a port that cannot be bound, or a build without the
+/// `metrics-http` feature, is an error the caller turns into an exit,
+/// before the listener exists.
+fn spawn_metrics_exporter(port: u16) -> Result<(), String> {
     #[cfg(feature = "metrics-http")]
     {
         let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
-        match skeg_telemetry::http::spawn(addr) {
-            Ok((bound, _handle)) => {
-                tracing::info!(
-                    "--metrics-port {port}: Prometheus exporter on http://{bound}/metrics"
-                );
-            }
-            Err(e) => {
-                tracing::warn!("--metrics-port {port}: exporter failed to bind: {e}");
-            }
-        }
+        let (bound, _handle) = skeg_telemetry::http::spawn(addr)
+            .map_err(|e| format!("--metrics-port {port}: the exporter cannot bind {addr}: {e}"))?;
+        tracing::info!("--metrics-port {port}: Prometheus exporter on http://{bound}/metrics");
+        Ok(())
     }
     #[cfg(not(feature = "metrics-http"))]
     {
-        let _ = port;
-        tracing::warn!(
-            "--metrics-port set but binary was built without the `metrics-http` feature; \
-             use `STATS` over RESP3 instead, or rebuild with `--features metrics-http`."
-        );
+        Err(format!(
+            "--metrics-port {port}: this build has no `metrics-http` feature; rebuild with it, \
+             or drop the flag and read STATS over RESP3"
+        ))
     }
 }
 
@@ -153,19 +176,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     init_tracing()?;
 
-    let cfg = Config::parse(args.into_iter());
-    match skeg_server::check_unauthenticated_bind(&cfg.addr, cfg.allow_unauthenticated_network) {
-        Ok(true) => {
-            tracing::warn!(
-                "--allow-unauthenticated-network: {} is reachable over the network with no \
-                 authentication",
-                cfg.addr
-            );
-        }
-        Ok(false) => {}
+    let cfg = match Config::parse(args.into_iter()) {
+        Ok(cfg) => cfg,
         Err(msg) => {
             eprintln!("{msg}");
-            std::process::exit(1);
+            std::process::exit(2);
+        }
+    };
+    #[cfg(not(feature = "tenant-auth"))]
+    if cfg.tenant_auth.is_some() || cfg.tenant_strict || cfg.admin_tenant.is_some() {
+        // Never degrade to single-tenant in silence: a build without the
+        // adapter cannot serve the profile these flags ask for.
+        eprintln!(
+            "this build has no tenant-auth support: --tenant-auth / --tenant-strict / \
+             --admin-tenant are not available. Rebuild with the `tenant-auth` feature."
+        );
+        std::process::exit(1);
+    }
+    // Tenant flags on the native wire are refused in Config::parse, before
+    // any bind, and again in the library for consumers that drive it
+    // directly. A deployment whose authentication depends on which flag was
+    // typed is the failure release_surface.rs describes.
+    // Only `--tenant-auth --tenant-strict` makes a bind authenticated: lenient
+    // mode maps an anonymous HELLO to tenant ZERO, which is the same
+    // unauthenticated engine the single profile serves.
+    if cfg.tenant_auth.is_none() || !cfg.tenant_strict {
+        match skeg_server::check_unauthenticated_bind(&cfg.addr, cfg.allow_unauthenticated_network)
+        {
+            Ok(true) => {
+                tracing::warn!(
+                    "--allow-unauthenticated-network: {} is reachable over the network with no \
+                     authentication (no --tenant-auth, or lenient mode without --tenant-strict)",
+                    cfg.addr
+                );
+            }
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
         }
     }
     if cfg.speed {
@@ -193,13 +242,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--graph-mmap: graph.vmn opened as MappedFile, Node array reinterpreted from mmap"
         );
     }
-    if let Some(port) = cfg.metrics_port {
-        spawn_metrics_exporter(port);
+    if let Some(port) = cfg.metrics_port
+        && let Err(msg) = spawn_metrics_exporter(port)
+    {
+        eprintln!("{msg}");
+        std::process::exit(1);
     }
     let data_dir = std::path::Path::new(&cfg.data_dir);
     let server = if cfg.serve {
         tracing::info!(
-            "serve mode (read-only) over {}, tier {:?}",
+            "{} serve mode (read-only) on {} over {}, tier {:?}",
+            cfg.protocol,
+            cfg.addr,
             cfg.data_dir,
             cfg.tier
         );
@@ -213,7 +267,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?
     } else {
-        let n_shards = skeg_platform::num_performance_cores();
+        // The shard count governs fan-out cost, per-shard fold size and the
+        // max-of-K tail all at once; the sweep that picks it needs to vary it
+        // without recompiling. Default stays the performance-core count.
+        let n_shards = cfg
+            .shards
+            .unwrap_or_else(skeg_platform::num_performance_cores);
+        tracing::info!("shards: {n_shards}");
         Server::bind_full_mmap(
             &cfg.addr,
             data_dir,
@@ -225,45 +285,131 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?
     };
-    tracing::info!("skeg listening on {}", server.local_addr()?);
-    let run_result = server.run_until(skeg_server::shutdown_signal()).await;
+    #[cfg(feature = "tenant-auth")]
+    let server = match cfg.tenant_auth.as_ref() {
+        Some(path) => {
+            if cfg.tenant_strict {
+                tracing::info!("--tenant-auth {path} (strict): anonymous HELLO rejected");
+            } else {
+                tracing::info!("--tenant-auth {path} (lenient): anonymous HELLO maps to ZERO");
+            }
+            let backend = skeg_server::tenant_auth::AuthStoreBackend::open(
+                path,
+                cfg.tenant_strict,
+                cfg.admin_tenant.as_deref(),
+            )?;
+            server.with_tenant_backend(backend)
+        }
+        None => server,
+    };
+    tracing::info!(
+        "skeg listening on {} ({})",
+        server.local_addr()?,
+        cfg.protocol
+    );
+    let run_result = match cfg.protocol {
+        Protocol::Resp3 => server.run_resp3_until(skeg_server::shutdown_signal()).await,
+        Protocol::Native => server.run_until(skeg_server::shutdown_signal()).await,
+    };
     #[cfg(feature = "tracing-otlp")]
     skeg_server::tracing_otlp::shutdown();
     run_result?;
     Ok(())
 }
 
-/// Parse a `--tier` argument (applies to both read-write and serve modes):
-/// - default (unset): `tq2`, the product tier of record
+/// Parse a `--tier` value (applies to both read-write and serve modes):
+/// - `None` (flag absent): `tq2`, the product tier of record
 /// - `int8`: 8-bit symmetric, max recall
 /// - `pq` / `pq:M:K`: Product Quantization (default M=128 K=256)
 /// - `turboquant-N` where N in {1, 2, 4}: TurboQuant data-oblivious tier
 ///   (`turboquant-1` matches the PQ-128 footprint without k-means training)
 ///
-/// An unknown value falls back to int8 with a warning.
-fn parse_tier(arg: Option<&String>) -> QuantKind {
-    match arg.map(String::as_str) {
+/// An unknown value is an error: it used to fall back to int8 with a
+/// warning, which is a tier the operator did not ask for.
+fn parse_tier(arg: Option<&str>) -> Result<QuantKind, String> {
+    Ok(match arg {
         None => skeg_server::DEFAULT_RW_TIER,
         Some("int8") => QuantKind::Int8,
         Some("pq") => QuantKind::Pq { m: 128, k: 256 },
         Some(s) if s.starts_with("pq:") => {
             let mut parts = s[3..].split(':');
-            let m = parts.next().and_then(|x| x.parse().ok()).unwrap_or(128);
-            let k = parts.next().and_then(|x| x.parse().ok()).unwrap_or(256);
-            QuantKind::Pq { m, k }
+            let m = parts.next().and_then(|x| x.parse().ok());
+            let k = parts.next().and_then(|x| x.parse().ok());
+            match (m, k, parts.next()) {
+                (Some(m), Some(k), None) => QuantKind::Pq { m, k },
+                _ => return Err(format!("--tier {s}: expected pq:M:K with two integers")),
+            }
         }
         Some("turboquant-1") | Some("tq1") => QuantKind::TurboQuant { bits: 1 },
         Some("turboquant-2") | Some("tq2") => QuantKind::TurboQuant { bits: 2 },
         Some("turboquant-4") | Some("tq4") => QuantKind::TurboQuant { bits: 4 },
         Some(other) => {
-            tracing::warn!("unknown --tier '{other}', using int8");
-            QuantKind::Int8
+            return Err(format!(
+                "--tier {other}: expected tq2, int8, pq, pq:M:K, turboquant-1, turboquant-2 or \
+                 turboquant-4"
+            ));
+        }
+    })
+}
+
+/// A boolean environment variable: absent or empty is `false`; anything
+/// else must be one of the spellings below, or it is a configuration error
+/// rather than a silent `false`.
+fn env_bool(name: &str) -> Result<bool, String> {
+    match std::env::var(name).as_deref() {
+        Err(_) | Ok("") | Ok("0") | Ok("false") | Ok("off") | Ok("no") => Ok(false),
+        Ok("1") | Ok("true") | Ok("on") | Ok("yes") => Ok(true),
+        Ok(other) => Err(format!(
+            "{name}={other}: expected 1/true/on/yes or 0/false/off/no"
+        )),
+    }
+}
+
+/// A parsed environment variable: absent is `None`; present must parse.
+fn env_parsed<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
+    match std::env::var(name) {
+        Err(_) => Ok(None),
+        Ok(v) => v
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("{name}={v}: not a valid value")),
+    }
+}
+
+/// The wire on the listen port.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Protocol {
+    /// Redis-compatible RESP2/RESP3: the application API, and the default.
+    Resp3,
+    /// The binary wire: no authentication, no tenant scoping.
+    Native,
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Protocol::Resp3 => "resp3",
+            Protocol::Native => "native",
+        })
+    }
+}
+
+impl std::str::FromStr for Protocol {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "resp3" => Ok(Protocol::Resp3),
+            "native" => Ok(Protocol::Native),
+            other => Err(format!(
+                "unknown --protocol '{other}': expected resp3 or native"
+            )),
         }
     }
 }
 
 /// Server configuration: CLI flags override the `SKEG_*` environment vars.
 struct Config {
+    protocol: Protocol,
     addr: String,
     data_dir: String,
     serve: bool,
@@ -301,96 +447,234 @@ struct Config {
     /// authentication. See `skeg_server::check_unauthenticated_bind`.
     /// Env var `SKEG_ALLOW_UNAUTHENTICATED_NETWORK`.
     allow_unauthenticated_network: bool,
+    /// Path of the `auth.kdb` that turns this into the multi-tenant profile.
+    /// RESP3 only. Env var `SKEG_TENANT_AUTH`.
+    tenant_auth: Option<String>,
+    /// Env var `SKEG_TENANT_STRICT`.
+    tenant_strict: bool,
+    /// Env var `SKEG_ADMIN_TENANT`.
+    admin_tenant: Option<String>,
+    /// Shard count override for read-write mode; `None` is the
+    /// performance-core count. Env var `SKEG_SHARDS`, at least 1.
+    shards: Option<usize>,
 }
 
-impl Config {
-    fn parse(args: impl Iterator<Item = String>) -> Config {
-        let mut cfg = Config {
-            addr: std::env::var("SKEG_ADDR").unwrap_or_else(|_| "127.0.0.1:7379".to_owned()),
-            data_dir: std::env::var("SKEG_DATA_DIR").unwrap_or_else(|_| "./data".to_owned()),
-            serve: false,
-            // The documented default, the same one `--tier` with no value
-            // would pick: the field must not start from a different tier.
-            tier: parse_tier(None),
-            speed: matches!(
-                std::env::var("SKEG_SPEED").as_deref(),
-                Ok("1") | Ok("true") | Ok("on")
-            ),
-            workers: std::env::var("SKEG_WORKERS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-            tier_mmap: matches!(
-                std::env::var("SKEG_TIER_MMAP").as_deref(),
-                Ok("1") | Ok("true") | Ok("on")
-            ),
-            graph_mmap: matches!(
-                std::env::var("SKEG_GRAPH_MMAP").as_deref(),
-                Ok("1") | Ok("true") | Ok("on")
-            ),
-            metrics_port: std::env::var("SKEG_METRICS_PORT")
-                .ok()
-                .and_then(|v| v.parse().ok()),
-            allow_unauthenticated_network: matches!(
-                std::env::var("SKEG_ALLOW_UNAUTHENTICATED_NETWORK").as_deref(),
-                Ok("1") | Ok("true") | Ok("on")
-            ),
-        };
-        let args: Vec<String> = args.collect();
+/// What the command line said, and nothing else: every flag validated, no
+/// default filled in. The environment is consulted afterwards, field by
+/// field, only where the flag is absent.
+#[derive(Default)]
+struct Cli {
+    protocol: Option<Protocol>,
+    addr: Option<String>,
+    data_dir: Option<String>,
+    serve: Option<bool>,
+    tier: Option<QuantKind>,
+    speed: bool,
+    workers: Option<usize>,
+    tier_mmap: bool,
+    graph_mmap: bool,
+    metrics_port: Option<u16>,
+    allow_unauthenticated_network: bool,
+    tenant_auth: Option<String>,
+    tenant_strict: bool,
+    admin_tenant: Option<String>,
+}
+
+impl Cli {
+    fn parse(args: &[String]) -> Result<Cli, String> {
+        let mut cli = Cli::default();
         let mut i = 0;
         while i < args.len() {
-            match args[i].as_str() {
-                "--addr" => {
-                    if let Some(v) = args.get(i + 1) {
-                        cfg.addr.clone_from(v);
+            let flag = args[i].as_str();
+            match flag {
+                // Value options: the value is the next argument and must
+                // not be a flag itself.
+                "--protocol" | "--addr" | "--data-dir" | "--mode" | "--tier" | "--workers"
+                | "--metrics-port" | "--tenant-auth" | "--admin-tenant" => {
+                    let value = value_of(args, i)?;
+                    match flag {
+                        "--protocol" => {
+                            if cli.protocol.is_some() {
+                                return Err("--protocol given twice: pass it once".to_owned());
+                            }
+                            cli.protocol = Some(value.parse()?);
+                        }
+                        "--addr" => cli.addr = Some(value.to_owned()),
+                        "--data-dir" => cli.data_dir = Some(value.to_owned()),
+                        "--mode" => {
+                            cli.serve = Some(match value {
+                                "rw" => false,
+                                "serve" => true,
+                                other => {
+                                    return Err(format!("--mode {other}: expected rw or serve"));
+                                }
+                            })
+                        }
+                        "--tier" => cli.tier = Some(parse_tier(Some(value))?),
+                        "--workers" => {
+                            cli.workers = Some(
+                                value
+                                    .parse()
+                                    .map_err(|_| format!("--workers {value}: not a count"))?,
+                            );
+                        }
+                        "--metrics-port" => {
+                            cli.metrics_port = Some(
+                                value
+                                    .parse()
+                                    .map_err(|_| format!("--metrics-port {value}: not a port"))?,
+                            );
+                        }
+                        "--tenant-auth" => cli.tenant_auth = Some(value.to_owned()),
+                        "--admin-tenant" => cli.admin_tenant = Some(value.to_owned()),
+                        _ => unreachable!("listed above"),
                     }
-                    i += 2;
-                }
-                "--data-dir" => {
-                    if let Some(v) = args.get(i + 1) {
-                        cfg.data_dir.clone_from(v);
-                    }
-                    i += 2;
-                }
-                "--mode" => {
-                    cfg.serve = args.get(i + 1).map(String::as_str) == Some("serve");
-                    i += 2;
-                }
-                "--tier" => {
-                    cfg.tier = parse_tier(args.get(i + 1));
                     i += 2;
                 }
                 "--speed" => {
-                    cfg.speed = true;
+                    cli.speed = true;
                     i += 1;
                 }
-                "--workers" => {
-                    if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
-                        cfg.workers = v;
-                    }
-                    i += 2;
-                }
                 "--tier-mmap" => {
-                    cfg.tier_mmap = true;
+                    cli.tier_mmap = true;
                     i += 1;
                 }
                 "--graph-mmap" => {
-                    cfg.graph_mmap = true;
+                    cli.graph_mmap = true;
                     i += 1;
-                }
-                "--metrics-port" => {
-                    if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
-                        cfg.metrics_port = Some(v);
-                    }
-                    i += 2;
                 }
                 "--allow-unauthenticated-network" => {
-                    cfg.allow_unauthenticated_network = true;
+                    cli.allow_unauthenticated_network = true;
                     i += 1;
                 }
-                _ => i += 1,
+                "--tenant-strict" => {
+                    cli.tenant_strict = true;
+                    i += 1;
+                }
+                other => return Err(format!("unknown flag {other}; see --help")),
             }
         }
-        cfg
+        Ok(cli)
+    }
+}
+
+impl Config {
+    /// Three phases. The command line is parsed and validated first, into
+    /// `Cli`, with nothing defaulted. Then each field takes its flag if
+    /// given, else its environment variable, validated only then, else its
+    /// default: a bad SKEG_* value is an error only where no flag replaces
+    /// it, which is what "flags override the environment" means. Last, the
+    /// combinations that mean nothing are refused. `Err` is a configuration
+    /// error the caller turns into an exit before the store is opened or a
+    /// socket bound.
+    ///
+    /// This parser used to skip what it did not understand: `--protcol
+    /// native` ran RESP3, `--tenant-strict` without `--tenant-auth` ran
+    /// lenient, `--metrics-port nope` ran with no exporter, and `--addr`
+    /// with no value swallowed the next flag. None of that is a default.
+    fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
+        let args: Vec<String> = args.collect();
+        let cli = Cli::parse(&args)?;
+
+        let protocol = match cli.protocol {
+            Some(p) => p,
+            None => match std::env::var("SKEG_PROTOCOL") {
+                Ok(v) => v.parse()?,
+                Err(_) => Protocol::Resp3,
+            },
+        };
+        // The default address depends on the protocol.
+        let default_addr = match protocol {
+            Protocol::Resp3 => {
+                std::env::var("SKEG_RESP3_ADDR").unwrap_or_else(|_| "127.0.0.1:6379".to_owned())
+            }
+            Protocol::Native => "127.0.0.1:7379".to_owned(),
+        };
+        let flag_or_env_bool = |flag: bool, name: &str| -> Result<bool, String> {
+            if flag { Ok(true) } else { env_bool(name) }
+        };
+        let cfg = Config {
+            protocol,
+            addr: cli
+                .addr
+                .or_else(|| std::env::var("SKEG_ADDR").ok())
+                .unwrap_or(default_addr),
+            data_dir: cli
+                .data_dir
+                .or_else(|| std::env::var("SKEG_DATA_DIR").ok())
+                .unwrap_or_else(|| "./data".to_owned()),
+            serve: cli.serve.unwrap_or(false),
+            // The documented default, the same one `--tier` with no value
+            // would pick: the field must not start from a different tier.
+            tier: match cli.tier {
+                Some(t) => t,
+                None => parse_tier(None)?,
+            },
+            speed: flag_or_env_bool(cli.speed, "SKEG_SPEED")?,
+            workers: match cli.workers {
+                Some(n) => n,
+                None => env_parsed("SKEG_WORKERS")?.unwrap_or(0),
+            },
+            tier_mmap: flag_or_env_bool(cli.tier_mmap, "SKEG_TIER_MMAP")?,
+            graph_mmap: flag_or_env_bool(cli.graph_mmap, "SKEG_GRAPH_MMAP")?,
+            metrics_port: match cli.metrics_port {
+                Some(p) => Some(p),
+                None => env_parsed("SKEG_METRICS_PORT")?,
+            },
+            allow_unauthenticated_network: flag_or_env_bool(
+                cli.allow_unauthenticated_network,
+                "SKEG_ALLOW_UNAUTHENTICATED_NETWORK",
+            )?,
+            tenant_auth: cli
+                .tenant_auth
+                .or_else(|| std::env::var("SKEG_TENANT_AUTH").ok()),
+            tenant_strict: flag_or_env_bool(cli.tenant_strict, "SKEG_TENANT_STRICT")?,
+            admin_tenant: cli
+                .admin_tenant
+                .or_else(|| std::env::var("SKEG_ADMIN_TENANT").ok()),
+            shards: match env_parsed::<usize>("SKEG_SHARDS")? {
+                Some(0) => return Err("SKEG_SHARDS=0: at least one shard".to_owned()),
+                other => other,
+            },
+        };
+
+        // The native wire has no authentication step and does not scope
+        // keys by tenant, so no tenant flag can be honoured on it; checked
+        // first so the refusal names the wire.
+        if cfg.protocol == Protocol::Native {
+            for (set, name) in [
+                (cfg.tenant_auth.is_some(), "--tenant-auth"),
+                (cfg.tenant_strict, "--tenant-strict"),
+                (cfg.admin_tenant.is_some(), "--admin-tenant"),
+            ] {
+                if set {
+                    return Err(format!(
+                        "{name} needs the RESP3 wire: --protocol native has no authentication \
+                         step and does not scope keys by tenant"
+                    ));
+                }
+            }
+        }
+        // Combinations that mean nothing are refused, not defaulted: a
+        // strict flag without an auth store is the dangerous typo, a lenient
+        // server where a strict one was meant.
+        if cfg.tenant_auth.is_none() {
+            if cfg.tenant_strict {
+                return Err("--tenant-strict needs --tenant-auth <auth.kdb>".to_owned());
+            }
+            if cfg.admin_tenant.is_some() {
+                return Err("--admin-tenant needs --tenant-auth <auth.kdb>".to_owned());
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+/// The value of the option at `i`: the next argument, which must exist and
+/// must not be a flag, or the option ate the flag that followed it.
+fn value_of(args: &[String], i: usize) -> Result<&str, String> {
+    match args.get(i + 1).map(String::as_str) {
+        Some(v) if !v.starts_with("--") => Ok(v),
+        _ => Err(format!("{} needs a value", args[i])),
     }
 }

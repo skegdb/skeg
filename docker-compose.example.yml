@@ -19,42 +19,49 @@
 #   docker compose exec ollama ollama pull nomic-embed-text
 
 services:
+  # The demo above speaks the native binary wire (skeg-ollama, skeg-py,
+  # skeg-client-rs), so this instance runs with --protocol native on 7379.
+  # The image's default is RESP3 on 6379; see the alternative below.
   skeg:
     image: ghcr.io/skegdb/skeg:latest
     container_name: skeg
+    command: ["--protocol", "native"]
     restart: unless-stopped
     # Longer than SKEG_SHUTDOWN_TIMEOUT_MS: after draining connections the
     # process still joins maintenance and synchronises every shard.
     stop_grace_period: 2m
     ports:
-      # Loopback-only: this image has no authentication, so the port is
-      # published on the host loopback rather than all interfaces.
-      - "127.0.0.1:7379:7379"   # native protocol (skeg-py, skeg-ollama, skeg-client-rs)
+      # Loopback-only: without --tenant-auth this server has no
+      # authentication, so the port is published on the host loopback
+      # rather than all interfaces.
+      - "127.0.0.1:7379:7379"   # native protocol
     volumes:
       - skeg-data:/var/lib/skeg
     environment:
       SKEG_ADDR: 0.0.0.0:7379
-      # No auth in this image; required to bind 0.0.0.0 inside the container.
+      # No auth here; required to bind 0.0.0.0 inside the container.
       SKEG_ALLOW_UNAUTHENTICATED_NETWORK: "1"
       SKEG_DATA_DIR: /var/lib/skeg
       RUST_LOG: info
 
-  # Optional: Redis-compat RESP3 surface on 6379.
-  # Uncomment if you want redis-cli / redis-py to talk to skeg.
+  # Alternative, NOT in addition: the same image with its default wire,
+  # RESP3 on 6379, for redis-cli / redis-py. One store has one writer, so
+  # this instance gets its own volume; to switch the demo to RESP3, replace
+  # the service above with this one rather than running both.
   # skeg-resp3:
   #   image: ghcr.io/skegdb/skeg:latest
   #   container_name: skeg-resp3
-  #   entrypoint: ["/usr/local/bin/skeg-resp3"]
   #   restart: unless-stopped
   #   stop_grace_period: 2m
   #   ports:
-  #     - "127.0.0.1:6379:6379"
+  #     - "127.0.0.1:6379:6379"   # RESP3, the image default
   #   volumes:
-  #     - skeg-data:/var/lib/skeg
+  #     - skeg-resp3-data:/var/lib/skeg
   #   environment:
-  #     SKEG_RESP3_ADDR: 0.0.0.0:6379
+  #     SKEG_ADDR: 0.0.0.0:6379
   #     SKEG_ALLOW_UNAUTHENTICATED_NETWORK: "1"
   #     SKEG_DATA_DIR: /var/lib/skeg
+  #     RUST_LOG: info
 
   ollama:
     image: ollama/ollama:latest
@@ -73,4 +80,5 @@ services:
 
 volumes:
   skeg-data:
+  # skeg-resp3-data:
   ollama-data:

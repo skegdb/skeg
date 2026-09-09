@@ -258,12 +258,12 @@ jobs:
       - name: build
         run: |
           cargo build --release --target ${{ matrix.target }} \
-            --bin skeg --bin skeg-resp3 -p skeg-server --locked --features tenant-auth \
+            --bin skeg -p skeg-server --locked --features tenant-auth \
             ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
       - name: package
         run: |
           cd target/${{ matrix.target }}/release
-          COPYFILE_DISABLE=1 tar -czf skeg-${{ github.event_name == 'push' && github.ref_name || github.sha }}-${{ matrix.target }}.tar.gz skeg skeg-resp3
+          COPYFILE_DISABLE=1 tar -czf skeg-${{ github.event_name == 'push' && github.ref_name || github.sha }}-${{ matrix.target }}.tar.gz skeg
           shasum -a 256 skeg-${{ github.event_name == 'push' && github.ref_name || github.sha }}-${{ matrix.target }}.tar.gz > skeg-${{ github.event_name == 'push' && github.ref_name || github.sha }}-${{ matrix.target }}.tar.gz.sha256
       # Run artifact only; `promote-release` uploads them to the GitHub
       # Release once every target (and the image) has built.
@@ -306,8 +306,8 @@ jobs:
           name: evidence-tarball-${{ matrix.target }}
           path: evidence
 
-  # Build the canonical RESP3 container image for ghcr.io. The one entrypoint
-  # is `skeg-resp3`: single-tenant without tenant flags, strict multi-tenant
+  # Build the container image for ghcr.io. The one entrypoint is `skeg`,
+  # RESP3 by default: single-tenant without tenant flags, strict multi-tenant
   # with --tenant-auth plus --tenant-strict.
   # Built natively per architecture (arm64 + amd64 manifest); published tags:
   #   ghcr.io/skegdb/skeg:<version>   (e.g. 0.1.1)

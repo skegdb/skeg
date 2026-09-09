@@ -75,7 +75,7 @@ fails << 'image digest exported before stateful smoke' unless image_smoke && exp
 Dir[File.join(root, '.github/workflows/*.yml')].each do |path|
   workflow = YAML.load_file(path)
   if File.read(path).include?('tar -czf') && !File.read(path).include?('COPYFILE_DISABLE=1 tar -czf')
-    fails << "#{File.basename(path)} may package AppleDouble metadata instead of exactly two executables"
+    fails << "#{File.basename(path)} may package AppleDouble metadata instead of exactly one executable"
   end
   workflow.fetch('jobs').each do |name, job|
     next unless job.to_yaml.match?(/cargo (build|test|clippy|publish|rustc)/)

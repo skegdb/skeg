@@ -21,10 +21,10 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked \
-        --bin skeg-resp3 -p skeg-server --features tenant-auth \
+        --bin skeg -p skeg-server --features tenant-auth \
         ${CARGO_FEATURES:+--features $CARGO_FEATURES} && \
-    cp target/release/skeg-resp3 /usr/local/bin/skeg-resp3 && \
-    strip /usr/local/bin/skeg-resp3
+    cp target/release/skeg /usr/local/bin/skeg && \
+    strip /usr/local/bin/skeg
 
 # ---------- runtime ----------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
@@ -37,7 +37,7 @@ RUN apt-get update && \
     mkdir -p /var/lib/skeg && \
     chown -R skeg:skeg /var/lib/skeg
 
-COPY --from=builder /usr/local/bin/skeg-resp3  /usr/local/bin/skeg-resp3
+COPY --from=builder /usr/local/bin/skeg  /usr/local/bin/skeg
 
 USER skeg
 WORKDIR /var/lib/skeg
@@ -55,8 +55,8 @@ STOPSIGNAL SIGTERM
 # Without strict tenant auth the binary refuses this non-loopback bind unless
 # the operator explicitly opts in to unauthenticated networking. Production
 # invokes this image with --tenant-auth /auth/auth.kdb --tenant-strict.
-ENV SKEG_RESP3_ADDR=0.0.0.0:6379 \
+ENV SKEG_ADDR=0.0.0.0:6379 \
     SKEG_DATA_DIR=/var/lib/skeg \
     RUST_LOG=info
 
-ENTRYPOINT ["/usr/local/bin/skeg-resp3"]
+ENTRYPOINT ["/usr/local/bin/skeg"]

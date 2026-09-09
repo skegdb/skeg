@@ -1,8 +1,8 @@
 //! Compatibility shim.
 //!
 //! The authenticated multi-tenant profile moved into `skeg-server` itself,
-//! behind its `tenant-auth` feature, and is served by the one public RESP3
-//! binary: `skeg-resp3 --tenant-auth <auth.kdb> --tenant-strict`. There is no
+//! behind its `tenant-auth` feature, and is served by the one server
+//! binary: `skeg --tenant-auth <auth.kdb> --tenant-strict`. There is no
 //! second executable to start by mistake, and no second image whose
 //! entrypoint an operator has to remember.
 //!

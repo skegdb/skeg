@@ -24,8 +24,8 @@ runners: each client repo ships its own, driving its own SDK.
 ## Running
 
 ```sh
-cargo build --release --bin skeg --bin skeg-resp3
-python3 conformance/validate.py        --bin target/release/skeg-resp3
+cargo build --release --bin skeg -p skeg-server
+python3 conformance/validate.py        --bin target/release/skeg
 python3 conformance/validate_native.py --bin target/release/skeg
 ```
 

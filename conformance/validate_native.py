@@ -268,7 +268,7 @@ def main() -> int:
     port = free_port()
     data_dir = Path(tempfile.mkdtemp(prefix="skeg-native-conformance-"))
     proc = subprocess.Popen(
-        [args.bin, "--mode", "rw", "--addr", f"127.0.0.1:{port}", "--data-dir", str(data_dir)],
+        [args.bin, "--protocol", "native", "--mode", "rw", "--addr", f"127.0.0.1:{port}", "--data-dir", str(data_dir)],
         env={**os.environ, "RUST_LOG": os.environ.get("RUST_LOG", "warn")},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

@@ -36,7 +36,7 @@ fn sigterm(child: &std::process::Child) {
 
 #[cfg(unix)]
 fn process_server(dir: &std::path::Path, addr: std::net::SocketAddr) -> std::process::Command {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_skeg-resp3"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_skeg"));
     command
         .arg("--addr")
         .arg(addr.to_string())

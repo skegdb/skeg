@@ -107,12 +107,32 @@ async fn the_permit_comes_back_when_the_deadline_fires() {
         "the first search must have failed at the deadline: {first:?}"
     );
 
-    let second = tokio::time::timeout(
-        TEST_BOUND,
-        shards.vsearch("permit", vec![1.0; 4], 1, 16, 0, false, None),
-    )
-    .await
-    .expect("the second search must not wait on a permit the first one kept");
+    // The released worker is still finishing the first search, whose job
+    // sits in its bounded queue; until it drains, `submit` refuses with
+    // "queue is full", a different bound from the permit under test. Retry
+    // that one refusal within the same bound: a permit the first search
+    // kept would show as a wait on the pool's semaphore, which this loop
+    // does not absorb. Measured under the parallel qualification of d455b52:
+    // one refusal, then the search ran.
+    let started = Instant::now();
+    let second = loop {
+        let outcome = tokio::time::timeout(
+            TEST_BOUND,
+            shards.vsearch("permit", vec![1.0; 4], 1, 16, 0, false, None),
+        )
+        .await
+        .expect("the second search must not wait on a permit the first one kept");
+        match outcome {
+            Err(ShardError::Storage(ref m)) if m.contains("queue is full") => {
+                assert!(
+                    started.elapsed() < TEST_BOUND,
+                    "the worker never drained the first search: {m}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            other => break other,
+        }
+    };
     assert!(
         second.is_ok(),
         "with the gate released the second search must run, which it can only \

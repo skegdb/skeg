@@ -309,19 +309,18 @@ def main():
                 extracted = root / "extracted"
                 extracted.mkdir()
                 with tarfile.open(args.tarball) as archive:
-                    assert sorted(m.name for m in archive.getmembers()) == ["skeg", "skeg-resp3"], "unexpected/duplicate tar members"
+                    assert [m.name for m in archive.getmembers()] == ["skeg"], "the tarball carries exactly one executable"
                     for member in archive.getmembers():
-                        assert member.name in ("skeg", "skeg-resp3") and member.isfile(), "unexpected tar member"
+                        assert member.isfile(), "unexpected tar member"
                         with archive.extractfile(member) as src:
                             (extracted / member.name).write_bytes(src.read())
                         (extracted / member.name).chmod(0o755)
-                assert (extracted / "skeg").is_file(), "missing native binary"
+                assert (extracted / "skeg").is_file(), "missing the executable"
                 run(str(extracted / "skeg"), "--help")
-                evidence["native_executable_sha256"] = sha(extracted / "skeg")
-                executable = extracted / "skeg-resp3"
+                executable = extracted / "skeg"
             if args.image:
                 metadata = json.loads(run("docker", "image", "inspect", args.image))[0]
-                assert metadata["Config"]["Entrypoint"] == ["/usr/local/bin/skeg-resp3"]
+                assert metadata["Config"]["Entrypoint"] == ["/usr/local/bin/skeg"]
                 image = metadata["Id"]
                 if args.require_clean:
                     assert "@sha256:" in args.image, "published OCI smoke requires a digest reference"
@@ -334,7 +333,7 @@ def main():
                     )
                 evidence.update(image_id=image, oci_digests=metadata.get("RepoDigests", []))
                 evidence["executable_sha256"] = run("docker", "run", "--rm", "--entrypoint",
-                    "sha256sum", image, "/usr/local/bin/skeg-resp3").split()[0]
+                    "sha256sum", image, "/usr/local/bin/skeg").split()[0]
             else:
                 executable = executable.resolve()
                 evidence["executable_sha256"] = sha(executable)

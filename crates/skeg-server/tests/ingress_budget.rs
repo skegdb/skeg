@@ -537,7 +537,7 @@ fn slowloris_one_thousand_idle_connections_hold_only_the_floor() {
     );
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skeg-resp3"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skeg"));
     cmd.arg("--addr")
         .arg("127.0.0.1:0")
         .arg("--data-dir")
@@ -545,7 +545,7 @@ fn slowloris_one_thousand_idle_connections_hold_only_the_floor() {
         .env("RUST_LOG", "info")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn skeg-resp3");
+    let mut child = cmd.spawn().expect("spawn skeg");
     let stdout = child.stdout.take().expect("stdout");
     let stderr = child.stderr.take().expect("stderr");
     let mut guard = KillOnDrop(child);

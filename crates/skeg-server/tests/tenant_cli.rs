@@ -1,13 +1,13 @@
-//! The one public RESP3 binary serves both profiles, and the bind guard
-//! tells them apart.
+//! The one server binary serves both profiles, and the bind guard tells
+//! them apart.
 //!
 //! There used to be a second binary for the authenticated profile, in its own
 //! crate, which an operator could start by mistake - or, worse, forget to
 //! start, serving the unauthenticated engine on the port the multi-tenant
-//! deployment was meant to be on. Now `skeg-resp3` is both: no tenant flags
-//! is the single profile, `--tenant-auth --tenant-strict` is the
-//! authenticated multi-tenant one, and only the second counts as
-//! authenticated for the non-loopback guard.
+//! deployment was meant to be on. Now `skeg` is both: no tenant flags is the
+//! single profile, `--tenant-auth --tenant-strict` is the authenticated
+//! multi-tenant one, and only the second counts as authenticated for the
+//! non-loopback guard.
 
 use std::process::{Command, Stdio};
 
@@ -73,7 +73,7 @@ fn child_fixture_reaps_after_assertion_unwinds() {
 fn run_and_wait(extra_args: &[&str]) -> (bool, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = tempfile::NamedTempFile::new().expect("child log");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skeg-resp3"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skeg"));
     cmd.arg("--addr")
         .arg("0.0.0.0:0")
         .arg("--data-dir")
@@ -158,7 +158,7 @@ fn free_port() -> u16 {
 fn spawn_ready(args: &[&str], port: u16) -> ChildGuard {
     eprintln!("phase: spawn_ready port={port}");
     let log = tempfile::NamedTempFile::new().expect("child log");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skeg-resp3"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skeg"));
     cmd.args(args)
         .env_remove(skeg_server::ALLOW_ENV)
         .env("RUST_LOG", "info")

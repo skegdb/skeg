@@ -2,9 +2,9 @@
 # Rustdoc at -D warnings for every workspace member, default features and
 # --all-features, one crate at a time.
 #
-# Per crate and not --workspace: the crates enable different features, and
-# `cargo doc --workspace` collides the skeg-resp3 binary with the crate of
-# the same name. Both configurations because a link to a feature-gated item
+# Per crate and not --workspace: the crates enable different features, so
+# the union --workspace documents is not what any one crate publishes. Both
+# configurations because a link to a feature-gated item
 # resolves under --all-features and breaks in the published docs, which are
 # built with the defaults; failpoint.rs had three of those.
 set -euo pipefail
