@@ -6,9 +6,10 @@ file, line for line.
 
 Reads lines start..end (1-based, inclusive) of <source-file> at <rev> and
 the body of <new-file> in the worktree: everything after its leading `//!`
-header and the `use` prologue that follows it. The two must be identical
-after one normalisation, a leading `pub(super) ` dropped from a line, and
-the lines that gained it are listed. The move checker certifies function
+header and the `use` prologue that follows it. A line must be identical to
+its counterpart, or be it with `pub(super) ` inserted right after the
+indentation and nothing else; those lines are listed. The token anywhere
+else, or a visibility removed, is a difference. The move checker certifies function
 and method bodies; this covers the structs, enums, constants and impl
 blocks that travel with them, which it does not see.
 
@@ -37,13 +38,33 @@ def body_after_prologue(lines):
     return body
 
 
+def widened(before, after):
+    """True when `after` is `before` with `pub(super) ` inserted right after
+    the indentation, and nothing else: the one difference a move may add.
+    Inserted anywhere else, inside a string or a comment, or removed, is a
+    change. One direction only: a visibility taken away is a change too."""
+    indent = len(before) - len(before.lstrip(" "))
+    return after == before[:indent] + "pub(super) " + before[indent:]
+
+
 def compare(region, body):
-    """(differences after normalisation, lines that gained pub(super))."""
-    norm = lambda l: l.replace("pub(super) ", "", 1)
-    diff = [l for l in difflib.unified_diff([norm(l) for l in region], [norm(l) for l in body], lineterm="", n=0)
-            if not l.startswith(("---", "+++", "@@"))]
-    widened = [b.strip() for a, b in zip(region, body) if a != b] if len(region) == len(body) else []
-    return diff, widened
+    """(differing lines, lines that gained pub(super)). A line matches its
+    counterpart when identical or widened as above; anything else, and any
+    difference in length, is reported as a unified diff of the raw text."""
+    if len(region) != len(body):
+        diff = [l for l in difflib.unified_diff(region, body, lineterm="", n=0)
+                if not l.startswith(("---", "+++", "@@"))]
+        return diff, []
+    diff, gained = [], []
+    for number, (before, after) in enumerate(zip(region, body), 1):
+        if before == after:
+            continue
+        if widened(before, after):
+            gained.append(after.strip())
+        else:
+            diff.append(f"line {number}: -{before}")
+            diff.append(f"line {number}: +{after}")
+    return diff, gained
 
 
 def main(argv):
@@ -67,7 +88,7 @@ def main(argv):
     body = body_after_prologue(Path(new).read_text().split("\n"))
     diff, widened = compare(region, body)
     print(f"region: {len(region)} lines at {rev}:{source}:{start}-{end}   body: {len(body)} lines in {new}")
-    print(f"differences after dropping pub(super): {len(diff)}")
+    print(f"differences beyond a pub(super) widening: {len(diff)}")
     for line in diff[:20]:
         print("  " + line)
     print(f"lines that gained pub(super): {len(widened)}")

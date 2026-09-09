@@ -31,6 +31,33 @@ class RegionMoveTests(unittest.TestCase):
         self.assertEqual(diff, [])
         self.assertEqual(widened, ["pub(super) struct S {", "pub(super) a: u32,"])
 
+    # Reproduced by the reviewer on 5c05739: the first version dropped the
+    # token anywhere in the line, on both sides, so these three passed.
+
+    def test_removing_an_existing_visibility_fails(self):
+        region = ["pub(super) fn f() -> u32 {", "    1", "}"]
+        moved = ["fn f() -> u32 {", "    1", "}"]
+        diff, _ = checker.compare(region, moved)
+        self.assertTrue(diff, "a narrowing is a change, not a normalisation")
+
+    def test_the_token_added_inside_a_string_fails(self):
+        region = ['fn f() -> &str {', '    "x"', "}"]
+        moved = ['fn f() -> &str {', '    "pub(super) x"', "}"]
+        diff, _ = checker.compare(region, moved)
+        self.assertTrue(diff, "a string literal changed; dropping the token hid it")
+
+    def test_the_token_added_inside_a_comment_fails(self):
+        region = ["fn f() {", "    // note", "}"]
+        moved = ["fn f() {", "    // pub(super) note", "}"]
+        diff, _ = checker.compare(region, moved)
+        self.assertTrue(diff, "a comment changed; dropping the token hid it")
+
+    def test_the_token_anywhere_but_after_the_indent_fails(self):
+        moved = list(REGION)
+        moved[1] = "    a: pub(super) u32,"
+        diff, _ = checker.compare(REGION, moved)
+        self.assertTrue(diff)
+
     def test_the_prologue_is_skipped(self):
         new = ["//! header", "", "use std::x;", "use super::{", "    A,", "};", ""] + REGION + [""]
         self.assertEqual(checker.body_after_prologue(new), REGION)
