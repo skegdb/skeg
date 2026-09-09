@@ -1,0 +1,959 @@
+//! The vector data path handlers: vset, vdel, vsearch, vget, the version
+//! probe, the samples the coordinator takes to train a router, live ids,
+//! and the two collections a reshard reads. Each is the arm of `process`
+//! it came from, body unchanged, certified against ARM_BASE by
+//! `scripts/check-arm-bodies.py`. The rule on not awaiting while the entry's
+//! RefCell is borrowed travels with each body that had it.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use skeg_vector::{PayloadRef, VectorVersion};
+
+use crate::payload::{Filter, parse_fields};
+
+use super::super::{
+    Admitted, BlobScope, IndexGeneration, LiveIdsAnswer, MoveRow, PAYLOAD_DURABILITY, ShardError,
+    ShardResp, StagePayloadError, VectorBackend, attach_payloads, disk_quota_refused,
+    ensure_payload_loaded, get_or_reopen, read_payload_blob, read_registry, search_vindex,
+    stage_payload_blob,
+};
+use super::WorkerCx;
+
+// The arguments are the request's fields; bundling them would be a second
+// ShardReq.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::shard) async fn on_vset(
+    cx: WorkerCx<'_>,
+    name: String,
+    id: u64,
+    vector: Vec<f32>,
+    tenant: u128,
+    limit: Option<u64>,
+    disk_limit: Option<u64>,
+    effect: crate::quota::QuotaEffect,
+    version: Option<u64>,
+    payload: Option<Bytes>,
+) -> ShardResp {
+    let WorkerCx {
+        vlog,
+        vindexes,
+        dir,
+        quota,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    // Outer read to look up the entry; clone the Arc and drop the
+    // outer lock before taking the per-vindex write. This lets
+    // another vindex's ops run in parallel with this one.
+    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
+    let Some(arc) = entry else {
+        return ShardResp::Err(format!("vindex '{name}' not found"));
+    };
+
+    // ── Admission, under the write lock ──────────────────────────
+    //
+    // Everything that can REFUSE the write happens here, before a
+    // single byte is staged: a refusal has to leave nothing behind,
+    // and the cheapest way to guarantee that is to have written
+    // nothing yet. The lock is dropped before the staging below, as
+    // it must be - a parking_lot guard cannot be held across an
+    // await - and the coordinator holds this row's stripe for the
+    // whole span, so nothing else can write this id in between.
+    let admitted: Result<Option<Admitted>, ShardError> = {
+        let mut idx = arc.write();
+        if idx.backend.dim() != vector.len() {
+            Err(ShardError::InvalidRequest(format!(
+                "vindex '{name}' dim {} but vector has {}",
+                idx.backend.dim(),
+                vector.len()
+            )))
+        } else if version.is_some_and(|v| v < idx.backend.version_of(id).get()) {
+            // A relocation carrying a copy this shard has already
+            // moved past. The engine would refuse the vector by
+            // itself; what it cannot refuse is the rest of the write.
+            // Refusing it HERE is what keeps the quota unspent, the
+            // payload postings untouched and the blob unwritten - the
+            // row that stands must not end up described by the
+            // payload of the value it replaced.
+            Ok(None)
+        } else {
+            // Quota: only a NEW id consumes a slot. Reserve before the
+            // insert (race-free under this write lock) so an
+            // over-limit insert is rejected without storing; an
+            // overwrite never touches the quota. The effect decides
+            // first: a moved or replicated row is new to THIS shard
+            // and not to the tenant.
+            //
+            // `None` means nobody upstream is tracking this row's
+            // versions - the hash-placed path, where the row never
+            // moves - so this shard allocates one past whatever it
+            // holds. Never zero: a legacy version would tie with the
+            // copy already here and hand the decision back to write
+            // order.
+            let previous = idx.backend.version_of(id).get();
+            let existed_before = idx.backend.contains(id);
+            // `next()`, not `previous + 1`: it saturates. An index
+            // that has issued 2^64 versions for one id has other
+            // problems, but wrapping to zero would turn every later
+            // row into a legacy one, and legacy loses to nothing -
+            // so the write after the wrap would be silently dropped.
+            let version = version.unwrap_or_else(|| VectorVersion::new(previous).next().get());
+            let was_new = effect.charges(!existed_before);
+            // The failpoint supplies a LIMIT, not a refusal: with a
+            // ceiling of zero the real `try_add` below does the
+            // refusing, so what a test exercises is the production
+            // path and not a branch beside it. It exists because the
+            // native listener is always tenant `0`, which has no
+            // limits to be at, and putting the same refusal on both
+            // wires is the whole question.
+            let limit = if crate::fp_admission!(
+                crate::failpoint::AdmissionFailpoint::QuotaRefusedAtVset,
+                &name
+            ) {
+                Some(0)
+            } else {
+                limit
+            };
+            // Counted whether or not a ceiling exists, because the
+            // ceiling can arrive later: `SKEG.QUOTA.SET` on a tenant
+            // that wrote while it had none used to find a counter at
+            // zero and hand it another `max_vectors` rows on top of
+            // the ones it already held - a hard quota that only became
+            // one at the next restart, when the readiness barrier
+            // recounted the store. `u64::MAX` is "no ceiling": the
+            // charge still happens, and only the comparison is
+            // vacuous.
+            if was_new && quota.try_add(tenant, 1, limit.unwrap_or(u64::MAX)).is_err() {
+                let max = limit.unwrap_or(u64::MAX);
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::QuotaRefused);
+                return ShardResp::Refused(ShardError::Admission(
+                    crate::admission::AdmissionError::QuotaExceeded { tenant, limit: max },
+                ));
+            }
+            // Memory admission, same shape as the quota above and for
+            // the same reason: refuse BEFORE storing. The cost is what
+            // the delta will hold - f32 per dimension - and it is
+            // charged against a promise covering the whole delta, not
+            // this row, so the bound is on the buffer rather than on
+            // the request.
+            let want =
+                idx.backend.resident_bytes() + (vector.len() * std::mem::size_of::<f32>()) as u64;
+            // The failpoint stands in for the governor's answer, the
+            // way the ingress one stands in for a full class: really
+            // exhausting a process-wide headroom from inside a test
+            // that runs beside others is not something a test may do.
+            // What it does NOT stand in for is anything after this
+            // point - the refund, the counter, the reply - which is
+            // the part under test.
+            let forced = crate::fp_admission!(
+                crate::failpoint::AdmissionFailpoint::MemoryRefusedAtVset,
+                &name
+            )
+            .then_some(crate::memory::MemoryRejected::NoHeadroom {
+                reserved: 0,
+                requested: want,
+                usable: 0,
+            });
+            if let Some(rejected) = forced.or_else(|| idx.reserve_memory(memory, want).err()) {
+                if was_new {
+                    quota.sub(tenant, 1);
+                }
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::MemoryRefused);
+                return ShardResp::Refused(ShardError::Admission(
+                    crate::admission::AdmissionError::MemoryAtWrite(rejected),
+                ));
+            }
+            Ok(Some(Admitted {
+                version,
+                previous: existed_before.then_some(previous),
+                charged: was_new,
+                generation: idx.generation,
+            }))
+        }
+    };
+    let admitted = match admitted {
+        // Typed all the way out: what refused is a fact about the
+        // request, and turning it into prose here is what left the
+        // two wires unable to agree about it.
+        Err(e) => return ShardResp::Refused(e),
+        // Not an error. The caller is a relocation and what it wants
+        // is for the newest copy of the row to be the one that
+        // stands, which it is.
+        Ok(None) => return ShardResp::Done,
+        Ok(Some(a)) => a,
+    };
+    let scope = BlobScope {
+        tenant,
+        generation: admitted.generation,
+        name: &name,
+    };
+    let refund = |a: &Admitted| {
+        if a.charged {
+            quota.sub(tenant, 1);
+        }
+    };
+
+    // ── W1: stage the blob, before anything is published ─────────
+    //
+    // The blob goes to the key of the version this write is ABOUT to
+    // take, which no live row carries yet: a search walks live ids and
+    // a payload read is keyed by the row's version, so nothing can
+    // reach it. That is what makes it safe to write first - and
+    // writing first is what makes the pair atomic without an fsync,
+    // because the record that publishes the row is then the only step
+    // that has to survive.
+    let staged = match &payload {
+        Some(blob) => stage_payload_blob(vlog, scope, id, admitted.version, blob, disk_limit).await,
+        // A payload-less overwrite keeps the payload the row already
+        // had, which means CARRYING it to the new version's key.
+        // Skipped for a row this shard did not already hold - every
+        // insert, and every arriving relocation - so those pay no
+        // lookup for a blob that cannot exist.
+        //
+        // Charged against the same limit as a supplied payload: the
+        // carried copy is a second physical key until W4 reclaims the
+        // one it supersedes (`docs/adr-payload-transaction.md`, "Disk
+        // quota"), so a tenant sitting exactly at its limit can see a
+        // payload-less overwrite refused for the width of that
+        // window. That is the documented margin, not a bypass -
+        // bypassing it here would let an overwrite grow a tenant's
+        // resident bytes with nothing counting them.
+        None => match admitted.previous.filter(|&v| v != admitted.version) {
+            Some(old) => match read_payload_blob(vlog, scope, id, old).await {
+                Ok(Some(blob)) => {
+                    skeg_telemetry::tick_counter(
+                        skeg_telemetry::Counter::PayloadBlobsCarriedForward,
+                    );
+                    stage_payload_blob(vlog, scope, id, admitted.version, &blob, disk_limit).await
+                }
+                Ok(None) => Ok(false),
+                Err(e) => Err(StagePayloadError::Other(e)),
+            },
+            None => Ok(false),
+        },
+    };
+    let staged = match staged {
+        Ok(staged) => staged,
+        Err(StagePayloadError::DiskQuota { needed }) => {
+            refund(&admitted);
+            return disk_quota_refused(tenant, disk_limit, needed);
+        }
+        Err(StagePayloadError::Other(e)) => {
+            refund(&admitted);
+            return ShardResp::Err(format!("vset payload failed: {e}"));
+        }
+    };
+    let payload_ref = if staged {
+        PayloadRef::Blob(admitted.version)
+    } else {
+        PayloadRef::Cleared
+    };
+
+    // ── W2: the commit point ─────────────────────────────────────
+    let committed = {
+        let mut idx = arc.write();
+        // The failpoint takes the SAME branch a failing insert takes,
+        // rather than returning early: the error path below is what
+        // retracts the staged blob, and a test that bypassed it would
+        // certify a recovery the real failure never reaches.
+        let gate: Result<(), &'static str> = crate::fp_check_at!(
+            crate::failpoint::WriteFailpoint::VectorCommit,
+            &name,
+            Err("failpoint: vector commit refused")
+        );
+        let result = match gate {
+            Ok(()) => idx
+                .backend
+                .insert(
+                    id,
+                    &vector,
+                    VectorVersion::new(admitted.version),
+                    payload_ref,
+                )
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_owned()),
+        };
+        match result {
+            Ok(()) => {
+                // ── W3: post-commit ──────────────────────────────
+                //
+                // The record is durable. Indexing the payload's fields
+                // is what makes it FILTERABLE, and a filter that
+                // cannot see a row is a wrong answer - but it is a
+                // recoverable one: the postings rebuild from the blobs
+                // at the next open. Reporting the write as failed
+                // would not be recoverable, because the client would
+                // believe a durable row is not there.
+                let applied: Result<(), &'static str> = crate::fp_check_at!(
+                    crate::failpoint::WriteFailpoint::PayloadApply,
+                    &name,
+                    Err("failpoint: payload apply refused")
+                );
+                match applied {
+                    Ok(()) => {
+                        if let Some(blob) = &payload {
+                            idx.payload.upsert(id, parse_fields(blob));
+                        }
+                    }
+                    Err(e) => {
+                        skeg_telemetry::tick_counter(
+                            skeg_telemetry::Counter::PayloadPostCommitFailures,
+                        );
+                        tracing::error!(
+                            index = %name,
+                            id,
+                            error = e,
+                            "vector committed but its payload fields were not indexed: \
+                             filtered searches will miss this row until the postings \
+                             are rebuilt"
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                refund(&admitted);
+                Err(format!("vset failed: {e}"))
+            }
+        }
+    };
+    if let Err(e) = committed {
+        // W2 failed after W1 staged the blob. No row names it - the
+        // version was never published - so it is reclaimable now,
+        // not at the next open. Left in place it is the documented
+        // margin for ONE failure; but a transient failure that
+        // recurs stages a fresh orphan per attempt on a fresh id,
+        // and walks the tenant to its disk limit with no live row
+        // to show for it - a persistent quota refusal born from a
+        // passing error. Measured in tests/payload_disk_quota.rs.
+        //
+        // If the retraction itself fails the orphan stays, and the
+        // next open reclaims it as before: that path is the margin,
+        // and it must not turn the commit error into a different one.
+        if staged
+            && let Err(retract) = vlog
+                .del(&scope.key(id, admitted.version), PAYLOAD_DURABILITY)
+                .await
+        {
+            tracing::warn!(
+                index = %name,
+                id,
+                version = admitted.version,
+                error = %retract,
+                "vector commit failed and the staged payload blob could not be \
+                 retracted: it stays charged until the next open reclaims it"
+            );
+        }
+        return ShardResp::Err(e);
+    }
+
+    // ── W4: reclaim what the commit superseded ───────────────────
+    //
+    // Past the commit point. Nothing here may fail the call: the row
+    // is durable and readable, and telling the client otherwise
+    // invites a retry of a write that has already happened. What is
+    // left behind is a blob no live row names - reclaimable garbage,
+    // collected at the next open.
+    if let Some(old) = admitted.previous.filter(|&v| v != admitted.version) {
+        let refused = crate::fp_check_at!(
+            crate::failpoint::WriteFailpoint::PayloadPostCommitCleanup,
+            &name,
+            Err("failpoint: post-commit blob cleanup refused".to_owned())
+        );
+        let outcome = match refused {
+            Err(e) => Err(e),
+            Ok(()) => {
+                let mut out = Ok(());
+                for key in std::iter::once(scope.key(id, old)).chain(scope.legacy_key(id)) {
+                    if let Err(e) = vlog.del(&key, PAYLOAD_DURABILITY).await {
+                        out = Err(format!("{e}"));
+                        break;
+                    }
+                }
+                out
+            }
+        };
+        if let Err(e) = outcome {
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadPostCommitFailures);
+            tracing::error!(
+                index = %name,
+                id,
+                error = %e,
+                "vector committed but the payload blob it superseded was not \
+                 reclaimed; it will be collected at the next open"
+            );
+        }
+    }
+    ShardResp::Done
+}
+
+pub(in crate::shard) async fn on_vdel(
+    cx: WorkerCx<'_>,
+    name: String,
+    id: u64,
+    tenant: u128,
+    effect: crate::quota::QuotaEffect,
+    version: Option<u64>,
+) -> ShardResp {
+    let WorkerCx {
+        vlog,
+        vindexes,
+        dir,
+        quota,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
+    match entry {
+        None => ShardResp::Err(format!("vindex '{name}' not found")),
+        Some(arc) => {
+            // Delete the vector and drop its payload postings under one
+            // lock; the blob in the vLog is reclaimed by the await below.
+            let (result, held, generation) = {
+                let mut g = arc.write();
+                let generation = g.generation;
+                // `version: None` with `effect: Delete` means the
+                // coordinator's owner map had nothing to say about
+                // this id (unrouted, or not migrated here yet): this
+                // shard - the one `point_shard` would send an
+                // unrouted write to - is the only authority on
+                // whether it holds the row at all, and this is that
+                // check, under the same write lock the delete would
+                // take. An id it never held gets a no-op: no
+                // version allocated, no WAL record, no tombstone
+                // (P0-B, audit 16). A relocation (`Move`/`Replica`)
+                // always carries its own version and never reaches
+                // this branch.
+                if version.is_none()
+                    && matches!(effect, crate::quota::QuotaEffect::Delete)
+                    && !g.backend.contains(id)
+                {
+                    (Ok(false), 0, generation)
+                } else {
+                    // The version of the copy being removed, read
+                    // BEFORE the tombstone lands on top of it: after
+                    // the delete `version_of` answers about the
+                    // tombstone, and the blob is filed under the row.
+                    let held = g.backend.version_of(id).get();
+                    // Saturating, same reason as the write path.
+                    let version =
+                        version.map_or_else(|| VectorVersion::new(held).next(), VectorVersion::new);
+                    let r = g.backend.delete(id, version);
+                    if matches!(r, Ok(true)) {
+                        g.payload.remove(id);
+                    }
+                    (r, held, generation)
+                }
+            };
+            match result {
+                Ok(existed) => {
+                    if existed {
+                        if effect.credits() {
+                            quota.sub(tenant, 1);
+                        }
+                        let scope = BlobScope {
+                            tenant,
+                            generation,
+                            name: &name,
+                        };
+                        // Past the commit point. The tombstone is
+                        // durable and the row is gone from every
+                        // reader; reclaiming its blob is cleanup, and
+                        // reporting a failure here told the client a
+                        // delete had not happened when it had. What is
+                        // left is a blob no live row names -
+                        // reclaimable garbage, collected at the next
+                        // open. Harmless when the id never had one
+                        // (del returns false).
+                        let outcome: Result<(), String> = match crate::fp_check_at!(
+                            crate::failpoint::WriteFailpoint::VdelBlobDelete,
+                            &name,
+                            Err("failpoint: blob reclamation refused".to_owned())
+                        ) {
+                            Err(e) => Err(e),
+                            Ok(()) => {
+                                let mut out = Ok(());
+                                for key in
+                                    std::iter::once(scope.key(id, held)).chain(scope.legacy_key(id))
+                                {
+                                    if let Err(e) = vlog.del(&key, PAYLOAD_DURABILITY).await {
+                                        out = Err(format!("{e}"));
+                                        break;
+                                    }
+                                }
+                                out
+                            }
+                        };
+                        if let Err(e) = outcome {
+                            skeg_telemetry::tick_counter(
+                                skeg_telemetry::Counter::PayloadPostCommitFailures,
+                            );
+                            tracing::error!(
+                                index = %name,
+                                id,
+                                error = %e,
+                                "row deleted but its payload blob was not reclaimed; \
+                                 it will be collected at the next open"
+                            );
+                        }
+                    }
+                    ShardResp::Existed(existed)
+                }
+                Err(e) => ShardResp::Err(format!("vdel failed: {e}")),
+            }
+        }
+    }
+}
+
+// The arguments are the request's fields; bundling them would be a second
+// ShardReq.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::shard) async fn on_vsearch(
+    cx: WorkerCx<'_>,
+    name: String,
+    query: Vec<f32>,
+    k: usize,
+    l_search: u32,
+    tenant: u128,
+    want_payload: bool,
+    filter: Option<Filter>,
+) -> ShardResp {
+    let WorkerCx {
+        vlog,
+        vindexes,
+        dir,
+        vsearch_pool,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    // One path whether or not there is a worker pool. The pooled and
+    // inline versions used to be written out separately, which meant a
+    // fix to one could miss the other and only show up in production,
+    // where `workers > 0`, and never in a dev run, where it is 0.
+    let Some(arc) = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await
+    else {
+        return ShardResp::Err(format!("vindex '{name}' not found"));
+    };
+    // A test parks the worker here to produce a shard that never
+    // answers, which is the only way to prove the caller's deadline
+    // is real and not just a number in a config.
+    crate::search_gate_at!(crate::failpoint::SearchFailpoint::ShardHoldsTheReply, &name);
+    // A filter reads the payload index; rebuild it from blobs first
+    // (async, before the blocking walk) if this vindex was just
+    // recovered from disk.
+    if filter.is_some()
+        && let Err(e) = ensure_payload_loaded(
+            vlog,
+            &dir.join(format!("vindex-{name}")),
+            &arc,
+            tenant,
+            &name,
+            false,
+        )
+        .await
+    {
+        return ShardResp::Err(e);
+    }
+    // The walk runs under the write lock; the guard is dropped before
+    // any payload `await`, on both routes.
+    //
+    // Cloned because the pooled route MOVES `arc` into the worker
+    // closure, and the versions have to be read from the same entry
+    // after the walk.
+    let versioned = arc.clone();
+    let hits = match vsearch_pool {
+        Some(pool) => {
+            let walk_name = name.clone();
+            let reply = match pool.submit(move || {
+                search_vindex(&mut arc.write(), &walk_name, &query, k, l_search, &filter)
+            }) {
+                Ok(reply) => reply,
+                Err(e) => return ShardResp::Err(e.to_owned()),
+            };
+            match reply.await {
+                Ok(inner) => inner,
+                Err(_) => return ShardResp::Err("vsearch worker task failed".to_owned()),
+            }
+        }
+        None => search_vindex(&mut arc.write(), &name, &query, k, l_search, &filter),
+    };
+    match hits {
+        Err(e) => ShardResp::Err(e),
+        // Fetch a payload per local hit; some get trimmed by the global
+        // top-k merge, but k is small. Route the final-k by id if it
+        // ever bites.
+        Ok(hits) => {
+            // One lookup per local hit, k of them, off the walk and
+            // before any await: the merge upstream cannot rank two
+            // copies of an id without them.
+            let (generation, versions): (IndexGeneration, Vec<u64>) = {
+                let idx = versioned.read();
+                (
+                    idx.generation,
+                    hits.iter()
+                        .map(|&(id, _)| idx.backend.version_of(id).get())
+                        .collect(),
+                )
+            };
+            let scope = BlobScope {
+                tenant,
+                generation,
+                name: &name,
+            };
+            let hits: Vec<(u64, f32, u64)> = hits
+                .into_iter()
+                .zip(versions.iter().copied())
+                .map(|((id, score), version)| (id, score, version))
+                .collect();
+            match attach_payloads(vlog, scope, hits, want_payload).await {
+                Ok(out) => ShardResp::Vsearch(
+                    out.into_iter()
+                        .zip(versions)
+                        .map(|((id, score, blob), version)| (id, score, blob, version))
+                        .collect(),
+                ),
+                Err(e) => ShardResp::Err(e),
+            }
+        }
+    }
+}
+
+pub(in crate::shard) async fn on_vget(cx: WorkerCx<'_>, name: String, id: u64) -> ShardResp {
+    let WorkerCx {
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
+    match entry {
+        None => ShardResp::Err(format!("vindex '{name}' not found")),
+        Some(arc) => {
+            let idx = arc.read();
+            match idx.backend.get(id) {
+                Ok(v) => ShardResp::Vector(v),
+                Err(e) => ShardResp::Err(format!("vget failed: {e}")),
+            }
+        }
+    }
+}
+
+pub(in crate::shard) async fn on_still_current(
+    cx: WorkerCx<'_>,
+    name: String,
+    id: u64,
+    version: u64,
+) -> ShardResp {
+    let WorkerCx {
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
+    match entry {
+        None => ShardResp::Err(format!("vindex '{name}' not found")),
+        Some(arc) => {
+            let idx = arc.read();
+            // Live AND unchanged. Not "version has not advanced": a
+            // fold drops a tombstone along with the rows it masked, so
+            // a deleted row can read back as version 0 - lower than
+            // what the mover carries, not higher. Liveness is the
+            // question, and the version answers the other half.
+            ShardResp::Existed(
+                idx.backend.contains(id) && idx.backend.version_of(id).get() == version,
+            )
+        }
+    }
+}
+
+pub(in crate::shard) async fn on_sample_vectors(
+    cx: WorkerCx<'_>,
+    name: String,
+    count: usize,
+) -> ShardResp {
+    let WorkerCx {
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
+    match entry {
+        None => ShardResp::Err(format!("vindex '{name}' not found")),
+        Some(arc) => {
+            let idx = arc.read();
+            let dim = idx.backend.dim() as u32;
+            let ids = idx.backend.live_ids();
+            let stride = (ids.len() / count.max(1)).max(1);
+            let mut out = Vec::with_capacity(count.min(ids.len()) * dim as usize);
+            let mut err = None;
+            for id in ids.into_iter().step_by(stride).take(count) {
+                match idx.backend.get(id) {
+                    Ok(Some(v)) => out.extend_from_slice(&v),
+                    Ok(None) => {}
+                    Err(e) => {
+                        err = Some(format!("sample read failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            match err {
+                Some(e) => ShardResp::Err(e),
+                None => ShardResp::Sample(out, dim),
+            }
+        }
+    }
+}
+
+pub(in crate::shard) async fn on_graph_sample(
+    cx: WorkerCx<'_>,
+    name: String,
+    count: usize,
+) -> ShardResp {
+    let WorkerCx {
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
+    match entry {
+        None => ShardResp::Err(format!("vindex '{name}' not found")),
+        Some(arc) => {
+            let idx = arc.read();
+            match &idx.backend {
+                VectorBackend::Disk(i) => {
+                    let (nodes, edges) = i.graph_sample(count);
+                    ShardResp::Graph(nodes, edges)
+                }
+                VectorBackend::Flat(_) => ShardResp::Err("flat backend has no graph".into()),
+            }
+        }
+    }
+}
+
+pub(in crate::shard) async fn on_live_ids(cx: WorkerCx<'_>, name: String) -> ShardResp {
+    let WorkerCx {
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
+    match entry {
+        Some(arc) => {
+            let idx = arc.read();
+            ShardResp::LiveIds(LiveIdsAnswer::Held {
+                ids: idx
+                    .backend
+                    .live_ids_with_versions()
+                    .into_iter()
+                    .map(|(id, v)| (id, v.get()))
+                    .collect(),
+                high_water: idx.backend.max_version().get(),
+            })
+        }
+        // Absent, or present and unopenable? The CATALOGUE decides,
+        // the same way a drop decides it. `get_or_reopen` gives the
+        // same `None` for both.
+        None => match read_registry(dir) {
+            Ok(entries) if entries.iter().any(|e| e.name == name) => {
+                ShardResp::LiveIds(LiveIdsAnswer::Unreadable(format!(
+                    "vindex '{name}' is registered on this shard and did not open"
+                )))
+            }
+            Ok(_) => ShardResp::LiveIds(LiveIdsAnswer::Absent),
+            Err(e) => ShardResp::LiveIds(LiveIdsAnswer::Unreadable(format!(
+                "vindex registry unreadable, so whether '{name}' is here is unknown: {e}"
+            ))),
+        },
+    }
+}
+
+pub(in crate::shard) async fn on_collect_moves(
+    cx: WorkerCx<'_>,
+    name: String,
+    centroids: Arc<crate::router::Router>,
+    own: u8,
+    after: u64,
+    limit: usize,
+    tenant: u128,
+) -> ShardResp {
+    let WorkerCx {
+        vlog,
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
+    match entry {
+        None => ShardResp::Err(format!("vindex '{name}' not found")),
+        Some(arc) => {
+            // Read phase under the read lock; payload blobs from the
+            // vlog after, so the lock never spans an await.
+            let (mut batch, cursor, generation) = {
+                let idx = arc.read();
+                let mut ids = idx.backend.live_ids();
+                ids.sort_unstable();
+                let mut out: Vec<MoveRow> = Vec::new();
+                let mut cursor = None;
+                for &id in ids.iter().filter(|&&i| i > after) {
+                    match idx.backend.get(id) {
+                        Ok(Some(v)) => {
+                            let owner = centroids.assign(&v) as u8;
+                            if owner != own {
+                                let version = idx.backend.version_of(id).get();
+                                out.push((id, v, None, owner, version));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return ShardResp::Err(format!("reshard read failed: {e}"));
+                        }
+                    }
+                    if out.len() >= limit {
+                        cursor = Some(id);
+                        break;
+                    }
+                }
+                (out, cursor, idx.generation)
+            };
+            let scope = BlobScope {
+                tenant,
+                generation,
+                name: &name,
+            };
+            for (id, _, payload, _, version) in &mut batch {
+                match read_payload_blob(vlog, scope, *id, *version).await {
+                    Ok(b) => *payload = b,
+                    Err(e) => {
+                        return ShardResp::Err(format!("reshard payload read failed: {e}"));
+                    }
+                }
+            }
+            ShardResp::Moves(batch, cursor)
+        }
+    }
+}
+
+pub(in crate::shard) async fn on_collect_boundary(
+    cx: WorkerCx<'_>,
+    name: String,
+    centroids: Arc<crate::router::Router>,
+    after: u64,
+    limit: usize,
+    tau: f32,
+    tenant: u128,
+) -> ShardResp {
+    let WorkerCx {
+        vlog,
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        ..
+    } = cx;
+
+    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
+    match entry {
+        None => ShardResp::Err(format!("vindex '{name}' not found")),
+        Some(arc) => {
+            let (mut batch, cursor, generation) = {
+                let idx = arc.read();
+                let mut ids = idx.backend.live_ids();
+                ids.sort_unstable();
+                let mut out: Vec<MoveRow> = Vec::new();
+                let mut cursor = None;
+                for &id in ids.iter().filter(|&&i| i > after) {
+                    match idx.backend.get(id) {
+                        Ok(Some(v)) => {
+                            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+                            let qn: Vec<f32> = v.iter().map(|x| x / n).collect();
+                            let mut best = (f32::NEG_INFINITY, 0usize);
+                            let mut second = (f32::NEG_INFINITY, 0usize);
+                            for j in 0..centroids.k {
+                                let c = &centroids.centroids
+                                    [j * centroids.dim..(j + 1) * centroids.dim];
+                                let s: f32 = qn.iter().zip(c).map(|(a, b)| a * b).sum();
+                                if s > best.0 {
+                                    second = best;
+                                    best = (s, j);
+                                } else if s > second.0 {
+                                    second = (s, j);
+                                }
+                            }
+                            if best.0 - second.0 < tau {
+                                let version = idx.backend.version_of(id).get();
+                                out.push((id, v, None, second.1 as u8, version));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return ShardResp::Err(format!("overlap read failed: {e}"));
+                        }
+                    }
+                    if out.len() >= limit {
+                        cursor = Some(id);
+                        break;
+                    }
+                }
+                (out, cursor, idx.generation)
+            };
+            let scope = BlobScope {
+                tenant,
+                generation,
+                name: &name,
+            };
+            for (id, _, payload, _, version) in &mut batch {
+                match read_payload_blob(vlog, scope, *id, *version).await {
+                    Ok(b) => *payload = b,
+                    Err(e) => {
+                        return ShardResp::Err(format!("overlap payload read failed: {e}"));
+                    }
+                }
+            }
+            ShardResp::Moves(batch, cursor)
+        }
+    }
+}

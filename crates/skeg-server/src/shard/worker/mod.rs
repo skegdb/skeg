@@ -1,17 +1,51 @@
-//! The shard worker: the context a request handler may touch. The loop and
-//! the handlers arrive here in later cuts of the process split.
+//! The shard worker: one thread per shard, a mailbox of requests, and one
+//! handler per request.
+//!
+//! `run_shard` owns the shard's state for the life of the thread and drains
+//! the mailbox; `process` is the read-only guard and an exhaustive `match`
+//! that delegates each request to its handler. The match is the table: a
+//! new `ShardReq` variant is a compile error here until it has a handler.
+//!
+//! [`WorkerCx`] is everything a handler may touch, by reference, and it is
+//! `Copy`: a handler takes it by value and passes it on by value. Every
+//! handler opens with `let WorkerCx { .. } = cx;` naming only the fields its
+//! body uses, so an unused field is a warning and a missing one does not
+//! compile. Handlers are `pub(in crate::shard)`: reachable from `process`,
+//! from nothing outside the shard module.
+//!
+//! | file | handlers |
+//! |---|---|
+//! | `kv.rs` | get, set, mset, append, delete, mget, sizes, per-tenant counts |
+//! | `vindex.rs` | create, drop, list, check, consolidate, evict, snapshot, the three small questions |
+//! | `tenant.rs` | erase by tenant and by prefix, reclaim, payload blob count, stats |
+//! | `vector.rs` | vset, vdel, vsearch, vget, version probe, samples, live ids, reshard collections |
+//!
+//! The bodies are the arms of `process` as they were before the split,
+//! certified byte-exact or rustfmt-equal against the commit named in
+//! `scripts/arm-base` by `scripts/check-arm-bodies.py`.
 
 pub(super) mod kv;
+pub(super) mod tenant;
+pub(super) mod vector;
 pub(super) mod vindex;
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::RwLock;
 use skeg_core::VLog;
 use skeg_vector::QuantKind;
+use tokio::sync::mpsc::Receiver;
+use tracing::error;
 
-use super::{VindexSet, VsearchPool};
+use super::{
+    COMPACTION_INTERVAL, MAX_INFLIGHT_PER_SHARD, Rung, SNAPSHOT_INTERVAL, ShardMsg, ShardReady,
+    ShardReq, ShardResp, VectorEntry, VindexSet, VsearchPool, collect_live_rows,
+    idle_maint_interval, maintenance_tick, reclaim_orphan_blobs, recover_vindexes,
+    snapshot_and_payload_indexes, sweep_payload_blobs, unscope_key, warm_payload_indexes,
+};
 
 /// Everything a request handler may touch, by reference. `Copy` so a
 /// handler passes it on by value. `read_only` is not here: it is consumed
@@ -27,4 +61,706 @@ pub(super) struct WorkerCx<'a> {
     pub(super) tier: QuantKind,
     pub(super) mmap_tier: bool,
     pub(super) mmap_graph: bool,
+}
+
+// With `read_only` set the shard rejects every mutation and skips background
+// compaction and snapshots: the `--mode serve` path over an offline-built
+// index.
+#[allow(clippy::needless_pass_by_value)]
+pub(super) fn run_shard(
+    shard_id: usize,
+    dir: PathBuf,
+    mut rx: Receiver<ShardMsg>,
+    read_only: bool,
+    tier: QuantKind,
+    workers: usize,
+    mmap_tier: bool,
+    mmap_graph: bool,
+    quota: Arc<crate::quota::TenantVectorQuota>,
+    memory: Arc<crate::memory::MemoryGovernor>,
+    disk_counter: skeg_core::SharedTenantDisk,
+    // Names whose catalogue fan-out never finished, decided by the coordinator
+    // because deciding needs every shard's registry at once. Writable: remove
+    // them. Read-only: decline to serve them.
+    in_flight: Vec<String>,
+    // Scoped names with a semantic router, decided by the coordinator because
+    // the sidecars live beside the shards rather than inside them. A routed
+    // index can hold the same logical row on two shards, so its rows are
+    // reported as IDS to be deduplicated; everything else is reported as a
+    // count. See `ShardReady`.
+    routed: Arc<HashSet<String>>,
+    // Reports the shard's startup outcome to `ShardSet::open`: `Ok` once recovery
+    // is done and the request loop is about to run, `Err` if the store cannot be
+    // opened (e.g. already locked by another process). `open` blocks on this and
+    // aborts startup if any shard reports `Err`. Dropping the sender without
+    // signalling (a panic) unblocks the waiter with a recv error.
+    ready: std::sync::mpsc::Sender<Result<ShardReady, String>>,
+) -> Result<(), String> {
+    skeg_platform::pin_current_thread_to_performance_core();
+
+    let vsearch_pool = match (workers > 0).then(|| VsearchPool::new(workers)) {
+        Some(Ok(pool)) => Some(pool),
+        Some(Err(e)) => {
+            let msg = format!("vsearch pool startup failed: {e}");
+            let _ = ready.send(Err(msg.clone()));
+            return Err(msg);
+        }
+        None => None,
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let msg = format!("shard {shard_id}: runtime build failed: {e}");
+            error!("{msg}");
+            let _ = ready.send(Err(msg.clone()));
+            return Err(msg);
+        }
+    };
+
+    rt.block_on(async move {
+        let opened = if read_only {
+            VLog::open_read_only_with_shared_disk(&dir, disk_counter).await
+        } else {
+            VLog::open_with_shared_disk(&dir, disk_counter).await
+        };
+        let vlog = match opened {
+            Ok(v) => v,
+            Err(e) => {
+                // Report the failure so `ShardSet::open` aborts startup instead
+                // of binding a server whose storage never came up.
+                let msg = format!("shard {shard_id}: VLog::open: {e}");
+                let _ = ready.send(Err(msg.clone()));
+                return Err(msg);
+            }
+        };
+
+        // Each request runs as its own task on the LocalSet, so concurrent
+        // writes to this shard are batched into one group commit. `VLog` is
+        // `!Send` (Rc-backed), so `spawn_local` is required.
+        // Caps the number of request tasks running at once on this shard.
+        let inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_PER_SHARD));
+        // Vector indexes: disk-backed ones are recovered from the registry;
+        // flat ones are in-RAM and start empty. Shared across the
+        // per-request tasks on this single-threaded LocalSet via Rc/RefCell.
+        // `Arc<RwLock>` (instead of the previous `Rc<RefCell>`) so the
+        // VindexSet is `Send + Sync`: dedicated VSEARCH workers can own an
+        // index lock while the shard runtime continues serving KV work.
+        // The read/write locks are uncontended in inline mode (~10ns acquire
+        // on M1), so there is no measurable cost for the default path.
+        let (vindexes, resolved) = match recover_vindexes(
+            shard_id, &dir, tier, mmap_tier, mmap_graph, read_only, &in_flight, &memory,
+        ) {
+            Ok((vindexes, resolved)) => (Arc::new(RwLock::new(vindexes)), resolved),
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = ready.send(Err(msg.clone()));
+                return Err(msg);
+            }
+        };
+        let vindexes: Arc<RwLock<VindexSet>> = vindexes;
+        // The registry entry and the directory went during recovery, which is
+        // what stops the index being served. Its payload blobs are KV keys and
+        // need the VLog, so they go here - otherwise finishing a drop would
+        // leave behind exactly the blobs a completed drop reclaims, and a later
+        // index reusing the name and id would serve one of them.
+        for name in resolved {
+            if let Err(e) = sweep_payload_blobs(&vlog, unscope_key(&name).0, &name).await {
+                error!("shard {shard_id}: reclaiming blobs of resolved '{name}': {e}");
+            }
+        }
+        // What this shard now holds, read once and used twice: to reclaim the
+        // blobs nothing names any more, and to report the rows the vector
+        // quota has to be rebuilt from. Inside the readiness barrier for both
+        // reasons: the store is quiescent, the registry has just been read,
+        // no request has had a chance to stage a blob whose commit has not
+        // landed YET - the one state the reclamation must not mistake for
+        // garbage - and no write can be admitted against a count that is not
+        // in place, because `open` has not returned.
+        //
+        // Skipped entirely in read-only: it admits no writes, so there is no
+        // quota to enforce and nothing to reclaim, and this is the one O(rows)
+        // pass in a serve-mode open.
+        let mut report = ShardReady::default();
+        if !read_only {
+            let live = collect_live_rows(&vindexes);
+            for (name, (_, rows)) in &live {
+                if routed.contains(name.as_str()) {
+                    report
+                        .routed_ids
+                        .push((name.clone(), rows.iter().map(|&(id, _)| id).collect()));
+                } else {
+                    report.counts.push((name.clone(), rows.len() as u64));
+                }
+            }
+            let reclaimed = reclaim_orphan_blobs(&vlog, &live).await;
+            if reclaimed > 0 {
+                skeg_telemetry::add_counter(
+                    skeg_telemetry::Counter::PayloadBlobsReclaimedAtOpen,
+                    reclaimed,
+                );
+                tracing::info!(
+                    shard = shard_id,
+                    reclaimed,
+                    "reclaimed payload blobs no live row names"
+                );
+            }
+        }
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                // Recovery (incl. the multi-second quant-tier build at 500k+)
+                // is done. Warm the payload indexes too, then signal ready so
+                // `open` returns and the listener can bind: the barrier is
+                // there so the port opening means queryable, and a search that
+                // still has to rebuild an index is not being served, it is
+                // finishing the startup someone else skipped.
+                let rebuilt = warm_payload_indexes(&vlog, &vindexes, &dir).await;
+                let _ = ready.send(Ok(report));
+                // Ready first, then persist: the file is an optimisation for the
+                // next open, never a precondition for serving this one.
+                //
+                // A warm that had to rebuild from the log just paid for the
+                // expensive path, and until now it threw the result away unless
+                // the process happened to survive to the next snapshot five
+                // minutes later. Worse, the snapshot is written on its own
+                // schedule whether or not the payload index can be persisted, so
+                // a store that kept missing that window was guaranteed a slow
+                // open every single time. Pay once.
+                // Always, not only after a rebuild. Recovery replays whatever
+                // the log holds past the last snapshot, and a store that
+                // restarts more often than the snapshot interval never gets a
+                // fresh one: this open replayed 3.667.425 records and took 21
+                // minutes for exactly that reason. Snapshotting here caps the
+                // next replay at whatever is written from now on, and the open
+                // that just finished has already paid far more than this costs.
+                let _ = rebuilt;
+                if !read_only {
+                    snapshot_and_payload_indexes(
+                        &vlog,
+                        &vindexes,
+                        &dir,
+                        shard_id,
+                        &mut HashMap::new(),
+                    )
+                    .await;
+                }
+                // Every background loop is owned by this shard lifecycle. A
+                // watch channel wakes sleeping loops during shutdown; work
+                // already inside an operation finishes before the final file
+                // barriers below are allowed to run.
+                let (background_stop, background_stop_rx) = tokio::sync::watch::channel(false);
+                let mut background = tokio::task::JoinSet::new();
+
+                // Background compaction and snapshots only earn their keep when
+                // the shard accepts writes; a serve-mode shard skips both.
+                if !read_only {
+                    // Background compaction: reclaim dead space on this shard.
+                    // Telemetry tick each time a compaction run starts.
+                    let cvlog = vlog.clone();
+                    let mut stop = background_stop_rx.clone();
+                    background.spawn_local(async move {
+                        loop {
+                            tokio::select! {
+                                _ = tokio::time::sleep(COMPACTION_INTERVAL) => {}
+                                changed = stop.changed() => {
+                                    let _ = changed;
+                                    break;
+                                }
+                            }
+                            match cvlog.maybe_compact().await {
+                                Ok(Some(_seg_id)) => {
+                                    skeg_telemetry::tick_counter(
+                                        skeg_telemetry::Counter::CompactionRunsTotal,
+                                    );
+                                }
+                                Ok(None) => { /* nothing to compact this tick */ }
+                                Err(e) => {
+                                    error!("shard {shard_id}: compaction failed: {e}");
+                                }
+                            }
+                        }
+                    });
+
+                    // Background snapshot: keep restart recovery fast.
+                    let svlog = vlog.clone();
+                    let svindexes = vindexes.clone();
+                    let sdir = dir.clone();
+                    let mut stop = background_stop_rx.clone();
+                    background.spawn_local(async move {
+                        // Stamp of the last cache written per vindex, so an
+                        // idle store stops rewriting the same bytes.
+                        let mut written: HashMap<String, (u64, u64)> = HashMap::new();
+                        loop {
+                            tokio::select! {
+                                _ = tokio::time::sleep(SNAPSHOT_INTERVAL) => {}
+                                changed = stop.changed() => {
+                                    let _ = changed;
+                                    break;
+                                }
+                            }
+                            snapshot_and_payload_indexes(
+                                &svlog,
+                                &svindexes,
+                                &sdir,
+                                shard_id,
+                                &mut written,
+                            )
+                            .await;
+                        }
+                    });
+
+                    // Idle consolidation: a bulk load leaves an un-consolidated
+                    // delta (RAM + a per-query flat scan). Once a vindex's writes
+                    // go quiet - its delta is unchanged across a tick - fold it,
+                    // so the served index is lean BY DEFAULT, not only after an
+                    // explicit VINDEX.CONSOLIDATE. The fold runs on a blocking
+                    // thread so the build does not stall the shard runtime.
+                    // The rebuild runs off the write lock (begin/build/finish via
+                    // off_thread_maintenance), so a query to that vindex does not
+                    // wait for the fold. The lock is taken only for the initial
+                    // snapshot and the final swap, both short.
+                    let kvindexes = vindexes.clone();
+                    let kdir = dir.clone();
+                    let mut stop = background_stop_rx.clone();
+                    background.spawn_local(async move {
+                        // Phase-shift shards so their idle folds (each a graph
+                        // rebuild) do not all run at once and stack their build
+                        // buffers into one RSS spike. A process-wide
+                        // permit would serialise them exactly; the stagger is the
+                        // cheap version with no cross-shard plumbing.
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(shard_id as u64 * 2)) => {}
+                            changed = stop.changed() => {
+                                let _ = changed;
+                                return;
+                            }
+                        }
+                        let mut prev: HashMap<String, usize> = HashMap::new();
+                        loop {
+                            tokio::select! {
+                                _ = tokio::time::sleep(idle_maint_interval()) => {}
+                                changed = stop.changed() => {
+                                    let _ = changed;
+                                    break;
+                                }
+                            }
+                            let snap: Vec<(String, VectorEntry)> = {
+                                let g = kvindexes.read();
+                                g.iter().map(|(n, a)| (n.clone(), a.clone())).collect()
+                            };
+                            for (name, arc) in snap {
+                                let delta = arc.read().backend.delta_len();
+                                // Idle == delta unchanged since the previous tick.
+                                let idle = prev.insert(name.clone(), delta) == Some(delta);
+                                let vdir = kdir.join(format!("vindex-{name}"));
+                                // Only a fold resets the idle tracking: a flush or
+                                // a patch leaves the delta accounting as it was.
+                                if maintenance_tick(&arc, &vdir, shard_id, idle).await
+                                    == Some(Rung::Consolidate)
+                                {
+                                    prev.insert(name, 0); // folded
+                                }
+                            }
+                        }
+                    });
+                }
+
+                let mut requests = tokio::task::JoinSet::new();
+                let mut failures = Vec::new();
+                while let Some(msg) = rx.recv().await {
+                    while let Some(done) = requests.try_join_next() {
+                        if let Err(e) = done {
+                            let failure = format!("shard {shard_id}: request task failed: {e}");
+                            error!("{failure}");
+                            failures.push(failure);
+                        }
+                    }
+                    // Block here once MAX_INFLIGHT_PER_SHARD tasks are running;
+                    // this stops draining the inbox and propagates backpressure.
+                    let permit = inflight
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("inflight semaphore is never closed");
+                    let vlog = vlog.clone();
+                    let vindexes = vindexes.clone();
+                    let dir = dir.clone();
+                    let quota = quota.clone();
+                    let memory_task = memory.clone();
+                    let vsearch_pool = vsearch_pool.clone();
+                    let shard_id_u16 = shard_id as u16;
+                    requests.spawn_local(async move {
+                        // Telemetry: classify the op, time the work, record.
+                        // `op_kind` is borrowed-only · no Send cost on the
+                        // hot path (the enum is `Copy`).
+                        let op_kind = telemetry_op(&msg.req);
+                        let t0 = std::time::Instant::now();
+                        let resp = process(
+                            crate::shard::worker::WorkerCx {
+                                vlog: &vlog,
+                                vindexes: &vindexes,
+                                dir: &dir,
+                                vsearch_pool: vsearch_pool.as_deref(),
+                                quota: &quota,
+                                memory: &memory_task,
+                                tier,
+                                mmap_tier,
+                                mmap_graph,
+                            },
+                            msg.req,
+                            read_only,
+                        )
+                        .await;
+                        // VSearch is recorded once by the scatter in `vsearch`,
+                        // not once per shard: it is the only op that fans out to
+                        // every worker, so a per-shard tick multiplies the count
+                        // by the shard number and times a fragment of the search
+                        // instead of the search. Per-shard counters carry no
+                        // information for it either, since every shard receives
+                        // exactly one message per search.
+                        if let Some(op) = op_kind
+                            && op != skeg_telemetry::Op::VSearch
+                        {
+                            skeg_telemetry::record_op(op, shard_id_u16, t0.elapsed());
+                        }
+                        let _ = msg.reply.send(resp);
+                        drop(permit); // release on completion
+                    });
+                }
+                // Wake sleepers now. A loop already compacting, snapshotting
+                // or building maintenance completes and is joined below; it
+                // must not race the final file barriers.
+                let _ = background_stop.send(true);
+                // Closing the inbox stops NEW work. Requests already accepted
+                // by the shard are part of the shutdown barrier even if their
+                // connection task hit its own drain deadline: cancelling the
+                // waiter must not cancel a half-applied mutation.
+                while let Some(done) = requests.join_next().await {
+                    if let Err(e) = done {
+                        let failure =
+                            format!("shard {shard_id}: request task failed while draining: {e}");
+                        error!("{failure}");
+                        failures.push(failure);
+                    }
+                }
+                while let Some(done) = background.join_next().await {
+                    if let Err(e) = done {
+                        failures.push(format!(
+                            "shard {shard_id}: background task failed while draining: {e}"
+                        ));
+                    }
+                }
+
+                // Segment files are immutable and synced before publication,
+                // but each disk index has a mutable append WAL. Synchronise
+                // every one and retain every error before moving to the VLog.
+                let indexes: Vec<(String, VectorEntry)> = {
+                    let g = vindexes.read();
+                    g.iter()
+                        .map(|(name, arc)| (name.clone(), arc.clone()))
+                        .collect()
+                };
+                for (name, index) in indexes {
+                    if let Err(e) = index.read().backend.sync_wal() {
+                        failures.push(format!(
+                            "shard {shard_id}: vector WAL sync for '{name}' failed: {e}"
+                        ));
+                    }
+                }
+                // Channel closed: flush the active committer for durability.
+                //
+                // The last barrier this shard gets, and the one nobody is
+                // waiting on - which is why its result used to go straight
+                // into `let _`, and exactly why it must not: a shutdown that
+                // could not land its final batch looked identical to a clean
+                // one. The committer counts it in
+                // `skeg_vlog_flush_failures_total`; this line says which
+                // shard, and is the only place the reason is written down.
+                #[cfg(feature = "failpoints")]
+                if let Some(ms) = std::env::var("SKEG_TEST_SHUTDOWN_FLUSH_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                #[cfg(feature = "failpoints")]
+                let injected = std::env::var("SKEG_TEST_SHUTDOWN_FLUSH_ERROR")
+                    .ok()
+                    .map(|kind| {
+                        let errno = match kind.as_str() {
+                            "EIO" => 5,
+                            "ENOSPC" => 28,
+                            other => panic!("unknown shutdown flush failpoint {other}"),
+                        };
+                        Err(skeg_core::Error::Io(std::io::Error::from_raw_os_error(
+                            errno,
+                        )))
+                    });
+                #[cfg(not(feature = "failpoints"))]
+                let injected: Option<Result<(), skeg_core::Error>> = None;
+                let flush = match injected {
+                    Some(result) => result,
+                    None => vlog.flush().await,
+                };
+                if let Err(e) = flush {
+                    failures.push(format!(
+                        "shard {shard_id}: final flush before shutdown failed: {e}"
+                    ));
+                }
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    for failure in &failures {
+                        error!("{failure}");
+                    }
+                    Err(failures.join("; "))
+                }
+            })
+            .await
+    })
+}
+
+/// True for requests that change durable state. A serve-mode shard rejects
+/// these so an offline-built index is served strictly read-only.
+fn is_mutation(req: &ShardReq) -> bool {
+    matches!(
+        req,
+        ShardReq::Set(..)
+            | ShardReq::SetMany(..)
+            | ShardReq::Append(..)
+            | ShardReq::Del(..)
+            | ShardReq::EraseTenant { .. }
+            | ShardReq::ErasePrefix { .. }
+            | ShardReq::Reclaim
+            | ShardReq::VindexCreate { .. }
+            | ShardReq::VindexDrop { .. }
+            | ShardReq::VindexConsolidate { .. }
+            | ShardReq::SnapshotAndPayloadIndexes
+            | ShardReq::Vset { .. }
+            | ShardReq::Vdel { .. }
+    )
+}
+
+/// Map a `ShardReq` to the corresponding telemetry op classifier.
+///
+/// Returns `None` for ops that should not appear in the operation
+/// counters (e.g. internal `Stats` ping). Kept as a free function so
+/// the hot-path call site stays trivially inlineable.
+#[inline]
+fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
+    use skeg_telemetry::Op;
+    match req {
+        #[cfg(test)]
+        ShardReq::PayloadLoaded { .. } => None,
+        ShardReq::Get(..) | ShardReq::MgetBatch(..) | ShardReq::MgetBounded(..) => Some(Op::Get),
+        // The size probe is not an operation a client asked for: it is the
+        // first half of the `MgetBounded` that follows it, and counting both
+        // would double every KV read in the op counters.
+        ShardReq::ValueSizes(..) => None,
+        ShardReq::Set(..) | ShardReq::SetMany(..) | ShardReq::Append(..) => Some(Op::Set),
+        ShardReq::Del(..) => Some(Op::Del),
+        ShardReq::Vset { .. } => Some(Op::VSet),
+        ShardReq::Vsearch { .. } => Some(Op::VSearch),
+        ShardReq::Vdel { .. } => Some(Op::VDel),
+        // An erase is one request but N deletes; counting it as a single Del
+        // would understate it and counting it as N would hide its latency, so
+        // it stays out of the op counters until it has its own classifier.
+        ShardReq::EraseTenant { .. }
+        | ShardReq::ErasePrefix { .. }
+        | ShardReq::Reclaim
+        | ShardReq::CountTenantKeys(_)
+        | ShardReq::Vget { .. }
+        | ShardReq::SampleVectors { .. }
+        | ShardReq::CollectMoves { .. }
+        | ShardReq::LiveIds { .. }
+        | ShardReq::PayloadBlobs { .. }
+        | ShardReq::StillCurrent { .. }
+        | ShardReq::CollectBoundary { .. }
+        | ShardReq::GraphSample { .. }
+        | ShardReq::VindexCreate { .. }
+        | ShardReq::VindexList
+        | ShardReq::VindexCheck { .. }
+        | ShardReq::WantsIvf { .. }
+        | ShardReq::VindexDrop { .. }
+        | ShardReq::VindexConsolidate { .. }
+        | ShardReq::SnapshotAndPayloadIndexes
+        | ShardReq::Evict { .. }
+        | ShardReq::IndexStats
+        | ShardReq::TenantCacheBytes(_)
+        | ShardReq::Stats => None,
+    }
+}
+
+async fn process(
+    cx: crate::shard::worker::WorkerCx<'_>,
+    req: ShardReq,
+    read_only: bool,
+) -> ShardResp {
+    if read_only && is_mutation(&req) {
+        return ShardResp::Err("server is in serve mode (read-only)".to_owned());
+    }
+    match req {
+        // ── vector ops (synchronous; no await while the RefCell is borrowed) ──
+        ShardReq::VindexCreate {
+            name,
+            dim,
+            kind,
+            disk,
+            generation,
+        } => {
+            crate::shard::worker::vindex::on_vindex_create(cx, name, dim, kind, disk, generation)
+                .await
+        }
+        #[cfg(test)]
+        ShardReq::PayloadLoaded { name } => {
+            crate::shard::worker::vindex::on_payload_loaded(cx, name).await
+        }
+        ShardReq::WantsIvf { name } => crate::shard::worker::vindex::on_wants_ivf(cx, name).await,
+        ShardReq::VindexCheck { name } => {
+            crate::shard::worker::vindex::on_vindex_check(cx, name).await
+        }
+        ShardReq::VindexList => crate::shard::worker::vindex::on_vindex_list(cx).await,
+        ShardReq::SnapshotAndPayloadIndexes => {
+            crate::shard::worker::vindex::on_snapshot_and_payload_indexes(cx).await
+        }
+        ShardReq::VindexConsolidate { name } => {
+            crate::shard::worker::vindex::on_vindex_consolidate(cx, name).await
+        }
+        ShardReq::Evict { name } => crate::shard::worker::vindex::on_evict(cx, name).await,
+        ShardReq::IndexStats => crate::shard::worker::vindex::on_index_stats(cx).await,
+        ShardReq::VindexDrop {
+            name,
+            tenant,
+            credit,
+            require_present,
+        } => {
+            crate::shard::worker::vindex::on_vindex_drop(cx, name, tenant, credit, require_present)
+                .await
+        }
+        ShardReq::CountTenantKeys(tenant) => {
+            crate::shard::worker::kv::on_count_tenant_keys(cx, tenant).await
+        }
+        ShardReq::EraseTenant { tenant, durability } => {
+            crate::shard::worker::tenant::on_erase_tenant(cx, tenant, durability).await
+        }
+        ShardReq::ErasePrefix {
+            tenant,
+            subject,
+            durability,
+        } => crate::shard::worker::tenant::on_erase_prefix(cx, tenant, subject, durability).await,
+        ShardReq::Reclaim => crate::shard::worker::tenant::on_reclaim(cx).await,
+        ShardReq::Vset {
+            name,
+            id,
+            vector,
+            tenant,
+            limit,
+            disk_limit,
+            effect,
+            version,
+            payload,
+        } => {
+            crate::shard::worker::vector::on_vset(
+                cx, name, id, vector, tenant, limit, disk_limit, effect, version, payload,
+            )
+            .await
+        }
+        ShardReq::Vget { name, id } => crate::shard::worker::vector::on_vget(cx, name, id).await,
+        ShardReq::SampleVectors { name, count } => {
+            crate::shard::worker::vector::on_sample_vectors(cx, name, count).await
+        }
+        ShardReq::CollectMoves {
+            name,
+            centroids,
+            own,
+            after,
+            limit,
+            tenant,
+        } => {
+            crate::shard::worker::vector::on_collect_moves(
+                cx, name, centroids, own, after, limit, tenant,
+            )
+            .await
+        }
+        ShardReq::CollectBoundary {
+            name,
+            centroids,
+            after,
+            limit,
+            tau,
+            tenant,
+        } => {
+            crate::shard::worker::vector::on_collect_boundary(
+                cx, name, centroids, after, limit, tau, tenant,
+            )
+            .await
+        }
+        ShardReq::LiveIds { name } => crate::shard::worker::vector::on_live_ids(cx, name).await,
+        ShardReq::PayloadBlobs { tenant, name } => {
+            crate::shard::worker::tenant::on_payload_blobs(cx, tenant, name).await
+        }
+        ShardReq::StillCurrent { name, id, version } => {
+            crate::shard::worker::vector::on_still_current(cx, name, id, version).await
+        }
+        ShardReq::GraphSample { name, count } => {
+            crate::shard::worker::vector::on_graph_sample(cx, name, count).await
+        }
+        ShardReq::Vdel {
+            name,
+            id,
+            tenant,
+            effect,
+            version,
+        } => crate::shard::worker::vector::on_vdel(cx, name, id, tenant, effect, version).await,
+        ShardReq::Vsearch {
+            name,
+            query,
+            k,
+            l_search,
+            tenant,
+            want_payload,
+            filter,
+        } => {
+            crate::shard::worker::vector::on_vsearch(
+                cx,
+                name,
+                query,
+                k,
+                l_search,
+                tenant,
+                want_payload,
+                filter,
+            )
+            .await
+        }
+
+        ShardReq::Get(key, tenant) => crate::shard::worker::kv::on_get(cx, key, tenant).await,
+        ShardReq::Set(key, val, dur, tenant, disk_limit) => {
+            crate::shard::worker::kv::on_set(cx, key, val, dur, tenant, disk_limit).await
+        }
+        ShardReq::SetMany(pairs, dur, tenant, disk_limit) => {
+            crate::shard::worker::kv::on_set_many(cx, pairs, dur, tenant, disk_limit).await
+        }
+        ShardReq::Append(key, val, dur, tenant, disk_limit) => {
+            crate::shard::worker::kv::on_append(cx, key, val, dur, tenant, disk_limit).await
+        }
+        ShardReq::Del(key, dur) => crate::shard::worker::kv::on_del(cx, key, dur).await,
+        ShardReq::TenantCacheBytes(tenant) => {
+            crate::shard::worker::kv::on_tenant_cache_bytes(cx, tenant).await
+        }
+        ShardReq::ValueSizes(items, tenant) => {
+            crate::shard::worker::kv::on_value_sizes(cx, items, tenant).await
+        }
+        ShardReq::MgetBounded(items, tenant) => {
+            crate::shard::worker::kv::on_mget_bounded(cx, items, tenant).await
+        }
+        ShardReq::MgetBatch(items, tenant) => {
+            crate::shard::worker::kv::on_mget_batch(cx, items, tenant).await
+        }
+        ShardReq::Stats => crate::shard::worker::tenant::on_stats(cx).await,
+    }
 }

@@ -274,7 +274,9 @@ impl Config {
             addr: std::env::var("SKEG_RESP3_ADDR").unwrap_or_else(|_| "127.0.0.1:6379".to_owned()),
             data_dir: std::env::var("SKEG_DATA_DIR").unwrap_or_else(|_| "./data".to_owned()),
             serve: false,
-            tier: QuantKind::Int8,
+            // The documented default, the same one `--tier` with no value
+            // would pick: the field must not start from a different tier.
+            tier: parse_tier(None),
             speed: matches!(
                 std::env::var("SKEG_SPEED").as_deref(),
                 Ok("1") | Ok("true") | Ok("on")
