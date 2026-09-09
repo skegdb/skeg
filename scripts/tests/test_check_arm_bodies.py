@@ -253,6 +253,15 @@ class ArmCheckerTests(unittest.TestCase):
         with self.assertRaises(checker.ToolError):
             checker.arm_bodies(src, "process")
 
+    def test_a_handler_restricted_to_a_module_path_is_seen(self):
+        # The real handlers are `pub(in crate::shard)`: the first run on the
+        # kv cut reported zero handlers because the visibility pattern
+        # accepted only `pub(super)`-shaped restrictions.
+        self.handler("kv", ON_GET.replace("pub(super) async fn on_get", "pub(in crate::shard) async fn on_get"))
+        code, out = self.run_checker("--allow-missing")
+        self.assertEqual(code, 0, out)
+        self.assertIn("handlers in WT: 1", out)
+
     def test_camel_case_variant_maps_to_snake_case_handler(self):
         self.assertEqual(checker.handler_name("LiveIds"), "on_live_ids")
         self.assertEqual(checker.handler_name("Get"), "on_get")

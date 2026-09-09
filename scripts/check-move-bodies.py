@@ -14,7 +14,8 @@ Perimeter, stated so a reviewer can reproduce the number:
   - the body is the method's lines from the signature to its balanced closing
     brace, with blank lines and `//` comments dropped
   - the visibility on the signature line is stripped before hashing: a move
-    is allowed to widen `fn` to `pub(super) fn`, and only that
+    is allowed to widen `fn` to `pub(super) fn` or `pub(in crate::shard) fn`,
+    and only that
   - only the signature's parameter list is normalised - whitespace collapsed
     and one trailing comma at depth zero dropped, which is what rustfmt does
     when a widening pushes the line past 100 columns and it re-wraps the
@@ -42,9 +43,9 @@ import subprocess
 import sys
 
 IMPL = re.compile(r"^impl(?:<[^>]+>)?\s+(?:[A-Za-z_][\w:]*\s+for\s+)?([A-Za-z_][\w]*)")
-METHOD = re.compile(r"^    (?:pub(?:\([a-z()]+\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)")
-VISIBILITY = re.compile(r"^pub(?:\([a-z()]+\))?\s+")
-FREE_FN = re.compile(r"^(?:pub(?:\([a-z()]+\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)")
+METHOD = re.compile(r"^    (?:pub(?:\([a-z:\s()]+\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)")
+VISIBILITY = re.compile(r"^pub(?:\([a-z:\s()]+\))?\s+")
+FREE_FN = re.compile(r"^(?:pub(?:\([a-z:\s()]+\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)")
 
 
 class RevisionError(Exception):

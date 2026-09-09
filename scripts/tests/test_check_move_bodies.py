@@ -301,6 +301,14 @@ impl Alpha {
             repo = self._two_files(tmp, {"a.rs": documented}, {"a.rs": "", "b.rs": self.FREE})
             self.assertEqual(self._run(repo, ["HEAD", "WT", "a.rs", "b.rs"]), 1)
 
+    def test_a_visibility_restricted_to_a_module_path_is_stripped_like_any_other(self):
+        before = checker.method_bodies(self.FREE)
+        after = checker.method_bodies(self.FREE.replace("fn helper", "pub(in crate::shard) fn helper"))
+        self.assertEqual(before, after)
+        method = "impl S {\n    fn go(&self) {\n        1;\n    }\n}\n"
+        self.assertEqual(checker.method_bodies(method),
+                         checker.method_bodies(method.replace("    fn go", "    pub(in crate::shard) fn go")))
+
     def test_the_same_free_function_in_two_files_is_a_tool_error(self):
         with TemporaryDirectory() as tmp:
             repo = self._two_files(tmp, {"a.rs": self.FREE}, {"a.rs": self.FREE, "b.rs": self.FREE})

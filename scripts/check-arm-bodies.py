@@ -46,9 +46,9 @@ move = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(move)
 read, brace_delta, code_only, RevisionError = move.read, move.brace_delta, move.code_only, move.RevisionError
 
-FN = re.compile(r"^(?:pub(?:\([a-z()]+\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)")
+FN = re.compile(r"^(?:pub(?:\([a-z:\s()]+\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)")
 ARM = re.compile(r"^(\s*)[A-Za-z_][\w:]*::([A-Z]\w*)")
-HANDLER = re.compile(r"^(?:pub(?:\([a-z()]+\))?\s+)?(?:async\s+)?fn\s+(on_[a-z0-9_]+)\s*\(")
+HANDLER = re.compile(r"^(?:pub(?:\([a-z:\s()]+\))?\s+)?(?:async\s+)?fn\s+(on_[a-z0-9_]+)\s*\(")
 
 
 class ToolError(Exception):
