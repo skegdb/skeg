@@ -63,7 +63,8 @@ impl DiskVamanaIndex {
 
     /// [`search_with_l`](Self::search_with_l) with what the search did: the
     /// same walk, the same hits, and the [`SearchStats`] the telemetry
-    /// counters were published from.
+    /// counters were published from. `None` when nothing ran: an index with
+    /// no rows, or a `k` of zero.
     ///
     /// # Errors
     /// `InvalidInput` for a query of the wrong dimension or an `l_search`
@@ -74,7 +75,7 @@ impl DiskVamanaIndex {
         query: &[f32],
         k: usize,
         l_search: usize,
-    ) -> io::Result<(Vec<(u64, f32)>, SearchStats)> {
+    ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
         self.search_inner(query, k, l_search, None, &[], 1.0, None, None)
     }
 
@@ -243,7 +244,7 @@ impl DiskVamanaIndex {
         selectivity: f32,
         rerank_override: Option<usize>,
         tq1_mode: Option<Tq1ProxyMode>,
-    ) -> io::Result<(Vec<(u64, f32)>, SearchStats)> {
+    ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
         /// Frontier blow-up for a SPARSE filtered walk, so the post-filter still
         /// leaves enough matching candidates. Capped at the main graph size.
         const FILTER_OVERSAMPLE: usize = 4;
@@ -268,8 +269,8 @@ impl DiskVamanaIndex {
             ..SearchStats::default()
         };
         if self.live_count == 0 || k == 0 {
-            // Nothing ran: nothing to publish, and the stats say so.
-            return Ok((Vec::new(), stats));
+            // Nothing ran: nothing to publish, and no stats to claim it.
+            return Ok((Vec::new(), None));
         }
         let mut scored: Vec<(OrderedFloat<f32>, u64)> = Vec::new();
 
@@ -649,7 +650,7 @@ impl DiskVamanaIndex {
                 .into_iter()
                 .map(|(s, id)| (id, s.into_inner()))
                 .collect(),
-            stats,
+            Some(stats),
         ))
     }
 
@@ -810,7 +811,8 @@ impl DiskVamanaIndex {
     /// the planner did: the plan it chose ([`SearchPlan::ExactScan`] or
     /// [`SearchPlan::IvfRoute`]), the rows it scored, the f32 rows it read,
     /// and the phase times, the same [`SearchStats`] the telemetry counters
-    /// were published from.
+    /// were published from. `None` when nothing ran: a `k` of zero or an
+    /// empty match set.
     ///
     /// # Errors
     /// I/O error if a re-rank read fails.
@@ -820,7 +822,7 @@ impl DiskVamanaIndex {
         s: &[u64],
         k: usize,
         rerank: usize,
-    ) -> io::Result<(Vec<(u64, f32)>, SearchStats)> {
+    ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
         /// Below this many matches, an exact scan of `s` is cheaper than the
         /// IVF route. The compiled default was measured BEFORE the sdot
         /// kernels made scanning 3,6x cheaper, and the demo's default filter
@@ -840,16 +842,15 @@ impl DiskVamanaIndex {
         /// Candidate budget the router narrows `s` down to before scoring.
         const SHORTLIST: usize = 4_096;
         if k == 0 || s.is_empty() {
-            let idle = SearchStats {
-                plan: SearchPlan::ExactScan,
-                ..SearchStats::default()
-            };
-            return Ok((Vec::new(), idle));
+            return Ok((Vec::new(), None));
         }
-        // One record per search, here, after the plan's own phases are in.
-        let published = |r: io::Result<(Vec<(u64, f32)>, SearchStats)>| {
+        // One record per search, here, after the plan's own phases are in;
+        // a scan that scored nothing has no stats and publishes nothing.
+        let published = |r: io::Result<(Vec<(u64, f32)>, Option<SearchStats>)>| {
             r.map(|(h, st)| {
-                st.record();
+                if let Some(st) = &st {
+                    st.record();
+                }
                 (h, st)
             })
         };
@@ -870,9 +871,14 @@ impl DiskVamanaIndex {
                     // Some matches are outside the base (delta): can't route them
                     // reliably, so scan all of `s` exactly.
                     return published(self.score_ids_quantized_stats(query, s, k, rerank).map(
-                        |(h, mut st)| {
-                            st.map_ns = map_ns;
-                            (h, st)
+                        |(h, st)| {
+                            (
+                                h,
+                                st.map(|mut st| {
+                                    st.map_ns = map_ns;
+                                    st
+                                }),
+                            )
                         },
                     ));
                 }
@@ -887,12 +893,17 @@ impl DiskVamanaIndex {
                 let t_route = Instant::now();
                 let short_rows = router.probe(&q, &s_rows, SHORTLIST.max(rerank));
                 let route_ns = t_route.elapsed().as_nanos() as u64;
-                let routed = |r: io::Result<(Vec<(u64, f32)>, SearchStats)>| {
-                    published(r.map(|(h, mut st)| {
-                        st.plan = SearchPlan::IvfRoute;
-                        st.map_ns = map_ns;
-                        st.route_ns = route_ns;
-                        (h, st)
+                let routed = |r: io::Result<(Vec<(u64, f32)>, Option<SearchStats>)>| {
+                    published(r.map(|(h, st)| {
+                        (
+                            h,
+                            st.map(|mut st| {
+                                st.plan = SearchPlan::IvfRoute;
+                                st.map_ns = map_ns;
+                                st.route_ns = route_ns;
+                                st
+                            }),
+                        )
                     }))
                 };
                 // In the folded steady state score the rows straight: the
@@ -909,7 +920,15 @@ impl DiskVamanaIndex {
                     // the arithmetic, and a sort is the cheapest way to ask
                     // for it back.
                     rows.sort_unstable();
-                    return routed(self.score_base_rows_quantized(query, &rows, k, rerank));
+                    if rows.is_empty() {
+                        // The router found no cell worth probing: nothing
+                        // was scored, nothing ran.
+                        return Ok((Vec::new(), None));
+                    }
+                    return routed(
+                        self.score_base_rows_quantized(query, &rows, k, rerank)
+                            .map(|(h, st)| (h, Some(st))),
+                    );
                 }
                 let shortlist: Vec<u64> = short_rows
                     .iter()

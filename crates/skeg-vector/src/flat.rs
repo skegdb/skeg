@@ -9,6 +9,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::time::Instant;
 
 use ahash::AHashMap;
 use fixedbitset::FixedBitSet;
@@ -17,6 +18,7 @@ use skeg_simd::cosine_f32;
 
 use crate::VectorVersion;
 use crate::quant::{QuantKind, QuantizedVectors};
+use crate::vamana::{SearchPlan, SearchStats};
 
 /// What one entry of the absent-id tombstone map costs: the id and its
 /// version. Approximate - a hash map has per-bucket overhead on top - but the
@@ -284,7 +286,28 @@ impl FlatIndex {
     /// Panics if `query.len()` does not equal the index dimension.
     #[must_use]
     pub fn score_ids(&self, query: &[f32], ids: &[u64], k: usize) -> Vec<(u64, f32)> {
+        self.score_ids_stats(query, ids, k).0
+    }
+
+    /// [`score_ids`](Self::score_ids) with what the scan did: the live
+    /// matches it computed a cosine for, and how long that took. `None`
+    /// when nothing ran: a `k` of zero, or no live match among `ids`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `query.len()` does not equal the index dimension.
+    #[must_use]
+    pub fn score_ids_stats(
+        &self,
+        query: &[f32],
+        ids: &[u64],
+        k: usize,
+    ) -> (Vec<(u64, f32)>, Option<SearchStats>) {
         assert_eq!(query.len(), self.dim, "query dim mismatch");
+        if k == 0 {
+            return (Vec::new(), None);
+        }
+        let t0 = Instant::now();
         let mut scored: Vec<(u64, f32)> = ids
             .iter()
             .filter_map(|&id| {
@@ -294,9 +317,19 @@ impl FlatIndex {
                     .then(|| (id, self.cosine(query, row)))
             })
             .collect();
+        if scored.is_empty() {
+            return (Vec::new(), None);
+        }
+        let stats = SearchStats {
+            plan: SearchPlan::FlatScan,
+            candidates: scored.len() as u64,
+            rerank_reads: scored.len() as u64,
+            score_ns: t0.elapsed().as_nanos() as u64,
+            ..SearchStats::default()
+        };
         scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         scored.truncate(k);
-        scored
+        (scored, Some(stats))
     }
 
     /// Every live (non-tombstoned) vector id. Used to reclaim per-id sidecar
@@ -361,12 +394,37 @@ impl FlatIndex {
     ///
     /// Panics if `query.len()` does not equal the index dimension.
     pub fn search(&mut self, query: &[f32], k: usize) -> Vec<(u64, f32)> {
+        self.search_stats(query, k).0
+    }
+
+    /// [`search`](Self::search) with what the scan did: the rows the
+    /// kernel processed (`candidates`; the tq4 block kernel scores whole
+    /// blocks, dead lanes included, the row-major paths visit live rows
+    /// only), the f32 cosines it computed (`rerank_reads`: every live row
+    /// on the exact path, the re-rank width on the quantized ones), the
+    /// scan's time and, apart from it, any one-time preparation this search
+    /// paid (`prepare_ns`). `None` when nothing ran: a `k` of zero, or no
+    /// live row.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `query.len()` does not equal the index dimension.
+    pub fn search_stats(
+        &mut self,
+        query: &[f32],
+        k: usize,
+    ) -> (Vec<(u64, f32)>, Option<SearchStats>) {
         assert_eq!(query.len(), self.dim, "query dim mismatch");
         if k == 0 || self.live_count == 0 {
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        match self.kind {
-            QuantKind::F32 => self.search_exact(query, k),
+        let mut stats = SearchStats {
+            plan: SearchPlan::FlatScan,
+            ..SearchStats::default()
+        };
+        let t0 = Instant::now();
+        let hits = match self.kind {
+            QuantKind::F32 => self.search_exact(query, k, &mut stats),
             // 4-bit TurboQuant goes through the block-32 kernel, which scores
             // 32 rows against one pre-computed LUT instead of one row per ADC
             // call: 939 ns against 11.9 us for the scalar reference on an M1
@@ -375,35 +433,56 @@ impl FlatIndex {
             // None when the layout is unavailable (a tier mismatch, or a
             // corpus with fewer rows than one block), and then the row-major
             // path runs.
-            QuantKind::TurboQuant { bits: 4 } => match self.search_block_tq4(query, k) {
-                Some(hits) => hits,
-                None => self.search_quantized(query, k),
-            },
+            QuantKind::TurboQuant { bits: 4 } => {
+                match self.search_block_tq4_stats(query, k, &mut stats) {
+                    Some(hits) => hits,
+                    None => self.search_quantized(query, k, &mut stats),
+                }
+            }
             QuantKind::Int8
             | QuantKind::Binary
             | QuantKind::Pq { .. }
-            | QuantKind::TurboQuant { .. } => self.search_quantized(query, k),
+            | QuantKind::TurboQuant { .. } => self.search_quantized(query, k, &mut stats),
+        };
+        stats.score_ns = (t0.elapsed().as_nanos() as u64).saturating_sub(stats.prepare_ns);
+        (hits, Some(stats))
+    }
+
+    /// Build the quantized form if an insert invalidated it, and charge the
+    /// time to the search that happened to pay it.
+    fn prepare_quant(&mut self, stats: &mut SearchStats) {
+        if self.quant.is_none() {
+            let t0 = Instant::now();
+            self.quant = Some(QuantizedVectors::build(&self.f32_data, self.dim, self.kind));
+            stats.prepare_ns += t0.elapsed().as_nanos() as u64;
         }
     }
 
     /// Exact path: f32 cosine over every live row, no quantization.
-    fn search_exact(&self, query: &[f32], k: usize) -> Vec<(u64, f32)> {
+    fn search_exact(&self, query: &[f32], k: usize, stats: &mut SearchStats) -> Vec<(u64, f32)> {
         let top = self.select_top_k(k, |row| OrderedFloat(self.cosine(query, row)));
+        stats.candidates = self.live_count as u64;
+        stats.rerank_reads = self.live_count as u64;
         top.into_iter()
             .map(|(score, row)| (self.ids[row], score.into_inner()))
             .collect()
     }
 
     /// Quantized path: scan the quantized proxy for candidates, re-rank exact.
-    fn search_quantized(&mut self, query: &[f32], k: usize) -> Vec<(u64, f32)> {
-        if self.quant.is_none() {
-            self.quant = Some(QuantizedVectors::build(&self.f32_data, self.dim, self.kind));
-        }
+    fn search_quantized(
+        &mut self,
+        query: &[f32],
+        k: usize,
+        stats: &mut SearchStats,
+    ) -> Vec<(u64, f32)> {
+        self.prepare_quant(stats);
         let quant = self.quant.as_ref().expect("quant just built");
         let code = quant.quantize_query(query);
 
         let width = rerank_width(k).min(self.live_count);
         let candidates = self.select_top_k(width, |row| quant.proxy(row, &code));
+        stats.candidates = self.live_count as u64;
+        stats.rerank_reads = candidates.len() as u64;
 
         let mut scored: Vec<(OrderedFloat<f32>, u64)> = candidates
             .into_iter()
@@ -439,6 +518,20 @@ impl FlatIndex {
     ///
     /// Panics if `query.len() != dim`.
     pub fn search_block_tq4(&mut self, query: &[f32], k: usize) -> Option<Vec<(u64, f32)>> {
+        let mut stats = SearchStats::default();
+        self.search_block_tq4_stats(query, k, &mut stats)
+    }
+
+    /// [`search_block_tq4`](Self::search_block_tq4) filling `stats`: the
+    /// rows the kernel processed (whole blocks, dead lanes included, plus
+    /// the live tail), the cosines of the re-rank, and the one-time layout
+    /// build if this search paid it.
+    fn search_block_tq4_stats(
+        &mut self,
+        query: &[f32],
+        k: usize,
+        stats: &mut SearchStats,
+    ) -> Option<Vec<(u64, f32)>> {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
 
@@ -458,9 +551,7 @@ impl FlatIndex {
             return Some(Vec::new());
         }
 
-        if self.quant.is_none() {
-            self.quant = Some(QuantizedVectors::build(&self.f32_data, self.dim, self.kind));
-        }
+        self.prepare_quant(stats);
         let quant = self.quant.as_ref().expect("quant just built");
         if !quant.supports_tq4_block() {
             return None;
@@ -471,6 +562,7 @@ impl FlatIndex {
         // every byte is touched exactly once per query - sequential
         // memory pattern at minimal compute cost.
         if self.block_codes_tq4.is_none() {
+            let t_layout = Instant::now();
             let n = quant.len();
             let n_blocks = n / TQ4_BLOCK;
             let n_groups = self.dim / 2;
@@ -488,6 +580,7 @@ impl FlatIndex {
                 interleave_tq4_codes(&row_refs, self.dim, block_slice);
             }
             self.block_codes_tq4 = Some(blocks);
+            stats.prepare_ns += t_layout.elapsed().as_nanos() as u64;
         }
         let blocks = self.block_codes_tq4.as_ref().expect("just built");
         let n = quant.len();
@@ -561,16 +654,22 @@ impl FlatIndex {
         // existing row-major proxy so the candidate set covers the
         // full corpus when N % 32 != 0.
         let tail_start = n_blocks * TQ4_BLOCK;
+        // What the kernel processed: every lane of every block, then the
+        // live rows of the tail.
+        let mut rows_processed = (n_blocks * TQ4_BLOCK) as u64;
         if tail_start < n {
             let code = quant.quantize_query(query);
             for row in tail_start..n {
                 if !self.live.contains(row) {
                     continue;
                 }
+                rows_processed += 1;
                 let proxy = quant.proxy(row, &code);
                 push_cand(&mut cands, i64::from(proxy), row);
             }
         }
+        stats.candidates = rows_processed;
+        stats.rerank_reads = cands.len() as u64;
 
         // Rerank with exact f32 cosine against the source-of-truth
         // vectors. Same pattern as the row-major search path.

@@ -2677,11 +2677,21 @@ fn render_explain(
 
     // Sums and maxima for the total. A phase no shard ran stays absent.
     let (mut visited, mut reads, mut matched, mut candidates) = (0u64, 0u64, 0u64, 0u64);
-    let (mut t_filter, mut t_cand, mut t_rerank, mut t_delta, mut t_payload) =
-        (None::<u64>, 0u64, None::<u64>, None::<u64>, None::<u64>);
+    let (mut t_filter, mut t_cand, mut t_rerank, mut t_delta, mut t_payload) = (
+        None::<u64>,
+        None::<u64>,
+        None::<u64>,
+        None::<u64>,
+        None::<u64>,
+    );
     for (shard, st) in &explained.shards {
         let _ = writeln!(out, "shard {shard}:");
         let plan = st.engine.map(|e| e.plan);
+        if st.engine.is_none() {
+            // No rows, a k of zero, or a filter whose matches the index
+            // does not hold: the search returned before any phase.
+            let _ = writeln!(out, "  nothing ran");
+        }
         if let Some(e) = st.engine {
             match e.plan {
                 SearchPlan::Walk => {
@@ -2758,11 +2768,19 @@ fn render_explain(
                 "scan"
             };
             let _ = write!(out, " {phase} {}", ms(cand_ns));
-            t_cand = t_cand.max(cand_ns);
+            t_cand = Some(t_cand.unwrap_or(0).max(cand_ns));
             if e.plan != SearchPlan::FlatScan {
-                let _ = write!(out, " rerank {} delta {}", ms(e.rerank_ns), ms(e.delta_ns));
+                let _ = write!(out, " rerank {}", ms(e.rerank_ns));
                 t_rerank = Some(t_rerank.unwrap_or(0).max(e.rerank_ns));
+            }
+            // Only the walk has a delta phase of its own; the filtered
+            // plans score delta rows inside their scan.
+            if e.plan == SearchPlan::Walk {
+                let _ = write!(out, " delta {}", ms(e.delta_ns));
                 t_delta = Some(t_delta.unwrap_or(0).max(e.delta_ns));
+            }
+            if e.prepare_ns > 0 {
+                let _ = write!(out, " prepare {}", ms(e.prepare_ns));
             }
         }
         if let Some(p) = st.payload_ns {
@@ -2782,7 +2800,9 @@ fn render_explain(
     {
         let _ = write!(out, " visited {visited}");
     }
-    let _ = write!(out, " candidates {candidates}");
+    if t_cand.is_some() {
+        let _ = write!(out, " candidates {candidates}");
+    }
     if t_rerank.is_some() {
         let _ = write!(out, " rerank_reads {reads}");
     }
@@ -2794,7 +2814,9 @@ fn render_explain(
     if let Some(t) = t_filter {
         let _ = write!(out, " filter {}", ms(t));
     }
-    let _ = write!(out, " candidates {}", ms(t_cand));
+    if let Some(t) = t_cand {
+        let _ = write!(out, " candidates {}", ms(t));
+    }
     if let Some(t) = t_rerank {
         let _ = write!(out, " rerank {}", ms(t));
     }
@@ -6506,10 +6528,8 @@ mod tests {
         };
         let text = render_explain("docs", 9000, &attached, Duration::from_millis(6));
         assert!(
-            text.contains(
-                "  time filter 0.40ms scan 0.00ms rerank 0.00ms delta 0.00ms payload 0.12ms\n"
-            ),
-            "{text}"
+            text.contains("  time filter 0.40ms scan 0.00ms rerank 0.00ms payload 0.12ms\n"),
+            "no delta phase on a route: {text}"
         );
         assert!(
             text.contains(" payload 0.12ms merge 0.05ms wall 6.00ms\n"),
@@ -6567,5 +6587,140 @@ mod tests {
             !text.contains("rerank"),
             "a flat scan has no rerank: {text}"
         );
+    }
+
+    /// The phase words EXPLAIN may only print for a phase that ran.
+    fn phases_claimed(text: &str) -> Vec<&'static str> {
+        [
+            "\n  walk ",
+            "\n  scan ",
+            "\n  rerank ",
+            " delta ",
+            " candidates ",
+            " visited ",
+            " l ",
+        ]
+        .into_iter()
+        .filter(|p| text.contains(p))
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn explain_claims_no_phase_when_nothing_ran() {
+        // Reported on 141db68: an empty index, a k of zero and a filter
+        // with no match printed walk/scan, rerank, candidates and times.
+        let tenant = TenantId::ZERO;
+        for backend in ["disk", "flat"] {
+            let (_dir, shards) = fresh_shards().await;
+            let form = vec!["empty", "4", "KIND", "tq2", "BACKEND", backend];
+            let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            assert!(
+                matches!(created, Frame::Simple(ref s) if s == "OK"),
+                "{created:?}"
+            );
+            let q = vec_arg(&[1.0, 0.0, 0.0, 2.0]);
+            let search = |name: &'static str, k: &'static str, filter: Option<&'static str>| {
+                let mut a = vec![
+                    Bytes::from_static(name.as_bytes()),
+                    Bytes::from_static(k.as_bytes()),
+                    Bytes::from_static(b"0"),
+                    q.clone(),
+                ];
+                if let Some(f) = filter {
+                    a.push(Bytes::from_static(b"FILTER"));
+                    a.push(Bytes::from_static(f.as_bytes()));
+                }
+                a.push(Bytes::from_static(b"EXPLAIN"));
+                a
+            };
+            let (_, text) =
+                split_explain(&skeg_vsearch(&search("empty", "3", None), &shards, tenant).await);
+            assert!(
+                text.contains("nothing ran"),
+                "{backend} empty index: {text}"
+            );
+            assert!(
+                phases_claimed(&text).is_empty(),
+                "{backend} empty index: {text}"
+            );
+
+            let (_dir2, shards) = explain_fixture(backend).await;
+            let (_, text) =
+                split_explain(&skeg_vsearch(&search("docs", "0", None), &shards, tenant).await);
+            assert!(text.contains("nothing ran"), "{backend} k 0: {text}");
+            assert!(phases_claimed(&text).is_empty(), "{backend} k 0: {text}");
+
+            let (_, text) = split_explain(
+                &skeg_vsearch(&search("docs", "3", Some("lang=fr")), &shards, tenant).await,
+            );
+            assert!(
+                text.contains("filter matched 0 of 3"),
+                "{backend} no match: {text}"
+            );
+            assert!(text.contains("nothing ran"), "{backend} no match: {text}");
+            assert!(
+                phases_claimed(&text).is_empty(),
+                "{backend} no match: {text}"
+            );
+
+            let (_, text) = split_explain(
+                &skeg_vsearch(&search("docs", "0", Some("lang=en")), &shards, tenant).await,
+            );
+            assert!(
+                text.contains("nothing ran"),
+                "{backend} k 0 filtered: {text}"
+            );
+            assert!(
+                phases_claimed(&text).is_empty(),
+                "{backend} k 0 filtered: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_reports_a_delta_phase_only_on_a_walk() {
+        // Reported on 141db68: the filtered plans have no delta phase of
+        // their own (delta rows are scored inside the scan), yet the text
+        // printed "delta 0.00ms" on them.
+        let (_dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        let q = vec_arg(&[1.0, 0.0, 0.0, 2.0]);
+        let (_, walk) = split_explain(
+            &skeg_vsearch(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from_static(b"3"),
+                    Bytes::from_static(b"0"),
+                    q.clone(),
+                    Bytes::from_static(b"EXPLAIN"),
+                ],
+                &shards,
+                tenant,
+            )
+            .await,
+        );
+        assert_eq!(
+            walk.matches(" delta ").count(),
+            2,
+            "shard and total: {walk}"
+        );
+        let (_, scan) = split_explain(
+            &skeg_vsearch(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from_static(b"3"),
+                    Bytes::from_static(b"0"),
+                    q,
+                    Bytes::from_static(b"FILTER"),
+                    Bytes::from_static(b"lang=en"),
+                    Bytes::from_static(b"EXPLAIN"),
+                ],
+                &shards,
+                tenant,
+            )
+            .await,
+        );
+        assert!(scan.contains("plan exact-scan"), "{scan}");
+        assert!(!scan.contains("delta"), "a scan has no delta phase: {scan}");
     }
 }

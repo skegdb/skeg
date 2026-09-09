@@ -33,6 +33,7 @@ fn the_counters_advance_by_exactly_what_the_stats_say() {
         counter_value(Counter::VsearchInner),
     ];
     let (_, walk) = idx.search_with_l_stats(&q, 10, 0).unwrap();
+    let walk = walk.expect("a walk ran");
     assert_eq!(
         counter_value(Counter::VsearchWalkHops) - before[0],
         walk.visited
@@ -50,6 +51,7 @@ fn the_counters_advance_by_exactly_what_the_stats_say() {
         counter_value(Counter::VsearchHybrid),
     ];
     let (_, scan) = idx.search_filtered_hybrid_stats(&q, &s, 10, 80).unwrap();
+    let scan = scan.expect("a scan ran");
     assert_eq!(
         counter_value(Counter::VsearchHybridReads) - before[0],
         scan.rerank_reads

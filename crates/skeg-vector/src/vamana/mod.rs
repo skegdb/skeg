@@ -3207,7 +3207,7 @@ impl DiskVamanaIndex {
         rerank: usize,
     ) -> io::Result<Vec<(u64, f32)>> {
         let (hits, stats) = self.score_ids_quantized_stats(query, ids, k, rerank)?;
-        if k != 0 {
+        if let Some(stats) = stats {
             stats.record();
         }
         Ok(hits)
@@ -3216,24 +3216,23 @@ impl DiskVamanaIndex {
     /// [`score_ids_quantized`](Self::score_ids_quantized) with the
     /// [`SearchStats`] of the scan, NOT yet published: the caller that
     /// composes a plan around it (the hybrid router) adds its own phases
-    /// and records once.
+    /// and records once. `None` when no row was scored: a `k` of zero, or
+    /// no id of `ids` held by the index.
     fn score_ids_quantized_stats(
         &self,
         query: &[f32],
         ids: &[u64],
         k: usize,
         rerank: usize,
-    ) -> io::Result<(Vec<(u64, f32)>, SearchStats)> {
+    ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
+        if k == 0 {
+            return Ok((Vec::new(), None));
+        }
         let mut stats = SearchStats {
             plan: SearchPlan::ExactScan,
-            candidates: ids.len() as u64,
             rerank_budget: rerank.max(k) as u64,
             ..SearchStats::default()
         };
-        if k == 0 {
-            stats.candidates = 0;
-            return Ok((Vec::new(), stats));
-        }
         let phase_t0 = Instant::now();
         // Per-segment query code; proxy_rescore gives the asym-quality ordering.
         let base_code = self.base.quant.quantize_query(query);
@@ -3289,6 +3288,13 @@ impl DiskVamanaIndex {
             }
         }
         stats.score_ns = phase_t0.elapsed().as_nanos() as u64;
+        // Rows actually scored: on the proxy (base and runs) or exactly
+        // (delta). An id the index does not hold costs a lookup and counts
+        // for nothing; none held at all, nothing ran.
+        stats.candidates = (cand.len() + scored.len()) as u64;
+        if stats.candidates == 0 {
+            return Ok((Vec::new(), None));
+        }
         let phase_t0 = Instant::now();
         // Keep the top `rerank` by proxy (higher = closer), then f32-rerank them.
         let take = rerank.max(k);
@@ -3309,7 +3315,10 @@ impl DiskVamanaIndex {
         stats.rerank_ns = phase_t0.elapsed().as_nanos() as u64;
         scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         scored.truncate(k);
-        Ok((scored.into_iter().map(|(s, id)| (id, s)).collect(), stats))
+        Ok((
+            scored.into_iter().map(|(s, id)| (id, s)).collect(),
+            Some(stats),
+        ))
     }
 
     /// Insert or overwrite the vector for `id`. The vector lands in the in-RAM

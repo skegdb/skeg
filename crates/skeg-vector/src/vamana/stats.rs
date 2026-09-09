@@ -78,8 +78,12 @@ pub struct SearchStats {
     pub map_ns: u64,
     /// Route only: the router's probe.
     pub route_ns: u64,
-    /// Scan and route: the quantized scoring pass.
+    /// Scan and route: the quantized scoring pass. Flat: the scan.
     pub score_ns: u64,
+    /// One-time preparation this search happened to pay, outside the
+    /// scan's own time: a flat index quantising its rows or laying out its
+    /// blocks after an insert. Zero for every search after that one.
+    pub prepare_ns: u64,
 }
 
 impl SearchStats {

@@ -922,13 +922,9 @@ impl VectorBackend {
                         format!("query has {} dims, index has {}", query.len(), i.dim()),
                     ));
                 }
-                let t0 = std::time::Instant::now();
-                let hits = i.score_ids(query, s, k);
-                Ok((hits, Some(flat_scan_stats(s.len(), t0))))
+                Ok(i.score_ids_stats(query, s, k))
             }
-            VectorBackend::Disk(i) => i
-                .search_filtered_hybrid_stats(query, s, k, rerank)
-                .map(|(h, st)| (h, Some(st))),
+            VectorBackend::Disk(i) => i.search_filtered_hybrid_stats(query, s, k, rerank),
         }
     }
 
@@ -953,25 +949,10 @@ impl VectorBackend {
                         format!("query has {} dims, index has {}", query.len(), i.dim()),
                     ));
                 }
-                let t0 = std::time::Instant::now();
-                let hits = i.search(query, k);
-                Ok((hits, Some(flat_scan_stats(i.len(), t0))))
+                Ok(i.search_stats(query, k))
             }
-            VectorBackend::Disk(i) => i
-                .search_with_l_stats(query, k, l_search as usize)
-                .map(|(h, st)| (h, Some(st))),
+            VectorBackend::Disk(i) => i.search_with_l_stats(query, k, l_search as usize),
         }
-    }
-}
-
-/// The probes of a flat scan: the rows it compared and how long it took.
-/// The flat backend has no walk and no re-rank, so nothing else applies.
-fn flat_scan_stats(rows: usize, started: std::time::Instant) -> skeg_vector::SearchStats {
-    skeg_vector::SearchStats {
-        plan: skeg_vector::SearchPlan::FlatScan,
-        candidates: rows as u64,
-        score_ns: started.elapsed().as_nanos() as u64,
-        ..skeg_vector::SearchStats::default()
     }
 }
 
@@ -1391,8 +1372,8 @@ pub struct ShardSearchStats {
     /// Rows the shard holds for this index.
     pub rows: u64,
     /// The engine's probes: the walk or the hybrid plan on disk, the
-    /// timed scan on flat. `None` only when the search returned before
-    /// running (no rows, `k` of zero).
+    /// timed scan on flat. `None` when nothing ran: no rows, a `k` of
+    /// zero, a filter whose matches the index does not hold.
     pub engine: Option<skeg_vector::SearchStats>,
     pub filter: Option<FilterStats>,
     /// Attaching the hits' payload blobs; `None` without `WITHPAYLOAD`,
