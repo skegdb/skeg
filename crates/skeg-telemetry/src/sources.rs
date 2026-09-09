@@ -28,7 +28,11 @@
 //!   value and "gone" is not.
 //! - **Sampled, never blocking.** `sample` is called on the dump path with
 //!   the registry lock NOT held for the callee's own work: sources copy a
-//!   few atomics.
+//!   few atomics. The dump upgrades every live source to an
+//!   [`Arc`](std::sync::Arc) before it releases the lock, so a source
+//!   dropped while a dump is in flight is reported by that dump once more
+//!   and is gone from the next one. Two tests below wait for that window to
+//!   close before they assert.
 //!
 //! # State sets, not a single live series
 //!
@@ -204,6 +208,23 @@ mod tests {
         sample_all().into_iter().filter(|s| s.name == key).collect()
     }
 
+    /// Wait until no dump in flight holds the source any more. The tests in
+    /// this binary run concurrently and all of them dump the same registry;
+    /// a dump that started before our `drop` still holds an `Arc` of the
+    /// source until it returns, and asserting inside that window is a race
+    /// the suite lost once in fifty runs. A bound turns a leak into a named
+    /// failure instead of a hang.
+    fn released(source: &Weak<dyn GaugeSource>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while source.strong_count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a dropped source is still held five seconds later: that is a leak, not a dump in flight"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn a_registered_source_is_asked_at_dump_time() {
         let src = Arc::new(Fixed(vec![GaugeSample::new("t_asked", 42)]));
@@ -246,34 +267,34 @@ mod tests {
         // against the test finishing next to it.
         let first = Arc::new(Fixed(vec![GaugeSample::new("t_fallback", 1)]));
         let second = Arc::new(Fixed(vec![GaugeSample::new("t_fallback", 2)]));
-        register_gauge_source(
-            "t_fallback",
-            Arc::downgrade(&first) as Weak<dyn GaugeSource>,
-        );
-        register_gauge_source(
-            "t_fallback",
-            Arc::downgrade(&second) as Weak<dyn GaugeSource>,
-        );
+        let first_weak = Arc::downgrade(&first) as Weak<dyn GaugeSource>;
+        let second_weak = Arc::downgrade(&second) as Weak<dyn GaugeSource>;
+        register_gauge_source("t_fallback", first_weak.clone());
+        register_gauge_source("t_fallback", second_weak.clone());
         assert_eq!(
             samples_of("t_fallback"),
             vec![GaugeSample::new("t_fallback", 2)]
         );
         drop(second);
+        released(&second_weak);
         assert_eq!(
             samples_of("t_fallback"),
             vec![GaugeSample::new("t_fallback", 1)],
             "the older source is still alive and still reporting"
         );
         drop(first);
+        released(&first_weak);
         assert!(samples_of("t_fallback").is_empty());
     }
 
     #[test]
     fn a_dropped_source_disappears_instead_of_reporting_zero() {
         let src = Arc::new(Fixed(vec![GaugeSample::new("t_dropped", 7)]));
-        register_gauge_source("t_dropped", Arc::downgrade(&src) as Weak<dyn GaugeSource>);
+        let weak = Arc::downgrade(&src) as Weak<dyn GaugeSource>;
+        register_gauge_source("t_dropped", weak.clone());
         assert_eq!(samples_of("t_dropped").len(), 1);
         drop(src);
+        released(&weak);
         assert!(
             samples_of("t_dropped").is_empty(),
             "zero is a value; a governor that no longer exists has none"
