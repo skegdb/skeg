@@ -9,11 +9,12 @@ the body of <new-file> in the worktree: everything after its leading `//!`
 header and the `use` prologue that follows it. A line must be identical to
 its counterpart, or be it with `pub(super) ` inserted right after the
 indentation and nothing else; those lines are listed. The token anywhere
-else, or a visibility removed, is a difference. When the strict comparison
-differs, both sides are re-emitted by rustfmt at unlimited width and
-compared strictly again: a signature rustfmt wrapped only because the
-widening pushed it past 100 columns is joined back, and nothing else is
-normalised. The move checker certifies function
+else, or a visibility removed, is a difference. One more shape is
+accepted, for the one thing a widening makes rustfmt do: a signature that
+gained the token and crossed 100 columns is rewrapped one parameter per
+line, and is compared in the move checker's canonical signature form,
+parameter list only. Every other line stays strict; nothing is
+reformatted. The move checker certifies function
 and method bodies; this covers the structs, enums, constants and impl
 blocks that travel with them, which it does not see.
 
@@ -22,8 +23,6 @@ Exit 0 identical, 1 different, 2 tool error.
 import difflib
 import importlib.util
 from pathlib import Path
-import re
-import subprocess
 import sys
 
 MOVE = Path(__file__).resolve().parent / "check-move-bodies.py"
@@ -53,59 +52,81 @@ def widened(before, after):
     return after == before[:indent] + "pub(super) " + before[indent:]
 
 
+def signature_span(lines, start):
+    """The index one past the line that closes the signature opened at
+    `start`: the first line whose code ends with `{`. None if there is
+    no such line within a signature's worth of text."""
+    for k in range(start, min(start + 64, len(lines))):
+        if move.code_only(lines[k]).rstrip().endswith("{"):
+            return k + 1
+    return None
+
+
+def rewrapped_widening(region_line, body_lines, j):
+    """When rustfmt rewrapped a signature that gained pub(super): the body
+    lines from `j` up to the one ending with `{` are the widened region
+    line, in the move checker's canonical signature form. Returns the
+    number of body lines consumed, or 0."""
+    indent = len(region_line) - len(region_line.lstrip(" "))
+    if "(" not in region_line:
+        return 0
+    # The body line must open the same signature: indent, the token, and
+    # the region's text up to its parameter list, byte for byte.
+    head = region_line[:indent] + "pub(super) " + region_line[indent:].split("(")[0] + "("
+    if not body_lines[j].startswith(head):
+        return 0
+    if not move.code_only(region_line).rstrip().endswith("{"):
+        return 0
+    end = signature_span(body_lines, j)
+    if end is None or end == j + 1:
+        return 0
+    # Canonicalise with the visibility stripped, as the move checker does:
+    # the parameter list is what rustfmt rewraps, and `pub(super)` carries
+    # a parenthesis of its own that would be taken for it.
+    joined = "\n".join(body_lines[j:end])
+    prefix = region_line[:indent] + "pub(super) "
+    if not joined.startswith(prefix):
+        return 0
+    if move.canonical_signature(joined[len(prefix) :]) == move.canonical_signature(region_line[indent:]):
+        return end - j
+    return 0
+
+
 def compare(region, body):
-    """(differing lines, lines that gained pub(super)). A line matches its
-    counterpart when identical or widened as above; anything else, and any
-    difference in length, is reported as a unified diff of the raw text."""
-    if len(region) != len(body):
-        diff = [l for l in difflib.unified_diff(region, body, lineterm="", n=0)
-                if not l.startswith(("---", "+++", "@@"))]
-        return diff, []
+    """(differing lines, lines that gained pub(super)). Lines are walked in
+    step. A line matches its counterpart when identical, or widened as
+    above. One more shape is accepted: a signature that gained pub(super)
+    and was rewrapped by rustfmt because it crossed 100 columns, compared
+    in the canonical form the move checker uses, parameter list only.
+    Every other line stays under the strict rule; nothing is reformatted."""
     diff, gained = [], []
-    for number, (before, after) in enumerate(zip(region, body), 1):
+    i = j = 0
+    while i < len(region) and j < len(body):
+        before, after = region[i], body[j]
         if before == after:
+            i += 1
+            j += 1
             continue
         if widened(before, after):
             gained.append(after.strip())
-        else:
-            diff.append(f"line {number}: -{before}")
-            diff.append(f"line {number}: +{after}")
+            i += 1
+            j += 1
+            continue
+        consumed = rewrapped_widening(before, body, j)
+        if consumed:
+            gained.append(" ".join(l.strip() for l in body[j : j + consumed]))
+            i += 1
+            j += consumed
+            continue
+        diff.append(f"region line {i + 1}: -{before}")
+        diff.append(f"body line {j + 1}: +{after}")
+        i += 1
+        j += 1
+    for k in range(i, len(region)):
+        diff.append(f"region line {k + 1}: -{region[k]}")
+    for k in range(j, len(body)):
+        diff.append(f"body line {k + 1}: +{body[k]}")
     return diff, gained
-
-
-def rustfmt_unwrapped(lines):
-    """`lines` re-emitted by rustfmt at unlimited width: a signature that
-    rustfmt wrapped only because a widening pushed it past 100 columns is
-    joined back, so the strict rule can see the one token it gained. The
-    same formatter runs on both sides; strings and comments are not its
-    business, so a token hidden in one stays a difference."""
-    manifest = Path("Cargo.toml")
-    edition = re.search(r'^edition\s*=\s*"(\d+)"', manifest.read_text(), re.M) if manifest.exists() else None
-    try:
-        run = subprocess.run(
-            ["rustfmt", "--edition", edition.group(1) if edition else "2024",
-             "--config", "max_width=100000", "--emit", "stdout"],
-            input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=30,
-        )
-    except FileNotFoundError:
-        raise RuntimeError("rustfmt is not on PATH")
-    if run.returncode != 0:
-        raise RuntimeError(f"rustfmt refused the text: {run.stderr.strip()[:200]}")
-    out = run.stdout.split("\n")
-    while out and not out[-1]:
-        out.pop()
-    return out
-
-
-def compare_modulo_rustfmt(region, body):
-    """(differences, widened lines, whether rustfmt was needed). Strict
-    first; only when that differs are both sides reformatted at unlimited
-    width and compared strictly again."""
-    diff, gained = compare(region, body)
-    if not diff:
-        return diff, gained, False
-    diff, gained = compare(rustfmt_unwrapped(region), rustfmt_unwrapped(body))
-    return diff, gained, True
 
 
 def main(argv):
@@ -127,13 +148,8 @@ def main(argv):
         return 2
     region = lines[start - 1 : end]
     body = body_after_prologue(Path(new).read_text().split("\n"))
-    try:
-        diff, widened, reflowed = compare_modulo_rustfmt(region, body)
-    except RuntimeError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 2
+    diff, widened = compare(region, body)
     print(f"region: {len(region)} lines at {rev}:{source}:{start}-{end}   body: {len(body)} lines in {new}")
-    print("compared: " + ("after rustfmt at unlimited width (a widened signature was rewrapped)" if reflowed else "byte for byte"))
     print(f"differences beyond a pub(super) widening: {len(diff)}")
     for line in diff[:20]:
         print("  " + line)

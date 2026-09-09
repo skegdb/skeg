@@ -169,6 +169,18 @@ impl Gamma {
         changed, lost, new = checker.compare(checker.method_bodies(BEFORE), checker.method_bodies(rewrapped))
         self.assertEqual((changed, lost, new), ([], [], []))
 
+    def test_whitespace_inside_a_string_in_the_parameter_list_is_a_change(self):
+        # The canonical signature collapses the whitespace rustfmt rewraps;
+        # a string literal or a comment inside the list is not that.
+        before = 'impl A {\n    fn f(#[cfg(feature = "a  b")] x: u32) -> u32 {\n        x\n    }\n}\n'
+        after = before.replace('"a  b"', '"a b"')
+        changed, _, _ = checker.compare(checker.method_bodies(before), checker.method_bodies(after))
+        self.assertEqual(changed, [("A", "f")])
+        commented = 'impl A {\n    fn f(x: u32, /* a  b */ y: u32) -> u32 {\n        x\n    }\n}\n'
+        changed, _, _ = checker.compare(checker.method_bodies(commented),
+                                        checker.method_bodies(commented.replace("/* a  b */", "/* a b */")))
+        self.assertEqual(changed, [("A", "f")])
+
     def test_a_comma_inside_a_string_literal_is_a_change(self):
         # The earlier normalisation collapsed whitespace across the whole body,
         # so "a, b" and "a,b" hashed the same. Literals are byte-exact now.

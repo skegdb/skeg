@@ -58,37 +58,108 @@ class RegionMoveTests(unittest.TestCase):
         diff, _ = checker.compare(REGION, moved)
         self.assertTrue(diff)
 
-    def test_a_signature_rewrapped_by_the_widening_is_identical_after_rustfmt(self):
+    REWRAPPED_REGION = [
+        "async fn sweep(vlog: &VLog, prefix: &[u8], durability: Durability) -> Result<u64, String> {",
+        "    Ok(0)",
+        "}",
+        "",
+        "const N: u32 = 1;",
+        "const XS: [u32; 2] = [1, 2];",
+    ]
+    REWRAPPED_MOVED = [
+        "pub(super) async fn sweep(",
+        "    vlog: &VLog,",
+        "    prefix: &[u8],",
+        "    durability: Durability,",
+        ") -> Result<u64, String> {",
+        "    Ok(0)",
+        "}",
+        "",
+        "const N: u32 = 1;",
+        "const XS: [u32; 2] = [1, 2];",
+    ]
+
+    def test_a_signature_rewrapped_by_the_widening_is_the_one_allowed_reflow(self):
         # Measured on the blobs move: sweep_prefix's signature crossed 100
         # columns once it gained pub(super), and rustfmt put one parameter
-        # per line. The move checker certifies that; this checker must not
-        # call it a difference. Both sides go through rustfmt at unlimited
-        # width, which joins the rewrapped signature back, then the strict
-        # rule applies.
+        # per line. The move checker certifies that through its canonical
+        # signature; this checker does the same for exactly that signature
+        # and keeps every other line under the strict rule.
+        diff, widened = checker.compare(self.REWRAPPED_REGION, self.REWRAPPED_MOVED)
+        self.assertEqual(diff, [])
+        self.assertEqual(len(widened), 1)
+        self.assertIn("sweep(", widened[0])
+
+    def test_a_rewrapped_signature_does_not_license_whitespace_elsewhere(self):
+        # Reproduced by the reviewer on 072a40a: with rustfmt run over the
+        # whole region, `const N:u32=1;` compared equal to its formatted
+        # form whenever some signature had been rewrapped.
+        region = list(self.REWRAPPED_REGION)
+        region[4] = "const N:u32=1;"
+        diff, _ = checker.compare(region, self.REWRAPPED_MOVED)
+        self.assertTrue(diff, "a formatting change outside the signature is a difference")
+
+    def test_a_rewrapped_signature_does_not_license_a_token_elsewhere(self):
+        moved = list(self.REWRAPPED_MOVED)
+        moved[9] = "const XS: [u32; 2] = [1, 2,];"
+        diff, _ = checker.compare(self.REWRAPPED_REGION, moved)
+        self.assertTrue(diff, "a trailing comma in a literal is a token, not a reflow")
+
+    def test_a_rewrapped_signature_with_a_changed_parameter_fails(self):
+        moved = list(self.REWRAPPED_MOVED)
+        moved[2] = "    prefix: &[u16],"
+        diff, _ = checker.compare(self.REWRAPPED_REGION, moved)
+        self.assertTrue(diff)
+
+    # Reproduced by the reviewer on 069fed9: the canonical signature
+    # collapsed whitespace inside string literals and comments too.
+
+    def test_a_rewrapped_signature_keeps_a_cfg_string_byte_exact(self):
         region = [
-            "async fn sweep(vlog: &VLog, prefix: &[u8], durability: Durability) -> Result<u64, String> {",
+            'async fn sweep(#[cfg(feature = "a  b")] vlog: &VLog, durability: Durability) -> Result<u64, String> {',
+            "    Ok(0)",
+            "}",
+        ]
+        moved = [
+            "pub(super) async fn sweep(",
+            '    #[cfg(feature = "a b")] vlog: &VLog,',
+            "    durability: Durability,",
+            ") -> Result<u64, String> {",
+            "    Ok(0)",
+            "}",
+        ]
+        diff, _ = checker.compare(region, moved)
+        self.assertTrue(diff, "two spaces became one inside a string literal")
+        moved[1] = '    #[cfg(feature = "a  b")] vlog: &VLog,'
+        diff, widened = checker.compare(region, moved)
+        self.assertEqual(diff, [])
+        self.assertEqual(len(widened), 1)
+
+    def test_a_rewrapped_signature_keeps_a_comment_byte_exact(self):
+        region = [
+            "async fn sweep(vlog: &VLog, /* a  b */ durability: Durability) -> Result<u64, String> {",
             "    Ok(0)",
             "}",
         ]
         moved = [
             "pub(super) async fn sweep(",
             "    vlog: &VLog,",
-            "    prefix: &[u8],",
-            "    durability: Durability,",
+            "    /* a b */ durability: Durability,",
             ") -> Result<u64, String> {",
             "    Ok(0)",
             "}",
         ]
-        diff, widened, reflowed = checker.compare_modulo_rustfmt(region, moved)
-        self.assertEqual(diff, [])
-        self.assertEqual(len(widened), 1)
-        self.assertTrue(reflowed)
+        diff, _ = checker.compare(region, moved)
+        self.assertTrue(diff, "two spaces became one inside a comment")
 
-    def test_rustfmt_does_not_hide_a_token_in_a_string(self):
-        region = ['fn f() -> &str {', '    "x"', "}"]
-        moved = ['fn f() -> &str {', '    "pub(super) x"', "}"]
-        diff, _, _ = checker.compare_modulo_rustfmt(region, moved)
+    def test_a_rewrap_without_a_widening_is_a_difference(self):
+        # Only a signature that gained pub(super) may be rewrapped; rustfmt
+        # would not have touched an unchanged one.
+        moved = list(self.REWRAPPED_MOVED)
+        moved[0] = "async fn sweep("
+        diff, widened = checker.compare(self.REWRAPPED_REGION, moved)
         self.assertTrue(diff)
+        self.assertEqual(widened, [])
 
     def test_the_prologue_is_skipped(self):
         new = ["//! header", "", "use std::x;", "use super::{", "    A,", "};", ""] + REGION + [""]

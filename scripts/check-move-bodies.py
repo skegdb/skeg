@@ -146,11 +146,75 @@ def canonical_signature(text):
                 break
     if close_at < 0:
         return text
-    params = re.sub(r"\s+", " ", text[open_at + 1 : close_at]).strip()
+    params = collapse_code_whitespace(text[open_at + 1 : close_at]).strip()
     if params.endswith(","):
         params = params[:-1].rstrip()
-    rest = re.sub(r"\s+", " ", text[close_at + 1 : head_end]).strip()
+    rest = collapse_code_whitespace(text[close_at + 1 : head_end]).strip()
     return f"{text[:open_at]}({params}) {rest}".rstrip() + text[head_end:]
+
+
+def collapse_code_whitespace(text):
+    """Runs of whitespace become one space in code; inside a string, a raw
+    string, a char literal, a line comment or a block comment they are
+    kept byte for byte. rustfmt rewraps code, not literals: two spaces in
+    a `cfg` value or in a comment are a change, not a reflow."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            while i < n and text[i].isspace():
+                i += 1
+            out.append(" ")
+            continue
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            out.append(text[i:end])
+            i = end
+            continue
+        if text.startswith("/*", i):
+            depth = 0
+            j = i
+            while j < n:
+                if text.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif text.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                    if depth == 0:
+                        break
+                else:
+                    j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        raw = re.match(r"b?r(#*)\"", text[i:])
+        if raw:
+            close = '"' + raw.group(1)
+            end = text.find(close, i + len(raw.group(0)))
+            end = n if end < 0 else end + len(close)
+            out.append(text[i:end])
+            i = end
+            continue
+        if c == '"' or (c == "b" and text.startswith('b"', i)):
+            j = i + (2 if c == "b" else 1)
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i : j + 1])
+            i = j + 1
+            continue
+        if c == "'" and i + 2 < n and (text[i + 2] == "'" or (text[i + 1] == "\\" and "'" in text[i + 2 : i + 6])):
+            # a char literal, escaped or not; a lifetime has no closing quote
+            j = text.find("'", i + 2 if text[i + 1] != "\\" else i + 3)
+            out.append(text[i : j + 1])
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def method_bodies(source):
