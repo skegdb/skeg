@@ -2500,7 +2500,12 @@ fn persist_registry_removing(
 /// it decides flush against consolidate against merge against patch, which
 /// makes it the code most likely to be read during a memory or latency
 /// incident. Inlined, it appeared in traces as `run_shard::{{closure}}::{{closure}}`.
-async fn maintenance_tick(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle: bool) -> bool {
+async fn maintenance_tick(
+    arc: &VectorEntry,
+    vdir: &Path,
+    shard_id: usize,
+    idle: bool,
+) -> Option<Rung> {
     maintenance_tick_at(arc, vdir, shard_id, idle, FLUSH_ROWS).await
 }
 
@@ -2634,13 +2639,19 @@ fn ladder_plan(s: &LsmState, flush_rows: usize) -> Vec<Rung> {
 /// twenty times takes half an hour, which is how the starvation test ended up
 /// too slow to run and therefore protecting nothing. With the threshold as an
 /// argument the same decision sequence is exercised in seconds.
+///
+/// Returns the rung that actually did work this tick, or `None`. Only
+/// `Some(Rung::Consolidate)` means a fold happened, which is what the shard
+/// loop's idle tracking asks; a flush or a patch is work too, and a test
+/// asserting which of them ran reads it here rather than from a process-wide
+/// counter another test may be moving.
 async fn maintenance_tick_at(
     arc: &VectorEntry,
     vdir: &Path,
     shard_id: usize,
     idle: bool,
     flush_rows: usize,
-) -> bool {
+) -> Option<Rung> {
     let state = {
         let g = arc.read();
         LsmState {
@@ -2678,7 +2689,7 @@ async fn maintenance_tick_at(
                 // starvation this removes for the one below it.
                 if outcome == MaintenanceOutcome::Ran {
                     arc.read().flush_streak.store(0, Ordering::Relaxed);
-                    return false;
+                    return Some(Rung::RunsMerge);
                 }
             }
             Rung::Flush => {
@@ -2686,7 +2697,7 @@ async fn maintenance_tick_at(
                 // already moved the delta into the `flushing` staging buffer,
                 // and without giving it back the rows are searched but never
                 // re-flushed. The other rungs have nothing to hand back.
-                off_thread_maintenance_with_abort(
+                let outcome = off_thread_maintenance_with_abort(
                     arc,
                     "flush",
                     shard_id,
@@ -2699,10 +2710,10 @@ async fn maintenance_tick_at(
                 if merge_due {
                     arc.read().flush_streak.fetch_add(1, Ordering::Relaxed);
                 }
-                return false;
+                return (outcome == MaintenanceOutcome::Ran).then_some(Rung::Flush);
             }
             Rung::DeletePatch => {
-                off_thread_maintenance(
+                let outcome = off_thread_maintenance(
                     arc,
                     "delete-patch",
                     shard_id,
@@ -2711,7 +2722,7 @@ async fn maintenance_tick_at(
                     |b, built| b.delete_patch_finish(built),
                 )
                 .await;
-                return false;
+                return (outcome == MaintenanceOutcome::Ran).then_some(Rung::DeletePatch);
             }
             Rung::Consolidate => {
                 // The pace depends on WHY we are folding, and the engine knows
@@ -2746,15 +2757,15 @@ async fn maintenance_tick_at(
                     )
                     .await;
                 }
-                // `Ran`, not `true`: with the fold budget a due consolidate can
-                // skip its tick, and reporting it as done would reset the
-                // caller's idle tracking over work that never happened. The
-                // retry is the next tick.
-                return ran == MaintenanceOutcome::Ran;
+                // `Ran`, not just "attempted": with the fold budget a due
+                // consolidate can skip its tick, and reporting it as done would
+                // reset the caller's idle tracking over work that never
+                // happened. The retry is the next tick.
+                return (ran == MaintenanceOutcome::Ran).then_some(Rung::Consolidate);
             }
         }
     }
-    false
+    None
 }
 
 /// Process-wide budget on concurrent HEAVY maintenance builds.
@@ -3684,7 +3695,11 @@ fn run_shard(
                                 // Idle == delta unchanged since the previous tick.
                                 let idle = prev.insert(name.clone(), delta) == Some(delta);
                                 let vdir = kdir.join(format!("vindex-{name}"));
-                                if maintenance_tick(&arc, &vdir, shard_id, idle).await {
+                                // Only a fold resets the idle tracking: a flush or
+                                // a patch leaves the delta accounting as it was.
+                                if maintenance_tick(&arc, &vdir, shard_id, idle).await
+                                    == Some(Rung::Consolidate)
+                                {
                                     prev.insert(name, 0); // folded
                                 }
                             }
@@ -11565,9 +11580,10 @@ mod tests {
             // does not consolidate, so the tick reports false.
             let delta_before = arc.read().backend.delta_len();
             assert!(delta_before >= FLUSH_ROWS, "setup did not fill the delta");
-            assert!(
-                !maintenance_tick(&arc, &vdir, 0, true).await,
-                "flush must not report a consolidate",
+            assert_eq!(
+                maintenance_tick(&arc, &vdir, 0, true).await,
+                Some(Rung::Flush),
+                "the first tick over a full delta is a flush, and says so",
             );
             assert!(
                 arc.read().backend.delta_len() < delta_before,
@@ -11621,8 +11637,9 @@ mod tests {
             assert_eq!(arc.read().backend.run_count(), 0, "runs did not fold");
 
             // Nothing left to do: quiet tick, no consolidate reported.
-            assert!(
-                !maintenance_tick(&arc, &vdir, 0, true).await,
+            assert_eq!(
+                maintenance_tick(&arc, &vdir, 0, true).await,
+                None,
                 "a quiet tick must not report work",
             );
         }
@@ -11664,25 +11681,23 @@ mod tests {
                 4,
             )));
 
-            let folds_before =
-                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate);
             // Flush first, as always.
-            assert!(!maintenance_tick(&arc, &vdir, 0, true).await);
-            // Then ticks until the store settles. None of them may fold.
+            assert_eq!(
+                maintenance_tick(&arc, &vdir, 0, true).await,
+                Some(Rung::Flush)
+            );
+            // Then ticks until the store settles. None of them may fold. Read
+            // from the tick itself: a process-wide counter would also count a
+            // fold some other test ran meanwhile.
             for _ in 0..6 {
-                assert!(
-                    !maintenance_tick(&arc, &vdir, 0, true).await,
+                assert_ne!(
+                    maintenance_tick(&arc, &vdir, 0, true).await,
+                    Some(Rung::Consolidate),
                     "an idle tick folded a base {} rows against {} run rows",
                     arc.read().backend.main_len(),
                     arc.read().backend.run_rows(),
                 );
             }
-            assert_eq!(
-                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate)
-                    - folds_before,
-                0,
-                "the fold ran despite the runs being a fraction of the base"
-            );
         }
 
         /// Past a quarter of the base dead, the tick folds instead of patching.
@@ -11717,27 +11732,27 @@ mod tests {
                 4,
             )));
 
-            let patches_before =
-                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceDeletePatch);
-            let folds_before =
-                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate);
-            // The budget can make a single tick skip; retry as the shard loop does.
+            // The budget can make a single tick skip; retry as the shard loop
+            // does, and keep every rung that ran. The verdict is read from
+            // those, not from process-wide counters that a concurrent test's
+            // fold or patch would move as well.
+            let mut ran = Vec::new();
             for _ in 0..50 {
-                if maintenance_tick(&arc, &vdir, 0, true).await {
-                    break;
+                if let Some(rung) = maintenance_tick(&arc, &vdir, 0, true).await {
+                    ran.push(rung);
+                    if rung == Rung::Consolidate {
+                        break;
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            assert_eq!(
-                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceDeletePatch)
-                    - patches_before,
-                0,
-                "delete-patch ran on a 40%-dead base, its measured losing regime"
+            assert!(
+                !ran.contains(&Rung::DeletePatch),
+                "delete-patch ran on a 40%-dead base, its measured losing regime: {ran:?}"
             );
             assert!(
-                skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceConsolidate)
-                    > folds_before,
-                "nothing reclaimed the heavily-dead base"
+                ran.contains(&Rung::Consolidate),
+                "nothing reclaimed the heavily-dead base: {ran:?}"
             );
         }
 
