@@ -66,6 +66,7 @@ mod reshard;
 mod tenant;
 mod vector;
 mod vindex;
+mod worker;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -3759,17 +3760,19 @@ fn run_shard(
                         let op_kind = telemetry_op(&msg.req);
                         let t0 = std::time::Instant::now();
                         let resp = process(
-                            &vlog,
-                            &vindexes,
-                            &dir,
+                            crate::shard::worker::WorkerCx {
+                                vlog: &vlog,
+                                vindexes: &vindexes,
+                                dir: &dir,
+                                vsearch_pool: vsearch_pool.as_deref(),
+                                quota: &quota,
+                                memory: &memory_task,
+                                tier,
+                                mmap_tier,
+                                mmap_graph,
+                            },
                             msg.req,
                             read_only,
-                            vsearch_pool.as_deref(),
-                            &quota,
-                            &memory_task,
-                            tier,
-                            mmap_tier,
-                            mmap_graph,
                         )
                         .await;
                         // VSearch is recorded once by the scatter in `vsearch`,
@@ -4451,22 +4454,24 @@ async fn sweep_prefix(vlog: &VLog, prefix: &[u8], durability: Durability) -> Res
 
 #[allow(clippy::too_many_arguments)]
 async fn process(
-    vlog: &VLog,
-    vindexes: &Arc<RwLock<VindexSet>>,
-    dir: &Path,
+    cx: crate::shard::worker::WorkerCx<'_>,
     req: ShardReq,
     read_only: bool,
-    vsearch_pool: Option<&VsearchPool>,
-    quota: &Arc<crate::quota::TenantVectorQuota>,
-    memory: &Arc<crate::memory::MemoryGovernor>,
-    tier: QuantKind,
-    mmap_tier: bool,
-    mmap_graph: bool,
 ) -> ShardResp {
     if read_only && is_mutation(&req) {
         return ShardResp::Err("server is in serve mode (read-only)".to_owned());
     }
-    let vindexes: &RwLock<VindexSet> = vindexes;
+    let crate::shard::worker::WorkerCx {
+        vlog,
+        vindexes,
+        dir,
+        vsearch_pool,
+        quota,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+    } = cx;
     match req {
         // ── vector ops (synchronous; no await while the RefCell is borrowed) ──
         ShardReq::VindexCreate {
