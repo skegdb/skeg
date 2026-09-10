@@ -40,6 +40,24 @@ impl ConnectionState {
     /// for the response, so `HELLO 3` already returns the RESP3-encoded
     /// shape (the encoder dispatches on `self.version` at write time).
     pub fn apply_hello(&mut self, args: &HelloArgs, server_version: &str) -> Frame {
+        self.apply_hello_with(args, server_version, None)
+    }
+
+    /// [`apply_hello`](Self::apply_hello) with one namespaced extension:
+    /// when the connection's RESULTING protocol is RESP3 (this `HELLO`
+    /// negotiated it, or an earlier one did and this one did not change
+    /// it), `extension` is appended under the key `skeg`, after the seven
+    /// Redis fields. On RESP2 the map is the seven fields and nothing else.
+    /// Redis makes only `server`, `version` and `proto` mandatory and reads
+    /// the rest as server-defined; redis-cli asserts that the KEYS are bulk
+    /// strings and ignores the ones it does not know, so one nested map
+    /// under one key is safe there.
+    pub fn apply_hello_with(
+        &mut self,
+        args: &HelloArgs,
+        server_version: &str,
+        extension: Option<Frame>,
+    ) -> Frame {
         if let Some(v) = args.protover {
             self.version = if v == 3 {
                 ProtoVersion::Resp3
@@ -60,7 +78,7 @@ impl ConnectionState {
         // REDIS_REPLY_STRING on every HELLO-response key when negotiating
         // RESP3 - real Redis sends bulk strings for this reason.
         // Modules field added for parity with real Redis HELLO response.
-        Frame::Map(vec![
+        let mut fields = vec![
             (
                 Frame::Bulk(bytes::Bytes::from_static(b"server")),
                 Frame::Bulk(bytes::Bytes::from_static(b"skeg")),
@@ -89,7 +107,13 @@ impl ConnectionState {
                 Frame::Bulk(bytes::Bytes::from_static(b"modules")),
                 Frame::Array(vec![]),
             ),
-        ])
+        ];
+        if let Some(ext) = extension
+            && self.version.is_resp3()
+        {
+            fields.push((Frame::Bulk(bytes::Bytes::from_static(b"skeg")), ext));
+        }
+        Frame::Map(fields)
     }
 }
 
@@ -221,6 +245,49 @@ mod tests {
         let mut out = BytesMut::new();
         encode_frame(&frame, s.version, &mut out);
         assert_eq!(out[0], b'%');
+    }
+
+    /// The server's capability map rides along in HELLO under one namespaced
+    /// key, only when the connection's RESULTING protocol is RESP3.
+    fn skeg_key(frame: &Frame) -> Option<&Frame> {
+        let Frame::Map(pairs) = frame else {
+            panic!("expected Map");
+        };
+        pairs
+            .iter()
+            .find(|(k, _)| matches!(k, Frame::Bulk(b) if b.as_ref() == b"skeg"))
+            .map(|(_, v)| v)
+    }
+
+    fn extension() -> Frame {
+        Frame::Map(vec![(
+            Frame::Bulk(bytes::Bytes::from_static(b"server")),
+            Frame::Bulk(bytes::Bytes::from_static(b"skeg")),
+        )])
+    }
+
+    #[test]
+    fn hello_carries_the_extension_only_when_the_resulting_protocol_is_resp3() {
+        let mut s = ConnectionState::new(7);
+        let v3 = s.apply_hello_with(&hello(Some(3)), "0.1.0-dev", Some(extension()));
+        assert_eq!(skeg_key(&v3), Some(&extension()), "HELLO 3 carries it");
+        // HELLO with no protover keeps the negotiated RESP3: still carried.
+        let again = s.apply_hello_with(&hello(None), "0.1.0-dev", Some(extension()));
+        assert_eq!(skeg_key(&again), Some(&extension()), "HELLO after HELLO 3");
+        // Back to RESP2: gone, and the standard fields are untouched.
+        let v2 = s.apply_hello_with(&hello(Some(2)), "0.1.0-dev", Some(extension()));
+        assert!(skeg_key(&v2).is_none(), "RESP2 has no extension");
+        let Frame::Map(pairs) = &v2 else { panic!() };
+        assert_eq!(pairs.len(), 7, "the seven Redis fields and nothing else");
+        // A fresh connection defaults to RESP2: HELLO with no protover
+        // carries nothing.
+        let mut fresh = ConnectionState::new(8);
+        let none = fresh.apply_hello_with(&hello(None), "0.1.0-dev", Some(extension()));
+        assert!(skeg_key(&none).is_none());
+        // No extension offered: the map is the seven fields on RESP3 too.
+        let mut plain = ConnectionState::new(9);
+        let bare = plain.apply_hello(&hello(Some(3)), "0.1.0-dev");
+        assert!(skeg_key(&bare).is_none());
     }
 
     #[test]

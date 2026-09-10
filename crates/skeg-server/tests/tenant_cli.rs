@@ -225,19 +225,83 @@ impl Conn {
         self.cmd(args)
     }
 
-    /// A RESP3 `HELLO` answers a map of `n` pairs; read the rest of it.
+    /// A RESP3 `HELLO` answers a map; read the rest of it. The map nests
+    /// (the `skeg` capabilities value is a map with arrays and a map
+    /// inside), so this walks frames, not a fixed count of lines.
     fn drain_hello(&mut self, header: &str) {
-        if let Some(n) = header
-            .strip_prefix('%')
-            .and_then(|n| n.parse::<usize>().ok())
-        {
-            for _ in 0..n * 2 {
-                let l = self.line();
-                if let Some(len) = l.strip_prefix('$').and_then(|n| n.parse::<usize>().ok()) {
-                    let _ = len;
+        self.skip_rest_of_frame(header);
+    }
+
+    /// The rest of a frame whose first line was read, as its lines joined
+    /// by `\r\n`, for matching on the wire text.
+    fn rest_of_frame(&mut self, first_line: &str) -> String {
+        let mut out = String::new();
+        self.collect_rest_of_frame(first_line, &mut out);
+        out
+    }
+
+    fn collect_rest_of_frame(&mut self, first_line: &str, out: &mut String) {
+        let (marker, rest) = match first_line.chars().next() {
+            Some(m) => (m, &first_line[1..]),
+            None => return,
+        };
+        let count = |rest: &str| rest.parse::<i64>().unwrap_or(-1);
+        let take = |this: &mut Self, out: &mut String| {
+            let l = this.line();
+            out.push_str(&l);
+            out.push_str("\r\n");
+            l
+        };
+        match marker {
+            '$' => {
+                if count(rest) >= 0 {
+                    let _ = take(self, out);
+                }
+            }
+            '*' | '~' | '>' => {
+                for _ in 0..count(rest).max(0) {
+                    let l = take(self, out);
+                    self.collect_rest_of_frame(&l, out);
+                }
+            }
+            '%' | '|' => {
+                for _ in 0..count(rest).max(0) * 2 {
+                    let l = take(self, out);
+                    self.collect_rest_of_frame(&l, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Having read the first line of a frame, consume whatever else it
+    /// spans: the payload line of a bulk string, the elements of an array,
+    /// the pairs of a map, recursively. Scalars span one line.
+    fn skip_rest_of_frame(&mut self, first_line: &str) {
+        let (marker, rest) = match first_line.chars().next() {
+            Some(m) => (m, &first_line[1..]),
+            None => return,
+        };
+        let count = |rest: &str| rest.parse::<i64>().unwrap_or(-1);
+        match marker {
+            '$' => {
+                if count(rest) >= 0 {
                     let _ = self.line();
                 }
             }
+            '*' | '~' | '>' => {
+                for _ in 0..count(rest).max(0) {
+                    let l = self.line();
+                    self.skip_rest_of_frame(&l);
+                }
+            }
+            '%' | '|' => {
+                for _ in 0..count(rest).max(0) * 2 {
+                    let l = self.line();
+                    self.skip_rest_of_frame(&l);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -338,6 +402,196 @@ fn one_binary_serves_two_isolated_tenants_and_refuses_the_anonymous() {
         assert_eq!(c.line(), *user, "{user} read another tenant's value");
     }
 
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Found by review on 34d23e2, reproduced on the strict binary: the strict
+/// policy was checked inside the `HELLO` handler only, so a connection that
+/// never said `HELLO` ran `GET`, `SKEG.CAPABILITIES` and the rest as the
+/// anonymous tenant. The barrier now sits before both execution paths.
+#[test]
+fn a_strict_server_answers_noauth_to_everything_but_hello_before_authentication() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth_path = write_auth_store(dir.path());
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let port = free_port();
+    let mut child = spawn_ready(
+        &[
+            "--addr",
+            &format!("127.0.0.1:{port}"),
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "--tenant-auth",
+            auth_path.to_str().unwrap(),
+            "--tenant-strict",
+        ],
+        port,
+    );
+    let addr = format!("127.0.0.1:{port}");
+    let noauth = |reply: &str, what: &str| {
+        assert!(
+            reply.starts_with("-NOAUTH"),
+            "{what} before authentication must be -NOAUTH, got {reply}"
+        );
+    };
+
+    // The serial path, on a fresh connection that never said HELLO: a Meta
+    // command, data-plane reads and writes, an index command, a bare HELLO,
+    // an unknown name and a frame that does not parse, every one -NOAUTH.
+    let mut c = Conn::connect(&addr);
+    noauth(&c.cmd(&["SKEG.CAPABILITIES"]), "SKEG.CAPABILITIES");
+    noauth(&c.cmd(&["GET", "x"]), "GET");
+    noauth(&c.cmd(&["SET", "leak", "anonymous"]), "SET");
+    noauth(&c.cmd(&["SKEG.VGET", "docs", "1"]), "SKEG.VGET");
+    noauth(&c.cmd(&["PING"]), "PING");
+    noauth(&c.cmd(&["SKEG.VINDEX.LIST"]), "SKEG.VINDEX.LIST");
+    noauth(&c.cmd(&["HELLO", "3"]), "a bare HELLO");
+    noauth(&c.cmd(&["NOSUCHCOMMAND", "x"]), "an unknown command");
+    noauth(
+        &c.cmd(&["SKEG.STATS", "too", "many"]),
+        "a frame that does not parse",
+    );
+    // The pipelined path: two data-plane commands in one write, then a
+    // read pipelined in front of the AUTH that would have allowed it.
+    {
+        use std::io::Write;
+        c.sock
+            .write_all(b"*1\r\n$4\r\nPING\r\n*2\r\n$3\r\nGET\r\n$1\r\nx\r\n")
+            .expect("write");
+        c.sock.flush().expect("flush");
+    }
+    noauth(&c.line(), "pipelined PING");
+    noauth(&c.line(), "pipelined GET");
+    // Wrong credentials change no state.
+    let wrong = c.cmd(&["HELLO", "3", "AUTH", "u", "not-the-password"]);
+    assert!(wrong.starts_with("-WRONGPASS"), "{wrong}");
+    noauth(&c.cmd(&["GET", "x"]), "GET after a failed AUTH");
+    {
+        use std::io::Write;
+        c.sock
+            .write_all(
+                b"*2\r\n$3\r\nGET\r\n$1\r\nx\r\n*5\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$1\r\nu\r\n$2\r\npw\r\n",
+            )
+            .expect("write");
+        c.sock.flush().expect("flush");
+    }
+    noauth(&c.line(), "GET pipelined in front of the AUTH");
+    // A verified AUTH opens the connection: the map, then normal commands.
+    let hello = c.line();
+    assert!(hello.starts_with('%'), "{hello}");
+    c.skip_rest_of_frame(&hello);
+    let caps = c.cmd(&["SKEG.CAPABILITIES"]);
+    assert!(caps.starts_with('%'), "{caps}");
+    c.skip_rest_of_frame(&caps);
+    assert_eq!(c.cmd(&["SET", "mine", "1"]), "+OK");
+    assert_eq!(c.cmd(&["PING"]), "+PONG");
+    // A bare HELLO after the login keeps the session and its tenant; a
+    // wrong password after it neither drops the session nor moves it.
+    let again = c.cmd(&["HELLO", "3"]);
+    assert!(
+        again.starts_with('%'),
+        "a bare HELLO after AUTH is answered: {again}"
+    );
+    c.skip_rest_of_frame(&again);
+    let wrong = c.cmd(&["HELLO", "3", "AUTH", "u", "not-the-password"]);
+    assert!(wrong.starts_with("-WRONGPASS"), "{wrong}");
+    assert_eq!(
+        c.cmd(&["GET", "mine"]),
+        "$1",
+        "still the same tenant: {}",
+        "mine"
+    );
+    assert_eq!(c.line(), "1");
+    // The state lives on the socket: a new connection starts over.
+    let mut fresh = Conn::connect(&addr);
+    noauth(&fresh.cmd(&["GET", "mine"]), "GET on a new connection");
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Nothing was written in the anonymous namespace: the same data directory
+    // served without auth, where the anonymous tenant IS reachable, has no
+    // `leak`.
+    let port = free_port();
+    let mut child = spawn_ready(
+        &[
+            "--addr",
+            &format!("127.0.0.1:{port}"),
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+        ],
+        port,
+    );
+    let mut c = Conn::connect(&format!("127.0.0.1:{port}"));
+    assert_eq!(
+        c.cmd(&["GET", "leak"]),
+        "$-1",
+        "the refused SET must not have written"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The three authentication policies a process can run with, as the map
+/// reports them: absent (no backend), lenient, strict. Absent is covered
+/// in `cli_defaults`; here the two with a backend.
+#[test]
+fn capabilities_report_the_auth_policy_of_the_process() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth_path = write_auth_store(dir.path());
+    let wants = |reply: &str, supported: &str, required: &str| {
+        let want = format!(
+            "$4\r\nauth\r\n%2\r\n$9\r\nsupported\r\n#{supported}\r\n$8\r\nrequired\r\n#{required}\r\n"
+        );
+        assert!(reply.contains(&want), "want {want:?} in {reply}");
+    };
+    // Lenient: a backend, anonymous connections allowed.
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let port = free_port();
+    let mut child = spawn_ready(
+        &[
+            "--addr",
+            &format!("127.0.0.1:{port}"),
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "--tenant-auth",
+            auth_path.to_str().unwrap(),
+        ],
+        port,
+    );
+    let mut c = Conn::connect(&format!("127.0.0.1:{port}"));
+    // Anonymous HELLO 3 is allowed on lenient, and puts the connection on
+    // RESP3 so the map comes as a map.
+    let hello = c.cmd(&["HELLO", "3"]);
+    assert!(hello.starts_with('%'), "{hello}");
+    c.skip_rest_of_frame(&hello);
+    let caps = c.cmd(&["SKEG.CAPABILITIES"]);
+    assert!(caps.starts_with('%'), "{caps}");
+    let rest = c.rest_of_frame(&caps);
+    wants(&rest, "t", "f");
+    let _ = child.kill();
+    let _ = child.wait();
+    // Strict: the same backend, and the map only after AUTH.
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let port = free_port();
+    let mut child = spawn_ready(
+        &[
+            "--addr",
+            &format!("127.0.0.1:{port}"),
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "--tenant-auth",
+            auth_path.to_str().unwrap(),
+            "--tenant-strict",
+        ],
+        port,
+    );
+    let mut c = Conn::connect(&format!("127.0.0.1:{port}"));
+    assert!(c.cmd(&["SKEG.CAPABILITIES"]).starts_with("-NOAUTH"));
+    let hello = c.cmd(&["HELLO", "3", "AUTH", "u", "pw"]);
+    assert!(hello.starts_with('%'), "{hello}");
+    let rest = c.rest_of_frame(&hello);
+    wants(&rest, "t", "t");
     let _ = child.kill();
     let _ = child.wait();
 }

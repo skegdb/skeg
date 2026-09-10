@@ -13,6 +13,7 @@
 pub mod admission;
 mod auth_admission;
 pub mod bind_policy;
+mod capabilities;
 pub mod catalog_intent;
 pub mod failpoint;
 pub mod handler;

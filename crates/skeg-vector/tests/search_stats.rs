@@ -75,37 +75,70 @@ fn the_filtered_plan_is_an_exact_scan_below_the_crossover_and_a_route_above() {
 }
 
 #[test]
-fn a_search_that_returns_early_has_no_stats() {
-    // Reported on 141db68: an empty index, a k of zero and an empty match
-    // set answered a SearchStats that said a walk or a scan had run, and
-    // EXPLAIN printed its phases. Nothing ran: there are no stats.
+fn stats_are_none_only_before_any_work_and_present_for_work_that_scored_nothing() {
+    // Round 4 on 73b4385: `None` had come to mean "no cosine computed",
+    // and a scan that looked every id up, or a route that mapped and
+    // probed, threw its own time away when nothing came of it. `None` is
+    // for the returns that precede any work: a `k` of zero, an empty index,
+    // an empty match set. Work that scored nothing still reports itself.
     let tmp = tempfile::TempDir::new().unwrap();
     let mut idx =
         DiskVamanaIndex::create_empty_with_tier(tmp.path(), DIM, 37, QuantKind::Int8).unwrap();
     let q = vec_for(1);
-    let (hits, st) = idx.search_with_l_stats(&q, 10, 0).unwrap();
-    assert!(hits.is_empty() && st.is_none(), "empty index: {st:?}");
-    let (_, st) = idx
-        .search_filtered_hybrid_stats(&q, &[1, 2], 10, 80)
-        .unwrap();
-    assert!(st.is_none(), "empty index, filtered: {st:?}");
+    // Before any work: no rows, or k 0, or nothing to match.
+    assert!(
+        idx.search_with_l_stats(&q, 10, 0).unwrap().1.is_none(),
+        "empty index"
+    );
+    assert!(
+        idx.search_filtered_hybrid_stats(&q, &[1, 2], 10, 80)
+            .unwrap()
+            .1
+            .is_none(),
+        "empty index, filtered"
+    );
     idx.insert(1, &vec_for(1)).unwrap();
-    let (hits, st) = idx.search_with_l_stats(&q, 0, 0).unwrap();
-    assert!(hits.is_empty() && st.is_none(), "k 0: {st:?}");
-    let (_, st) = idx.search_filtered_hybrid_stats(&q, &[], 10, 80).unwrap();
-    assert!(st.is_none(), "empty match set: {st:?}");
-    let (_, st) = idx.search_filtered_hybrid_stats(&q, &[1], 0, 80).unwrap();
-    assert!(st.is_none(), "k 0, filtered: {st:?}");
-    let (_, st) = idx.search_with_l_stats(&q, 10, 0).unwrap();
-    assert!(st.is_some(), "one row and a k: a search ran");
+    assert!(
+        idx.search_with_l_stats(&q, 0, 0).unwrap().1.is_none(),
+        "k 0"
+    );
+    assert!(
+        idx.search_filtered_hybrid_stats(&q, &[], 10, 80)
+            .unwrap()
+            .1
+            .is_none(),
+        "empty match set"
+    );
+    assert!(
+        idx.search_filtered_hybrid_stats(&q, &[1], 0, 80)
+            .unwrap()
+            .1
+            .is_none(),
+        "k 0, filtered"
+    );
+    // Work that scored nothing: a match set of ids the index does not
+    // hold is looked up, one by one, and that is a scan with no candidate.
+    let (hits, st) = idx
+        .search_filtered_hybrid_stats(&q, &[777, 778], 10, 80)
+        .unwrap();
+    let st = st.expect("the scan ran its lookups");
+    assert!(hits.is_empty());
+    assert_eq!(st.plan, SearchPlan::ExactScan);
+    assert_eq!(st.candidates, 0, "nothing was scored: {st:?}");
+    assert_eq!(st.rerank_reads, 0, "{st:?}");
+    // And a search with a row and a k ran.
+    assert!(idx.search_with_l_stats(&q, 10, 0).unwrap().1.is_some());
 }
 
 #[test]
-fn a_flat_scan_reports_the_rows_it_processed_and_the_cosines_it_computed() {
-    // Reported on 141db68: the server counted the flat scan's rows from
-    // the outside (`len()`), which is not what the kernel processed: the
-    // row-major paths skip dead rows, the tq4 block kernel scores whole
-    // blocks and discards the dead lanes after. The count is the engine's.
+fn a_flat_scan_reports_its_proxy_scan_and_its_rerank_as_separate_phases() {
+    // Round 4 on 73b4385: the quantized flat paths select candidates on
+    // the proxy and then compute the f32 cosine of the survivors, which
+    // is a re-rank, and EXPLAIN said there was none; its scan time also
+    // held the re-rank and the sort. The exact path (f32) and the id scan
+    // are single phases. Rows processed are the engine's count: the live
+    // rows on the row-major paths, whole blocks (dead lanes included) plus
+    // the live tail on the tq4 block path.
     for kind in [
         QuantKind::F32,
         QuantKind::Int8,
@@ -124,48 +157,67 @@ fn a_flat_scan_reports_the_rows_it_processed_and_the_cosines_it_computed() {
         assert_eq!(hits.len(), 5, "{kind:?}");
         assert_eq!(st.plan, SearchPlan::FlatScan, "{kind:?}");
         let expected_rows = match kind {
-            // Two full blocks of 32 (dead lanes included), then a live
-            // tail of 6 rows (64..70).
             QuantKind::TurboQuant { bits: 4 } => 64 + 6,
-            // The row-major paths visit the live rows only.
             _ => 60,
         };
         assert_eq!(
             st.candidates, expected_rows,
             "{kind:?}: rows processed: {st:?}"
         );
-        let expected_cosines = match kind {
-            QuantKind::F32 => 60, // exact: every live row, no re-rank
-            _ => st.rerank_reads, // quantized: the re-rank width
-        };
-        assert_eq!(st.rerank_reads, expected_cosines, "{kind:?}: {st:?}");
-        if kind != QuantKind::F32 {
+        if kind == QuantKind::F32 {
+            assert_eq!(st.rerank_reads, 0, "exact: the scan is the cosine: {st:?}");
+            assert_eq!(st.rerank_budget, 0, "{st:?}");
+            assert_eq!(st.rerank_ns, 0, "{st:?}");
+        } else {
             assert!(
                 st.rerank_reads > 0 && st.rerank_reads <= 60,
-                "{kind:?}: a bounded re-rank: {st:?}"
+                "{kind:?}: the survivors get an f32 cosine: {st:?}"
+            );
+            // The row-major width is bounded by the live rows; the block
+            // path sizes its width on every row and fills it with the live
+            // survivors, so it can report fewer reads than its budget.
+            assert!(
+                st.rerank_reads <= st.rerank_budget && st.rerank_budget > 0,
+                "{kind:?}: {st:?}"
+            );
+            assert_eq!(
+                st.rerank_reads,
+                st.rerank_budget.min(60),
+                "{kind:?}: every live survivor up to the width: {st:?}"
             );
         }
+        // A second search pays no preparation; the first may have.
+        let (_, again) = flat.search_stats(&q, 5);
+        assert_eq!(again.unwrap().prepare_ns, 0, "{kind:?}: prepared once");
         assert!(
             flat.search_stats(&q, 0).1.is_none(),
             "{kind:?}: k 0 runs nothing"
         );
+
+        // The id scan: an exact cosine per live match, no re-rank.
         let (_, filtered) = flat.score_ids_stats(&q, &[0, 1, 12, 13, 999], 5);
         let filtered = filtered.expect("two live matches scored");
         assert_eq!(
             filtered.candidates, 2,
             "dead and unknown ids are not scored: {filtered:?}"
         );
-        assert!(
-            flat.score_ids_stats(&q, &[0, 999], 5).1.is_none(),
-            "no live match: nothing ran"
+        assert_eq!(filtered.rerank_reads, 0, "{filtered:?}");
+        let (_, none_held) = flat.score_ids_stats(&q, &[0, 999], 5);
+        let none_held = none_held.expect("the lookups ran");
+        assert_eq!(
+            none_held.candidates, 0,
+            "no live match, nothing scored: {none_held:?}"
         );
         assert!(
             flat.score_ids_stats(&q, &[12], 0).1.is_none(),
             "k 0 runs nothing"
         );
+        assert!(
+            flat.score_ids_stats(&q, &[], 5).1.is_none(),
+            "no ids, nothing to look up"
+        );
     }
-    let empty = FlatIndex::new(DIM, QuantKind::Int8);
-    let mut empty = empty;
+    let mut empty = FlatIndex::new(DIM, QuantKind::Int8);
     assert!(
         empty.search_stats(&vec_for(1), 5).1.is_none(),
         "empty: nothing ran"

@@ -1354,8 +1354,9 @@ enum ShardReq {
 
 /// What one shard's fragment of a search did, for `EXPLAIN`. Read off the
 /// same [`skeg_vector::SearchStats`] the telemetry counters are published
-/// from, plus the two phases the worker owns: the filter's evaluation and
-/// the payload attach.
+/// from, plus the three phases the worker owns: the payload-index load a
+/// filter may have to pay first, the filter's evaluation, and the payload
+/// attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ShardSearchStats {
     /// The index's effective tier (wire code, see `QuantKind::from_wire`).
@@ -1375,9 +1376,14 @@ pub struct ShardSearchStats {
     /// timed scan on flat. `None` when nothing ran: no rows, a `k` of
     /// zero, a filter whose matches the index does not hold.
     pub engine: Option<skeg_vector::SearchStats>,
+    /// Loading or rebuilding the payload index this search's filter had to
+    /// read before it could run. `Some` only when THIS search paid it,
+    /// which happens once after a reopen; `None` otherwise - an index whose
+    /// payload index is already there pays nothing and reports nothing.
+    pub payload_index_ns: Option<u64>,
     pub filter: Option<FilterStats>,
-    /// Attaching the hits' payload blobs; `None` without `WITHPAYLOAD`,
-    /// when no blob is read.
+    /// Attaching the hits' payload blobs; `None` without `WITHPAYLOAD` or
+    /// without a hit, when no blob is read.
     pub payload_ns: Option<u64>,
 }
 
@@ -2317,9 +2323,15 @@ fn search_vindex(
         k_used,
         rows: idx.backend.len() as u64,
         engine: None,
+        payload_index_ns: None,
         filter: None,
         payload_ns: None,
     };
+    if k_used == 0 {
+        // Nothing to return: no match set is built and no backend is
+        // asked, and the stats say nothing ran.
+        return Ok((Vec::new(), stats));
+    }
     let (hits, engine) = if let Some(f) = filter {
         let t0 = std::time::Instant::now();
         let s = f.evaluate(&idx.payload);
@@ -2741,6 +2753,9 @@ struct ShardSetInner {
     /// set; the default comes from `vsearch_deadline()`.
     vsearch_deadline_ms: std::sync::atomic::AtomicU64,
     n: usize,
+    /// Serve mode: every shard refuses mutations (`worker::process`). Kept
+    /// here so the server can say so (`SKEG.CAPABILITIES` `access_mode`).
+    read_only: bool,
     /// Per-tenant vector counter, shared across shards and consulted on
     /// VSET/VDEL/VINDEX.DROP to enforce `max_vectors`.
     quota: Arc<crate::quota::TenantVectorQuota>,
@@ -3306,6 +3321,7 @@ impl ShardSet {
                     vsearch_deadline().as_millis() as u64,
                 ),
                 n: n_shards,
+                read_only,
                 quota,
                 disk_counter,
                 root: base_dir.to_path_buf(),
@@ -3385,6 +3401,13 @@ impl ShardSet {
         }
     }
 
+    /// Serve mode: every mutation is refused by the shards. What the
+    /// capabilities map reports as `access_mode`.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.inner.read_only
+    }
+
     /// Number of shards.
     #[must_use]
     pub fn n_shards(&self) -> usize {
@@ -3399,6 +3422,29 @@ impl ShardSet {
             .await
             .map_err(|_| ShardError::Unavailable)?;
         rx.await.map_err(|_| ShardError::Unavailable)
+    }
+
+    /// Test probe: whether shard `shard` holds this vindex OPEN with its
+    /// payload index loaded. `None` when the index is not open there at
+    /// all - after an eviction the entry is gone from the map until a
+    /// request reopens it, and "not open" is itself proof that no payload
+    /// index was built. Lives here because `ShardReq` and `call` are
+    /// internal to this module and a test outside it cannot reach them.
+    #[cfg(test)]
+    pub(crate) async fn payload_index_loaded(&self, shard: usize, name: &str) -> Option<bool> {
+        match self
+            .call(
+                shard,
+                ShardReq::PayloadLoaded {
+                    name: name.to_owned(),
+                },
+            )
+            .await
+        {
+            Ok(ShardResp::Count(n)) => Some(n == 1),
+            Ok(ShardResp::Err(_)) => None,
+            _ => panic!("PayloadLoaded answered neither a count nor an error"),
+        }
     }
 
     /// Which shard each id lives on: `(primary, replica)` per id, in the

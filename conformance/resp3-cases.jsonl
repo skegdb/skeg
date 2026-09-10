@@ -3,6 +3,9 @@
 {"id": "hello.v3.proto", "cmd": ["HELLO", "3"], "want": {"map_field": {"proto": 3}}}
 {"id": "hello.v2", "cmd": ["HELLO", "2"], "want": {"array_len": 14}}
 {"id": "hello.setname", "cmd": ["HELLO", "3", "SETNAME", "cfconn"], "want": {"map_field": {"proto": 3}}}
+{"id": "hello.v3.skeg", "cmd": ["HELLO", "3"], "want": {"map_has": ["skeg"]}, "note": "the capabilities map rides in HELLO 3 under one namespaced key; RESP2 HELLO carries none (hello.v2 stays 14 elements)"}
+{"id": "capabilities.keys", "cmd": ["SKEG.CAPABILITIES"], "want": {"map_has": ["server", "version", "wire", "resp_versions", "kinds", "kind_constraints", "create_default_kind", "backends", "features", "limits", "access_mode", "auth"]}, "note": "a contract: keys never disappear or change type; the server only adds; a client ignores what it does not know"}
+{"id": "capabilities.kinds", "cmd": ["SKEG.CAPABILITIES"], "want": {"map_field": {"server": "skeg", "wire": "resp", "create_default_kind": "tq2", "access_mode": "read-write"}}}
 {"id": "hello.bad.protover", "cmd": ["HELLO", "5"], "want": {"error_contains": "invalid protover, expected 2 or 3"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "ping.msg", "cmd": ["PING", "cf-hi"], "want": {"bulk": "cf-hi"}}
 {"id": "echo.text", "cmd": ["ECHO", "cf-echo"], "want": {"bulk": "cf-echo"}}

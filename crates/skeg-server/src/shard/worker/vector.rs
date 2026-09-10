@@ -555,8 +555,29 @@ pub(in crate::shard) async fn on_vsearch(
     // A filter reads the payload index; rebuild it from blobs first
     // (async, before the blocking walk) if this vindex was just
     // recovered from disk.
-    if filter.is_some()
-        && let Err(e) = ensure_payload_loaded(
+    //
+    // Not for a `k` of zero. That search is answered before the filter is
+    // ever evaluated, so the rebuild - every live id, every blob - would
+    // buy nothing and EXPLAIN would still report "nothing ran". `k` is
+    // tested before the clamp because the clamp never turns a nonzero `k`
+    // into zero. The checks that come first (the index exists, its
+    // dimension matches) are unchanged and still run for `k` zero.
+    // The dimension is checked here as well as in `search_vindex`: a
+    // request that is about to be refused must not first pay the
+    // payload-index load below (every live id, every blob after a reopen).
+    // Same message as the check that stays in `search_vindex`, so the wire
+    // sees one refusal wherever it is raised.
+    let dim = arc.read().backend.dim();
+    if dim != query.len() {
+        return ShardResp::Err(format!(
+            "vindex '{name}' dim {dim} but query has {}",
+            query.len()
+        ));
+    }
+    let mut payload_index_ns = None;
+    if k > 0 && filter.is_some() {
+        let t0 = std::time::Instant::now();
+        match ensure_payload_loaded(
             vlog,
             &dir.join(format!("vindex-{name}")),
             &arc,
@@ -565,8 +586,12 @@ pub(in crate::shard) async fn on_vsearch(
             false,
         )
         .await
-    {
-        return ShardResp::Err(e);
+        {
+            // Only the search that actually paid the load reports it.
+            Ok(true) => payload_index_ns = Some(t0.elapsed().as_nanos() as u64),
+            Ok(false) => {}
+            Err(e) => return ShardResp::Err(e),
+        }
     }
     // The walk runs under the write lock; the guard is dropped before
     // any payload `await`, on both routes.
@@ -597,6 +622,8 @@ pub(in crate::shard) async fn on_vsearch(
         // top-k merge, but k is small. Route the final-k by id if it
         // ever bites.
         Ok((hits, mut stats)) => {
+            // `search_vindex` builds the stats and never saw this phase.
+            stats.payload_index_ns = payload_index_ns;
             // One lookup per local hit, k of them, off the walk and
             // before any await: the merge upstream cannot rank two
             // copies of an id without them.
@@ -619,10 +646,13 @@ pub(in crate::shard) async fn on_vsearch(
                 .zip(versions.iter().copied())
                 .map(|((id, score), version)| (id, score, version))
                 .collect();
+            // The attach is a phase only when there is something to
+            // attach: WITHPAYLOAD on a search with no hit reads no blob.
+            let attaching = want_payload && !hits.is_empty();
             let t_payload = std::time::Instant::now();
             match attach_payloads(vlog, scope, hits, want_payload).await {
                 Ok(out) => {
-                    stats.payload_ns = want_payload.then(|| t_payload.elapsed().as_nanos() as u64);
+                    stats.payload_ns = attaching.then(|| t_payload.elapsed().as_nanos() as u64);
                     ShardResp::Vsearch(
                         out.into_iter()
                             .zip(versions)

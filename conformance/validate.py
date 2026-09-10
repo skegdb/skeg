@@ -204,6 +204,8 @@ def check(reply: Reply, want: dict) -> str | None:
                 return f"map lacks {k!r}"
             got = fields[k].value
             got = int(got) if isinstance(got, (int, float)) else got
+            # A bulk-string value (HELLO-style maps) compares as text.
+            got = got.decode() if isinstance(got, bytes) else got
             if got != v:
                 return f"map[{k}] = {got!r}, want {v!r}"
         return None

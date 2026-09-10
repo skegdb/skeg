@@ -274,6 +274,22 @@ pub(crate) fn trim_idle(buf: &mut BytesMut) {
 
 const SKEG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The capabilities map of this process, built from the constants the
+/// handlers enforce and the configuration this process runs with: see
+/// `crate::capabilities`.
+fn server_capabilities(shards: &ShardSet, tenant_backend: Option<&dyn TenantBackend>) -> Frame {
+    crate::capabilities::capabilities(crate::capabilities::ServerProfile {
+        version: SKEG_VERSION,
+        create_default_kind: DEFAULT_KIND_TQ2,
+        max_k: crate::shard::MAX_VSEARCH_K,
+        max_l: skeg_vector::MAX_L_SEARCH,
+        read_only: shards.is_read_only(),
+        auth_supported: tenant_backend.is_some(),
+        auth_required: tenant_backend
+            .is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict)),
+    })
+}
+
 /// Default durability for SET / DEL. `Kernel` survives process+kernel crash
 /// without `F_FULLFSYNC` cost - same default as the binary protocol handler.
 const DEFAULT_DURABILITY: Durability = Durability::Kernel;
@@ -409,6 +425,9 @@ pub async fn handle_connection_resp3(
     let id = CONN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut state = ConnectionState::new(id);
     let mut tenant = TenantId::ZERO;
+    // Set by one thing only: a HELLO whose AUTH the backend verified. On a
+    // strict server nothing but HELLO runs before it; see `gate_before_auth`.
+    let mut authenticated = false;
     let mut decoder = FrameDecoder::new();
     let mut out = BytesMut::with_capacity(4096);
 
@@ -460,7 +479,11 @@ pub async fn handle_connection_resp3(
 
     'conn: loop {
         match decoder.decode() {
-            Ok(Some(frame)) => match parse_command(frame) {
+            Ok(Some(frame)) => match gate_before_auth(
+                parse_command(frame),
+                authenticated,
+                tenant_backend.as_deref(),
+            ) {
                 Ok(cmd) if is_pipelineable(&cmd) => {
                     // RESERVE BEFORE COMMIT: a bound computable from the
                     // request is reserved (summed with everything already
@@ -534,6 +557,7 @@ pub async fn handle_connection_resp3(
                                             cmd,
                                             &mut state,
                                             &mut tenant,
+                                            &mut authenticated,
                                             &shards,
                                             tenant_backend.as_ref(),
                                             peer.map(|p| p.ip()),
@@ -553,6 +577,7 @@ pub async fn handle_connection_resp3(
                                         cmd,
                                         &mut state,
                                         &mut tenant,
+                                        &mut authenticated,
                                         &shards,
                                         tenant_backend.as_ref(),
                                         peer.map(|p| p.ip()),
@@ -562,7 +587,7 @@ pub async fn handle_connection_resp3(
                                 }
                             }
                         }
-                        Err(e) => Frame::Error(format!("ERR {e}")),
+                        Err(refusal) => refusal.into_frame(),
                     };
                     let held = decoder.capacity();
                     if !flush_reply(
@@ -808,6 +833,7 @@ fn command_kind(cmd: &Command) -> CommandKind {
         | Command::Echo(_)
         | Command::Select { .. }
         | Command::SkegStats
+        | Command::SkegCapabilities
         | Command::SkegShards
         | Command::SkegWhoami
         | Command::SkegAuth { .. }
@@ -819,6 +845,57 @@ fn command_kind(cmd: &Command) -> CommandKind {
 /// state, so they can be dispatched concurrently on one connection (see the
 /// pipelined connection loop). Everything else - HELLO/AUTH (mutate tenant),
 /// SELECT, index lifecycle, admin - is a serial barrier.
+/// Why a frame did not become a command to run: it did not parse, or the
+/// connection has not authenticated on a server that requires it.
+enum Refusal {
+    Parse(skeg_resp3::CommandError),
+    NoAuth,
+}
+
+impl Refusal {
+    fn into_frame(self) -> Frame {
+        match self {
+            Refusal::Parse(e) => Frame::Error(format!("ERR {e}")),
+            Refusal::NoAuth => Frame::Error(NOAUTH_STRICT.into()),
+        }
+    }
+}
+
+/// The one refusal a strict server gives before authentication.
+const NOAUTH_STRICT: &str = "NOAUTH authentication required (server is in strict mode)";
+
+/// The pre-authentication barrier, in front of BOTH execution paths: a
+/// frame is gated here, right after it parsed, before the pipelined arm
+/// reserves, spawns or admits it and before the serial arm dispatches it.
+/// On a server whose tenant backend is strict, a connection that has not
+/// authenticated (a verified `HELLO 3 AUTH`) may run nothing but a `HELLO`
+/// that carries `AUTH`: every other command, `GET`, `PING` and
+/// `SKEG.CAPABILITIES` included, a bare `HELLO`, and a frame that did not
+/// parse at all, answer the same `-NOAUTH`, so an unauthenticated peer
+/// learns nothing about the surface, not even which names exist. Found by
+/// review on 34d23e2: the policy was checked inside the `HELLO` handler
+/// only, so a client that never said `HELLO` ran anything as the anonymous
+/// tenant. `authenticated` is a state of its own, not `tenant != ZERO`: a
+/// backend is free to resolve a login to any id.
+fn gate_before_auth(
+    parsed: Result<Command, skeg_resp3::CommandError>,
+    authenticated: bool,
+    backend: Option<&dyn TenantBackend>,
+) -> Result<Command, Refusal> {
+    let strict = backend.is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict));
+    if strict && !authenticated {
+        return match parsed {
+            Ok(cmd @ Command::Hello(_)) if hello_carries_auth(&cmd) => Ok(cmd),
+            _ => Err(Refusal::NoAuth),
+        };
+    }
+    parsed.map_err(Refusal::Parse)
+}
+
+fn hello_carries_auth(cmd: &Command) -> bool {
+    matches!(cmd, Command::Hello(args) if args.auth.is_some())
+}
+
 fn is_pipelineable(cmd: &Command) -> bool {
     // ONLY commands whose intra-connection reordering is semantically invisible.
     // The scalar KV verbs (Get/Set/Del/Incr/... ) are DELIBERATELY excluded: two
@@ -1101,6 +1178,7 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
         | Command::Echo(_)
         | Command::Exists { .. }
         | Command::SkegStats
+        | Command::SkegCapabilities
         | Command::SkegShards
         | Command::SkegVindexList
         | Command::SkegVindexInfo { .. }
@@ -1160,6 +1238,7 @@ async fn dispatch_command(
     cmd: Command,
     state: &mut ConnectionState,
     tenant: &mut TenantId,
+    authenticated: &mut bool,
     shards: &ShardSet,
     tenant_backend: Option<&Arc<dyn TenantBackend>>,
     peer_ip: Option<IpAddr>,
@@ -1224,6 +1303,7 @@ async fn dispatch_command(
                                     auth_clear(ip);
                                 }
                                 *tenant = tid;
+                                *authenticated = true;
                             }
                             Ok(None) => {
                                 // Count the failure against the source IP and
@@ -1241,15 +1321,23 @@ async fn dispatch_command(
                         }
                     }
                     None => {
-                        if matches!(ctx.anonymous_policy(), AnonymousPolicy::Strict) {
-                            return Frame::Error(
-                                "NOAUTH authentication required (server is in strict mode)".into(),
-                            );
+                        // A bare HELLO on a strict server: refused before
+                        // authentication (the gate already did, this is the
+                        // belt); after it, the session and its tenant stay,
+                        // so a client can still switch protocol version.
+                        if !*authenticated
+                            && matches!(ctx.anonymous_policy(), AnonymousPolicy::Strict)
+                        {
+                            return Frame::Error(NOAUTH_STRICT.into());
                         }
                     }
                 }
             }
-            state.apply_hello(&args, SKEG_VERSION)
+            state.apply_hello_with(
+                &args,
+                SKEG_VERSION,
+                Some(server_capabilities(shards, tenant_backend.map(|b| &**b))),
+            )
         }
         Command::Ping(msg) => handle_ping(msg),
         Command::Echo(msg) => handle_echo(msg),
@@ -1310,6 +1398,7 @@ async fn dispatch_command(
         }
         Command::Select { db } => kv_select_db(db),
         Command::SkegStats => skeg_stats(shards).await,
+        Command::SkegCapabilities => server_capabilities(shards, tenant_backend.map(|b| &**b)),
         Command::SkegShards => skeg_shards(shards).await,
         Command::SkegWhoami => skeg_whoami(*tenant, tenant_backend.is_some()),
         Command::SkegAuth { args } => skeg_auth(&args),
@@ -2638,6 +2727,10 @@ fn render_explain(
             SearchPlan::FlatScan => "flat-scan",
         }
     }
+    /// The slowest shard's time for a phase, kept only once a shard ran it.
+    fn slowest(slot: &mut Option<u64>, ns: u64) {
+        *slot = Some(slot.unwrap_or(0).max(ns));
+    }
 
     let mut out = String::new();
     let _ = writeln!(
@@ -2664,10 +2757,19 @@ fn render_explain(
         SearchBackend::Disk => "disk",
     };
     let _ = write!(out, "index {name} kind {kind} backend {backend}");
-    // Only a walk has an L; a scan, a route or a flat index says nothing.
-    if let Some(l) = first.l_used {
+    // Only a walk has an L, and only a shard that walked knows it: the
+    // first such shard names it, and the others must agree (they share the
+    // index and the request; a disagreement is worth saying out loud).
+    let walked: Vec<u32> = explained
+        .shards
+        .iter()
+        .filter_map(|(_, st)| st.l_used)
+        .collect();
+    if let Some(&l) = walked.first() {
         let _ = write!(out, " l {l}");
-        if l_requested == 0 {
+        if walked.iter().any(|&other| other != l) {
+            let _ = write!(out, " (differs by shard: {walked:?})");
+        } else if l_requested == 0 {
             let _ = write!(out, " (index default)");
         } else if l != l_requested {
             let _ = write!(out, " (clamped)");
@@ -2676,8 +2778,20 @@ fn render_explain(
     let _ = writeln!(out, " k {} shards {}", first.k_used, explained.shards.len());
 
     // Sums and maxima for the total. A phase no shard ran stays absent.
-    let (mut visited, mut reads, mut matched, mut candidates) = (0u64, 0u64, 0u64, 0u64);
-    let (mut t_filter, mut t_cand, mut t_rerank, mut t_delta, mut t_payload) = (
+    let (mut visited, mut reads, mut cosines, mut matched, mut candidates) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut any_walk = false;
+    let (
+        mut t_payload_index,
+        mut t_filter,
+        mut t_cand,
+        mut t_rerank,
+        mut t_delta,
+        mut t_payload,
+        mut t_prepare,
+    ) = (
+        None::<u64>,
+        None::<u64>,
         None::<u64>,
         None::<u64>,
         None::<u64>,
@@ -2686,15 +2800,20 @@ fn render_explain(
     );
     for (shard, st) in &explained.shards {
         let _ = writeln!(out, "shard {shard}:");
-        let plan = st.engine.map(|e| e.plan);
-        if st.engine.is_none() {
-            // No rows, a k of zero, or a filter whose matches the index
-            // does not hold: the search returned before any phase.
-            let _ = writeln!(out, "  nothing ran");
-        }
-        if let Some(e) = st.engine {
-            match e.plan {
+        match st.engine {
+            None if st.filter.is_none() && st.payload_ns.is_none() => {
+                // No rows, or a k of zero: the search returned before any
+                // phase, and no other phase ran either.
+                let _ = writeln!(out, "  nothing ran");
+            }
+            None => {
+                // The filter ran (below) and found nothing the index holds
+                // to score, or k was zero: the search phase was skipped.
+                let _ = writeln!(out, "  search skipped");
+            }
+            Some(e) => match e.plan {
                 SearchPlan::Walk => {
+                    any_walk = true;
                     let cache = match e.entry_cache {
                         EntryCache::Hit => "hit",
                         EntryCache::Miss => "miss",
@@ -2706,6 +2825,18 @@ fn render_explain(
                          run_scan_fallback {}",
                         e.visited, e.segments, e.candidates, e.run_scan_fallbacks
                     );
+                    let _ = writeln!(
+                        out,
+                        "  rerank reads {} budget {} adaptive_skips {}",
+                        e.rerank_reads, e.rerank_budget, e.adaptive_skips
+                    );
+                }
+                SearchPlan::ExactScan | SearchPlan::IvfRoute => {
+                    let _ = writeln!(
+                        out,
+                        "  rerank reads {} budget {} adaptive_skips {}",
+                        e.rerank_reads, e.rerank_budget, e.adaptive_skips
+                    );
                 }
                 SearchPlan::FlatScan => {
                     let _ = write!(out, "  scan rows {}", e.candidates);
@@ -2713,19 +2844,26 @@ fn render_explain(
                         let _ = write!(out, " plan flat-scan");
                     }
                     let _ = writeln!(out);
+                    // The quantized flat paths re-rank their survivors with
+                    // an exact cosine, in RAM: named as such, not as reads.
+                    if e.rerank_budget > 0 {
+                        let _ = writeln!(
+                            out,
+                            "  rerank cosines {} width {}",
+                            e.rerank_reads, e.rerank_budget
+                        );
+                    }
                 }
-                SearchPlan::ExactScan | SearchPlan::IvfRoute => {}
-            }
-            if e.plan != SearchPlan::FlatScan {
-                let _ = writeln!(
-                    out,
-                    "  rerank reads {} budget {} adaptive_skips {}",
-                    e.rerank_reads, e.rerank_budget, e.adaptive_skips
-                );
-            }
+            },
+        }
+        if let Some(e) = st.engine {
             visited += e.visited;
-            reads += e.rerank_reads;
             candidates += e.candidates;
+            if e.plan == SearchPlan::FlatScan {
+                cosines += e.rerank_reads;
+            } else {
+                reads += e.rerank_reads;
+            }
         }
         if let Some(f) = st.filter {
             let share = if st.rows == 0 {
@@ -2740,91 +2878,105 @@ fn render_explain(
                 st.rows,
                 f.matched * 8
             );
-            if let Some(p) = plan {
-                let _ = write!(out, " plan {}", plan_name(p));
-            }
-            if let Some(e) = st.engine
-                && e.plan == SearchPlan::IvfRoute
-            {
-                let _ = write!(out, " shortlist {}", e.candidates);
+            if let Some(e) = st.engine {
+                let _ = write!(out, " plan {}", plan_name(e.plan));
+                if e.plan == SearchPlan::IvfRoute {
+                    let _ = write!(out, " shortlist {}", e.candidates);
+                }
             }
             let _ = writeln!(out);
             matched += f.matched;
-        } else if plan == Some(SearchPlan::Walk) {
+        } else if st.engine.is_some_and(|e| e.plan == SearchPlan::Walk) {
             let _ = writeln!(out, "  plan walk");
         }
-        let _ = write!(out, "  time");
+
+        // The time line: only the phases this shard ran.
+        let mut line = String::new();
+        // Before the filter, because the filter could not run until this
+        // one-off load put the payload index back in RAM.
+        if let Some(p) = st.payload_index_ns {
+            let _ = write!(line, " payload_index {}", ms(p));
+            slowest(&mut t_payload_index, p);
+        }
         if let Some(f) = st.filter {
-            let _ = write!(out, " filter {}", ms(f.eval_ns));
-            t_filter = Some(t_filter.unwrap_or(0).max(f.eval_ns));
+            let _ = write!(line, " filter {}", ms(f.eval_ns));
+            slowest(&mut t_filter, f.eval_ns);
         }
         if let Some(e) = st.engine {
-            // The candidate phase: the graph walk, or the scan of the match
-            // set (with the router's map and probe on the route).
+            // The candidate phase: the graph walk, or the scan (of the match
+            // set with the router's map and probe on the route; of the rows
+            // on flat).
             let cand_ns = e.walk_ns + e.map_ns + e.route_ns + e.score_ns;
             let phase = if e.plan == SearchPlan::Walk {
                 "walk"
             } else {
                 "scan"
             };
-            let _ = write!(out, " {phase} {}", ms(cand_ns));
-            t_cand = Some(t_cand.unwrap_or(0).max(cand_ns));
-            if e.plan != SearchPlan::FlatScan {
-                let _ = write!(out, " rerank {}", ms(e.rerank_ns));
-                t_rerank = Some(t_rerank.unwrap_or(0).max(e.rerank_ns));
+            let _ = write!(line, " {phase} {}", ms(cand_ns));
+            slowest(&mut t_cand, cand_ns);
+            // A re-rank phase exists on disk always, and on flat when the
+            // quantized path re-ranked (the exact path has none).
+            if e.plan != SearchPlan::FlatScan || e.rerank_budget > 0 {
+                let _ = write!(line, " rerank {}", ms(e.rerank_ns));
+                slowest(&mut t_rerank, e.rerank_ns);
             }
             // Only the walk has a delta phase of its own; the filtered
             // plans score delta rows inside their scan.
             if e.plan == SearchPlan::Walk {
-                let _ = write!(out, " delta {}", ms(e.delta_ns));
-                t_delta = Some(t_delta.unwrap_or(0).max(e.delta_ns));
+                let _ = write!(line, " delta {}", ms(e.delta_ns));
+                slowest(&mut t_delta, e.delta_ns);
             }
             if e.prepare_ns > 0 {
-                let _ = write!(out, " prepare {}", ms(e.prepare_ns));
+                let _ = write!(line, " prepare {}", ms(e.prepare_ns));
+                slowest(&mut t_prepare, e.prepare_ns);
             }
         }
         if let Some(p) = st.payload_ns {
-            let _ = write!(out, " payload {}", ms(p));
-            t_payload = Some(t_payload.unwrap_or(0).max(p));
+            let _ = write!(line, " payload {}", ms(p));
+            slowest(&mut t_payload, p);
         }
-        let _ = writeln!(out);
+        if !line.is_empty() {
+            let _ = writeln!(out, "  time{line}");
+        }
     }
     let _ = writeln!(out, "total:");
     // The counts follow the phases: no walk anywhere, no `visited`; no
-    // re-rank, no `rerank_reads`; no filter, no `matched`.
-    let _ = write!(out, " ");
-    if explained
-        .shards
-        .iter()
-        .any(|(_, st)| st.engine.is_some_and(|e| e.plan == SearchPlan::Walk))
-    {
-        let _ = write!(out, " visited {visited}");
+    // re-rank, no `rerank_reads` (disk) or `rerank_cosines` (flat); no
+    // filter, no `matched`.
+    let mut counts = String::new();
+    if any_walk {
+        let _ = write!(counts, " visited {visited}");
     }
     if t_cand.is_some() {
-        let _ = write!(out, " candidates {candidates}");
+        let _ = write!(counts, " candidates {candidates}");
     }
     if t_rerank.is_some() {
-        let _ = write!(out, " rerank_reads {reads}");
+        if reads > 0 || cosines == 0 {
+            let _ = write!(counts, " rerank_reads {reads}");
+        }
+        if cosines > 0 {
+            let _ = write!(counts, " rerank_cosines {cosines}");
+        }
     }
     if t_filter.is_some() {
-        let _ = write!(out, " matched {matched}");
+        let _ = write!(counts, " matched {matched}");
     }
-    let _ = writeln!(out);
+    if !counts.is_empty() {
+        let _ = writeln!(out, " {counts}");
+    }
     let _ = write!(out, "  time");
-    if let Some(t) = t_filter {
-        let _ = write!(out, " filter {}", ms(t));
-    }
-    if let Some(t) = t_cand {
-        let _ = write!(out, " candidates {}", ms(t));
-    }
-    if let Some(t) = t_rerank {
-        let _ = write!(out, " rerank {}", ms(t));
-    }
-    if let Some(t) = t_delta {
-        let _ = write!(out, " delta {}", ms(t));
-    }
-    if let Some(t) = t_payload {
-        let _ = write!(out, " payload {}", ms(t));
+    for (label, slot) in [
+        ("payload_index", t_payload_index),
+        ("filter", t_filter),
+        ("candidates", t_cand),
+        ("rerank", t_rerank),
+        ("delta", t_delta),
+        ("prepare", t_prepare),
+        ("payload", t_payload),
+    ] {
+        if let Some(t) = slot {
+            let _ = write!(out, " {label} {}", ms(t));
+        }
     }
     let _ = writeln!(
         out,
@@ -4429,6 +4581,7 @@ mod tests {
         let backend: std::sync::Arc<dyn TenantBackend> = concrete.clone();
         let mut state = ConnectionState::new(0);
         let mut tenant = tid_from_name("t");
+        let mut authed = false;
 
         // VINDEX.DROP is refused at the gate, by op, before touching the shard.
         let f = dispatch_command(
@@ -4437,6 +4590,7 @@ mod tests {
             },
             &mut state,
             &mut tenant,
+            &mut authed,
             &shards,
             Some(&backend),
             None,
@@ -4456,6 +4610,7 @@ mod tests {
             },
             &mut state,
             &mut tenant,
+            &mut authed,
             &shards,
             Some(&backend),
             None,
@@ -4487,10 +4642,12 @@ mod tests {
 
         // RECLAIM from a non-admin tenant: refused.
         let mut tenant = tid_from_name("t");
+        let mut authed = false;
         let f = dispatch_command(
             Command::SkegReclaim,
             &mut state,
             &mut tenant,
+            &mut authed,
             &shards,
             Some(&backend),
             None,
@@ -4507,6 +4664,7 @@ mod tests {
             Command::SkegTenantErase { args: args(&["t"]) },
             &mut state,
             &mut tenant,
+            &mut authed,
             &shards,
             Some(&backend),
             None,
@@ -4523,6 +4681,7 @@ mod tests {
             Command::SkegTenantDelete { args: args(&["t"]) },
             &mut state,
             &mut tenant,
+            &mut authed,
             &shards,
             Some(&backend),
             None,
@@ -4543,6 +4702,7 @@ mod tests {
             },
             &mut state,
             &mut anon,
+            &mut authed,
             &shards,
             Some(&backend),
             None,
@@ -4563,6 +4723,8 @@ mod tests {
         let (_dir, shards) = fresh_shards().await;
         let mut state = ConnectionState::new(0);
         let mut tenant = TenantId::ZERO;
+
+        let mut authed = false;
         let dim = 64usize;
         let n = 2000u64;
 
@@ -4574,6 +4736,7 @@ mod tests {
                 Command::SkegVindexCreate { args: create_args },
                 &mut state,
                 &mut tenant,
+                &mut authed,
                 &shards,
                 None,
                 None,
@@ -6357,7 +6520,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explain_on_a_flat_index_has_no_walk_and_no_rerank_line() {
+    async fn explain_on_a_flat_index_has_no_walk_no_filter_line_and_no_l() {
         let (_dir, shards) = explain_fixture("flat").await;
         let tenant = TenantId::ZERO;
         let (_, text) = split_explain(
@@ -6379,10 +6542,6 @@ mod tests {
         assert!(
             !text.contains("\n  walk "),
             "a flat index has no walk: {text}"
-        );
-        assert!(
-            !text.contains("\n  rerank "),
-            "a flat index has no rerank: {text}"
         );
         assert!(
             !text.contains("\n  filter "),
@@ -6498,6 +6657,7 @@ mod tests {
             k_used: 10,
             rows: 14_000,
             engine: Some(engine),
+            payload_index_ns: None,
             filter: Some(FilterStats {
                 matched: 14_000,
                 eval_ns: 400_000,
@@ -6583,11 +6743,20 @@ mod tests {
         );
         assert!(text.contains("  scan rows 3 plan flat-scan\n"), "{text}");
         assert!(text.contains("  time scan "), "{text}");
+        assert!(text.contains("  rerank cosines 3 width "), "{text}");
+        assert!(!text.contains("reads"), "in RAM, not disk reads: {text}");
+        assert!(text.contains(" rerank "), "{text}");
+        let total = text.split("total:\n").nth(1).expect("a total");
         assert!(
-            !text.contains("rerank"),
-            "a flat scan has no rerank: {text}"
+            total.contains(" candidates 3 rerank_cosines 3\n"),
+            "{total}"
+        );
+        assert!(
+            total.contains("  time candidates ") && total.contains(" rerank "),
+            "{total}"
         );
     }
+    // FLAT_EXACT_TEST_ANCHOR
 
     /// The phase words EXPLAIN may only print for a phase that ran.
     fn phases_claimed(text: &str) -> Vec<&'static str> {
@@ -6653,11 +6822,21 @@ mod tests {
             let (_, text) = split_explain(
                 &skeg_vsearch(&search("docs", "3", Some("lang=fr")), &shards, tenant).await,
             );
+            // Round 4 on 73b4385: the filter ran and was timed, so this is
+            // not "nothing ran"; the search after it was skipped.
             assert!(
                 text.contains("filter matched 0 of 3"),
                 "{backend} no match: {text}"
             );
-            assert!(text.contains("nothing ran"), "{backend} no match: {text}");
+            assert!(
+                text.contains("  search skipped"),
+                "{backend} no match: {text}"
+            );
+            assert!(!text.contains("nothing ran"), "{backend} no match: {text}");
+            assert!(
+                text.contains("  time filter "),
+                "{backend} no match: {text}"
+            );
             assert!(
                 phases_claimed(&text).is_empty(),
                 "{backend} no match: {text}"
@@ -6675,6 +6854,127 @@ mod tests {
                 "{backend} k 0 filtered: {text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn explain_does_not_load_the_payload_index_for_k_zero_and_reports_the_load_when_it_pays_it()
+     {
+        // Found by review on d3f17e5: a filtered search rebuilt the whole
+        // payload index (O(rows), every blob) before `search_vindex` could
+        // return "nothing ran" for a k of zero, and on the search that did
+        // pay that load EXPLAIN charged the time to no phase at all.
+        let (_dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        // Out of the resident map, files and registry intact: the next
+        // request reopens it, and a reopened index has no payload index
+        // until a filter asks for one.
+        assert!(shards.control_handle().evict(0, "docs").await.unwrap());
+        let q = vec_arg(&[1.0, 0.0, 0.0, 2.0]);
+        let filtered = |k: &'static str| {
+            vec![
+                Bytes::from_static(b"docs"),
+                Bytes::from(k),
+                Bytes::from_static(b"0"),
+                q.clone(),
+                Bytes::from_static(b"FILTER"),
+                Bytes::from_static(b"lang=en"),
+                Bytes::from_static(b"EXPLAIN"),
+            ]
+        };
+        let ids = |hits: &Frame| -> Vec<u64> {
+            let Frame::Array(items) = hits else {
+                panic!("hits are an Array, got {hits:?}");
+            };
+            let mut out: Vec<u64> = items
+                .chunks(2)
+                .map(|pair| match &pair[0] {
+                    Frame::Bulk(b) => std::str::from_utf8(b).unwrap().parse().unwrap(),
+                    other => panic!("an id is a Bulk string, got {other:?}"),
+                })
+                .collect();
+            out.sort_unstable();
+            out
+        };
+
+        let reply = skeg_vsearch(&filtered("0"), &shards, tenant).await;
+        let (hits, text) = split_explain(&reply);
+        assert!(ids(hits).is_empty(), "k 0 returns nothing: {hits:?}");
+        assert!(text.contains("nothing ran"), "k 0: {text}");
+        assert!(
+            !text.contains("payload_index"),
+            "k 0 pays no load, so it reports none: {text}"
+        );
+        assert_eq!(
+            shards.payload_index_loaded(0, "docs").await,
+            Some(false),
+            "a k of zero must not build the payload index"
+        );
+
+        let reply = skeg_vsearch(&filtered("3"), &shards, tenant).await;
+        let (hits, text) = split_explain(&reply);
+        assert_eq!(ids(hits), vec![1, 3], "the lang=en rows: {hits:?}");
+        assert!(text.contains("filter matched 2 of 3"), "{text}");
+        assert_eq!(
+            text.matches(" payload_index ").count(),
+            2,
+            "one on the shard's time line and one in the total: {text}"
+        );
+        assert_eq!(
+            shards.payload_index_loaded(0, "docs").await,
+            Some(true),
+            "the filtered search paid the load"
+        );
+
+        // Paid once: the search after it finds the index already there.
+        let reply = skeg_vsearch(&filtered("3"), &shards, tenant).await;
+        let (hits, text) = split_explain(&reply);
+        assert_eq!(ids(hits), vec![1, 3], "{hits:?}");
+        assert!(
+            !text.contains("payload_index"),
+            "a phase that did not run is absent: {text}"
+        );
+    }
+
+    #[test]
+    fn explain_render_puts_the_payload_index_load_before_the_filter() {
+        use crate::shard::{FilterStats, SearchBackend, SearchExplain, ShardSearchStats};
+        use skeg_vector::{SearchPlan, SearchStats};
+        let shard = ShardSearchStats {
+            kind: 2,
+            backend: SearchBackend::Disk,
+            l_index: 37,
+            l_used: Some(37),
+            k_used: 3,
+            rows: 3,
+            engine: Some(SearchStats {
+                plan: SearchPlan::Walk,
+                l_effective: 37,
+                visited: 3,
+                segments: 1,
+                candidates: 3,
+                rerank_budget: 64,
+                rerank_reads: 3,
+                ..SearchStats::default()
+            }),
+            filter: Some(FilterStats {
+                matched: 2,
+                eval_ns: 400_000,
+            }),
+            payload_index_ns: Some(3_000_000),
+            payload_ns: None,
+        };
+        let explained = SearchExplain {
+            shards: vec![(0, shard)],
+            merge_ns: 10_000,
+            wall_ns: 4_000_000,
+        };
+        let text = render_explain("docs", 0, &explained, Duration::from_millis(4));
+        assert!(
+            text.contains("  time payload_index 3.00ms filter "),
+            "the load precedes the filter it enabled: {text}"
+        );
+        let total = text.split("total:\n").nth(1).expect("a total");
+        assert!(total.contains(" payload_index 3.00ms filter "), "{total}");
     }
 
     #[tokio::test]
@@ -6722,5 +7022,786 @@ mod tests {
         );
         assert!(scan.contains("plan exact-scan"), "{scan}");
         assert!(!scan.contains("delta"), "a scan has no delta phase: {scan}");
+    }
+
+    #[test]
+    fn explain_render_takes_l_from_the_first_shard_that_walked_and_totals_prepare() {
+        // Round 4 on 73b4385: the header read L off shard 0 alone, so an
+        // empty shard 0 hid the L shard 1 walked with; and `prepare` was
+        // printed per shard but left out of the total.
+        use crate::shard::{SearchBackend, SearchExplain, ShardSearchStats};
+        use skeg_vector::{SearchPlan, SearchStats};
+        let idle = ShardSearchStats {
+            kind: 2,
+            backend: SearchBackend::Disk,
+            l_index: 37,
+            l_used: None,
+            k_used: 5,
+            rows: 0,
+            engine: None,
+            payload_index_ns: None,
+            filter: None,
+            payload_ns: None,
+        };
+        let walked = ShardSearchStats {
+            l_used: Some(37),
+            rows: 40,
+            engine: Some(SearchStats {
+                plan: SearchPlan::Walk,
+                l_effective: 37,
+                visited: 12,
+                segments: 1,
+                candidates: 10,
+                rerank_budget: 64,
+                rerank_reads: 10,
+                prepare_ns: 250_000,
+                ..SearchStats::default()
+            }),
+            ..idle
+        };
+        let explained = SearchExplain {
+            shards: vec![(0, idle), (1, walked)],
+            merge_ns: 10_000,
+            wall_ns: 1_000_000,
+        };
+        let text = render_explain("docs", 0, &explained, Duration::from_millis(1));
+        assert!(
+            text.contains(" l 37 (index default) k 5 shards 2\n"),
+            "{text}"
+        );
+        assert!(text.contains("shard 0:\n  nothing ran\n"), "{text}");
+        assert!(text.contains("shard 1:\n  walk visited 12"), "{text}");
+        let total = text.split("total:\n").nth(1).expect("a total");
+        assert!(
+            total.contains(" prepare 0.25ms"),
+            "prepare reaches the total: {total}"
+        );
+        assert!(
+            total.contains(" visited 12 candidates 10 rerank_reads 10\n"),
+            "{total}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explain_shows_the_l_when_only_a_later_shard_holds_rows() {
+        // Two shards; rows placed on shard 1 only, so shard 0 answers before
+        // any work and shard 1 walks.
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let tenant = TenantId::ZERO;
+        let created = skeg_vindex_create(
+            &args(&["docs", "4", "KIND", "tq2", "BACKEND", "disk", "L", "37"]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(created, Frame::Simple(ref s) if s == "OK"),
+            "{created:?}"
+        );
+        let on_shard_1: Vec<u64> = (1..200u64)
+            .filter(|id| crate::shard::shard_for(&id.to_le_bytes(), 2) == 1)
+            .take(3)
+            .collect();
+        assert_eq!(on_shard_1.len(), 3);
+        for &id in &on_shard_1 {
+            let set = skeg_vset(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from(id.to_string()),
+                    vec_arg(&[1.0, 0.0, 0.0, id as f32]),
+                ],
+                &shards,
+                tenant,
+                None,
+            )
+            .await;
+            assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
+        }
+        let reply = skeg_vsearch(
+            &[
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                vec_arg(&[1.0, 0.0, 0.0, 2.0]),
+                Bytes::from_static(b"EXPLAIN"),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        let (hits, text) = split_explain(&reply);
+        assert!(matches!(hits, Frame::Array(h) if h.len() == 6), "{hits:?}");
+        assert!(text.contains("shard 0:\n  nothing ran\n"), "{text}");
+        assert!(text.contains("shard 1:\n  walk "), "{text}");
+        assert!(
+            text.contains(" l 37 (index default) k 3 shards 2\n"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_filtered_search_of_the_wrong_dimension_is_refused_before_the_payload_index_loads() {
+        // Hardening after A3 (970cd76): the dimension mismatch was caught in
+        // search_vindex, after the worker had already rebuilt the payload
+        // index for the filter, an O(rows) load that a request refused a
+        // moment later had no business paying. The refusal now comes first.
+        let (_dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        assert!(shards.control_handle().evict(0, "docs").await.unwrap());
+        let reply = skeg_vsearch(
+            &[
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                vec_arg(&[1.0, 0.0, 0.0]),
+                Bytes::from_static(b"FILTER"),
+                Bytes::from_static(b"lang=en"),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        let Frame::Error(message) = reply else {
+            panic!("a 3-dim query on a 4-dim index must be refused, got {reply:?}");
+        };
+        assert!(
+            message.contains("dim 4") && message.contains("query has 3"),
+            "the refusal names both dimensions: {message}"
+        );
+        assert_eq!(
+            shards.payload_index_loaded(0, "docs").await,
+            Some(false),
+            "the index was reopened for the existence check, and nothing more"
+        );
+        // The same query at the right dimension pays the load, once.
+        let reply = skeg_vsearch(
+            &[
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                vec_arg(&[1.0, 0.0, 0.0, 2.0]),
+                Bytes::from_static(b"FILTER"),
+                Bytes::from_static(b"lang=en"),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(reply, Frame::Array(ref h) if h.len() == 4),
+            "{reply:?}"
+        );
+        assert_eq!(shards.payload_index_loaded(0, "docs").await, Some(true));
+    }
+
+    // ── SKEG.CAPABILITIES ───────────────────────────────────────────────
+
+    /// A capabilities map, keyed by its bulk-string keys.
+    fn caps_map(frame: &Frame) -> std::collections::BTreeMap<String, Frame> {
+        let Frame::Map(pairs) = frame else {
+            panic!("capabilities are a RESP3 map, got {frame:?}");
+        };
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                let Frame::Bulk(key) = k else {
+                    panic!("map keys are bulk strings, got {k:?}");
+                };
+                (String::from_utf8(key.to_vec()).unwrap(), v.clone())
+            })
+            .collect()
+    }
+
+    fn texts(frame: &Frame) -> Vec<String> {
+        let Frame::Array(items) = frame else {
+            panic!("expected an array, got {frame:?}");
+        };
+        items.iter().map(text).collect()
+    }
+
+    async fn capabilities_of(shards: &ShardSet, backend: Option<&Arc<dyn TenantBackend>>) -> Frame {
+        let mut state = ConnectionState::new(0);
+        let mut tenant = TenantId::ZERO;
+        let mut authed = false;
+        dispatch_command(
+            Command::SkegCapabilities,
+            &mut state,
+            &mut tenant,
+            &mut authed,
+            shards,
+            backend,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn capabilities_say_what_this_server_accepts_and_the_limits_it_enforces() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        let caps = caps_map(&capabilities_of(&shards, None).await);
+        let keys: Vec<&String> = caps.keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "access_mode",
+                "auth",
+                "backends",
+                "create_default_kind",
+                "features",
+                "kind_constraints",
+                "kinds",
+                "limits",
+                "resp_versions",
+                "server",
+                "version",
+                "wire",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .iter()
+            .collect::<Vec<_>>(),
+            "exactly the contract's keys: {caps:?}"
+        );
+        assert_eq!(text(&caps["server"]), "skeg");
+        assert_eq!(text(&caps["version"]), env!("CARGO_PKG_VERSION"));
+        assert_eq!(text(&caps["wire"]), "resp");
+        let Frame::Array(versions) = &caps["resp_versions"] else {
+            panic!()
+        };
+        assert_eq!(versions.iter().map(int).collect::<Vec<_>>(), vec![2, 3]);
+
+        // Every kind, in wire order, and every backend, is one VINDEX.CREATE
+        // accepts; the default kind is the one CREATE uses without a KIND.
+        let kinds = texts(&caps["kinds"]);
+        assert_eq!(kinds, ["f32", "int8", "binary", "tq1", "tq2", "tq4"]);
+        let backends = texts(&caps["backends"]);
+        assert_eq!(backends, ["flat", "disk"]);
+        // `kind_constraints` is the engine's own rule, from the function
+        // `validate_dim` uses: `multiple` and `2 * multiple` create, `multiple
+        // + 1` is refused where the multiple is above one, and the
+        // unconstrained kinds accept a dimension of 3 (round 2 on 34d23e2:
+        // the test hid tq1/tq2/tq4's rules behind a blanket dimension of 8,
+        // and the map did not state them).
+        let constraints = caps_map(&caps["kind_constraints"]);
+        let mut sorted_kinds = kinds.clone();
+        sorted_kinds.sort();
+        assert_eq!(
+            constraints.keys().cloned().collect::<Vec<_>>(),
+            sorted_kinds,
+            "one rule per kind"
+        );
+        for kind in &kinds {
+            let rule = caps_map(&constraints[kind]);
+            assert_eq!(rule.keys().collect::<Vec<_>>(), ["dim_multiple"], "{kind}");
+            let multiple = int(&rule["dim_multiple"]);
+            let expected = match kind.as_str() {
+                "tq1" => 8,
+                "tq2" => 4,
+                "tq4" => 2,
+                _ => 1,
+            };
+            assert_eq!(multiple, expected, "{kind}");
+            let creates = |dim: i64| {
+                let shards = &shards;
+                async move {
+                    let name = format!("k-{kind}-{dim}");
+                    let dim = dim.to_string();
+                    let created =
+                        skeg_vindex_create(&args(&[&name, &dim, kind, "disk"]), shards, tenant)
+                            .await;
+                    matches!(created, Frame::Simple(ref s) if s == "OK")
+                }
+            };
+            assert!(creates(multiple).await, "{kind}: the multiple creates");
+            assert!(
+                creates(2 * multiple).await,
+                "{kind}: twice the multiple creates"
+            );
+            if multiple > 1 {
+                let odd = (multiple + 1).to_string();
+                let refused =
+                    skeg_vindex_create(&args(&["odd", &odd, kind, "disk"]), &shards, tenant).await;
+                assert!(
+                    matches!(refused, Frame::Error(ref e) if e.contains("divisible")),
+                    "{kind}: a dimension off the multiple is refused: {refused:?}"
+                );
+            } else {
+                assert!(creates(3).await, "{kind}: any positive dimension");
+            }
+            for backend in &backends {
+                let name = format!("k-{kind}-{backend}");
+                let dim = multiple.to_string();
+                let created =
+                    skeg_vindex_create(&args(&[&name, &dim, kind, backend]), &shards, tenant).await;
+                assert!(
+                    matches!(created, Frame::Simple(ref s) if s == "OK"),
+                    "{kind} {backend}: {created:?}"
+                );
+            }
+        }
+        let created = skeg_vindex_create(&args(&["nokind", "4", "disk"]), &shards, tenant).await;
+        assert!(
+            matches!(created, Frame::Simple(ref s) if s == "OK"),
+            "{created:?}"
+        );
+        let info = info_map(&skeg_vindex_info(b"nokind", &shards, tenant).await);
+        assert_eq!(text(&caps["create_default_kind"]), text(&info["kind"]));
+        assert_eq!(text(&caps["create_default_kind"]), "tq2");
+
+        // A read-write server with no tenant backend: mutations accepted,
+        // authentication neither supported nor required.
+        assert_eq!(text(&caps["access_mode"]), "read-write");
+        let auth = caps_map(&caps["auth"]);
+        assert_eq!(auth.keys().collect::<Vec<_>>(), ["required", "supported"]);
+        assert_eq!(auth["supported"], Frame::Boolean(false), "{auth:?}");
+        assert_eq!(auth["required"], Frame::Boolean(false), "{auth:?}");
+
+        // Every feature named is a call that succeeds. The list is the
+        // build's surface: it does not depend on the configuration, so
+        // authentication is not in it (`auth` says that).
+        let features = texts(&caps["features"]);
+        for f in [
+            "vindex.info",
+            "vindex.create.keywords",
+            "vindex.create.l",
+            "vindex.create.ifnotexists",
+            "vsearch.withpayload",
+            "vsearch.filter",
+            "vsearch.explain",
+        ] {
+            assert!(
+                features.iter().any(|x| x == f),
+                "{f} missing from {features:?}"
+            );
+        }
+        assert!(
+            !features.iter().any(|x| x.starts_with("tenant.")),
+            "the surface does not depend on the configuration: {features:?}"
+        );
+        let created = skeg_vindex_create(
+            &args(&[
+                "feat",
+                "4",
+                "KIND",
+                "tq2",
+                "BACKEND",
+                "disk",
+                "L",
+                "37",
+                "IFNOTEXISTS",
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(created, Frame::Simple(ref s) if s == "OK"),
+            "{created:?}"
+        );
+        let set = skeg_vset(
+            &[
+                Bytes::from_static(b"feat"),
+                Bytes::from_static(b"1"),
+                vec_arg(&[1.0, 0.0, 0.0, 0.0]),
+                Bytes::from_static(b"PAYLOAD"),
+                Bytes::from_static(b"lang=en"),
+            ],
+            &shards,
+            tenant,
+            None,
+        )
+        .await;
+        assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
+        let searched = skeg_vsearch(
+            &[
+                Bytes::from_static(b"feat"),
+                Bytes::from_static(b"1"),
+                Bytes::from_static(b"0"),
+                vec_arg(&[1.0, 0.0, 0.0, 0.0]),
+                Bytes::from_static(b"WITHPAYLOAD"),
+                Bytes::from_static(b"FILTER"),
+                Bytes::from_static(b"lang=en"),
+                Bytes::from_static(b"EXPLAIN"),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(searched, Frame::Array(ref a) if a.len() == 2),
+            "{searched:?}"
+        );
+
+        // The limits are the ones the server enforces: L past max_l is
+        // refused at CREATE and clamped at VSEARCH, k past max_k is clamped.
+        let limits = caps_map(&caps["limits"]);
+        assert_eq!(limits.keys().collect::<Vec<_>>(), ["max_k", "max_l"]);
+        let max_k = int(&limits["max_k"]);
+        let max_l = int(&limits["max_l"]);
+        assert_eq!(max_k, 4096);
+        assert_eq!(max_l, 8192);
+        let over_l = (max_l + 1).to_string();
+        let refused = skeg_vindex_create(
+            &args(&[
+                "too-deep", "4", "KIND", "tq2", "BACKEND", "disk", "L", &over_l,
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(refused, Frame::Error(ref e) if e.contains("at most")),
+            "{refused:?}"
+        );
+        let (_, explained) = split_explain(
+            &skeg_vsearch(
+                &[
+                    Bytes::from_static(b"feat"),
+                    Bytes::from((max_k + 1).to_string()),
+                    Bytes::from(over_l),
+                    vec_arg(&[1.0, 0.0, 0.0, 0.0]),
+                    Bytes::from_static(b"EXPLAIN"),
+                ],
+                &shards,
+                tenant,
+            )
+            .await,
+        );
+        assert!(
+            explained.contains(&format!(" l {max_l} (clamped)")),
+            "{explained}"
+        );
+        assert!(explained.contains(&format!(" k {max_k} ")), "{explained}");
+    }
+
+    #[tokio::test]
+    async fn hello_3_carries_the_same_capabilities_frame_and_resp2_does_not() {
+        let (_dir, shards) = fresh_shards().await;
+        let caps = capabilities_of(&shards, None).await;
+        let mut state = ConnectionState::new(0);
+        let mut tenant = TenantId::ZERO;
+
+        let mut authed = false;
+        let hello = |protover: Option<u8>| {
+            Command::Hello(skeg_resp3::HelloArgs {
+                protover,
+                auth: None,
+                setname: None,
+            })
+        };
+        let v3 = dispatch_command(
+            hello(Some(3)),
+            &mut state,
+            &mut tenant,
+            &mut authed,
+            &shards,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let m = caps_map(&v3);
+        assert_eq!(int(&m["proto"]), 3);
+        assert_eq!(
+            m.get("skeg"),
+            Some(&caps),
+            "one construction, two surfaces: {v3:?}"
+        );
+        let again = dispatch_command(
+            hello(None),
+            &mut state,
+            &mut tenant,
+            &mut authed,
+            &shards,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            caps_map(&again).get("skeg"),
+            Some(&caps),
+            "HELLO after HELLO 3 stays RESP3"
+        );
+        let v2 = dispatch_command(
+            hello(Some(2)),
+            &mut state,
+            &mut tenant,
+            &mut authed,
+            &shards,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let m = caps_map(&v2);
+        assert_eq!(int(&m["proto"]), 2);
+        assert!(
+            !m.contains_key("skeg"),
+            "RESP2 carries no extension: {v2:?}"
+        );
+        assert_eq!(m.len(), 7);
+    }
+
+    /// HELLO 3's `skeg` value on a connection that reached RESP3, for a
+    /// frame-by-frame comparison with SKEG.CAPABILITIES.
+    async fn hello_skeg(
+        shards: &ShardSet,
+        backend: Option<&Arc<dyn TenantBackend>>,
+        auth: Option<(&str, &str)>,
+    ) -> Frame {
+        let mut state = ConnectionState::new(0);
+        let mut tenant = TenantId::ZERO;
+        let mut authed = false;
+        let reply = dispatch_command(
+            Command::Hello(skeg_resp3::HelloArgs {
+                protover: Some(3),
+                auth: auth.map(|(u, p)| (u.to_owned(), p.to_owned())),
+                setname: None,
+            }),
+            &mut state,
+            &mut tenant,
+            &mut authed,
+            shards,
+            backend,
+            None,
+            None,
+        )
+        .await;
+        caps_map(&reply)
+            .remove("skeg")
+            .unwrap_or_else(|| panic!("HELLO 3 carries skeg: {reply:?}"))
+    }
+
+    #[tokio::test]
+    async fn capabilities_report_the_access_mode_and_the_auth_policy_of_this_process() {
+        // Round 2 on 34d23e2: the map could not tell a serve (read-only)
+        // process from a read-write one, nor a lenient tenant backend from
+        // a strict one. `features` stays the build's surface; `access_mode`
+        // and `auth` say what this process does with it. The same frame
+        // comes out of HELLO 3, in every policy and both modes; on strict,
+        // only after AUTH (the gate refuses everything else, on the
+        // process test).
+        let dir = TempDir::new().unwrap();
+        let rw = ShardSet::open(dir.path(), 1).unwrap();
+        let strict: Arc<dyn TenantBackend> = Arc::new(StrictBackend);
+        let lenient: Arc<dyn TenantBackend> = Arc::new(RbacBackend {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let expect_auth = |caps: &Frame, supported: bool, required: bool| {
+            let m = caps_map(caps);
+            let auth = caps_map(&m["auth"]);
+            assert_eq!(auth["supported"], Frame::Boolean(supported), "{m:?}");
+            assert_eq!(auth["required"], Frame::Boolean(required), "{m:?}");
+            assert!(
+                !texts(&m["features"])
+                    .iter()
+                    .any(|f| f.starts_with("tenant.")),
+                "features are the build's surface, not the configuration: {m:?}"
+            );
+        };
+        let none = capabilities_of(&rw, None).await;
+        expect_auth(&none, false, false);
+        assert_eq!(hello_skeg(&rw, None, None).await, none);
+        let on_lenient = capabilities_of(&rw, Some(&lenient)).await;
+        expect_auth(&on_lenient, true, false);
+        assert_eq!(hello_skeg(&rw, Some(&lenient), None).await, on_lenient);
+        let on_strict = capabilities_of(&rw, Some(&strict)).await;
+        expect_auth(&on_strict, true, true);
+        assert_eq!(
+            hello_skeg(&rw, Some(&strict), Some(("u", "pw"))).await,
+            on_strict
+        );
+        assert_eq!(text(&caps_map(&on_strict)["access_mode"]), "read-write");
+        drop(rw);
+
+        let ro = ShardSet::open_mode(dir.path(), 1, true, QuantKind::Int8).unwrap();
+        let serve = capabilities_of(&ro, None).await;
+        assert_eq!(text(&caps_map(&serve)["access_mode"]), "read-only");
+        assert_eq!(hello_skeg(&ro, None, None).await, serve);
+        let serve_strict = capabilities_of(&ro, Some(&strict)).await;
+        assert_eq!(text(&caps_map(&serve_strict)["access_mode"]), "read-only");
+        expect_auth(&serve_strict, true, true);
+        // The surface is still the surface: a client learns the command
+        // exists and, from access_mode, that this process refuses it.
+        assert!(
+            texts(&caps_map(&serve)["features"])
+                .iter()
+                .any(|f| f == "vindex.create.keywords")
+        );
+        let refused = skeg_vindex_create(&args(&["nope", "4", "disk"]), &ro, TenantId::ZERO).await;
+        assert!(
+            matches!(refused, Frame::Error(ref e) if e.contains("read-only")),
+            "{refused:?}"
+        );
+    }
+
+    // ── The pre-authentication barrier ─────────────────────────────────
+
+    /// A strict backend with one user, `u` / `pw`.
+    struct StrictBackend;
+
+    impl TenantBackend for StrictBackend {
+        fn verify_login(&self, user: &str, password: &[u8]) -> Option<TenantId> {
+            (user == "u" && password == b"pw").then(|| tid_from_name("acme"))
+        }
+        fn has_tenant(&self, _id: TenantId) -> bool {
+            true
+        }
+        fn anonymous_policy(&self) -> AnonymousPolicy {
+            AnonymousPolicy::Strict
+        }
+        fn admit(&self, _a: Admission) -> Result<crate::AdmitGuard, crate::AdmitRejected> {
+            Ok(crate::AdmitGuard::allow())
+        }
+    }
+
+    #[test]
+    fn the_gate_lets_only_hello_through_a_strict_server_before_authentication() {
+        let strict: Arc<dyn TenantBackend> = Arc::new(StrictBackend);
+        let lenient: Arc<dyn TenantBackend> = Arc::new(RbacBackend {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let hello = || {
+            Command::Hello(skeg_resp3::HelloArgs {
+                protover: Some(3),
+                auth: None,
+                setname: None,
+            })
+        };
+        let gated: Vec<Command> = vec![
+            Command::SkegCapabilities,
+            Command::Get {
+                key: Bytes::from_static(b"x"),
+            },
+            Command::Ping(None),
+            Command::SkegVindexList,
+            Command::SkegStats,
+        ];
+        for cmd in &gated {
+            let refused = gate_before_auth(Ok(cmd.clone()), false, Some(&*strict));
+            assert!(
+                matches!(refused, Err(Refusal::NoAuth)),
+                "{cmd:?} must be refused before authentication on a strict server"
+            );
+            assert!(
+                gate_before_auth(Ok(cmd.clone()), true, Some(&*strict)).is_ok(),
+                "{cmd:?} passes once authenticated"
+            );
+            assert!(
+                gate_before_auth(Ok(cmd.clone()), false, Some(&*lenient)).is_ok(),
+                "{cmd:?} passes on a lenient server"
+            );
+            assert!(
+                gate_before_auth(Ok(cmd.clone()), false, None).is_ok(),
+                "{cmd:?} passes with no tenant backend"
+            );
+        }
+        // A bare HELLO learns nothing either; only a HELLO carrying AUTH
+        // passes, and a frame that did not parse gets the same NOAUTH, not
+        // the parse error that would name the surface.
+        assert!(matches!(
+            gate_before_auth(Ok(hello()), false, Some(&*strict)),
+            Err(Refusal::NoAuth)
+        ));
+        let with_auth = Command::Hello(skeg_resp3::HelloArgs {
+            protover: Some(3),
+            auth: Some(("u".to_owned(), "pw".to_owned())),
+            setname: None,
+        });
+        assert!(gate_before_auth(Ok(with_auth), false, Some(&*strict)).is_ok());
+        let bad = || {
+            Err(skeg_resp3::CommandError::WrongArity {
+                command: "SKEG.STATS",
+            })
+        };
+        assert!(matches!(
+            gate_before_auth(bad(), false, Some(&*strict)),
+            Err(Refusal::NoAuth)
+        ));
+        assert!(matches!(
+            gate_before_auth(bad(), true, Some(&*strict)),
+            Err(Refusal::Parse(_))
+        ));
+        assert!(matches!(
+            gate_before_auth(bad(), false, Some(&*lenient)),
+            Err(Refusal::Parse(_))
+        ));
+        assert!(gate_before_auth(Ok(hello()), true, Some(&*strict)).is_ok());
+        assert_eq!(
+            Refusal::NoAuth.into_frame(),
+            Frame::Error(NOAUTH_STRICT.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_hello_auth_authenticates_the_connection() {
+        let (_dir, shards) = fresh_shards().await;
+        let backend: Arc<dyn TenantBackend> = Arc::new(StrictBackend);
+        let mut state = ConnectionState::new(0);
+        let mut tenant = TenantId::ZERO;
+        let mut authed = false;
+        let hello = |user: &str, pass: &str| {
+            Command::Hello(skeg_resp3::HelloArgs {
+                protover: Some(3),
+                auth: Some((user.to_owned(), pass.to_owned())),
+                setname: None,
+            })
+        };
+        let wrong = dispatch_command(
+            hello("u", "nope"),
+            &mut state,
+            &mut tenant,
+            &mut authed,
+            &shards,
+            Some(&backend),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(wrong, Frame::Error(ref e) if e.starts_with("WRONGPASS")),
+            "{wrong:?}"
+        );
+        assert!(!authed, "a failed AUTH changes no state");
+        assert_eq!(tenant, TenantId::ZERO);
+        let anonymous = dispatch_command(
+            Command::Hello(skeg_resp3::HelloArgs {
+                protover: Some(3),
+                auth: None,
+                setname: None,
+            }),
+            &mut state,
+            &mut tenant,
+            &mut authed,
+            &shards,
+            Some(&backend),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(anonymous, Frame::Error(ref e) if e.starts_with("NOAUTH")),
+            "{anonymous:?}"
+        );
+        assert!(!authed);
+        let right = dispatch_command(
+            hello("u", "pw"),
+            &mut state,
+            &mut tenant,
+            &mut authed,
+            &shards,
+            Some(&backend),
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(right, Frame::Map(_)), "{right:?}");
+        assert!(authed, "a verified AUTH authenticates");
+        assert_eq!(tenant, tid_from_name("acme"));
     }
 }

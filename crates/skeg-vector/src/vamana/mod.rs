@@ -3216,8 +3216,9 @@ impl DiskVamanaIndex {
     /// [`score_ids_quantized`](Self::score_ids_quantized) with the
     /// [`SearchStats`] of the scan, NOT yet published: the caller that
     /// composes a plan around it (the hybrid router) adds its own phases
-    /// and records once. `None` when no row was scored: a `k` of zero, or
-    /// no id of `ids` held by the index.
+    /// and records once. `None` only when there was nothing to do: a `k`
+    /// of zero, or no `ids`; ids the index does not hold are looked up and
+    /// report zero candidates.
     fn score_ids_quantized_stats(
         &self,
         query: &[f32],
@@ -3225,7 +3226,7 @@ impl DiskVamanaIndex {
         k: usize,
         rerank: usize,
     ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
-        if k == 0 {
+        if k == 0 || ids.is_empty() {
             return Ok((Vec::new(), None));
         }
         let mut stats = SearchStats {
@@ -3290,11 +3291,8 @@ impl DiskVamanaIndex {
         stats.score_ns = phase_t0.elapsed().as_nanos() as u64;
         // Rows actually scored: on the proxy (base and runs) or exactly
         // (delta). An id the index does not hold costs a lookup and counts
-        // for nothing; none held at all, nothing ran.
+        // for nothing: the scan ran, with zero candidates.
         stats.candidates = (cand.len() + scored.len()) as u64;
-        if stats.candidates == 0 {
-            return Ok((Vec::new(), None));
-        }
         let phase_t0 = Instant::now();
         // Keep the top `rerank` by proxy (higher = closer), then f32-rerank them.
         let take = rerank.max(k);

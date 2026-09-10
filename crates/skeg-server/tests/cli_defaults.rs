@@ -25,7 +25,9 @@ const BIN: &str = env!("CARGO_BIN_EXE_skeg");
 /// `mem::forget` and the qualification runner counted two leftover fixtures.
 struct Guard {
     child: Child,
-    _data: tempfile::TempDir,
+    /// `None` when the caller owns the data directory and outlives the
+    /// process, so a second process can be started over the same files.
+    _data: Option<tempfile::TempDir>,
 }
 
 impl Drop for Guard {
@@ -284,7 +286,10 @@ fn start_with_metrics(protocol: &str) -> (Guard, u16) {
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn the server");
-    let mut guard = Guard { child, _data: dir };
+    let mut guard = Guard {
+        child,
+        _data: Some(dir),
+    };
     let stdout = guard.child.stdout.take().expect("piped stdout");
     let mut lines = BufReader::new(stdout).lines();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -461,4 +466,149 @@ fn metrics_are_exported_under_native() {
         body.starts_with("HTTP/1.") && body.contains("skeg_"),
         "GET /metrics must answer with the skeg counters; got:\n{body}"
     );
+}
+
+/// Start a RESP3 server on an ephemeral port with `extra` flags and return
+/// the port it announced.
+fn start_resp3(extra: &[&str]) -> (Guard, u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut guard, port) = start_resp3_at(dir.path(), extra);
+    guard._data = Some(dir);
+    (guard, port)
+}
+
+/// [`start_resp3`] over a data directory the caller owns and outlives, so a
+/// second process can be started over what the first one wrote.
+fn start_resp3_at(dir: &std::path::Path, extra: &[&str]) -> (Guard, u16) {
+    let child = Command::new(BIN)
+        .args(["--protocol", "resp3", "--addr", "127.0.0.1:0", "--data-dir"])
+        .arg(dir)
+        .args(extra)
+        .env("RUST_LOG", "info")
+        .env("SKEG_SHARDS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn the server");
+    let mut guard = Guard { child, _data: None };
+    let stdout = guard.child.stdout.take().expect("piped stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let port = loop {
+        assert!(Instant::now() < deadline, "no listen announcement in 20s");
+        let line = lines
+            .next()
+            .expect("stdout closed before the server listened")
+            .expect("read");
+        if let Some(rest) = line.split("skeg listening on 127.0.0.1:").nth(1) {
+            break rest
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse::<u16>()
+                .expect("port");
+        }
+    };
+    std::thread::spawn(move || for _ in lines {});
+    (guard, port)
+}
+
+/// Send one RESP command and read the reply until the stream goes quiet;
+/// string matching on the wire bytes is all these tests need.
+fn resp(stream: &mut TcpStream, parts: &[&str]) -> String {
+    let mut out = format!("*{}\r\n", parts.len());
+    for p in parts {
+        out.push_str(&format!("${}\r\n{p}\r\n", p.len()));
+    }
+    stream.write_all(out.as_bytes()).expect("send");
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("timeout");
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[test]
+fn the_create_default_kind_is_the_one_create_applies_whatever_the_process_tier_is() {
+    // The capability map names the kind VINDEX.CREATE uses without a KIND.
+    // That is a constant of the handler, not `--tier`, which governs the
+    // process's tier and accepts values with no wire name at all: with
+    // `--tier int8` both the map and an index created without a kind say tq2.
+    let (_guard, port) = start_resp3(&["--tier", "int8"]);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let hello = resp(&mut stream, &["HELLO", "3"]);
+    assert!(hello.starts_with('%'), "HELLO 3 answers a map: {hello}");
+    assert!(
+        hello.contains("$4\r\nskeg\r\n%"),
+        "HELLO 3 carries the capabilities under `skeg`: {hello}"
+    );
+    let caps = resp(&mut stream, &["SKEG.CAPABILITIES"]);
+    assert!(
+        caps.contains("$19\r\ncreate_default_kind\r\n$3\r\ntq2\r\n"),
+        "create_default_kind is tq2 under --tier int8: {caps}"
+    );
+    // A read-write process with no tenant backend: mutations accepted,
+    // authentication neither supported nor required.
+    assert!(
+        caps.contains("$11\r\naccess_mode\r\n$10\r\nread-write\r\n"),
+        "{caps}"
+    );
+    assert!(
+        caps.contains("$4\r\nauth\r\n%2\r\n$9\r\nsupported\r\n#f\r\n$8\r\nrequired\r\n#f\r\n"),
+        "{caps}"
+    );
+    let created = resp(&mut stream, &["SKEG.VINDEX.CREATE", "nokind", "4", "disk"]);
+    assert!(created.starts_with("+OK"), "{created}");
+    let info = resp(&mut stream, &["SKEG.VINDEX.INFO", "nokind"]);
+    assert!(
+        info.contains("+kind\r\n+tq2\r\n") || info.contains("kind\r\n$3\r\ntq2\r\n"),
+        "the index created without a kind is tq2: {info}"
+    );
+}
+
+#[test]
+fn a_serve_process_reports_itself_read_only_and_refuses_the_create_it_still_parses() {
+    // The map must not mistake a serve process for a read-write one: the
+    // build parses every command, the process refuses every mutation, and
+    // `access_mode` is what tells a client which it is talking to.
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        // A read-write run writes the layout serve mode requires.
+        let (_writer, port) = start_resp3_at(dir.path(), &[]);
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let caps = resp(&mut stream, &["SKEG.CAPABILITIES"]);
+        assert!(
+            caps.contains("$11\r\naccess_mode\r\n$10\r\nread-write\r\n"),
+            "{caps}"
+        );
+        assert!(resp(&mut stream, &["SET", "k", "v"]).starts_with("+OK"));
+    }
+    let (_server, port) = start_resp3_at(dir.path(), &["--mode", "serve"]);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    // RESP3 first, so maps come as maps and booleans as booleans.
+    let hello = resp(&mut stream, &["HELLO", "3"]);
+    assert!(hello.starts_with('%'), "{hello}");
+    assert!(
+        hello.contains("$9\r\nread-only\r\n"),
+        "HELLO carries the same map: {hello}"
+    );
+    let caps = resp(&mut stream, &["SKEG.CAPABILITIES"]);
+    assert!(
+        caps.contains("$11\r\naccess_mode\r\n$9\r\nread-only\r\n"),
+        "serve is read-only: {caps}"
+    );
+    assert!(
+        caps.contains("vindex.create.keywords"),
+        "the surface is the build's, whatever the mode: {caps}"
+    );
+    let refused = resp(&mut stream, &["SKEG.VINDEX.CREATE", "docs", "4", "disk"]);
+    assert!(refused.contains("read-only"), "{refused}");
 }

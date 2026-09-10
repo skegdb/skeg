@@ -106,6 +106,22 @@ pub enum QuantKind {
 }
 
 impl QuantKind {
+    /// The number a dimension must be a multiple of for this kind: `8 / bits`
+    /// for TurboQuant (it bit-packs that many codes per byte), `1` for every
+    /// other wire kind. The one source for [`validate_dim`](Self::validate_dim)
+    /// and for what the server tells a client (`SKEG.CAPABILITIES`,
+    /// `kind_constraints`), so the two cannot disagree; swapping two of its
+    /// answers turns a real create red in the server's tests. PQ's own constraint
+    /// (`dim % m`) is not a multiple of a constant and PQ has no wire name;
+    /// it answers `1` here and `validate_dim` still checks it.
+    #[must_use]
+    pub fn required_dim_multiple(self) -> usize {
+        match self {
+            QuantKind::TurboQuant { bits } => 8 / usize::from(bits).max(1),
+            _ => 1,
+        }
+    }
+
     /// Check that this kind can quantize vectors of `dim`, so the create path
     /// can reject a bad combination cleanly instead of panicking deep in the
     /// builder. TurboQuant bit-packs `8 / bits` codes per byte (and its block
@@ -119,7 +135,7 @@ impl QuantKind {
     pub fn validate_dim(self, dim: usize) -> Result<(), String> {
         match self {
             QuantKind::TurboQuant { bits } => {
-                let codes_per_byte = 8 / usize::from(bits);
+                let codes_per_byte = self.required_dim_multiple();
                 if dim % codes_per_byte != 0 {
                     return Err(format!(
                         "tq{bits} requires a dimension divisible by {codes_per_byte} (got {dim})"

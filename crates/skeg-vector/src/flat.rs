@@ -290,8 +290,10 @@ impl FlatIndex {
     }
 
     /// [`score_ids`](Self::score_ids) with what the scan did: the live
-    /// matches it computed a cosine for, and how long that took. `None`
-    /// when nothing ran: a `k` of zero, or no live match among `ids`.
+    /// matches it computed an exact cosine for (`candidates`; one phase, no
+    /// re-rank) and how long the lookups and cosines took. `None` only when
+    /// there was nothing to do: a `k` of zero, or no `ids`; a list of ids
+    /// the index does not hold is looked up and reports zero candidates.
     ///
     /// # Panics
     ///
@@ -304,7 +306,7 @@ impl FlatIndex {
         k: usize,
     ) -> (Vec<(u64, f32)>, Option<SearchStats>) {
         assert_eq!(query.len(), self.dim, "query dim mismatch");
-        if k == 0 {
+        if k == 0 || ids.is_empty() {
             return (Vec::new(), None);
         }
         let t0 = Instant::now();
@@ -317,13 +319,9 @@ impl FlatIndex {
                     .then(|| (id, self.cosine(query, row)))
             })
             .collect();
-        if scored.is_empty() {
-            return (Vec::new(), None);
-        }
         let stats = SearchStats {
             plan: SearchPlan::FlatScan,
             candidates: scored.len() as u64,
-            rerank_reads: scored.len() as u64,
             score_ns: t0.elapsed().as_nanos() as u64,
             ..SearchStats::default()
         };
@@ -397,14 +395,16 @@ impl FlatIndex {
         self.search_stats(query, k).0
     }
 
-    /// [`search`](Self::search) with what the scan did: the rows the
-    /// kernel processed (`candidates`; the tq4 block kernel scores whole
-    /// blocks, dead lanes included, the row-major paths visit live rows
-    /// only), the f32 cosines it computed (`rerank_reads`: every live row
-    /// on the exact path, the re-rank width on the quantized ones), the
-    /// scan's time and, apart from it, any one-time preparation this search
-    /// paid (`prepare_ns`). `None` when nothing ran: a `k` of zero, or no
-    /// live row.
+    /// [`search`](Self::search) with what the scan did. The exact path
+    /// (`F32`) is one phase: a cosine per live row (`candidates`,
+    /// `score_ns`), no re-rank. The quantized paths are two: a proxy scan
+    /// over the rows the kernel processed (`candidates`, `score_ns`; the tq4
+    /// block kernel scores whole blocks, dead lanes included, the row-major
+    /// paths visit live rows only), then an f32 cosine for each survivor
+    /// (`rerank_reads` of a `rerank_budget` width, `rerank_ns`, in RAM). Any
+    /// one-time preparation this search happened to pay is `prepare_ns`,
+    /// outside both. `None` when nothing ran: a `k` of zero, or no live
+    /// row.
     ///
     /// # Panics
     ///
@@ -422,7 +422,6 @@ impl FlatIndex {
             plan: SearchPlan::FlatScan,
             ..SearchStats::default()
         };
-        let t0 = Instant::now();
         let hits = match self.kind {
             QuantKind::F32 => self.search_exact(query, k, &mut stats),
             // 4-bit TurboQuant goes through the block-32 kernel, which scores
@@ -444,7 +443,6 @@ impl FlatIndex {
             | QuantKind::Pq { .. }
             | QuantKind::TurboQuant { .. } => self.search_quantized(query, k, &mut stats),
         };
-        stats.score_ns = (t0.elapsed().as_nanos() as u64).saturating_sub(stats.prepare_ns);
         (hits, Some(stats))
     }
 
@@ -460,9 +458,10 @@ impl FlatIndex {
 
     /// Exact path: f32 cosine over every live row, no quantization.
     fn search_exact(&self, query: &[f32], k: usize, stats: &mut SearchStats) -> Vec<(u64, f32)> {
+        let t0 = Instant::now();
         let top = self.select_top_k(k, |row| OrderedFloat(self.cosine(query, row)));
         stats.candidates = self.live_count as u64;
-        stats.rerank_reads = self.live_count as u64;
+        stats.score_ns = t0.elapsed().as_nanos() as u64;
         top.into_iter()
             .map(|(score, row)| (self.ids[row], score.into_inner()))
             .collect()
@@ -477,19 +476,25 @@ impl FlatIndex {
     ) -> Vec<(u64, f32)> {
         self.prepare_quant(stats);
         let quant = self.quant.as_ref().expect("quant just built");
+        let t_scan = Instant::now();
         let code = quant.quantize_query(query);
 
         let width = rerank_width(k).min(self.live_count);
         let candidates = self.select_top_k(width, |row| quant.proxy(row, &code));
         stats.candidates = self.live_count as u64;
-        stats.rerank_reads = candidates.len() as u64;
+        stats.score_ns = t_scan.elapsed().as_nanos() as u64;
 
+        // The re-rank: an exact cosine per survivor, then the order.
+        let t_rerank = Instant::now();
+        stats.rerank_budget = width as u64;
+        stats.rerank_reads = candidates.len() as u64;
         let mut scored: Vec<(OrderedFloat<f32>, u64)> = candidates
             .into_iter()
             .map(|(_, row)| (OrderedFloat(self.cosine(query, row)), self.ids[row]))
             .collect();
         scored.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
         scored.truncate(k);
+        stats.rerank_ns = t_rerank.elapsed().as_nanos() as u64;
         scored
             .into_iter()
             .map(|(score, id)| (id, score.into_inner()))
@@ -583,6 +588,7 @@ impl FlatIndex {
             stats.prepare_ns += t_layout.elapsed().as_nanos() as u64;
         }
         let blocks = self.block_codes_tq4.as_ref().expect("just built");
+        let t_scan = Instant::now();
         let n = quant.len();
         let n_blocks = n / TQ4_BLOCK;
         let n_groups = self.dim / 2;
@@ -669,6 +675,10 @@ impl FlatIndex {
             }
         }
         stats.candidates = rows_processed;
+        stats.score_ns = t_scan.elapsed().as_nanos() as u64;
+        // The re-rank: an exact cosine per survivor, then the order.
+        let t_rerank = Instant::now();
+        stats.rerank_budget = rerank as u64;
         stats.rerank_reads = cands.len() as u64;
 
         // Rerank with exact f32 cosine against the source-of-truth
@@ -679,6 +689,7 @@ impl FlatIndex {
             .collect();
         scored.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
         scored.truncate(k);
+        stats.rerank_ns = t_rerank.elapsed().as_nanos() as u64;
         Some(
             scored
                 .into_iter()

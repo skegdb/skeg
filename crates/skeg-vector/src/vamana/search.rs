@@ -811,8 +811,9 @@ impl DiskVamanaIndex {
     /// the planner did: the plan it chose ([`SearchPlan::ExactScan`] or
     /// [`SearchPlan::IvfRoute`]), the rows it scored, the f32 rows it read,
     /// and the phase times, the same [`SearchStats`] the telemetry counters
-    /// were published from. `None` when nothing ran: a `k` of zero or an
-    /// empty match set.
+    /// were published from. `None` only when there was nothing to do: a
+    /// `k` of zero, an empty match set, an index with no rows; a match set
+    /// the index does not hold is looked up and reports zero candidates.
     ///
     /// # Errors
     /// I/O error if a re-rank read fails.
@@ -841,7 +842,7 @@ impl DiskVamanaIndex {
         }
         /// Candidate budget the router narrows `s` down to before scoring.
         const SHORTLIST: usize = 4_096;
-        if k == 0 || s.is_empty() {
+        if k == 0 || s.is_empty() || self.live_count == 0 {
             return Ok((Vec::new(), None));
         }
         // One record per search, here, after the plan's own phases are in;
@@ -920,11 +921,8 @@ impl DiskVamanaIndex {
                     // the arithmetic, and a sort is the cheapest way to ask
                     // for it back.
                     rows.sort_unstable();
-                    if rows.is_empty() {
-                        // The router found no cell worth probing: nothing
-                        // was scored, nothing ran.
-                        return Ok((Vec::new(), None));
-                    }
+                    // An empty shortlist still mapped and probed: the route
+                    // ran, and reports zero candidates.
                     return routed(
                         self.score_base_rows_quantized(query, &rows, k, rerank)
                             .map(|(h, st)| (h, Some(st))),

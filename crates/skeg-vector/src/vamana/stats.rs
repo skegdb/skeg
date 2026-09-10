@@ -20,7 +20,10 @@ pub enum SearchPlan {
     /// the filtered path above the crossover.
     IvfRoute,
     /// A brute-force scan of every row (or of the match set) in RAM: the
-    /// flat backend. No walk, no re-rank, no counters of its own.
+    /// flat backend. No walk and no counters of its own. It does re-rank
+    /// on the quantized tiers: an exact `f32` cosine per survivor of the
+    /// proxy scan, in RAM, never off disk. The exact `f32` tier and the id
+    /// scan score once and have no re-rank at all.
     FlatScan,
 }
 
@@ -64,13 +67,21 @@ pub struct SearchStats {
     /// Walk: candidates the walks handed to the re-rank. Scan and route:
     /// rows scored on the quantized proxy.
     pub candidates: u64,
-    /// f32 rows the re-rank was allowed to read from disk.
+    /// The re-rank's width: on disk, f32 rows it was allowed to read; on
+    /// the quantized flat paths, where the rows are already in RAM, exact
+    /// cosines it was allowed to compute. Zero where the plan has no
+    /// re-rank: the exact f32 flat tier, the flat id scan.
     pub rerank_budget: u64,
-    /// f32 rows the re-rank read from disk.
+    /// What the re-rank spent of that width: f32 rows read from disk, or
+    /// exact cosines computed in RAM - the survivors of the proxy scan -
+    /// on the quantized flat paths. Zero where there is no re-rank.
     pub rerank_reads: u64,
     /// Candidates the adaptive re-rank skipped on the proxy bound.
     pub adaptive_skips: u64,
     pub walk_ns: u64,
+    /// The re-rank pass, wherever it read from: the disk reads and their
+    /// exact scoring, or the in-RAM exact cosines of the quantized flat
+    /// paths. Zero where the plan has no re-rank.
     pub rerank_ns: u64,
     /// Flat scan of the delta and the in-flight flush.
     pub delta_ns: u64,
@@ -78,7 +89,9 @@ pub struct SearchStats {
     pub map_ns: u64,
     /// Route only: the router's probe.
     pub route_ns: u64,
-    /// Scan and route: the quantized scoring pass. Flat: the scan.
+    /// Scan and route: the quantized scoring pass. Flat: the scan itself -
+    /// the proxy pass on a quantized tier (whose survivors `rerank_ns`
+    /// then re-scores), the whole exact pass on f32.
     pub score_ns: u64,
     /// One-time preparation this search happened to pay, outside the
     /// scan's own time: a flat index quantising its rows or laying out its

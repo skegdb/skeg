@@ -85,6 +85,10 @@ pub enum Command {
     // ── SKEG.* admin namespace ──────────────────────────────────────
     /// `SKEG.STATS` - cache + telemetry dump. No args.
     SkegStats,
+    /// `SKEG.CAPABILITIES` - what this server can do, as a map a client
+    /// reads once instead of keeping a table per version. No arguments. The
+    /// same map rides in `HELLO 3` under the `skeg` key.
+    SkegCapabilities,
     /// `SKEG.SHARDS` - per-shard metrics. No args.
     SkegShards,
     /// `SKEG.WHOAMI` - tenant identity bound to the connection.
@@ -353,6 +357,14 @@ fn parse_skeg(verb: &str, args: Vec<Bytes>, raw_name: String) -> Result<Command,
                 });
             }
             Ok(Command::SkegStats)
+        }
+        "CAPABILITIES" => {
+            if !args.is_empty() {
+                return Err(CommandError::WrongArity {
+                    command: "SKEG.CAPABILITIES",
+                });
+            }
+            Ok(Command::SkegCapabilities)
         }
         "SHARDS" => {
             if !args.is_empty() {
@@ -1713,6 +1725,24 @@ mod tests {
             panic!("expected SkegVsearch");
         };
         assert_eq!(args.len(), 4);
+    }
+
+    #[test]
+    fn skeg_capabilities_takes_no_argument() {
+        assert!(matches!(
+            parse_command(arr(&[b"SKEG.CAPABILITIES"])),
+            Ok(Command::SkegCapabilities)
+        ));
+        assert!(matches!(
+            parse_command(arr(&[b"skeg.capabilities"])),
+            Ok(Command::SkegCapabilities)
+        ));
+        assert!(matches!(
+            parse_command(arr(&[b"SKEG.CAPABILITIES", b"x"])),
+            Err(CommandError::WrongArity {
+                command: "SKEG.CAPABILITIES"
+            })
+        ));
     }
 
     #[test]
