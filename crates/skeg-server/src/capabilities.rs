@@ -20,7 +20,8 @@
 //! said separately, by `access_mode` (a serve process refuses every
 //! mutation while still parsing every command) and `auth` (`supported`:
 //! a tenant backend is configured; `required`: it is strict, and nothing
-//! but `HELLO 3 AUTH` runs before authentication).
+//! but a `HELLO` carrying `AUTH`, on RESP2 or RESP3, runs before
+//! authentication).
 //!
 //! Every value is the constant the server enforces, read from where it is
 //! enforced, not a copy: the kinds and their dimension rule from the wire
@@ -57,7 +58,7 @@ pub(crate) struct ServerProfile<'a> {
     pub max_l: usize,
     /// Serve mode: every mutation is refused.
     pub read_only: bool,
-    /// A tenant backend is configured (`HELLO 3 AUTH` means something).
+    /// A tenant backend is configured (`HELLO 2|3 AUTH` means something).
     pub auth_supported: bool,
     /// That backend is strict: nothing but `HELLO` runs before a verified
     /// `AUTH`.
@@ -74,21 +75,23 @@ fn bulk_static(s: &'static str) -> Frame {
 
 /// The capabilities map for `profile`.
 pub(crate) fn capabilities(profile: ServerProfile<'_>) -> Frame {
-    let wire: Vec<(&'static str, QuantKind)> = QuantKind::wire_kinds()
+    // Every wire kind has a rule: the table only holds supported tiers.
+    let wire: Vec<(&'static str, usize)> = QuantKind::wire_kinds()
         .iter()
-        .filter_map(|(_, kind)| kind.wire_name().map(|name| (name, *kind)))
+        .filter_map(|(_, kind)| {
+            let name = kind.wire_name()?;
+            let multiple = kind.required_dim_multiple()?.get();
+            Some((name, multiple))
+        })
         .collect();
     let kinds: Vec<Frame> = wire.iter().map(|(name, _)| bulk_static(name)).collect();
     let int = |n: usize| Frame::Integer(i64::try_from(n).expect("a small limit"));
     let constraints: Vec<(Frame, Frame)> = wire
         .iter()
-        .map(|(name, kind)| {
+        .map(|(name, multiple)| {
             (
                 bulk_static(name),
-                Frame::Map(vec![(
-                    bulk_static("dim_multiple"),
-                    int(kind.required_dim_multiple()),
-                )]),
+                Frame::Map(vec![(bulk_static("dim_multiple"), int(*multiple))]),
             )
         })
         .collect();

@@ -243,7 +243,7 @@ fn anon_key_collides_with_tenant(
 fn anon_forgery_error() -> Frame {
     Frame::Error(
         "ERR key prefix collides with a bound tenant id; \
-         authenticate with HELLO 3 AUTH to use scoped keys"
+         authenticate with HELLO 2|3 AUTH to use scoped keys"
             .into(),
     )
 }
@@ -726,7 +726,15 @@ pub async fn handle_connection_resp3(
                     }
                 }
                 warn!(?peer, "RESP3 parse error: {e}");
-                let err = Frame::Error(format!("ERR protocol: {e}"));
+                // Before authentication on a strict server the answer is the
+                // same NOAUTH every frame gets, not the decoder's diagnosis:
+                // the connection closes either way, and the peer learns
+                // nothing about the wire it did not authenticate for.
+                let err = if must_authenticate_first(authenticated, tenant_backend.as_deref()) {
+                    Refusal::NoAuth.into_frame()
+                } else {
+                    Frame::Error(format!("ERR protocol: {e}"))
+                };
                 let held = decoder.capacity();
                 let _ = flush_reply(
                     &mut stream,
@@ -868,11 +876,14 @@ const NOAUTH_STRICT: &str = "NOAUTH authentication required (server is in strict
 /// frame is gated here, right after it parsed, before the pipelined arm
 /// reserves, spawns or admits it and before the serial arm dispatches it.
 /// On a server whose tenant backend is strict, a connection that has not
-/// authenticated (a verified `HELLO 3 AUTH`) may run nothing but a `HELLO`
-/// that carries `AUTH`: every other command, `GET`, `PING` and
-/// `SKEG.CAPABILITIES` included, a bare `HELLO`, and a frame that did not
-/// parse at all, answer the same `-NOAUTH`, so an unauthenticated peer
-/// learns nothing about the surface, not even which names exist. Found by
+/// authenticated (a verified `HELLO 2|3 AUTH`: the login is accepted on
+/// either protocol version, as Redis accepts it) may run nothing but a
+/// `HELLO` that carries `AUTH`: every other command, `GET`, `PING` and
+/// `SKEG.CAPABILITIES` included, a bare `HELLO`, a command the parser
+/// refuses, and (in the connection loop, through `must_authenticate_first`)
+/// a frame the decoder cannot read, answer the same `-NOAUTH`, so an
+/// unauthenticated peer learns nothing about the surface, not even which
+/// names exist. Found by
 /// review on 34d23e2: the policy was checked inside the `HELLO` handler
 /// only, so a client that never said `HELLO` ran anything as the anonymous
 /// tenant. `authenticated` is a state of its own, not `tenant != ZERO`: a
@@ -882,14 +893,21 @@ fn gate_before_auth(
     authenticated: bool,
     backend: Option<&dyn TenantBackend>,
 ) -> Result<Command, Refusal> {
-    let strict = backend.is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict));
-    if strict && !authenticated {
+    if must_authenticate_first(authenticated, backend) {
         return match parsed {
             Ok(cmd @ Command::Hello(_)) if hello_carries_auth(&cmd) => Ok(cmd),
             _ => Err(Refusal::NoAuth),
         };
     }
     parsed.map_err(Refusal::Parse)
+}
+
+/// A strict backend and no verified login yet: the state in which every
+/// frame but a `HELLO` carrying `AUTH` is `-NOAUTH`, the ones the decoder
+/// could not read included.
+fn must_authenticate_first(authenticated: bool, backend: Option<&dyn TenantBackend>) -> bool {
+    !authenticated
+        && backend.is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict))
 }
 
 fn hello_carries_auth(cmd: &Command) -> bool {
@@ -3181,7 +3199,7 @@ fn skeg_whoami(tenant: TenantId, tenancy_enabled: bool) -> Frame {
 /// command surface gets a stable error rather than an unknown-command
 /// 404.
 fn skeg_auth(_args: &[Bytes]) -> Frame {
-    Frame::Error("ERR SKEG.AUTH is reserved; use HELLO 3 AUTH user pass for now (v0.2)".into())
+    Frame::Error("ERR SKEG.AUTH is reserved; use HELLO 2|3 AUTH user pass for now (v0.2)".into())
 }
 
 /// `SKEG.STATS`: the cache summary line, this process's own cost, then the
@@ -7702,8 +7720,9 @@ mod tests {
             );
         }
         // A bare HELLO learns nothing either; only a HELLO carrying AUTH
-        // passes, and a frame that did not parse gets the same NOAUTH, not
-        // the parse error that would name the surface.
+        // passes, and a command the parser refuses gets the same NOAUTH, not
+        // the parse error that would name the surface (the decoder's own
+        // errors are gated in the connection loop, tested on the process).
         assert!(matches!(
             gate_before_auth(Ok(hello()), false, Some(&*strict)),
             Err(Refusal::NoAuth)

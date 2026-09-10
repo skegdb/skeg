@@ -4,7 +4,7 @@
 //! (`skeg-server-tenant`) can install an implementation of
 //! [`TenantBackend`] via
 //! [`Server::with_tenant_backend`](crate::Server::with_tenant_backend),
-//! at which point the RESP3 handler honours `HELLO 3 AUTH` and scopes
+//! at which point the RESP handler honours `HELLO 2|3 AUTH` and scopes
 //! KV / vector ops per tenant.
 //!
 //! The interface lives here so the public engine has no compile-time

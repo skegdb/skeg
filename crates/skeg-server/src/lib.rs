@@ -182,7 +182,7 @@ impl Server {
 
     /// Install a multi-tenant backend on a server already built by one
     /// of the `bind*` constructors. Builder-style for clarity at the
-    /// call site. When set, the RESP3 handler honours `HELLO 3 AUTH`
+    /// call site. When set, the RESP handler honours `HELLO 2|3 AUTH`
     /// and scopes KV / vector ops by tenant id.
     ///
     /// The backend binds this server to the RESP3 wire. The native protocol

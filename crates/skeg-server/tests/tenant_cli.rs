@@ -438,7 +438,7 @@ fn a_strict_server_answers_noauth_to_everything_but_hello_before_authentication(
 
     // The serial path, on a fresh connection that never said HELLO: a Meta
     // command, data-plane reads and writes, an index command, a bare HELLO,
-    // an unknown name and a frame that does not parse, every one -NOAUTH.
+    // an unknown name and a command the parser refuses, every one -NOAUTH.
     let mut c = Conn::connect(&addr);
     noauth(&c.cmd(&["SKEG.CAPABILITIES"]), "SKEG.CAPABILITIES");
     noauth(&c.cmd(&["GET", "x"]), "GET");
@@ -450,7 +450,7 @@ fn a_strict_server_answers_noauth_to_everything_but_hello_before_authentication(
     noauth(&c.cmd(&["NOSUCHCOMMAND", "x"]), "an unknown command");
     noauth(
         &c.cmd(&["SKEG.STATS", "too", "many"]),
-        "a frame that does not parse",
+        "a command the parser refuses",
     );
     // The pipelined path: two data-plane commands in one write, then a
     // read pipelined in front of the AUTH that would have allowed it.
@@ -506,6 +506,36 @@ fn a_strict_server_answers_noauth_to_everything_but_hello_before_authentication(
     // The state lives on the socket: a new connection starts over.
     let mut fresh = Conn::connect(&addr);
     noauth(&fresh.cmd(&["GET", "mine"]), "GET on a new connection");
+    // A frame the decoder itself cannot read, before authentication: the
+    // same -NOAUTH, then the connection closes as a protocol error always
+    // did; after authentication it is the protocol error it always was.
+    {
+        use std::io::Write;
+        let mut raw = Conn::connect(&addr);
+        raw.sock.write_all(b"!broken\r\n").expect("write");
+        raw.sock.flush().expect("flush");
+        noauth(&raw.line(), "a frame the decoder rejects");
+        assert_eq!(raw.line(), "", "the connection is closed after it");
+    }
+    {
+        use std::io::Write;
+        let mut authed = Conn::connect(&addr);
+        let hello = authed.cmd(&["HELLO", "3", "AUTH", "u", "pw"]);
+        authed.skip_rest_of_frame(&hello);
+        authed.sock.write_all(b"!broken\r\n").expect("write");
+        authed.sock.flush().expect("flush");
+        let reply = authed.line();
+        assert!(reply.starts_with("-ERR protocol"), "after AUTH: {reply}");
+    }
+    // Authentication is `HELLO 2|3 AUTH`: a RESP2 client logs in too, and
+    // gets the seven-field array HELLO 2 always answered.
+    let mut v2 = Conn::connect(&addr);
+    noauth(&v2.cmd(&["GET", "mine"]), "GET on the RESP2 connection");
+    let hello = v2.cmd(&["HELLO", "2", "AUTH", "u", "pw"]);
+    assert_eq!(hello, "*14", "HELLO 2 AUTH answers the flat array: {hello}");
+    v2.skip_rest_of_frame(&hello);
+    assert_eq!(v2.cmd(&["GET", "mine"]), "$1");
+    assert_eq!(v2.line(), "1");
     let _ = child.kill();
     let _ = child.wait();
 
@@ -569,6 +599,17 @@ fn capabilities_report_the_auth_policy_of_the_process() {
     assert!(caps.starts_with('%'), "{caps}");
     let rest = c.rest_of_frame(&caps);
     wants(&rest, "t", "f");
+    // A frame the decoder cannot read, on a lenient server: the protocol
+    // error, never NOAUTH, and the connection closes after it.
+    {
+        use std::io::Write;
+        let mut raw = Conn::connect(&format!("127.0.0.1:{port}"));
+        raw.sock.write_all(b"!broken\r\n").expect("write");
+        raw.sock.flush().expect("flush");
+        let reply = raw.line();
+        assert!(reply.starts_with("-ERR protocol"), "lenient: {reply}");
+        assert_eq!(raw.line(), "", "the connection is closed after it");
+    }
     let _ = child.kill();
     let _ = child.wait();
     // Strict: the same backend, and the map only after AUTH.

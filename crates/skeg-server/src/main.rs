@@ -83,11 +83,13 @@ OPTIONS:
                             `metrics-http` cargo feature (on by default).
                             Default: off. Env: SKEG_METRICS_PORT.
     --tenant-auth <PATH>   Serve the multi-tenant profile against this auth.kdb.
-                            Clients pick their tenant with HELLO 3 AUTH. RESP3
-                            only: with --protocol native this is a startup
-                            error, the native wire has no authentication step.
+                            Clients pick their tenant with HELLO 2|3 AUTH. The
+                            RESP wire only, not the native one: with --protocol
+                            native this is a startup error, the native wire has
+                            no authentication step.
                             Env: SKEG_TENANT_AUTH.
-    --tenant-strict        Reject an anonymous HELLO 3. Without it an
+    --tenant-strict        Answer NOAUTH to every frame but HELLO 2|3 AUTH
+                            until a login is verified. Without it an
                             unauthenticated client is tenant ZERO, which is not
                             a multi-tenant deployment: the bind guard below
                             still applies. Env: SKEG_TENANT_STRICT=1.
@@ -448,7 +450,7 @@ struct Config {
     /// Env var `SKEG_ALLOW_UNAUTHENTICATED_NETWORK`.
     allow_unauthenticated_network: bool,
     /// Path of the `auth.kdb` that turns this into the multi-tenant profile.
-    /// RESP3 only. Env var `SKEG_TENANT_AUTH`.
+    /// The RESP wire only, not the native one. Env var `SKEG_TENANT_AUTH`.
     tenant_auth: Option<String>,
     /// Env var `SKEG_TENANT_STRICT`.
     tenant_strict: bool,

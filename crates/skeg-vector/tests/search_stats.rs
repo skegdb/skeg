@@ -223,3 +223,173 @@ fn a_flat_scan_reports_its_proxy_scan_and_its_rerank_as_separate_phases() {
         "empty: nothing ran"
     );
 }
+
+#[test]
+fn an_unsupported_turboquant_tier_creates_nothing_on_disk() {
+    // The create checks the rule before it touches the directory: an
+    // unsupported `bits` is InvalidInput and the directory stays empty.
+    let tmp = tempfile::TempDir::new().unwrap();
+    for bits in [0u8, 3, 8, 255] {
+        let err = match DiskVamanaIndex::create_empty_with_tier(
+            tmp.path(),
+            DIM,
+            37,
+            QuantKind::TurboQuant { bits },
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("bits {bits} must not create"),
+        };
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "bits {bits}: {err}"
+        );
+        assert!(
+            std::fs::read_dir(tmp.path()).unwrap().next().is_none(),
+            "bits {bits}: nothing written"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "bits")]
+fn an_unsupported_turboquant_tier_does_not_build_a_flat_index() {
+    let _ = FlatIndex::new(DIM, QuantKind::TurboQuant { bits: 3 });
+}
+
+/// Every file under `dir`, with its length and modification time.
+fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64, std::time::SystemTime)> {
+    fn walk(
+        dir: &std::path::Path,
+        out: &mut Vec<(std::path::PathBuf, u64, std::time::SystemTime)>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                walk(&entry.path(), out);
+            } else {
+                out.push((entry.path(), meta.len(), meta.modified().unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn a_reopen_with_a_tier_the_index_cannot_take_is_refused_before_anything_is_built() {
+    // Found by review on 138fba4: the create and the flat constructor
+    // validated, the reopen did not, and an embedder reopening with a
+    // TurboQuant `bits` this build lacks, or with tq1 over a dimension not
+    // divisible by 8, took the process down in the quantizer. The check is
+    // now in the one place every `open_with_tier*` goes through, before any
+    // tier cache or streaming build, and the files stay as they were.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dim = 100; // divisible by 4 and 2, not by 8: tq2 and tq4 open, tq1 does not
+    let mut idx =
+        DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 37, QuantKind::Int8).unwrap();
+    let row: Vec<f32> = (0..dim).map(|d| d as f32 / 100.0 + 0.01).collect();
+    idx.insert(1, &row).unwrap();
+    let job = idx.consolidate_begin().unwrap().unwrap();
+    let built = job.build(tmp.path()).unwrap();
+    idx.consolidate_finish(built).unwrap().expect_clean();
+    drop(idx);
+    let before = snapshot(tmp.path());
+    let refused = [
+        QuantKind::TurboQuant { bits: 0 },
+        QuantKind::TurboQuant { bits: 3 },
+        QuantKind::TurboQuant { bits: 8 },
+        QuantKind::TurboQuant { bits: 9 },
+        QuantKind::TurboQuant { bits: 255 },
+        QuantKind::TurboQuant { bits: 1 },
+    ];
+    for tier in refused {
+        let err = match DiskVamanaIndex::open_with_tier(tmp.path(), tier) {
+            Err(e) => e,
+            Ok(_) => panic!("{tier:?} must not open a {dim}-dim index"),
+        };
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "{tier:?}: {err}"
+        );
+        assert!(
+            err.to_string().contains("bits") || err.to_string().contains("divisible"),
+            "{tier:?}: the refusal names the rule: {err}"
+        );
+    }
+    assert_eq!(
+        snapshot(tmp.path()),
+        before,
+        "a refused open touches nothing"
+    );
+    // The tiers the dimension admits still open.
+    for tier in [
+        QuantKind::Int8,
+        QuantKind::TurboQuant { bits: 2 },
+        QuantKind::TurboQuant { bits: 4 },
+    ] {
+        let opened = DiskVamanaIndex::open_with_tier(tmp.path(), tier)
+            .unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        assert_eq!(opened.len(), 1, "{tier:?}");
+    }
+}
+
+#[test]
+fn a_header_with_a_zero_dimension_is_corrupt_data_not_a_panic() {
+    // Found by review on f128b0b: with the dimension zeroed in graph.vmn and
+    // vectors.bin, `open` reached the int8 builder's assert. A header is
+    // persisted input: zero there is InvalidData, the files stay as they
+    // are, and the process stays up.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut idx =
+        DiskVamanaIndex::create_empty_with_tier(tmp.path(), DIM, 37, QuantKind::Int8).unwrap();
+    idx.insert(1, &vec_for(1)).unwrap();
+    let job = idx.consolidate_begin().unwrap().unwrap();
+    let built = job.build(tmp.path()).unwrap();
+    idx.consolidate_finish(built).unwrap().expect_clean();
+    drop(idx);
+    let base = ["g0", "g1", "."]
+        .iter()
+        .map(|s| tmp.path().join(s))
+        .find(|p| p.join("graph.vmn").exists())
+        .expect("a base slot");
+    for (file, offset) in [("graph.vmn", 12usize), ("vectors.bin", 12usize)] {
+        let path = base.join(file);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    let before = snapshot(tmp.path());
+    for tier in [
+        QuantKind::Int8,
+        QuantKind::TurboQuant { bits: 2 },
+        QuantKind::F32,
+    ] {
+        let err = match DiskVamanaIndex::open_with_tier(tmp.path(), tier) {
+            Err(e) => e,
+            Ok(_) => panic!("{tier:?}: a zero dimension must not open"),
+        };
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "{tier:?}: {err}"
+        );
+        assert!(
+            err.to_string().contains("dim"),
+            "{tier:?}: names the field: {err}"
+        );
+    }
+    let err = DiskVamanaIndex::open(tmp.path())
+        .err()
+        .expect("the default open too");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    assert_eq!(
+        snapshot(tmp.path()),
+        before,
+        "a refused open touches nothing"
+    );
+}

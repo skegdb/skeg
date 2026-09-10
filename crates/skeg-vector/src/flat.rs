@@ -82,10 +82,16 @@ impl FlatIndex {
     ///
     /// # Panics
     ///
-    /// Panics if `dim == 0`.
+    /// Panics if `dim == 0`, or if `kind` cannot quantize vectors of `dim`
+    /// (a TurboQuant `bits` this crate does not implement, or a dimension
+    /// off its packing multiple): the refusal is here, before any row is
+    /// stored, not in the quantizer's assert on the first search.
     #[must_use]
     pub fn new(dim: usize, kind: QuantKind) -> FlatIndex {
         assert!(dim > 0, "dim must be positive");
+        if let Err(reason) = kind.validate_dim(dim) {
+            panic!("{reason}");
+        }
         FlatIndex {
             dim,
             kind,

@@ -107,19 +107,28 @@ pub enum QuantKind {
 
 impl QuantKind {
     /// The number a dimension must be a multiple of for this kind: `8 / bits`
-    /// for TurboQuant (it bit-packs that many codes per byte), `1` for every
-    /// other wire kind. The one source for [`validate_dim`](Self::validate_dim)
-    /// and for what the server tells a client (`SKEG.CAPABILITIES`,
-    /// `kind_constraints`), so the two cannot disagree; swapping two of its
-    /// answers turns a real create red in the server's tests. PQ's own constraint
-    /// (`dim % m`) is not a multiple of a constant and PQ has no wire name;
-    /// it answers `1` here and `validate_dim` still checks it.
+    /// for a supported TurboQuant (1, 2 or 4 bits, packing that many codes
+    /// per byte), `1` for every other wire kind, and `None` for a
+    /// `TurboQuant { bits }` this crate does not implement: the shape is
+    /// public, so 0, 3 or 255 can be written, and the rule says no instead of
+    /// dividing by it (found by review on 0f59d90: 0, 3 and 8 validated as if
+    /// they packed, 9 and 255 panicked on a remainder by zero). The one source
+    /// for [`validate_dim`](Self::validate_dim) and for what the server tells a
+    /// client (`SKEG.CAPABILITIES`, `kind_constraints`), so the two cannot
+    /// disagree; swapping two of its answers turns a real create red in the
+    /// server's tests. PQ's own constraint (`dim % m`) is not a multiple of a
+    /// constant and PQ has no wire name; it answers `1` here and
+    /// `validate_dim` still checks it.
     #[must_use]
-    pub fn required_dim_multiple(self) -> usize {
-        match self {
-            QuantKind::TurboQuant { bits } => 8 / usize::from(bits).max(1),
+    pub fn required_dim_multiple(self) -> Option<std::num::NonZeroUsize> {
+        let multiple = match self {
+            QuantKind::TurboQuant { bits: 1 } => 8,
+            QuantKind::TurboQuant { bits: 2 } => 4,
+            QuantKind::TurboQuant { bits: 4 } => 2,
+            QuantKind::TurboQuant { .. } => return None,
             _ => 1,
-        }
+        };
+        std::num::NonZeroUsize::new(multiple)
     }
 
     /// Check that this kind can quantize vectors of `dim`, so the create path
@@ -133,10 +142,18 @@ impl QuantKind {
     ///
     /// Returns a human-readable reason if `dim` is incompatible with this kind.
     pub fn validate_dim(self, dim: usize) -> Result<(), String> {
+        // Zero divides evenly by everything and quantizes nothing: refused
+        // for every kind before any packing rule is consulted (found by
+        // review on f128b0b: a zeroed header passed the reopen check).
+        if dim == 0 {
+            return Err(format!("{self:?} requires a positive dimension (got 0)"));
+        }
         match self {
             QuantKind::TurboQuant { bits } => {
-                let codes_per_byte = self.required_dim_multiple();
-                if dim % codes_per_byte != 0 {
+                let Some(codes_per_byte) = self.required_dim_multiple() else {
+                    return Err(format!("TurboQuant supports 1, 2 or 4 bits, not {bits}"));
+                };
+                if dim % codes_per_byte.get() != 0 {
                     return Err(format!(
                         "tq{bits} requires a dimension divisible by {codes_per_byte} (got {dim})"
                     ));
@@ -2409,6 +2426,55 @@ mod tests {
         // Non-packed kinds accept any positive dim.
         assert!(QuantKind::Int8.validate_dim(100).is_ok());
         assert!(QuantKind::F32.validate_dim(100).is_ok());
+    }
+
+    #[test]
+    fn unsupported_turboquant_bits_are_refused_before_any_division() {
+        // Found by review on 0f59d90: `required_dim_multiple` divided 8 by
+        // `bits`, so 0, 3 and 8 validated as if they packed, and 9 and 255
+        // panicked on a remainder by zero. `TurboQuant { bits }` is a public
+        // shape; the rule has to say no, not divide.
+        for bits in [0u8, 3, 5, 8, 9, 255] {
+            let kind = QuantKind::TurboQuant { bits };
+            assert_eq!(kind.required_dim_multiple(), None, "bits {bits}");
+            let refused = kind.validate_dim(64).unwrap_err();
+            assert!(
+                refused.contains("bits"),
+                "bits {bits}: names the cause: {refused}"
+            );
+        }
+        for (bits, multiple) in [(1u8, 8usize), (2, 4), (4, 2)] {
+            assert_eq!(
+                QuantKind::TurboQuant { bits }
+                    .required_dim_multiple()
+                    .map(|m| m.get()),
+                Some(multiple)
+            );
+        }
+        for kind in [QuantKind::F32, QuantKind::Int8, QuantKind::Binary] {
+            assert_eq!(kind.required_dim_multiple().map(|m| m.get()), Some(1));
+        }
+    }
+
+    #[test]
+    fn a_dimension_of_zero_is_refused_by_every_kind() {
+        // Found by review on f128b0b: `validate_dim` promised a positive
+        // dimension and answered Ok for zero on every kind (0 % anything is
+        // 0), so a zeroed header passed the reopen check and panicked in
+        // the builder.
+        for kind in [
+            QuantKind::F32,
+            QuantKind::Int8,
+            QuantKind::Binary,
+            QuantKind::TurboQuant { bits: 1 },
+            QuantKind::TurboQuant { bits: 2 },
+            QuantKind::TurboQuant { bits: 4 },
+            QuantKind::TurboQuant { bits: 3 },
+            QuantKind::Pq { m: 4, k: 256 },
+        ] {
+            let refused = kind.validate_dim(0).unwrap_err();
+            assert!(refused.contains("positive"), "{kind:?}: {refused}");
+        }
     }
 
     #[test]

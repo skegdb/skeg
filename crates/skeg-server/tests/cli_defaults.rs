@@ -612,3 +612,27 @@ fn a_serve_process_reports_itself_read_only_and_refuses_the_create_it_still_pars
     let refused = resp(&mut stream, &["SKEG.VINDEX.CREATE", "docs", "4", "disk"]);
     assert!(refused.contains("read-only"), "{refused}");
 }
+
+#[test]
+fn a_frame_the_decoder_cannot_read_is_a_protocol_error_on_a_server_with_no_tenant_backend() {
+    // The third row of the decoder matrix (strict pre-auth: NOAUTH; strict
+    // post-auth and lenient: ERR protocol, in tenant_cli): with no tenant
+    // backend at all the answer is the protocol error, and the connection
+    // closes after it.
+    let (_guard, port) = start_resp3(&[]);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream.write_all(b"!broken\r\n").expect("write");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let mut reply = String::new();
+    stream
+        .read_to_string(&mut reply)
+        .expect("read to the close");
+    assert!(reply.starts_with("-ERR protocol"), "{reply}");
+    assert_eq!(
+        reply.lines().count(),
+        1,
+        "one line, then the close: {reply:?}"
+    );
+}

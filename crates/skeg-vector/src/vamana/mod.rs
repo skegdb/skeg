@@ -1310,6 +1310,27 @@ fn open_segment(
     }
     let n = read_u32(&graph_bytes, 8);
     let dim = read_u32(&graph_bytes, 12) as usize;
+    // The header is persisted input: a zero dimension there is corrupt
+    // data, said as such, before the tier is even consulted.
+    if dim == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt graph.vmn: dim is 0",
+        ));
+    }
+    // The tier is the caller's argument and the dimension is the file's:
+    // a pair the quantizer cannot take is refused here, the one place
+    // every `open_with_tier*` goes through, before any tier cache is read
+    // or written and before any streaming build (found by review on
+    // 138fba4: the create validated, the reopen panicked in the quantizer
+    // for a TurboQuant `bits` this build lacks, or tq1 over a dimension
+    // not divisible by 8).
+    tier.validate_dim(dim).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot open a {dim}-dim index with tier {tier:?}: {e}"),
+        )
+    })?;
     let medoid = read_u32(&graph_bytes, 16);
     let l_search = read_u32(&graph_bytes, 24) as usize;
     if let Err(e) = check_l_search(l_search, false) {
