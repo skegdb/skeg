@@ -640,6 +640,22 @@ impl Config {
             },
         };
 
+        // The engine reads this diagnostic build knob when maintenance makes
+        // a graph. Validate it at startup too: an enormous value sizes one
+        // candidate list per in-flight build point and must not reach an
+        // allocator hours after an otherwise successful start.
+        if let Ok(raw) = std::env::var("SKEG_L_BUILD") {
+            let value = raw
+                .parse::<usize>()
+                .map_err(|_| format!("SKEG_L_BUILD={raw}: not a count"))?;
+            if !(1..=skeg_vector::MAX_L_BUILD).contains(&value) {
+                return Err(format!(
+                    "SKEG_L_BUILD={raw}: expected 1..={}",
+                    skeg_vector::MAX_L_BUILD
+                ));
+            }
+        }
+
         // The native wire has no authentication step and does not scope
         // keys by tenant, so no tenant flag can be honoured on it; checked
         // first so the refusal names the wire.

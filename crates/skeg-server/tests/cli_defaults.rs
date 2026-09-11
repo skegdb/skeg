@@ -48,6 +48,7 @@ fn run(args: &[&str]) -> (bool, String) {
         .env("RUST_LOG", "info")
         .env_remove("SKEG_ADDR")
         .env_remove("SKEG_RESP3_ADDR")
+        .env_remove("SKEG_L_BUILD")
         .output()
         .expect("spawn the server");
     let text =
@@ -118,7 +119,8 @@ fn run_env(args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
         .env("RUST_LOG", "info")
         .env_remove("SKEG_ADDR")
         .env_remove("SKEG_RESP3_ADDR")
-        .env_remove("SKEG_PROTOCOL");
+        .env_remove("SKEG_PROTOCOL")
+        .env_remove("SKEG_L_BUILD");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -413,6 +415,12 @@ fn an_invalid_value_is_a_configuration_error() {
     refused(&[], &[("SKEG_SPEED", "maybe")], &["SKEG_SPEED", "maybe"]);
     refused(&[], &[("SKEG_SHARDS", "some")], &["SKEG_SHARDS", "some"]);
     refused(&[], &[("SKEG_SHARDS", "0")], &["SKEG_SHARDS"]);
+    refused(
+        &[],
+        &[("SKEG_L_BUILD", "8193")],
+        &["SKEG_L_BUILD", "8193", "8192"],
+    );
+    refused(&[], &[("SKEG_L_BUILD", "many")], &["SKEG_L_BUILD", "many"]);
 }
 
 #[test]

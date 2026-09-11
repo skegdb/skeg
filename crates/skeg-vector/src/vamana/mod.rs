@@ -104,6 +104,10 @@ pub type VecId = u32;
 /// Maximum out-degree the `Node` can physically hold.
 const MAX_R: usize = 64;
 
+/// Largest candidate list the graph builder may allocate per in-flight point.
+/// It has the same memory shape as a query beam, so it shares that ceiling.
+pub const MAX_L_BUILD: usize = MAX_L_SEARCH;
+
 /// The largest search list length an index may be created with or opened
 /// at. `L` sizes the walk's candidate list, a `SmallVec::with_capacity(L + 1)`
 /// per segment per search; a request-side clamp bounded what a query could
@@ -314,19 +318,20 @@ fn top_k_signature(list: &SearchList, k: usize) -> u64 {
 /// Tunables for [`VamanaIndex::build`].
 #[derive(Debug, Clone, Copy)]
 pub struct VamanaConfig {
-    /// Max out-degree `R`.
+    /// Max out-degree `R`, in `1..=64` to fit the node representation.
     pub r: usize,
     /// Search-list size during the build. 64 is validated recall- and
     /// latency-neutral vs the old 125 across 100d-3072d and 60k-1.18M (8
-    /// datasets), at ~2.5x faster builds: 125 was over-provisioned.
+    /// datasets), at ~2.5x faster builds: 125 was over-provisioned. Values
+    /// must be in `1..=`[`MAX_L_BUILD`].
     pub l_build: usize,
-    /// Search-list size at query time.
+    /// Search-list size at query time, in `1..=`[`MAX_L_SEARCH`].
     pub l_search: usize,
-    /// Pruning relaxation for pass 1 (aggressive, ~1.0).
+    /// Positive, finite pruning relaxation for pass 1 (aggressive, ~1.0).
     pub alpha1: f32,
-    /// Pruning relaxation for pass 2 (relaxed, ~1.2).
+    /// Positive, finite pruning relaxation for pass 2 (relaxed, ~1.2).
     pub alpha2: f32,
-    /// Sample size for the approximate medoid.
+    /// Positive sample size for the approximate medoid.
     pub medoid_sample: usize,
     /// RNG seed - the build is deterministic given the seed.
     pub seed: u64,
@@ -344,6 +349,42 @@ impl Default for VamanaConfig {
             seed: 0x42,
         }
     }
+}
+
+/// Validate every build knob before a builder allocates graph scratch or
+/// indexes its medoid sample.
+fn check_build_config(config: &VamanaConfig) -> io::Result<()> {
+    check_l_search(config.l_search, false)?;
+    if !(1..=MAX_R).contains(&config.r) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("r must be between 1 and {MAX_R}, got {}", config.r),
+        ));
+    }
+    if !(1..=MAX_L_BUILD).contains(&config.l_build) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "l_build must be between 1 and {MAX_L_BUILD}, got {}",
+                config.l_build
+            ),
+        ));
+    }
+    if config.medoid_sample == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "medoid_sample must be positive",
+        ));
+    }
+    for (name, alpha) in [("alpha1", config.alpha1), ("alpha2", config.alpha2)] {
+        if !alpha.is_finite() || alpha <= 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name} must be positive and finite, got {alpha:?}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Build config for DiskVamana's internal rebuilds (flush, consolidate). The
@@ -547,10 +588,9 @@ impl VamanaIndex {
     /// # Panics
     ///
     /// Panics if `dim` is outside `1..=`[`MAX_VECTOR_DIM`], if
-    /// `vectors.len()` is not `ids.len() * dim`, if `ids` is empty, or if
-    /// `config.l_search` is outside `1..=MAX_L_SEARCH`
-    /// ([`try_build`](Self::try_build) returns the bounded configuration
-    /// errors instead).
+    /// `vectors.len()` is not `ids.len() * dim`, if `ids` is empty, or if a
+    /// [`VamanaConfig`] bound is invalid ([`try_build`](Self::try_build)
+    /// returns the bounded configuration errors instead).
     #[must_use]
     pub fn build(
         vectors: Vec<f32>,
@@ -562,15 +602,14 @@ impl VamanaIndex {
     }
 
     /// [`build`](Self::build) that returns the configuration error instead
-    /// of panicking: `config.l_search` outside `1..=`[`MAX_L_SEARCH`] or a
-    /// dimension above [`MAX_VECTOR_DIM`] is `InvalidInput` before graph
-    /// storage is built, so an index this crate builds is always one it will
+    /// of panicking. Bounds are checked before graph storage is built, so an
+    /// index this crate builds is always one it will
     /// [`open`](DiskVamanaIndex::open).
     ///
     /// # Errors
     ///
-    /// `InvalidInput` when `config.l_search` is outside `1..=MAX_L_SEARCH` or
-    /// `dim` is above [`MAX_VECTOR_DIM`].
+    /// `InvalidInput` when a [`VamanaConfig`] field or `dim` is outside its
+    /// documented bounds.
     ///
     /// # Panics
     ///
@@ -582,7 +621,7 @@ impl VamanaIndex {
         dim: usize,
         config: &VamanaConfig,
     ) -> io::Result<VamanaIndex> {
-        check_l_search(config.l_search, false)?;
+        check_build_config(config)?;
         let source = InMemoryVectorSource::new(vectors, dim);
         VamanaIndex::try_build_from_source_with_metric(Box::new(source), None, ids, config)
     }
@@ -595,9 +634,8 @@ impl VamanaIndex {
     ///
     /// # Panics
     ///
-    /// Panics if `config.l_search` is outside `1..=MAX_L_SEARCH` or `dim` is
-    /// outside `1..=`[`MAX_VECTOR_DIM`], before the dataset is read, and for
-    /// the inputs
+    /// Panics if a [`VamanaConfig`] bound is invalid or `dim` is outside
+    /// `1..=`[`MAX_VECTOR_DIM`], before the dataset is read, and for the inputs
     /// [`build_from_source_with_metric`](Self::build_from_source_with_metric)
     /// rejects.
     #[must_use]
@@ -609,7 +647,7 @@ impl VamanaIndex {
     ) -> VamanaIndex {
         // The shared check runs again in the root build; here it runs before
         // the metric pass rotates and sign-quantises the whole dataset.
-        check_l_search(config.l_search, false).unwrap_or_else(|e| panic!("{e}"));
+        check_build_config(config).unwrap_or_else(|e| panic!("{e}"));
         QuantKind::TurboQuant { bits: 1 }
             .validate_dim(dim)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -627,8 +665,8 @@ impl VamanaIndex {
     /// # Panics
     ///
     /// Panics if `ids` is empty, if `source.len()` does not equal `ids.len()`,
-    /// if the source dimension is outside `1..=`[`MAX_VECTOR_DIM`], or if
-    /// `config.l_search` is outside `1..=MAX_L_SEARCH`.
+    /// if the source dimension is outside `1..=`[`MAX_VECTOR_DIM`], or if a
+    /// [`VamanaConfig`] bound is invalid.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)] // a >4-billion-vector index is out of scope
     pub fn build_from_source(
@@ -651,8 +689,7 @@ impl VamanaIndex {
     ///
     /// Panics if `ids` is empty, if the sources' lengths differ from
     /// `ids.len()`, if the source dimension is outside
-    /// `1..=`[`MAX_VECTOR_DIM`], or if `config.l_search` is outside
-    /// `1..=MAX_L_SEARCH`.
+    /// `1..=`[`MAX_VECTOR_DIM`], or if a [`VamanaConfig`] bound is invalid.
     #[must_use]
     pub fn build_from_source_with_metric(
         vectors: Box<dyn VectorSource>,
@@ -670,8 +707,8 @@ impl VamanaIndex {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` when `config.l_search` is outside `1..=MAX_L_SEARCH` or
-    /// the source dimension is outside `1..=`[`MAX_VECTOR_DIM`].
+    /// `InvalidInput` when a [`VamanaConfig`] field or the source dimension is
+    /// outside its documented bounds.
     ///
     /// # Panics
     ///
@@ -683,7 +720,7 @@ impl VamanaIndex {
         ids: Vec<u64>,
         config: &VamanaConfig,
     ) -> io::Result<VamanaIndex> {
-        check_l_search(config.l_search, false)?;
+        check_build_config(config)?;
         assert!(!ids.is_empty(), "Vamana needs at least one vector");
         assert_eq!(vectors.len(), ids.len(), "source/ids length mismatch");
         if let Some(m) = &metric {

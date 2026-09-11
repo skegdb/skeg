@@ -373,6 +373,7 @@ pub(super) fn disk_build_config(l_search: usize) -> VamanaConfig {
     if let Some(l) = std::env::var("SKEG_L_BUILD")
         .ok()
         .and_then(|s| s.parse().ok())
+        .filter(|&l| (1..=super::MAX_L_BUILD).contains(&l))
     {
         cfg.l_build = l;
     }
