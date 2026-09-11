@@ -25,7 +25,8 @@ use super::{
 };
 
 impl DiskVamanaIndex {
-    /// Approximate top-`k` `(id, cosine)` for `query`. A graph walk over the
+    /// Approximate top-`k` `(id, cosine)` for `query`. A `k` above the live row
+    /// count is clamped before any beam or re-rank budget is sized. A graph walk over the
     /// main index (int8 tier in RAM) plus a flat scan of the delta; survivors
     /// are re-ranked with exact f32 cosine - main vectors from disk, delta
     /// vectors from RAM. Tombstoned and delta-shadowed ids are filtered out.
@@ -272,6 +273,7 @@ impl DiskVamanaIndex {
             // Nothing ran: nothing to publish, and no stats to claim it.
             return Ok((Vec::new(), None));
         }
+        let k = k.min(self.live_count);
         let mut scored: Vec<(OrderedFloat<f32>, u64)> = Vec::new();
 
         // Graph walk over every segment (the base plus any LSM runs); each
@@ -290,9 +292,11 @@ impl DiskVamanaIndex {
             r.max(k)
         } else if filtered {
             if dense {
-                ((k as f32 / selectivity).ceil() as usize * 2).clamp(64, 1024)
+                ((k as f32 / selectivity).ceil() as usize)
+                    .saturating_mul(2)
+                    .clamp(64, 1024)
             } else {
-                (k * rerank_mult()).max(rerank_floor())
+                k.saturating_mul(rerank_mult()).max(rerank_floor())
             }
         } else {
             // Default disk-rerank budget. k*8 (not k*4): the rerank budget, not
@@ -309,8 +313,9 @@ impl DiskVamanaIndex {
             // tail under concurrency. SKEG_RERANK_MULT exists to re-run the
             // gate with the fan-out in the picture; the default stays 8 until
             // a measurement moves it.
-            (k * rerank_mult()).max(rerank_floor())
-        };
+            k.saturating_mul(rerank_mult()).max(rerank_floor())
+        }
+        .min(self.live_count);
         stats.rerank_budget = rerank as u64;
         let sketch = query_sketch(query);
         let phase_t0 = Instant::now();
@@ -331,12 +336,15 @@ impl DiskVamanaIndex {
             let walk_base = if seg_idx == 0 {
                 self.effective_l_search(l_search)
             } else {
-                (k * 4).max(16)
+                k.saturating_mul(4).max(16)
             };
             // A sparse filtered walk oversamples the frontier so the post-filter
             // still leaves enough matches; a dense or plain walk does not.
             let list_size = if filtered && !dense {
-                (walk_base.max(k) * FILTER_OVERSAMPLE).min(seg.main_n as usize)
+                walk_base
+                    .max(k)
+                    .saturating_mul(FILTER_OVERSAMPLE)
+                    .min(seg.main_n as usize)
             } else {
                 walk_base.max(k)
             };

@@ -393,7 +393,8 @@ impl FlatIndex {
         crate::LiveSample { ids, visited }
     }
 
-    /// Top-`k` `(id, cosine)` matches for `query`, highest cosine first.
+    /// Top-`k` `(id, cosine)` matches for `query`, highest cosine first. A `k`
+    /// above the live row count is clamped before any heap is sized.
     ///
     /// # Panics
     ///
@@ -425,6 +426,7 @@ impl FlatIndex {
         if k == 0 || self.live_count == 0 {
             return (Vec::new(), None);
         }
+        let k = k.min(self.live_count);
         let mut stats = SearchStats {
             plan: SearchPlan::FlatScan,
             ..SearchStats::default()
@@ -712,7 +714,8 @@ impl FlatIndex {
         F: FnMut(usize) -> K,
     {
         // Bounded min-heap: the root is the weakest of the current best `k`.
-        let mut heap: BinaryHeap<Reverse<(K, usize)>> = BinaryHeap::with_capacity(k + 1);
+        let mut heap: BinaryHeap<Reverse<(K, usize)>> =
+            BinaryHeap::with_capacity(k.saturating_add(1));
         for row in self.live.ones() {
             let entry = Reverse((key(row), row));
             if heap.len() < k {

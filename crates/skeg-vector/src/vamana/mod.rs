@@ -838,7 +838,8 @@ impl VamanaIndex {
         self.nodes[id as usize].slice()
     }
 
-    /// Approximate top-`k` `(id, cosine)` for `query`, highest cosine first.
+    /// Approximate top-`k` `(id, cosine)` for `query`, highest cosine first. A
+    /// `k` above the row count is clamped before any search list is sized.
     ///
     /// # Panics
     ///
@@ -849,13 +850,14 @@ impl VamanaIndex {
         if self.n == 0 || k == 0 {
             return Vec::new();
         }
+        let k = k.min(self.n as usize);
         let list_size = self.l_search.max(k);
         let mut visited = VisitedBitset::new(self.n as usize);
         let mut seen = VisitedBitset::new(self.n as usize);
         // Track top-(k*4) in the signature, not top-k: candidates just below
         // the top-k can still reshuffle while the head is stable. Mirrors
         // the disk path which gates on the re-rank pool (also k*4).
-        let sig_k = (k * 4).max(32).min(list_size);
+        let sig_k = k.saturating_mul(4).max(32).min(list_size);
         let early = speed_enabled().then_some(EarlyTerm {
             k: sig_k,
             window: speed_window(),
