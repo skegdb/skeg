@@ -708,7 +708,7 @@ pub(in crate::shard) async fn on_index_stats(cx: WorkerCx<'_>) -> ShardResp {
     // the shard's runtime . The mirror is
     // rewritten at every write guard's release, so it follows every
     // mutation; an index whose lock is held right now is reported as of
-    // the guard's acquisition, marked busy and not evictable this tick,
+    // the previous write release, marked busy and not evictable this tick,
     // and still counted (left out,
     // the resident total read zero; snapshotted only when free, it
     // under-counted by two orders of magnitude).

@@ -287,14 +287,11 @@ impl IndexLock {
         }
     }
 
-    /// Whether a writer holds the lock, or is queued for it behind readers
-    /// (parking_lot sets its writer bit before the readers drain, and the
-    /// flag reads that bit): a search walk, an insert, a maintenance swap.
-    /// Either way the index is in use, nothing has been mutated that the
-    /// mirror does not know, and the lock is not to be waited on by the
-    /// shard's runtime.
+    /// Whether any operation holds the lock. A reader also keeps the entry in
+    /// use and makes an eviction refuse it, even though it cannot change the
+    /// mirrored values.
     pub(super) fn is_busy(&self) -> bool {
-        self.inner.is_locked_exclusive()
+        self.inner.is_locked()
     }
 
     /// Stamp this index as accessed now.
@@ -371,5 +368,28 @@ impl Drop for IndexWriteGuard<'_> {
             drop(guard);
         }
         self.lock.released.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IndexLock;
+    use crate::shard::{VectorBackend, Vindex};
+    use skeg_vector::{FlatIndex, QuantKind};
+
+    #[test]
+    fn a_read_in_progress_is_busy_for_eviction() {
+        let lock = IndexLock::new(
+            "read-busy",
+            Vindex::new(
+                VectorBackend::Flat(Box::new(FlatIndex::new(4, QuantKind::F32))),
+                0,
+            ),
+        );
+        let _read = lock.read();
+        assert!(
+            lock.is_busy(),
+            "a read guard keeps the index in use and eviction must refuse it"
+        );
     }
 }

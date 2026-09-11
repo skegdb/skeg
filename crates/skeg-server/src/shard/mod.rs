@@ -398,9 +398,9 @@ pub(crate) struct ShardIndexStats {
     last_access_ms: u64,
     vectors: usize,
     evictable: bool,
-    /// A write guard was held when the row was read (a search walk holds
-    /// one for its whole duration): `resident_bytes` and `vectors` are as
-    /// of the guard's acquisition, the RAM is held and counted, and the
+    /// A guard was held when the row was read (a search walk holds a write
+    /// guard for its whole duration): `resident_bytes` and `vectors` are as
+    /// of the previous write release, the RAM is held and counted, and the
     /// index is not evictable this tick.
     busy: bool,
 }
@@ -4471,12 +4471,12 @@ pub struct IndexStat {
     pub vectors: usize,
     /// True if the fragment can be evicted and lazily reopened (disk-backed).
     pub evictable: bool,
-    /// A write lock on the fragment was held when this row was read (a
-    /// search walk holds one for its whole duration): `resident_bytes` and
-    /// `vectors` are as of that lock's acquisition, bounded by one
-    /// operation and never older; `last_access_ms` is always current; the
-    /// RAM is held and counted; `evictable` is false for this tick, and an
-    /// eviction of the fragment answers `Busy`.
+    /// A read or write lock on the fragment was held when this row was read
+    /// (a search walk holds a write guard for its whole duration):
+    /// `resident_bytes` and `vectors` are as of the previous write release,
+    /// bounded by one mutation and never older; `last_access_ms` is always
+    /// current; the RAM is held and counted; `evictable` is false for this
+    /// tick, and an eviction of the fragment answers `Busy`.
     pub busy: bool,
 }
 
