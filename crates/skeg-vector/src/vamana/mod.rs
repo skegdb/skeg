@@ -93,7 +93,7 @@ use smallvec::SmallVec;
 
 use crate::VectorVersion;
 use crate::ivf_router::IvfRouter;
-use crate::quant::{QuantKind, QuantizedVectors, Tq1ProxyMode};
+use crate::quant::{MAX_VECTOR_DIM, QuantKind, QuantizedVectors, Tq1ProxyMode};
 use crate::source::{InMemoryVectorSource, VectorSource};
 use crate::tq1_control::Tq1ProxyController;
 use crate::visited::VisitedBitset;
@@ -546,9 +546,11 @@ impl VamanaIndex {
     ///
     /// # Panics
     ///
-    /// Panics if `dim == 0`, if `vectors.len()` is not `ids.len() * dim`, if
-    /// `ids` is empty, or if `config.l_search` is outside `1..=MAX_L_SEARCH`
-    /// ([`try_build`](Self::try_build) returns that last one instead).
+    /// Panics if `dim` is outside `1..=`[`MAX_VECTOR_DIM`], if
+    /// `vectors.len()` is not `ids.len() * dim`, if `ids` is empty, or if
+    /// `config.l_search` is outside `1..=MAX_L_SEARCH`
+    /// ([`try_build`](Self::try_build) returns the bounded configuration
+    /// errors instead).
     #[must_use]
     pub fn build(
         vectors: Vec<f32>,
@@ -560,13 +562,15 @@ impl VamanaIndex {
     }
 
     /// [`build`](Self::build) that returns the configuration error instead
-    /// of panicking: `config.l_search` outside `1..=`[`MAX_L_SEARCH`] is
-    /// `InvalidInput` before anything is built, so an index this crate
-    /// builds is always one it will [`open`](DiskVamanaIndex::open).
+    /// of panicking: `config.l_search` outside `1..=`[`MAX_L_SEARCH`] or a
+    /// dimension above [`MAX_VECTOR_DIM`] is `InvalidInput` before graph
+    /// storage is built, so an index this crate builds is always one it will
+    /// [`open`](DiskVamanaIndex::open).
     ///
     /// # Errors
     ///
-    /// `InvalidInput` when `config.l_search` is outside `1..=MAX_L_SEARCH`.
+    /// `InvalidInput` when `config.l_search` is outside `1..=MAX_L_SEARCH` or
+    /// `dim` is above [`MAX_VECTOR_DIM`].
     ///
     /// # Panics
     ///
@@ -591,8 +595,9 @@ impl VamanaIndex {
     ///
     /// # Panics
     ///
-    /// Panics if `config.l_search` is outside `1..=MAX_L_SEARCH`, before the
-    /// dataset is read, and for the inputs
+    /// Panics if `config.l_search` is outside `1..=MAX_L_SEARCH` or `dim` is
+    /// outside `1..=`[`MAX_VECTOR_DIM`], before the dataset is read, and for
+    /// the inputs
     /// [`build_from_source_with_metric`](Self::build_from_source_with_metric)
     /// rejects.
     #[must_use]
@@ -605,6 +610,9 @@ impl VamanaIndex {
         // The shared check runs again in the root build; here it runs before
         // the metric pass rotates and sign-quantises the whole dataset.
         check_l_search(config.l_search, false).unwrap_or_else(|e| panic!("{e}"));
+        QuantKind::TurboQuant { bits: 1 }
+            .validate_dim(dim)
+            .unwrap_or_else(|e| panic!("{e}"));
         let metric = crate::quant::tq1_sign_metric_vectors(&vectors, ids.len(), dim);
         let storage: Box<dyn VectorSource> = Box::new(InMemoryVectorSource::new(vectors, dim));
         let metric_src: Box<dyn VectorSource> = Box::new(InMemoryVectorSource::new(metric, dim));
@@ -619,7 +627,8 @@ impl VamanaIndex {
     /// # Panics
     ///
     /// Panics if `ids` is empty, if `source.len()` does not equal `ids.len()`,
-    /// or if `config.l_search` is outside `1..=MAX_L_SEARCH`.
+    /// if the source dimension is outside `1..=`[`MAX_VECTOR_DIM`], or if
+    /// `config.l_search` is outside `1..=MAX_L_SEARCH`.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)] // a >4-billion-vector index is out of scope
     pub fn build_from_source(
@@ -641,7 +650,9 @@ impl VamanaIndex {
     /// # Panics
     ///
     /// Panics if `ids` is empty, if the sources' lengths differ from
-    /// `ids.len()`, or if `config.l_search` is outside `1..=MAX_L_SEARCH`.
+    /// `ids.len()`, if the source dimension is outside
+    /// `1..=`[`MAX_VECTOR_DIM`], or if `config.l_search` is outside
+    /// `1..=MAX_L_SEARCH`.
     #[must_use]
     pub fn build_from_source_with_metric(
         vectors: Box<dyn VectorSource>,
@@ -659,7 +670,8 @@ impl VamanaIndex {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` when `config.l_search` is outside `1..=MAX_L_SEARCH`.
+    /// `InvalidInput` when `config.l_search` is outside `1..=MAX_L_SEARCH` or
+    /// the source dimension is outside `1..=`[`MAX_VECTOR_DIM`].
     ///
     /// # Panics
     ///
@@ -678,6 +690,9 @@ impl VamanaIndex {
             assert_eq!(m.len(), ids.len(), "metric/ids length mismatch");
         }
         let dim = vectors.dim();
+        QuantKind::F32
+            .validate_dim(dim)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let n = ids.len() as u32;
         // Edge selection reads `metric_src`; the index keeps `vectors` for rerank.
         let metric_src: &dyn VectorSource = metric.as_deref().unwrap_or(&*vectors);
@@ -1078,7 +1093,7 @@ fn new_entry_cache() -> Option<std::sync::Mutex<EntrySlotCache>> {
 /// the live slot. A consolidate builds the new base in the OTHER slot, fsyncs
 /// it, then flips `CURRENT` with one atomic rename - so a crash mid-swap
 /// leaves the old base whole under the old pointer, never a torn mix of two
-/// generations' files (review P0). Indexes written before this scheme have no
+/// generations' files. Indexes written before this scheme have no
 /// `CURRENT` and keep their base flat in the vindex dir; that stays readable.
 const CURRENT_FILE: &str = "CURRENT";
 
@@ -1318,13 +1333,18 @@ fn open_segment(
             "corrupt graph.vmn: dim is 0",
         ));
     }
+    if dim > MAX_VECTOR_DIM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt graph.vmn: dim {dim} exceeds the engine limit {MAX_VECTOR_DIM}"),
+        ));
+    }
     // The tier is the caller's argument and the dimension is the file's:
     // a pair the quantizer cannot take is refused here, the one place
     // every `open_with_tier*` goes through, before any tier cache is read
-    // or written and before any streaming build (found by review on
-    // 138fba4: the create validated, the reopen panicked in the quantizer
-    // for a TurboQuant `bits` this build lacks, or tq1 over a dimension
-    // not divisible by 8).
+    // or written and before any streaming build: a `bits` this build lacks,
+    // or tq1 over a dimension not divisible by 8, is an error here and not a
+    // panic deeper in the quantizer.
     tier.validate_dim(dim).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2877,11 +2897,9 @@ impl DiskVamanaIndex {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if the directory or files cannot be written.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `dim == 0`.
+    /// Returns `InvalidInput` if `dim` is outside
+    /// `1..=`[`MAX_VECTOR_DIM`] or `l_search` is invalid; otherwise returns an
+    /// I/O error if the directory or files cannot be written.
     pub fn create_empty(dir: &Path, dim: usize, l_search: usize) -> io::Result<DiskVamanaIndex> {
         Self::create_empty_with_tier(dir, dim, l_search, QuantKind::Int8)
     }
@@ -2893,7 +2911,8 @@ impl DiskVamanaIndex {
     ///
     /// # Errors
     ///
-    /// I/O errors writing the initial files.
+    /// `InvalidInput` if `dim` is outside `1..=`[`MAX_VECTOR_DIM`] or is not
+    /// packable by `tier`; otherwise I/O errors writing the initial files.
     pub fn create_empty_with_tier(
         dir: &Path,
         dim: usize,
@@ -3083,9 +3102,15 @@ impl DiskVamanaIndex {
         // still searched, and is not freed until `flush_finish`. An operator
         // watching for a memory problem saw it go down when it went up, and a
         // budget derived from it would admit against memory already committed.
-        let vec_bytes =
-            |m: &AHashMap<u64, Vec<f32>>| -> usize { m.values().map(|v| v.len() * 4 + 24).sum() };
-        let delta_bytes = vec_bytes(&self.delta) + vec_bytes(&self.flushing);
+        //
+        // O(1), not a walk of the delta: every row in either buffer is
+        // exactly `dim` floats (`insert` refuses any other length), so the
+        // sum over the rows is the row count times one row's size. This is
+        // read at every release of the server's write lock on the index,
+        // where walking a delta at the flush threshold would cost about
+        // 10 us per insert and grow with the delta.
+        let row_bytes = self.dim * std::mem::size_of::<f32>() + 24;
+        let delta_bytes = (self.delta.len() + self.flushing.len()) * row_bytes;
         let seg_bytes = |s: &Segment| {
             s.nodes.len() * std::mem::size_of::<Node>()
                 + s.ids.len() * std::mem::size_of::<u64>()
@@ -3775,6 +3800,36 @@ impl DiskVamanaIndex {
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // test sizes are tiny
 mod tests {
+
+    /// `resident_bytes` counts the delta by row count, not by walking it:
+    /// exact because every row is `dim` floats, and O(1) because the
+    /// server reads it at every release of its write lock on the index.
+    #[test]
+    fn resident_bytes_counts_the_delta_without_walking_it() {
+        use super::*;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dim = 16;
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            tmp.path(),
+            dim,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
+        idx.set_auto_flush(false);
+        let empty = idx.resident_bytes();
+        for id in 0..37u64 {
+            idx.insert(id, &vec![id as f32; dim]).unwrap();
+        }
+        let walked: usize = idx
+            .delta
+            .values()
+            .chain(idx.flushing.values())
+            .map(|v| v.len() * 4 + 24)
+            .sum();
+        assert_eq!(walked, 37 * (dim * 4 + 24));
+        assert_eq!(idx.resident_bytes() - empty, walked);
+    }
 
     #[test]
     fn maintenance_build_directories_survive_only_successful_builds() {

@@ -350,7 +350,7 @@ impl AdmissionError {
 // causing it at whatever rate it can send. Logging one line per refusal turns
 // a 54-byte request into ~119 bytes of log: measured on this branch's own
 // path, one anonymous connection produced 36 832 refusals/s = 4.38 MB/s of
-// log, 2.2x amplification over the bytes it sent (audit/22 A1, 2026-09-04).
+// log, 2.2x amplification over the bytes it sent.
 // The refusals are already counted, and a counter costs one atomic per
 // refusal however fast they arrive; the log is the channel that does not
 // bound itself.
@@ -1061,7 +1061,7 @@ mod tests {
         assert_eq!(e.wire_message(), format!("ERR {e}"));
     }
 
-    // ── the log is a bounded resource (audit/22 A1) ─────────────────────
+    // ── the log is a bounded resource ─────────────────────
 
     /// One shout per kind per window, and the kinds are independent.
     ///
@@ -1160,7 +1160,7 @@ mod tests {
         assert_eq!(REFUSAL_KINDS, KIND_INVALID_REQUEST + 1);
     }
 
-    /// audit/17 A2: this refusal used to leave `stage_payload_blob` as
+    /// This refusal must not leave `stage_payload_blob` as
     /// `ShardError::Storage("vset payload failed: tenant disk quota
     /// exceeded")` - a lowercase message the smuggled-refusal guard could not
     /// catch, and on the native wire an `ErrCode::Internal` indistinguishable

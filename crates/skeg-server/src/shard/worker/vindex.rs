@@ -2,19 +2,19 @@
 //! evict, the registry snapshot, and the three small questions the
 //! coordinator asks (wants IVF, payload loaded, index stats). Each is the
 //! arm of `process` it came from, body unchanged, certified against
-//! 4dad6de in the commit that cut it.
+//! the pre-split revision in the commit that cut it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
 use skeg_vector::{DiskVamanaIndex, FlatIndex, QuantKind};
 
 use super::super::{
-    BlobScope, DropCredit, IndexGeneration, MaintenanceOutcome, ShardError, ShardResp,
-    VectorBackend, Vindex, VindexInfoAnswer, VindexInfoRow, VindexPresence, VindexRow, drop_vindex,
-    get_or_reopen, persist_registry, read_payload_blob, read_registry,
-    snapshot_and_payload_indexes, tenant_of_scoped_index, try_off_thread_maintenance,
+    BlobScope, DropCredit, IdentityAnswer, IndexGeneration, MaintenanceOutcome, ReopenFailure,
+    ShardError, ShardIndexStats, ShardResp, VectorBackend, VectorEntry, Vindex, VindexInfoAnswer,
+    VindexInfoRow, VindexPresence, VindexRow, drop_vindex, get_or_reopen, persist_registry,
+    read_payload_blob, read_registry, snapshot_and_payload_indexes, tenant_of_scoped_index,
+    try_off_thread_maintenance,
 };
 use super::WorkerCx;
 
@@ -39,10 +39,29 @@ pub(in crate::shard) async fn on_vindex_exists(cx: WorkerCx<'_>, name: String) -
     ShardResp::VindexExists(match read_registry(dir) {
         Ok(entries) if entries.iter().any(|e| e.name == name) => VindexPresence::Present,
         Ok(_) => VindexPresence::Absent,
-        Err(e) => VindexPresence::Unreadable(format!(
-            "vindex registry unreadable, so whether '{name}' is here is unknown: {e}"
+        Err(e) => VindexPresence::Unreadable(ReopenFailure::state_unknown(
+            &name,
+            format!("registry unreadable: {e}"),
         )),
     })
+}
+
+/// `VindexIdentity` on this shard: the identity of this shard's copy of
+/// `name`, from the identity catalogue alone. A registered index is in it
+/// from the start (every registry entry is opened at start, fail-closed)
+/// or from its create, until its drop; so "absent" here is "not held on
+/// this shard". No file is read (the earlier probe read the registry and
+/// the base graph header would put filesystem latency on the shard's
+/// single-threaded runtime, and no per-index lock is taken: a search walk
+/// holds that lock for its whole duration. What this cannot
+/// see, by decision: damage to an evicted copy's files,
+/// which surfaces when that copy is searched.
+pub(in crate::shard) fn on_vindex_identity(cx: WorkerCx<'_>, name: &str) -> ShardResp {
+    let WorkerCx { catalogue, .. } = cx;
+    match catalogue.read().get(name) {
+        Some(identity) => ShardResp::VindexIdentity(IdentityAnswer::Present(*identity)),
+        None => ShardResp::VindexIdentity(IdentityAnswer::Absent),
+    }
 }
 
 /// `SKEG.VINDEX.INFO` on this shard.
@@ -67,26 +86,21 @@ pub(in crate::shard) async fn on_vindex_info(
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
-    let Some(arc) = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await
-    else {
-        // Absent, or present and unopenable? The catalogue decides, the
-        // same way a drop and LiveIds decide it: `get_or_reopen` gives the
-        // same `None` for both, and only one of them is "not found".
-        return ShardResp::VindexInfo(match read_registry(dir) {
-            Ok(entries) if entries.iter().any(|e| e.name == name) => VindexInfoAnswer::Unreadable(
-                format!("vindex '{name}' is registered on this shard and did not open"),
-            ),
-            Ok(_) => VindexInfoAnswer::Absent,
-            Err(e) => VindexInfoAnswer::Unreadable(format!(
-                "vindex registry unreadable, so whether '{name}' is here is unknown: {e}"
-            )),
-        });
+    let arc = match get_or_reopen(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Ok(Some(arc)) => arc,
+        Ok(None) => return ShardResp::VindexInfo(VindexInfoAnswer::Absent),
+        Err(why) => return ShardResp::VindexInfo(VindexInfoAnswer::Unreadable(why)),
     };
     let (mut row, generation, sample, base_written) = {
-        let idx = arc.read();
+        let idx = arc.read_async().await;
         let backend = &idx.backend;
         let (r, l, base_written) = match backend {
             VectorBackend::Disk(d) => (
@@ -133,8 +147,9 @@ pub(in crate::shard) async fn on_vindex_info(
             .map_or(0, |d| d.as_millis() as u64),
         Ok(_) => 0,
         Err(e) => {
-            return ShardResp::VindexInfo(VindexInfoAnswer::Unreadable(format!(
-                "vindex '{name}': the base graph's metadata cannot be read: {e}"
+            return ShardResp::VindexInfo(VindexInfoAnswer::Unreadable(ReopenFailure::unreadable(
+                &name,
+                format!("the base graph's metadata cannot be read: {e}"),
             )));
         }
     };
@@ -247,6 +262,7 @@ pub(in crate::shard) async fn on_vindex_create(
 ) -> ShardResp {
     let WorkerCx {
         vindexes,
+        catalogue,
         dir,
         memory,
         ..
@@ -292,24 +308,30 @@ pub(in crate::shard) async fn on_vindex_create(
                     match DiskVamanaIndex::create_empty_with_tier(&vdir, dim, l_search, tier) {
                         Ok(mut idx) => {
                             idx.set_auto_flush(false); // flushed off-thread by the loop
-                            e.insert(Arc::new(RwLock::new(Vindex::new_at(
-                                VectorBackend::Disk(Box::new(idx)),
-                                kind,
-                                generation,
-                                Arc::clone(memory),
-                            ))));
+                            e.insert(Arc::new(crate::shard::index_lock::IndexLock::new(
+                                &created_name,
+                                Vindex::new_at(
+                                    VectorBackend::Disk(Box::new(idx)),
+                                    kind,
+                                    generation,
+                                    Arc::clone(memory),
+                                ),
+                            )));
                             Ok(true)
                         }
                         Err(err) => Err(format!("vindex disk create failed: {err}")),
                     }
                 }
             } else {
-                e.insert(Arc::new(RwLock::new(Vindex::new_at(
-                    VectorBackend::Flat(Box::new(FlatIndex::new(dim, kind))),
-                    kind.to_wire().unwrap_or(0),
-                    generation,
-                    Arc::clone(memory),
-                ))));
+                e.insert(Arc::new(crate::shard::index_lock::IndexLock::new(
+                    &created_name,
+                    Vindex::new_at(
+                        VectorBackend::Flat(Box::new(FlatIndex::new(dim, kind))),
+                        kind.to_wire().unwrap_or(0),
+                        generation,
+                        Arc::clone(memory),
+                    ),
+                )));
                 Ok(false)
             }
         }
@@ -324,8 +346,24 @@ pub(in crate::shard) async fn on_vindex_create(
         // The in-memory entry is rolled back too. Leaving it would
         // serve an index this open can see and the next one cannot.
         Ok(created_disk) => {
-            if created_disk && let Err(e) = persist_registry(dir, vindexes) {
+            // The identity enters the catalogue BEFORE the commit: the
+            // catalogue is what the registry is written from. The entry was
+            // inserted a moment ago and no task has run since (no await on
+            // this single-threaded runtime), so nothing holds its lock.
+            let identity = vindexes
+                .read()
+                .get(&created_name)
+                .map(|entry| entry.read().identity());
+            let Some(identity) = identity else {
+                // Removed by a concurrent drop before this ran: the drop's
+                // own commit already answers for the name.
+                return ShardResp::Done;
+            };
+            catalogue.write().insert(created_name.clone(), identity);
+            if created_disk && let Err(e) = persist_registry(dir, catalogue) {
+                // Not committed, so not held: out of both.
                 vindexes.write().remove(&created_name);
+                catalogue.write().remove(&created_name);
                 ShardResp::Err(format!("vindex registry not updated: {e}"))
             } else {
                 ShardResp::Done
@@ -345,22 +383,27 @@ pub(in crate::shard) async fn on_vindex_drop(
     let WorkerCx {
         vlog,
         vindexes,
+        catalogue,
         dir,
         quota,
         memory,
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
     match drop_vindex(
-        vlog, vindexes, dir, quota, &name, tenant, credit, tier, mmap_tier, mmap_graph, memory,
+        vlog, vindexes, catalogue, dir, quota, &name, tenant, credit, tier, mmap_tier, mmap_graph,
+        read_only, memory,
     )
     .await
     {
         Ok(true) => ShardResp::Done,
-        Ok(false) if require_present => ShardResp::Err(format!("vindex '{name}' not found")),
+        Ok(false) if require_present => ShardResp::Refused(ShardError::NotFound {
+            index: name.clone(),
+        }),
         Ok(false) => ShardResp::Done,
         Err(e) => ShardResp::Err(e),
     }
@@ -374,34 +417,43 @@ pub(in crate::shard) async fn on_vindex_list(cx: WorkerCx<'_>) -> ShardResp {
         ..
     } = cx;
 
-    let vs = vindexes.read();
-    let mut rows: Vec<VindexRow> = vs
+    // This one does take each index's lock: a LIST row wants the LSM state
+    // (delta, runs, dead rows) that only the open index knows and the
+    // mirror does not carry. Each lock is taken asynchronously, so a LIST
+    // during a long walk on one index waits for that walk without holding
+    // the runtime, and the row it then reports was measured; a row that
+    // read "resident" with numbers it did not measure would be the worse
+    // answer. Entries are cloned out from under the map first: the map's
+    // lock is never held across an await.
+    let resident: Vec<(String, VectorEntry)> = vindexes
+        .read()
         .iter()
-        .map(|(name, entry)| {
-            let vindex = entry.read();
-            let backend = &vindex.backend;
-            let (_, run_live, run_dead) = backend.run_contents();
-            VindexRow {
-                name: name.clone(),
-                shards_resident: 1,
-                shards_total: 1, // placeholder; the coordinator sets it
-                dim: backend.dim() as u32,
-                kind: vindex.kind,
-                backend: backend.backend_byte(),
-                n_vectors: backend.len() as u64,
-                delta: backend.delta_len() as u64,
-                runs: backend.run_count() as u64,
-                run_rows: backend.run_rows() as u64,
-                max_run_rows: backend.max_run_rows() as u64,
-                run_debt_ratio: backend.run_debt_ratio(),
-                run_live: run_live as u64,
-                run_dead: run_dead as u64,
-                tombs: backend.tombstone_count() as u64,
-                base: backend.main_len() as u64,
-            }
-        })
+        .map(|(name, entry)| (name.clone(), Arc::clone(entry)))
         .collect();
-    drop(vs);
+    let mut rows: Vec<VindexRow> = Vec::with_capacity(resident.len());
+    for (name, entry) in resident {
+        let vindex = entry.read_async().await;
+        let backend = &vindex.backend;
+        let (_, run_live, run_dead) = backend.run_contents();
+        rows.push(VindexRow {
+            name,
+            shards_resident: 1,
+            shards_total: 1, // placeholder; the coordinator sets it
+            dim: backend.dim() as u32,
+            kind: vindex.kind,
+            backend: backend.backend_byte(),
+            n_vectors: backend.len() as u64,
+            delta: backend.delta_len() as u64,
+            runs: backend.run_count() as u64,
+            run_rows: backend.run_rows() as u64,
+            max_run_rows: backend.max_run_rows() as u64,
+            run_debt_ratio: backend.run_debt_ratio(),
+            run_live: run_live as u64,
+            run_dead: run_dead as u64,
+            tombs: backend.tombstone_count() as u64,
+            base: backend.main_len() as u64,
+        });
+    }
     // Then the catalogue entries that are NOT resident. Only disk
     // indexes are ever in the registry, so backend is known; dim and
     // kind are recorded there too. Everything else is a property of the
@@ -455,49 +507,61 @@ pub(in crate::shard) async fn on_vindex_list(cx: WorkerCx<'_>) -> ShardResp {
 pub(in crate::shard) async fn on_vindex_check(cx: WorkerCx<'_>, name: String) -> ShardResp {
     let WorkerCx { vindexes, dir, .. } = cx;
 
-    // Cloned out from under a short read lock: the catalogue read below
-    // is blocking I/O and must not happen with the map held.
+    // Clone out from under a short map lock. Every operation after this point
+    // is synchronous filesystem or graph work and belongs on the blocking
+    // pool, including the registry read for an evicted index.
     let resident = vindexes.read().get(&name).cloned();
-    let Some(entry) = resident else {
-        // Not open. "No problems" about an index nobody looked at is
-        // the false green this command exists to prevent, so separate
-        // the two reasons it can be missing: absent from the catalogue
-        // (genuinely not here, and the coordinator already reports
-        // that) versus committed but evicted (unchecked, and the report
-        // has to say so instead of staying quiet).
-        return match read_registry(dir) {
-            Ok(entries) if entries.iter().any(|e| e.name == name) => ShardResp::Problems(vec![
-                "not resident: not checked (its files were not opened)".to_owned(),
-            ]),
-            Ok(_) => ShardResp::Problems(Vec::new()),
-            // A finding, not an error. The fail-closed rule forbids a
-            // short answer that looks complete; a report that names the
-            // damage IS complete, and this is the single most useful
-            // thing CHECK could tell an operator.
-            Err(e) => ShardResp::Problems(vec![format!(
-                "vindex registry unreadable, cannot tell an absent index \
-                 from an unchecked one: {e}"
-            )]),
+    let dir = dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || {
+        let Some(entry) = resident else {
+            // Not open. "No problems" about an index nobody looked at is
+            // false green, so distinguish absent from committed but evicted.
+            return match read_registry(&dir) {
+                Ok(entries) if entries.iter().any(|e| e.name == name) => ShardResp::Problems(vec![
+                    "not resident: not checked (its files were not opened)".to_owned(),
+                ]),
+                Ok(_) => ShardResp::Problems(Vec::new()),
+                // A finding, not an error: naming the unreadable catalogue is
+                // a complete fail-closed report rather than a shorter answer.
+                Err(e) => ShardResp::Problems(vec![format!(
+                    "vindex registry unreadable, cannot tell an absent index \
+                     from an unchecked one: {e}"
+                )]),
+            };
         };
-    };
-    let vindex = entry.read();
-    match &vindex.backend {
-        VectorBackend::Disk(idx) => match idx.check() {
-            Ok(p) => ShardResp::Problems(p),
-            Err(e) => ShardResp::Err(format!("check failed: {e}")),
-        },
-        // A flat index holds no graph, runs or generation slots:
-        // there is nothing on disk for a check to disagree with.
-        VectorBackend::Flat(_) => ShardResp::Problems(Vec::new()),
+
+        // The disk check is O(rows + edges). Its read lock stays on this
+        // blocking worker so unrelated traffic on the shard runtime proceeds.
+        let vindex = entry.read();
+        crate::search_gate_blocking_at!(
+            crate::failpoint::SearchFailpoint::CheckHoldsTheIndexLock,
+            &name
+        );
+        match &vindex.backend {
+            VectorBackend::Disk(idx) => match idx.check() {
+                Ok(p) => ShardResp::Problems(p),
+                Err(e) => ShardResp::Err(format!("check failed: {e}")),
+            },
+            // A flat index holds no graph, runs or generation slots:
+            // there is nothing on disk for a check to disagree with.
+            VectorBackend::Flat(_) => ShardResp::Problems(Vec::new()),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => ShardResp::Err(format!("check worker task failed: {e}")),
     }
 }
 
 pub(in crate::shard) async fn on_wants_ivf(cx: WorkerCx<'_>, name: String) -> ShardResp {
     let WorkerCx { vindexes, .. } = cx;
 
-    let vs = vindexes.read();
-    match vs.get(&name) {
-        Some(entry) => ShardResp::Count(u64::from(entry.read().backend.wants_ivf())),
+    let entry = vindexes.read().get(&name).cloned();
+    match entry {
+        Some(entry) => ShardResp::Count(u64::from(
+            entry.with_read(|idx| idx.backend.wants_ivf()).await,
+        )),
         None => ShardResp::Count(0),
     }
 }
@@ -523,13 +587,17 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
-    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
-    match entry {
-        None => ShardResp::Err(format!("vindex '{name}' not found")),
-        Some(arc) => {
+    match crate::shard::worker::vector::resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Err(e) => ShardResp::Refused(e),
+        Ok(arc) => {
             // This used to be `arc.write().backend.consolidate()`, which
             // held the per-vindex write lock for the WHOLE rebuild: every
             // query to that vindex queued behind it. Measured on 4,000
@@ -557,7 +625,7 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
                     // scanning the whole match set - measured: 19,976
                     // rows scored per shard on a 160k match set, i.e.
                     // all of it. Rebuild it here too.
-                    if arc.read().backend.wants_ivf() {
+                    if arc.with_read(|idx| idx.backend.wants_ivf()).await {
                         let _ = try_off_thread_maintenance(
                             &arc,
                             "ivf",
@@ -584,34 +652,80 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
 }
 
 pub(in crate::shard) async fn on_evict(cx: WorkerCx<'_>, name: String) -> ShardResp {
-    let WorkerCx { vindexes, .. } = cx;
+    let WorkerCx {
+        vindexes,
+        catalogue,
+        ..
+    } = cx;
 
-    // Pop the entry without touching its files. In-flight ops keep their
-    // cloned `Arc` alive and finish; the graph + tier + delta free when
-    // the last clone drops. A later access reopens it via
-    // `get_or_reopen`. Files stay, so this is allowed in serve mode.
-    let removed = vindexes.write().remove(&name).is_some();
-    ShardResp::Evicted(removed)
+    // Only a disk index can be reopened. A flat index lives in RAM alone
+    // and is in no registry, so evicting it would not close it but destroy
+    // it, with its identity still answering "present". Decided from the
+    // identity catalogue, never from the index itself: a search walk holds
+    // the index's lock for its whole duration, and waiting on it here,
+    // under the resident map's write lock, would park every request on the
+    // shard.
+    let flat = catalogue
+        .read()
+        .get(&name)
+        .is_some_and(|identity| !identity.disk);
+    if flat {
+        return ShardResp::Refused(ShardError::InvalidRequest(format!(
+            "vindex '{name}' is a flat index and lives in RAM only: it cannot be evicted"
+        )));
+    }
+    // "Evicted" means the RAM is free, or the caller - a memory policy
+    // under pressure - is told a lie at the worst moment: an entry removed
+    // while a search still holds clones of the `Arc` leaves the memory
+    // where it is, and the next request reopens a second copy beside it.
+    // Under the map's write
+    // lock no new clone can be taken (`resolve_vindex` clones under the
+    // read lock), so a strong count of one means no request in flight
+    // holds the copy: it is removed and dropped HERE, under the lock, and
+    // its memory and its promise to the governor are gone before the
+    // answer leaves. Any other count is a copy in use: Busy, nothing
+    // touched, the RAM still counted, and a later request finds the copy
+    // resident instead of reopening it. Files stay, so this is allowed in
+    // serve mode. The identity catalogue is not touched either way: the
+    // shard still holds the index.
+    let mut resident = vindexes.write();
+    match resident.get(&name) {
+        None => ShardResp::Evicted(false),
+        Some(entry) if Arc::strong_count(entry) > 1 => ShardResp::Refused(ShardError::Busy),
+        Some(_) => {
+            let last = resident.remove(&name);
+            drop(last);
+            ShardResp::Evicted(true)
+        }
+    }
 }
 
 pub(in crate::shard) async fn on_index_stats(cx: WorkerCx<'_>) -> ShardResp {
     let WorkerCx { vindexes, .. } = cx;
 
-    let vs = vindexes.read();
-    let rows: Vec<(String, usize, u64, usize, bool)> = vs
+    // Read off each index's mirror, never through its lock: a search walk
+    // holds the lock for its whole duration and waiting on it would park
+    // the shard's runtime . The mirror is
+    // rewritten at every write guard's release, so it follows every
+    // mutation; an index whose lock is held right now is reported as of
+    // the guard's acquisition, marked busy and not evictable this tick,
+    // and still counted (left out,
+    // the resident total read zero; snapshotted only when free, it
+    // under-counted by two orders of magnitude).
+    let rows: Vec<ShardIndexStats> = vindexes
+        .read()
         .iter()
         .map(|(name, entry)| {
-            let g = entry.read();
-            // Only disk-backed indexes can be reopened after an evict;
-            // a flat index lives only in RAM.
-            let evictable = matches!(g.backend, VectorBackend::Disk(_));
-            (
-                name.clone(),
-                g.backend.approx_ram_bytes() as usize,
-                g.last_access_ms(),
-                g.backend.len(),
-                evictable,
-            )
+            let busy = entry.is_busy();
+            let snap = entry.snapshot();
+            ShardIndexStats {
+                name: name.clone(),
+                resident_bytes: snap.resident_bytes,
+                last_access_ms: entry.last_access_ms(),
+                vectors: snap.vectors,
+                evictable: entry.evictable && !busy,
+                busy,
+            }
         })
         .collect();
     ShardResp::IndexStats(rows)
@@ -629,9 +743,13 @@ pub(in crate::shard) async fn on_flush_now(cx: WorkerCx<'_>, name: String) -> Sh
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
-    let Some(arc) = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await
+    let Ok(Some(arc)) = get_or_reopen(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
     else {
         return ShardResp::Err(format!("missing index: {name}"));
     };
@@ -645,9 +763,9 @@ pub(in crate::shard) async fn on_flush_now(cx: WorkerCx<'_>, name: String) -> Sh
 pub(in crate::shard) async fn on_payload_loaded(cx: WorkerCx<'_>, name: String) -> ShardResp {
     let WorkerCx { vindexes, .. } = cx;
 
-    let vs = vindexes.read();
-    match vs.get(&name) {
-        Some(entry) => ShardResp::Count(u64::from(entry.read().payload_loaded)),
+    let entry = vindexes.read().get(&name).cloned();
+    match entry {
+        Some(entry) => ShardResp::Count(u64::from(entry.with_read(|idx| idx.payload_loaded).await)),
         None => ShardResp::Err(format!("missing index: {name}")),
     }
 }

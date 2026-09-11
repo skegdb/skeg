@@ -775,8 +775,8 @@ impl VLog {
         // critical sections either side of an await: two concurrent writers
         // of different keys under one tenant could each read the same
         // pre-write total, each pass their own check, and both proceed -
-        // reproduced at 5.3x a 1.5-unit budget with 8 concurrent writers
-        // (audit/17 A1). Applied unconditionally, not only when `disk_limit`
+        // reproduced at 5.3x a 1.5-unit budget with 8 concurrent writers.
+        // Applied unconditionally, not only when `disk_limit`
         // is `Some`, so the counter is written in exactly one place: a call
         // with no limit still reserves, it just never has anything to refuse.
         {
@@ -2298,7 +2298,7 @@ mod tests {
             .await
     }
 
-    /// The race audit/17 A1 found: the old `set_scoped` read
+    /// The race this closes: `set_scoped` read
     /// `tenant_disk_bytes`, evaluated the projected total, and only
     /// afterwards - past an `.await` on the actual write - applied it to the
     /// counter. Two concurrent writers of the SAME tenant (different keys, so
@@ -2687,7 +2687,7 @@ mod tests {
         assert_eq!(v.get(b"c").await.unwrap().as_deref(), Some(b"3".as_slice()));
     }
 
-    // ── MSET disk quota (audit/17 round 2: a deterministic full bypass) ──────
+    // ── MSET disk quota ──────
 
     /// A batch whose SUM would cross the tenant's limit writes NONE of its
     /// members - set_many's own all-or-nothing contract, extended to the

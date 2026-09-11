@@ -105,7 +105,7 @@
 {"id": "vset.dim.mismatch", "cmd": ["SKEG.VSET", "cfidxi8", "4", "f32:[1,0,0]"], "want": {"error_contains": "ERR"}}
 {"id": "vset.bad.id", "cmd": ["SKEG.VSET", "cfidxi8", "abc", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "id"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "vmset.bulk", "cmd": ["SKEG.VMSET", "cfidxf32", "10", "f32:[1,0,0,0,0,0,0,0]", "p10", "11", "f32:[0,1,0,0,0,0,0,0]", "p11", "12", "f32:[0,0,1,0,0,0,0,0]", ""], "want": {"array_len": 3, "items": [{"simple": "OK"}, {"simple": "OK"}, {"simple": "OK"}]}}
-{"id": "vmset.per_item_errors", "cmd": ["SKEG.VMSET", "cfidxf32", "13", "f32:[0,0,0,1,0,0,0,0]", "p13", "14", "f32:[1,1]", "p14", "15", "f32:[0,0,0,0,1,0,0,0]", "p15"], "want": {"array_len": 3, "items": [{"simple": "OK"}, {"error_contains": "dim 8 but vector has 2"}, {"simple": "OK"}]}}
+{"id": "vmset.per_item_errors", "cmd": ["SKEG.VMSET", "cfidxf32", "13", "f32:[0,0,0,1,0,0,0,0]", "p13", "14", "f32:[1,1]", "p14", "15", "f32:[0,0,0,0,1,0,0,0]", "p15"], "want": {"array_len": 3, "items": [{"simple": "OK"}, {"error_contains": "expects 8, got 2 (SKEG.VINDEX.INFO cfidxf32)"}, {"simple": "OK"}]}}
 {"id": "vmset.sibling_of_a_failed_item_is_stored", "cmd": ["SKEG.VGET", "cfidxf32", "15"], "want": {"bulk": "f32:[0,0,0,0,1,0,0,0]"}}
 {"id": "vmset.arity", "cmd": ["SKEG.VMSET", "cfidxf32", "10", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "want name (id vector payload)+"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "vsearch.flat.pairs", "cmd": ["SKEG.VSEARCH", "cfidxi8", "2", "32", "f32:[1,0.5,0,0,0,0,0,0]"], "want": {"array_len": 4, "items": [{"bulk": "1"}, {"double": true}, {"bulk": "2"}, {"double": true}]}, "note": "query separates every candidate: ties have no defined order"}
@@ -117,6 +117,10 @@
 {"id": "vsearch.explain.twice", "cmd": ["SKEG.VSEARCH", "cfidxi8", "1", "32", "f32:[1,0,0,0,0,0,0,0]", "EXPLAIN", "EXPLAIN"], "want": {"error_contains": "EXPLAIN given twice"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "vsearch.unexpected.tail", "cmd": ["SKEG.VSEARCH", "cfidxi8", "1", "32", "f32:[1,0,0,0,0,0,0,0]", "NOPE"], "want": {"error_contains": "want WITHPAYLOAD, FILTER or EXPLAIN"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "vsearch.arity", "cmd": ["SKEG.VSEARCH", "cfidxi8", "1"], "want": {"error_contains": "want name k l_search vector"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
+{"id": "vset.dim.mismatch.names.expected.received.and.the.fix", "cmd": ["SKEG.VSET", "cfidxf32", "99", "f32:[1,1]"], "want": {"error_contains": "vector dim mismatch: index 'cfidxf32' expects 8, got 2 (SKEG.VINDEX.INFO cfidxf32)"}}
+{"id": "vsearch.dim.mismatch.names.expected.received.and.the.fix", "cmd": ["SKEG.VSEARCH", "cfidxf32", "1", "32", "f32:[1,1]"], "want": {"error_contains": "vector dim mismatch: index 'cfidxf32' expects 8, got 2 (SKEG.VINDEX.INFO cfidxf32)"}}
+{"id": "vset.missing.index.names.it.and.list", "cmd": ["SKEG.VSET", "cfnope", "1", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "vindex 'cfnope' not found; SKEG.VINDEX.LIST"}}
+{"id": "vsearch.missing.index.names.it.and.list", "cmd": ["SKEG.VSEARCH", "cfnope", "1", "32", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "vindex 'cfnope' not found; SKEG.VINDEX.LIST"}}
 {"id": "vsearch.unknown.index", "cmd": ["SKEG.VSEARCH", "cfidxabsent", "1", "32", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "ERR"}}
 {"id": "vdel.removes", "cmd": ["SKEG.VDEL", "cfidxi8", "2"], "want": {"integer": 1}}
 {"id": "vdel.absent.is.zero", "cmd": ["SKEG.VDEL", "cfidxi8", "999"], "want": {"integer": 0}}

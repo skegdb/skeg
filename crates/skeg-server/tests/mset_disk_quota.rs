@@ -1,5 +1,5 @@
 //! `MSET` never enforced `max_disk_bytes` at all - a deterministic full
-//! bypass (audit/17 round 2), found after `SET`/`APPEND`/the payload blob
+//! bypass, found after `SET`/`APPEND`/the payload blob
 //! path were already closed. `MSET` shares `VLog::set_many` with nothing
 //! else, and `set_many` never took a limit.
 //!

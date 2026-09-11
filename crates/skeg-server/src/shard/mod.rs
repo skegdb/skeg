@@ -70,7 +70,8 @@
 //! the handlers, reached from `process`, are `pub(in crate::shard)`; nothing
 //! is widened further than that. Every file here was cut out of this one as
 //! text, and each cut's commit records the certificate (bodies identical
-//! against the previous commit, or against 4dad6de for the handlers) from
+//! against the previous commit, or against the pre-split revision for the
+//! handlers) from
 //! the checkers that lived in `scripts/` during the split and left with it.
 
 mod blobs;
@@ -78,6 +79,7 @@ use blobs::{
     collect_live_rows, count_payload_blobs, reclaim_orphan_blobs, sweep_payload_blobs, sweep_prefix,
 };
 mod health;
+mod index_lock;
 mod kv;
 mod maintenance;
 use maintenance::{MaintenanceOutcome, Rung, maintenance_tick, try_off_thread_maintenance};
@@ -98,7 +100,7 @@ use registry::{VINDEX_REGISTRY, VINDEX_REGISTRY_V2_MAGIC, write_registry};
 mod reshard;
 mod tenant;
 mod vector;
-pub use vector::SearchExplain;
+pub use vector::{ProbeCost, SearchExplain};
 mod vindex;
 mod worker;
 use parking_lot::{Mutex, RwLock};
@@ -199,7 +201,7 @@ use xxhash_rust::xxh3::xxh3_64;
 /// fragment of every index whose `vec_id` hashes to that shard; a VSEARCH
 /// scatters across all shards and the results are merged.
 ///
-/// Each entry is wrapped in its own `Arc<RwLock<…>>` so vector ops on
+/// Each entry is wrapped in its own `Arc<IndexLock>` (a `RwLock` with its resident RAM mirrored beside it) so vector ops on
 /// **different** vindexes can run in parallel (the outer map is locked
 /// only for the duration of the lookup, then released). Ops on the
 /// **same** vindex still serialize, which is required for correctness:
@@ -241,10 +243,6 @@ struct Vindex {
     /// starts unloaded and is rebuilt from the blobs on the first filtered
     /// search (see `ensure_payload_loaded`).
     payload_loaded: bool,
-    /// `now_ms()` of the last access (lookup via `get_or_reopen`). Drives the
-    /// tiering controller's LRU eviction ordering. Atomic so a stamp needs only
-    /// a shared borrow (no write lock on the read path).
-    last_access: AtomicU64,
     /// One HEAVY maintenance job at a time for THIS vindex (consolidate,
     /// runs-merge, delete-patch, ivf). The engine's comments assumed a single
     /// outstanding job; nothing enforced it, so an explicit command could
@@ -344,7 +342,6 @@ impl Vindex {
             generation,
             payload: PayloadIndex::default(),
             payload_loaded: true,
-            last_access: AtomicU64::new(now_ms()),
             heavy: Arc::new(tokio::sync::Semaphore::new(1)),
             flush_streak: AtomicU64::new(0),
         }
@@ -364,19 +361,49 @@ impl Vindex {
         }
     }
 
-    /// Stamp this vindex as accessed now.
-    fn touch(&self) {
-        self.last_access.store(now_ms(), Ordering::Relaxed);
-    }
-
-    /// Milliseconds (process clock) of the last recorded access.
-    fn last_access_ms(&self) -> u64 {
-        self.last_access.load(Ordering::Relaxed)
+    /// The identity of this copy: fixed for the life of the entry, so a
+    /// reader that holds the guard for anything else reads it for free.
+    #[allow(clippy::cast_possible_truncation)] // dim and L are u32 on disk
+    fn identity(&self) -> IndexIdentity {
+        let (disk, l_search) = match &self.backend {
+            VectorBackend::Flat(_) => (false, 0),
+            VectorBackend::Disk(d) => (true, d.l_search() as u32),
+        };
+        IndexIdentity {
+            dim: self.backend.dim() as u32,
+            kind: self.kind,
+            disk,
+            l_search,
+            incarnation: Incarnation::from(self.generation),
+        }
     }
 }
 
-type VectorEntry = Arc<RwLock<Vindex>>;
+type VectorEntry = Arc<index_lock::IndexLock>;
 type VindexSet = HashMap<String, VectorEntry>;
+/// The identity of every index this shard holds, resident or evicted, by
+/// scoped name: the registry's entries plus the flat indexes that live in
+/// RAM only. Filled at start from what recovery opened, extended by a
+/// create, cut by a drop; an eviction leaves it alone. An identity probe
+/// reads this and nothing else - not a file, and not the per-index lock a
+/// search walk holds for its whole duration. See `WorkerCx::catalogue`.
+type IdentityCatalogue = HashMap<String, IndexIdentity>;
+
+/// What one shard reports about one resident index, read off the
+/// [`IndexLock`]'s mirror without taking the lock.
+#[derive(Debug, Clone)]
+pub(crate) struct ShardIndexStats {
+    name: String,
+    resident_bytes: usize,
+    last_access_ms: u64,
+    vectors: usize,
+    evictable: bool,
+    /// A write guard was held when the row was read (a search walk holds
+    /// one for its whole duration): `resident_bytes` and `vectors` are as
+    /// of the guard's acquisition, the RAM is held and counted, and the
+    /// index is not evictable this tick.
+    busy: bool,
+}
 
 /// Query-time search list size for a disk Vamana index.
 pub(crate) const VAMANA_L_SEARCH: usize = 100;
@@ -425,8 +452,7 @@ struct Admitted {
 /// Why staging a payload blob failed. The disk quota gets its own arm
 /// because it is not a storage fault - it is an admission refusal, classified
 /// the same way a KV `SET`'s is (see [`disk_quota_refused`]), and travelling
-/// it as a plain string is the exact shape `admission.rs` exists to delete
-/// (audit/17 A2).
+/// it as a plain string is the exact shape `admission.rs` exists to delete.
 enum StagePayloadError {
     /// `needed` is the blob's own length - not the padded on-disk record its
     /// key and durability framing would add, which this call site does not
@@ -484,7 +510,7 @@ async fn stage_payload_blob(
 
 /// One place a `skeg_core::Error::DiskQuota` becomes the typed refusal both
 /// the KV `SET`/`APPEND` path and the payload blob path answer with
-/// (audit/17 A2: "one place", not a second classification duplicated at the
+/// (one place, not a second classification duplicated at the
 /// KV call site). `limit` is `None` only when the caller had no limit to
 /// enforce, which cannot itself produce `DiskQuota` - the `unwrap_or(0)` is
 /// defensive, not reachable in practice.
@@ -1043,7 +1069,7 @@ pub(crate) fn reject_scope_separator(name: &str) -> Result<(), ShardError> {
 }
 
 /// Error returned by `ShardSet` operations.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ShardError {
     #[error("shard unavailable")]
     Unavailable,
@@ -1074,6 +1100,492 @@ pub enum ShardError {
     /// the variant and not on the words of a message.
     #[error("vindex '{0}' already exists")]
     AlreadyExists(String),
+    /// The index a request named does not exist for its tenant. Data only:
+    /// `index` is the SCOPED name the shard works with, and each wire
+    /// composes its own sentence, with the public name and the remedy that
+    /// wire can run (the Display carried a
+    /// RESP command the native wire does not have, and the scoped name).
+    #[error("vindex '{index}' not found")]
+    NotFound { index: String },
+    /// A vector or query of the wrong dimension for its index: expected and
+    /// received; the remedy is the wire's to add.
+    #[error("vector dim mismatch: index '{index}' expects {expected}, got {got}")]
+    DimMismatch {
+        index: String,
+        expected: usize,
+        got: usize,
+    },
+    /// An index a shard's registry names whose files will not open: the
+    /// server's fault, said as such, never "not found". Data only: the
+    /// diagnosis (paths, I/O errors) is logged where it happened and does
+    /// not travel to the client; `index` is the scoped name and each wire
+    /// renders the public one .
+    #[error("vindex '{index}' is registered but cannot be opened")]
+    IndexUnreadable { index: String },
+    /// Whether a shard has the index cannot be determined: its registry
+    /// cannot be read. Not "registered", not "absent": unknown.
+    #[error("whether vindex '{index}' exists cannot be determined")]
+    IndexStateUnknown { index: String },
+    /// Some shards hold the index and some do not: a partial index is the
+    /// server's inconsistent state, not a client's mistake, and is never
+    /// served as a whole one nor reported as missing: a healthy shard plus
+    /// an absent one is this, not "not found".
+    #[error("vindex '{index}' is held by {held} of {of} shards")]
+    IndexIncomplete {
+        index: String,
+        held: usize,
+        of: usize,
+    },
+    /// The shards that hold the index refused one request differently, or
+    /// some served it and some refused it for the client's reasons: they
+    /// disagree about the index, which is the server's state to explain,
+    /// not the client's mistake to fix.
+    #[error("the shards disagree about vindex '{index}'")]
+    ShardsDisagree { index: String },
+    /// The shards hold copies of different incarnations or configurations
+    /// under one name: not one index, and never served as one.
+    #[error("the shards hold different incarnations or configurations of vindex '{index}'")]
+    IndexInconsistent { index: String },
+    /// The index was recorded before generations existed and is held by
+    /// more than one shard: its copies carry no incarnation to compare, so
+    /// nothing certifies them as one index, and they are not merged as
+    /// one - searching every copy would avoid an omission, not prove the
+    /// copies belong together . The remedy is
+    /// in the message because the native wire carries only this text.
+    #[error(
+        "vindex '{index}' predates index generations: its copies cannot be certified as one index; recreate it"
+    )]
+    IndexPredatesGenerations { index: String },
+}
+
+impl ShardError {
+    /// The order in which a fan-out reports the errors it saw, whatever
+    /// order the shards answered in: a server-side fault first, then a
+    /// refusal the client may retry, then a mistake in the request. A
+    /// reporting priority, not a promise: an `Admission` is retryable only
+    /// when its own [`retryability`](crate::admission::AdmissionError::retryability)
+    /// says so. The order is over the whole fan-out, not the first answer
+    /// by shard: a shard that never had the index must not hide a shard
+    /// whose copy is corrupt behind "not found".
+    fn reporting_priority(&self) -> u8 {
+        match self {
+            ShardError::Unavailable
+            | ShardError::Storage(_)
+            | ShardError::IndexUnreadable { .. }
+            | ShardError::IndexStateUnknown { .. }
+            | ShardError::IndexIncomplete { .. }
+            | ShardError::ShardsDisagree { .. }
+            | ShardError::IndexInconsistent { .. }
+            | ShardError::IndexPredatesGenerations { .. } => 2,
+            ShardError::Busy => 1,
+            ShardError::Admission(a) => match a.retryability() {
+                crate::admission::Retryability::Retryable => 1,
+                crate::admission::Retryability::Permanent => 0,
+            },
+            ShardError::InvalidRequest(_)
+            | ShardError::AlreadyExists(_)
+            | ShardError::NotFound { .. }
+            | ShardError::DimMismatch { .. } => 0,
+        }
+    }
+}
+
+/// What one shard's answer says about the index the request named. Every
+/// index-scoped handler in the worker resolves the index before any other
+/// check, so a reply carries presence: an absence is `NotFound`, a success
+/// or any other refusal proves the index is there, and a server fault says
+/// nothing either way. The one table is [`ShardError::outcome`].
+#[derive(Debug)]
+pub(crate) enum ShardOutcome {
+    /// The shard does not have the index.
+    Absent,
+    /// The shard has it and served the request.
+    Served,
+    /// The shard has a copy of the same index (present, same incarnation,
+    /// same configuration), known from the identity probe without running
+    /// the request. Counts for presence, never for the request's own
+    /// outcome: a shard that did not run the request cannot disagree with
+    /// one that did .
+    Serviceable,
+    /// The shard has it and refused the request for the client's reasons,
+    /// or asked for a retry.
+    Refused(ShardError),
+    /// The shard could not say: the server's fault.
+    Fault(ShardError),
+}
+
+impl ShardError {
+    /// What this per-shard error says about presence: see [`ShardOutcome`].
+    pub(crate) fn outcome(self) -> ShardOutcome {
+        match self {
+            ShardError::NotFound { .. } => ShardOutcome::Absent,
+            ShardError::Unavailable
+            | ShardError::Storage(_)
+            | ShardError::IndexUnreadable { .. }
+            | ShardError::IndexStateUnknown { .. }
+            | ShardError::IndexIncomplete { .. }
+            | ShardError::ShardsDisagree { .. }
+            | ShardError::IndexInconsistent { .. }
+            | ShardError::IndexPredatesGenerations { .. } => ShardOutcome::Fault(self),
+            ShardError::Busy
+            | ShardError::Admission(_)
+            | ShardError::InvalidRequest(_)
+            | ShardError::AlreadyExists(_)
+            | ShardError::DimMismatch { .. } => ShardOutcome::Refused(self),
+        }
+    }
+
+    /// A refusal the client may retry as it is.
+    fn is_retryable_refusal(&self) -> bool {
+        match self {
+            ShardError::Busy => true,
+            ShardError::Admission(a) => {
+                matches!(a.retryability(), crate::admission::Retryability::Retryable)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The shards' outcomes for one request, added up once every shard has
+/// answered, whatever order they answered in. Two verdicts, because "done"
+/// does not mean the same thing to every operation: see
+/// [`verdict_index_op`](Self::verdict_index_op) and
+/// [`verdict_drop`](Self::verdict_drop).
+pub(crate) struct FanOut {
+    index: String,
+    outcomes: Vec<ShardOutcome>,
+    /// The identities the shards answered with, and whether each was
+    /// taken on trust (a copy not searched, known only by its identity)
+    /// rather than read off the copy that served.
+    identities: Vec<(IndexIdentity, bool)>,
+}
+
+impl FanOut {
+    pub(crate) fn new(index: &str) -> Self {
+        Self {
+            index: index.to_owned(),
+            outcomes: Vec::new(),
+            identities: Vec::new(),
+        }
+    }
+
+    /// A shard ran the request and answered nothing about which copy did.
+    pub(crate) fn served(&mut self) {
+        self.outcomes.push(ShardOutcome::Served);
+    }
+
+    /// A shard ran the request on the copy with this identity.
+    pub(crate) fn served_as(&mut self, identity: IndexIdentity) {
+        self.outcomes.push(ShardOutcome::Served);
+        self.identities.push((identity, false));
+    }
+
+    /// A shard refused the request from the copy with this identity.
+    pub(crate) fn refused_as(&mut self, e: ShardError, identity: IndexIdentity) {
+        self.outcomes.push(e.outcome());
+        self.identities.push((identity, false));
+    }
+
+    /// A shard did not run the request; it holds a copy with this
+    /// identity, taken on trust.
+    pub(crate) fn serviceable(&mut self, identity: IndexIdentity) {
+        self.outcomes.push(ShardOutcome::Serviceable);
+        self.identities.push((identity, true));
+    }
+
+    pub(crate) fn failed(&mut self, e: ShardError) {
+        self.outcomes.push(e.outcome());
+    }
+
+    /// What the identities the shards answered with establish: whether any
+    /// two differ (two indexes under one name), and whether two or more
+    /// copies agree only as far as they can because none names its
+    /// incarnation (nothing certifies them as one index). One copy alone
+    /// has nothing to be compared with and is neither.
+    fn identities_agreement(&self) -> IdentitiesAgreement {
+        let mut out = IdentitiesAgreement::default();
+        let Some((first, _)) = self.identities.first() else {
+            return out;
+        };
+        for (identity, _) in &self.identities[1..] {
+            match first.agreement(identity) {
+                Agreement::Same => {}
+                Agreement::Different => {
+                    tracing::error!(
+                        index = %self.index,
+                        identities = ?self.identities,
+                        "the shards hold different incarnations or configurations of one vindex"
+                    );
+                    out.different = true;
+                }
+                Agreement::Unknown => out.unknown = true,
+            }
+        }
+        out
+    }
+
+    /// Split the outcomes into what the verdicts count: the worst fault,
+    /// the absences, the shards that served, the shards known serviceable
+    /// without serving, the refusals. Presence is served + serviceable +
+    /// refused; the request's own outcome is served + refused only.
+    fn tally(self) -> Tally {
+        let mut tally = Tally {
+            index: self.index,
+            total: self.outcomes.len(),
+            worst_fault: None,
+            absent: 0,
+            served: 0,
+            serviceable: 0,
+            refusals: Vec::new(),
+        };
+        for outcome in self.outcomes {
+            match outcome {
+                ShardOutcome::Absent => tally.absent += 1,
+                ShardOutcome::Served => tally.served += 1,
+                ShardOutcome::Serviceable => tally.serviceable += 1,
+                ShardOutcome::Refused(e) => tally.refusals.push(e),
+                ShardOutcome::Fault(e) => match &tally.worst_fault {
+                    Some(w) if w.reporting_priority() >= e.reporting_priority() => {}
+                    _ => tally.worst_fault = Some(e),
+                },
+            }
+        }
+        tally
+    }
+
+    /// The verdict for an operation that reads or maintains the index
+    /// (VSEARCH, VINDEX.INFO, consolidate and the other maintenance
+    /// broadcasts): a server fault on any shard wins; an index some shards
+    /// have and some do not is incomplete, a server fault; all absent is
+    /// "not found"; copies that are not one index (see
+    /// [`IndexIdentity::agreement`]) are inconsistent, a server fault, and
+    /// two or more copies with no incarnation to certify them as one are
+    /// a server fault too; a retryable refusal is returned for the client to retry
+    /// the whole operation; a permanent refusal only when no shard that ran
+    /// the request served it and every refusing shard gave the same one
+    /// (compared as values, not as text), otherwise the shards that ran it
+    /// disagree, a server fault; else success. A shard known serviceable
+    /// without running the request counts for presence only.
+    pub(crate) fn verdict_index_op(self) -> Result<(), ShardError> {
+        let agreement = self.identities_agreement();
+        let t = self.tally();
+        if let Some(e) = t.worst_fault {
+            return Err(e);
+        }
+        let present = t.total - t.absent;
+        if t.absent > 0 && present > 0 {
+            return Err(ShardError::IndexIncomplete {
+                index: t.index,
+                held: present,
+                of: t.total,
+            });
+        }
+        if t.absent > 0 {
+            return Err(ShardError::NotFound { index: t.index });
+        }
+        // Every shard has a copy; are they copies of one index? Two
+        // verdicts, both server faults ranked after the faults the shards
+        // themselves reported and before the request's own refusals: the
+        // copies differ, or nothing can tell.
+        // the unknown case was let through when every copy was searched,
+        // which merged two legacy incarnations as one index).
+        if agreement.different {
+            return Err(ShardError::IndexInconsistent { index: t.index });
+        }
+        if agreement.unknown {
+            return Err(ShardError::IndexPredatesGenerations { index: t.index });
+        }
+        let mut refusals = t.refusals;
+        if let Some(pos) = refusals.iter().position(ShardError::is_retryable_refusal) {
+            return Err(refusals.swap_remove(pos));
+        }
+        if refusals.is_empty() {
+            return Ok(());
+        }
+        let first = refusals.remove(0);
+        let same = refusals.iter().all(|e| *e == first);
+        if t.served == 0 && same {
+            Err(first)
+        } else {
+            Err(ShardError::ShardsDisagree { index: t.index })
+        }
+    }
+
+    /// The verdict for DROP: `Done` means "it was there and is gone", so a
+    /// shard that never had it is not a failure once any shard dropped it
+    /// (an index that is partial has to be droppable); all absent is "not
+    /// found"; a server fault on any shard wins; a refusal is returned.
+    pub(crate) fn verdict_drop(self) -> Result<(), ShardError> {
+        let t = self.tally();
+        if let Some(e) = t.worst_fault {
+            return Err(e);
+        }
+        if t.absent == t.total {
+            return Err(ShardError::NotFound { index: t.index });
+        }
+        let mut refusals = t.refusals;
+        if !refusals.is_empty() {
+            return Err(refusals.remove(0));
+        }
+        if t.absent > 0 {
+            tracing::warn!(
+                index = %t.index,
+                absent = t.absent,
+                of = t.total,
+                "dropped a partial vindex: some shards never had it"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// What [`FanOut::identities_agreement`] found.
+#[derive(Default)]
+struct IdentitiesAgreement {
+    different: bool,
+    unknown: bool,
+}
+
+/// [`FanOut`]'s outcomes, counted.
+struct Tally {
+    index: String,
+    total: usize,
+    worst_fault: Option<ShardError>,
+    absent: usize,
+    served: usize,
+    serviceable: usize,
+    refusals: Vec<ShardError>,
+}
+
+/// The identity of one copy of an index: what every search answers for
+/// the copy that produced its hits, and what a routed search compares
+/// against the copies it did not search. Two copies whose identities
+/// differ are two different indexes under one name, whatever the files
+/// hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexIdentity {
+    pub dim: u32,
+    /// Effective wire kind.
+    pub kind: u8,
+    pub disk: bool,
+    pub l_search: u32,
+    pub incarnation: Incarnation,
+}
+
+/// Which incarnation of a name a copy belongs to. An index recorded before
+/// generations existed has none: its registry says `LEGACY`, which is the
+/// value its payload keys are written under, not an identity. Two such
+/// copies cannot be told apart, and are not pretended to be one
+/// (`LEGACY == LEGACY` compared as equal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Incarnation {
+    Known(IndexGeneration),
+    LegacyUnknown,
+}
+
+impl Incarnation {
+    /// The generation this incarnation is recorded under: the value an
+    /// index from before generations reads as, for the one that names none.
+    /// It is what the registry persists and what the payload blob keys of
+    /// that index are written under.
+    fn generation(self) -> IndexGeneration {
+        match self {
+            Incarnation::Known(g) => g,
+            Incarnation::LegacyUnknown => IndexGeneration::LEGACY,
+        }
+    }
+}
+
+impl From<IndexGeneration> for Incarnation {
+    fn from(g: IndexGeneration) -> Self {
+        if g.is_legacy() {
+            Incarnation::LegacyUnknown
+        } else {
+            Incarnation::Known(g)
+        }
+    }
+}
+
+/// What comparing two copies' identities can establish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Agreement {
+    /// Same incarnation, same configuration: one index.
+    Same,
+    /// Something known differs: two indexes under one name.
+    Different,
+    /// Same configuration, and neither copy names its incarnation.
+    Unknown,
+}
+
+impl IndexIdentity {
+    /// Whether `self` and `other` are copies of one index. A known
+    /// incarnation against an unknown one is a difference: one of the two
+    /// shards was re-created since generations existed and the other was
+    /// not.
+    #[must_use]
+    pub fn agreement(&self, other: &IndexIdentity) -> Agreement {
+        let same_configuration = self.dim == other.dim
+            && self.kind == other.kind
+            && self.disk == other.disk
+            && self.l_search == other.l_search;
+        if !same_configuration {
+            return Agreement::Different;
+        }
+        match (self.incarnation, other.incarnation) {
+            (Incarnation::Known(a), Incarnation::Known(b)) if a == b => Agreement::Same,
+            (Incarnation::LegacyUnknown, Incarnation::LegacyUnknown) => Agreement::Unknown,
+            _ => Agreement::Different,
+        }
+    }
+}
+
+/// What a shard answers to `VindexIdentity`: read from RAM alone (the
+/// open index, or the identity kept from the eviction), never from a
+/// file (the previous probe read the registry
+/// and the graph header on the shard's single-threaded runtime).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityAnswer {
+    Absent,
+    Present(IndexIdentity),
+}
+
+/// Why a shard could not hand back an index it may have. The detail is for
+/// the log at the source; only the kind travels to the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReopenFailure {
+    /// The registry names it and its files will not open.
+    Unreadable(String),
+    /// The registry itself cannot be read: presence unknown.
+    StateUnknown(String),
+}
+
+impl ReopenFailure {
+    /// The files will not open. Logged here, once, with the detail; the
+    /// detail does not travel.
+    pub(crate) fn unreadable(index: &str, detail: String) -> Self {
+        tracing::error!(index, %detail, "a registered vindex cannot be opened");
+        ReopenFailure::Unreadable(detail)
+    }
+
+    /// The registry cannot be read. Logged here, once, with the detail.
+    pub(crate) fn state_unknown(index: &str, detail: String) -> Self {
+        tracing::error!(index, %detail, "whether a vindex exists cannot be determined");
+        ReopenFailure::StateUnknown(detail)
+    }
+
+    /// The typed error for `index`. Nothing is logged here: the constructor
+    /// did, at the source.
+    pub(crate) fn into_error(self, index: &str) -> ShardError {
+        match self {
+            ReopenFailure::Unreadable(_) => ShardError::IndexUnreadable {
+                index: index.to_owned(),
+            },
+            ReopenFailure::StateUnknown(_) => ShardError::IndexStateUnknown {
+                index: index.to_owned(),
+            },
+        }
+    }
 }
 
 // ── Channel protocol ──────────────────────────────────────────────────────────
@@ -1176,6 +1688,16 @@ enum ShardReq {
     /// Enumerate VINDEXes known to this shard. Replicated across all
     /// shards so callers can ask any one shard.
     VindexList,
+    /// What this shard holds under `name`, as an identity, without opening
+    /// anything: the probe a routed search runs on every shard so that the
+    /// copies it did not search are known to be the same index (present,
+    /// same incarnation, same configuration) and not merely registered.
+    /// Resident: read off the open index. Evicted: the registry entry plus
+    /// the live base graph's 64-byte header. Never a reopen (ADR, A5 round
+    /// 7).
+    VindexIdentity {
+        name: String,
+    },
     /// Whether this shard holds the index, resident or in its registry,
     /// without opening it: the probe a create runs before it fans out.
     VindexExists {
@@ -1487,7 +2009,7 @@ pub struct VindexInfoRow {
 pub enum VindexPresence {
     Absent,
     Present,
-    Unreadable(String),
+    Unreadable(ReopenFailure),
 }
 
 /// What a shard answers to `SKEG.VINDEX.INFO`. Three answers, because two
@@ -1497,7 +2019,7 @@ pub enum VindexPresence {
 pub enum VindexInfoAnswer {
     Absent,
     Present(Box<VindexInfoRow>),
-    Unreadable(String),
+    Unreadable(ReopenFailure),
 }
 
 /// One VINDEX row as the shards report it: identity plus the LSM debt the
@@ -1674,18 +2196,27 @@ enum ShardResp {
     Graph(Vec<(u64, u32)>, Vec<(u64, u64)>),
     /// VGET result: the stored f32 vector, or `None` if absent.
     Vector(Option<Vec<f32>>),
+    /// The answer to `VindexIdentity`.
+    VindexIdentity(IdentityAnswer),
     /// VSEARCH result for this shard's fragment: `(vec_id, cosine, payload,
     /// version)` hits. `payload` is `Some` only when the request set
     /// `want_payload`; otherwise always `None`, so the non-payload path
     /// encodes identically. The stats are `Some` only when the request asked
     /// for `explain`.
-    Vsearch(Vec<VsearchHit>, Option<ShardSearchStats>),
+    /// The hits, the stats when asked, and the identity of the copy that
+    /// produced the hits, read under the same guard as their versions.
+    Vsearch(Vec<VsearchHit>, Option<ShardSearchStats>, IndexIdentity),
+    /// A search refused by the copy it resolved (the query's dimension is
+    /// not the copy's): the refusal, and the identity of the copy that
+    /// refused, so the verdict can tell "this copy refused" from "the
+    /// copies are not one index".
+    VsearchRefused(ShardError, IndexIdentity),
     /// Evict result: `true` if an entry was present and removed, `false` if it
     /// was already absent (evicted or never open) on this shard.
     Evicted(bool),
     /// Per-index stats for this shard: `(scoped_name, resident_bytes,
     /// last_access_ms, n_vectors, evictable)`.
-    IndexStats(Vec<(String, usize, u64, usize, bool)>),
+    IndexStats(Vec<ShardIndexStats>),
     /// A failure, as prose.
     ///
     /// NOT the place for a refusal. A refusal written here reaches the client
@@ -2018,7 +2549,7 @@ async fn ensure_payload_loaded(
     allow_cache: bool,
 ) -> Result<bool, String> {
     let (scope_generation, ids) = {
-        let g = arc.read();
+        let g = arc.read_async().await;
         if g.payload_loaded {
             return Ok(false);
         }
@@ -2078,7 +2609,7 @@ async fn ensure_payload_loaded(
                 None => payload.remove(id),
             }
         }
-        let mut g = arc.write();
+        let mut g = arc.write_async().await;
         if !g.payload_loaded {
             g.payload = payload;
             g.payload_loaded = true;
@@ -2152,7 +2683,7 @@ async fn ensure_payload_loaded(
         }
     }
 
-    let mut g = arc.write();
+    let mut g = arc.write_async().await;
     // Re-check under the write lock: another task may have loaded it meanwhile.
     if !g.payload_loaded {
         for (id, fields) in parsed {
@@ -2169,12 +2700,19 @@ async fn ensure_payload_loaded(
 /// Both callers below await while working on each vindex, and the map lives
 /// behind a lock that must not be held across an await. The clone is a name
 /// and an `Arc` per vindex, taken once.
-fn vindex_handles(vindexes: &RwLock<VindexSet>) -> Vec<(String, VectorEntry)> {
-    vindexes
-        .read()
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
+/// The names of the resident indexes, for a sweep that resolves each entry
+/// as it gets to it and lets the clone go before the next. A sweep that
+/// cloned every entry up front held them all for its whole duration, and an
+/// eviction - which succeeds only when no clone is held - answered Busy for
+/// every index on the shard while any one of them was being worked on.
+fn vindex_names(vindexes: &RwLock<VindexSet>) -> Vec<String> {
+    vindexes.read().keys().cloned().collect()
+}
+
+/// One resident entry by name, or `None` if it went away since the sweep
+/// listed it.
+fn vindex_entry(vindexes: &RwLock<VindexSet>, scoped: &str) -> Option<VectorEntry> {
+    vindexes.read().get(scoped).cloned()
 }
 
 /// Write the vlog snapshot, then a payload index per vindex stamped with the
@@ -2202,7 +2740,10 @@ async fn snapshot_and_payload_indexes(
             return;
         }
     };
-    for (scoped, arc) in vindex_handles(vindexes) {
+    for scoped in vindex_names(vindexes) {
+        let Some(arc) = vindex_entry(vindexes, &scoped) else {
+            continue;
+        };
         // Built from the in-memory index, not by reading the blobs back. A
         // rebuild-from-log here would repeat the whole open-time read storm on
         // a server that is serving traffic, every snapshot interval, which is
@@ -2223,7 +2764,7 @@ async fn snapshot_and_payload_indexes(
         }
         let vdir = dir.join(format!("vindex-{scoped}"));
         let result = {
-            let g = arc.read();
+            let g = arc.read_async().await;
             if !g.payload_loaded {
                 continue;
             }
@@ -2257,7 +2798,10 @@ async fn snapshot_and_payload_indexes(
 /// the write.
 async fn warm_payload_indexes(vlog: &VLog, vindexes: &RwLock<VindexSet>, dir: &Path) -> bool {
     let mut rebuilt_any = false;
-    for (scoped, arc) in vindex_handles(vindexes) {
+    for scoped in vindex_names(vindexes) {
+        let Some(arc) = vindex_entry(vindexes, &scoped) else {
+            continue;
+        };
         // The scoped name, not the bare index name: the query path builds its
         // payload keys from what `get_or_reopen` was given, which is scoped.
         // Warming with the bare name would build different keys, find nothing,
@@ -2265,7 +2809,7 @@ async fn warm_payload_indexes(vlog: &VLog, vindexes: &RwLock<VindexSet>, dir: &P
         // that tenant silently empty. Only tenant 0 makes the two the same,
         // which is exactly why this hid.
         let (tenant, _) = unscope_key(&scoped);
-        let n = arc.read().backend.live_ids().len();
+        let n = arc.with_read(|idx| idx.backend.live_ids().len()).await;
         let t0 = std::time::Instant::now();
         let vdir = dir.join(format!("vindex-{scoped}"));
         // `true` only here. This runs inside the readiness barrier, before the
@@ -2304,11 +2848,12 @@ fn search_vindex(
     filter: &Option<Filter>,
 ) -> Result<(Vec<(u64, f32)>, ShardSearchStats), String> {
     if idx.backend.dim() != query.len() {
-        return Err(format!(
-            "vindex '{name}' dim {} but query has {}",
-            idx.backend.dim(),
-            query.len()
-        ));
+        return Err(ShardError::DimMismatch {
+            index: name.to_owned(),
+            expected: idx.backend.dim(),
+            got: query.len(),
+        }
+        .to_string());
     }
     let (k_used, l_clamped) = VectorBackend::clamp_search(k, l_search);
     let (backend, l_index) = match &idx.backend {
@@ -2520,6 +3065,7 @@ struct ShardReady {
 async fn drop_vindex(
     vlog: &VLog,
     vindexes: &RwLock<VindexSet>,
+    catalogue: &RwLock<IdentityCatalogue>,
     dir: &Path,
     quota: &Arc<crate::quota::TenantVectorQuota>,
     name: &str,
@@ -2528,6 +3074,7 @@ async fn drop_vindex(
     tier: QuantKind,
     mmap_tier: bool,
     mmap_graph: bool,
+    read_only: bool,
     memory: &Arc<crate::memory::MemoryGovernor>,
 ) -> Result<bool, String> {
     // Bound to a local FIRST: a guard built in a `match` scrutinee lives for
@@ -2549,18 +3096,28 @@ async fn drop_vindex(
                 .into_iter()
                 .any(|entry| entry.name == name);
             if !listed {
+                // Not listed, so not held: the catalogue must not say
+                // otherwise (an entry the registry pruned under a live
+                // shard, or a flat index that was never listed).
+                catalogue.write().remove(name);
                 return Ok(false);
             }
             // Listed. Reopening is worth attempting because only the open index
             // knows its quota fragment; if it will not open, the entry is still
             // committed and still has to go.
-            match get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, name, memory).await {
+            match get_or_reopen(
+                vindexes, dir, tier, mmap_tier, mmap_graph, read_only, name, memory,
+            )
+            .await
+            {
                 // `None` from the map means a concurrent drop won the race.
-                Some(_) => match vindexes.write().remove(name) {
+                Ok(Some(_)) => match vindexes.write().remove(name) {
                     Some(arc) => DropTarget::Live(arc),
                     None => return Ok(false),
                 },
-                None => DropTarget::Orphan,
+                // Listed a moment ago and now neither resident nor openable:
+                // an orphan either way, and the drop goes on.
+                Ok(None) | Err(_) => DropTarget::Orphan,
             }
         }
     };
@@ -2571,8 +3128,9 @@ async fn drop_vindex(
             // first, files after - but nothing to roll back, because nothing
             // was taken out of the resident map. A failed commit leaves the
             // store exactly as it was.
-            persist_registry_removing(dir, vindexes, Some(name))
+            persist_registry_removing(dir, catalogue, Some(name))
                 .map_err(|e| format!("vindex registry not updated: {e}"))?;
+            catalogue.write().remove(name);
             remove_vindex_dir(dir, name);
             // The quota is deliberately NOT credited: only the open index knows
             // how many vectors it held, and subtracting a guess corrupts a
@@ -2591,7 +3149,7 @@ async fn drop_vindex(
     // Read everything off the index in a tight block so the guard is gone
     // before the payload sweep below.
     let (was_disk, fragment) = {
-        let guard = arc.read();
+        let guard = arc.read_async().await;
         (
             matches!(guard.backend, VectorBackend::Disk(_)),
             guard.backend.len() as u64,
@@ -2617,12 +3175,15 @@ async fn drop_vindex(
         //
         // The rewrite drops the entry because the index is out of the resident
         // map; putting it back is what makes the rollback complete.
-        if let Err(e) = persist_registry_removing(dir, vindexes, Some(name)) {
+        if let Err(e) = persist_registry_removing(dir, catalogue, Some(name)) {
             vindexes.write().insert(name.to_owned(), arc);
             return Err(format!("vindex registry not updated: {e}"));
         }
     }
-    // Past this point the drop is COMMITTED: the catalogue no longer lists it.
+    // Past this point the drop is COMMITTED: the registry no longer lists
+    // it, and neither does the identity catalogue (a flat index was never
+    // in the registry; it leaves the catalogue here all the same).
+    catalogue.write().remove(name);
     drop(arc);
     // `fragment` is what THIS shard physically held, and the quota counts
     // LOGICAL rows. They are the same number only when an id lives on exactly
@@ -2697,18 +3258,18 @@ type MoveRow = (u64, Vec<f32>, Option<Bytes>, u8, u64);
 
 /// What a shard has to say when asked to enumerate an index.
 ///
-/// `get_or_reopen` answers `None` for two completely different states - a name
-/// this shard never had, and a name it has whose files will not open (it logs
-/// the I/O error and swallows it) - and a plain error string flattened them
-/// back together at the caller. Only one of the two has a safe answer, so they
-/// are different variants.
+/// A name this shard never had and a name it has whose files will not open
+/// are two different states with one safe answer between them, so they are
+/// two variants; `get_or_reopen` tells them apart (`Ok(None)` against
+/// `Err`), and this answer carries the distinction to the caller.
 enum LiveIdsAnswer {
     /// Not in this shard's registry. Normal: a routed index need not exist on
     /// every shard, and a create can still be in flight.
     Absent,
-    /// Registered here and it did not open. The shard HAS rows and cannot say
-    /// which, so nothing derived from this answer can be trusted.
-    Unreadable(String),
+    /// Registered here and it did not open, or the registry cannot be read.
+    /// The shard may HAVE rows and cannot say which, so nothing derived from
+    /// this answer can be trusted.
+    Unreadable(ReopenFailure),
     /// Live ids with the version of the copy held here, plus this shard's
     /// high-water version for the index - which the live rows do not give,
     /// since a tombstone can hold it.
@@ -2794,7 +3355,7 @@ struct ShardSetInner {
     /// write that one file underneath each other. It also removes the race
     /// where two CREATEs of the same name both find it absent.
     catalog: tokio::sync::Mutex<()>,
-    /// Per-id serialisation for routed point ops (review finding): a routed
+    /// Per-id serialisation for routed point ops: a routed
     /// vset/vdel is read-await-write on `owners` with shard calls between, so
     /// concurrent ops on the SAME id could interleave into an untracked
     /// duplicate or a wrong-shard entry. Ops on one id take its stripe; ops on
@@ -3584,10 +4145,8 @@ impl ShardSet {
                     // one of them is refused as superseded at the
                     // destination - a `+OK` for a write that never happened.
                     // There is no answer here that is better than refusing.
-                    ShardResp::LiveIds(LiveIdsAnswer::Unreadable(e)) => {
-                        return Err(ShardError::Storage(format!(
-                            "owner map for '{name}' cannot be rebuilt: {e}"
-                        )));
+                    ShardResp::LiveIds(LiveIdsAnswer::Unreadable(why)) => {
+                        return Err(why.into_error(&name));
                     }
                     ShardResp::Err(e) => return Err(ShardError::Storage(e)),
                     ShardResp::Refused(e) => return Err(e),
@@ -3620,8 +4179,8 @@ impl ShardSet {
     /// Returns an error if the index is missing or the shard is unavailable.
     /// The stripe serialising routed point ops on `(name, id)`. Hashing the
     /// index name in too keeps equal ids across different indexes - and
-    /// adversarial id distributions - from serialising on the same stripe
-    /// (review P2).
+    /// adversarial id distributions - from serialising on the same stripe.
+    ///
     /// This vindex's version allocator, created empty on first use.
     fn version_counter(&self, name: &str) -> Arc<std::sync::atomic::AtomicU64> {
         if let Some(c) = self.inner.versions.read().get(name) {
@@ -3698,7 +4257,9 @@ impl ShardSet {
         // exists. The identity check turns that into the answer a dropped
         // index gives.
         if !self.placement_is_current(name, &lock) {
-            return Err(ShardError::Storage(format!("vindex '{name}' not found")));
+            return Err(ShardError::NotFound {
+                index: name.to_owned(),
+            });
         }
         Ok(PlacementShared {
             guard,
@@ -3899,8 +4460,10 @@ pub struct IndexStat {
     pub index: String,
     /// Shard this fragment lives on.
     pub shard: usize,
-    /// RAM held by this fragment (graph + tier + delta for disk; f32 rows for
-    /// flat).
+    /// RAM held by this fragment as the engine counts it (graph + tier +
+    /// delta for disk; f32 rows and tombstones for flat), as of the last
+    /// release of the fragment's write lock. The payload index a filtered
+    /// search builds is not counted here.
     pub resident_bytes: usize,
     /// `now_ms()` of the last access on this shard.
     pub last_access_ms: u64,
@@ -3908,6 +4471,13 @@ pub struct IndexStat {
     pub vectors: usize,
     /// True if the fragment can be evicted and lazily reopened (disk-backed).
     pub evictable: bool,
+    /// A write lock on the fragment was held when this row was read (a
+    /// search walk holds one for its whole duration): `resident_bytes` and
+    /// `vectors` are as of that lock's acquisition, bounded by one
+    /// operation and never older; `last_access_ms` is always current; the
+    /// RAM is held and counted; `evictable` is false for this tick, and an
+    /// eviction of the fragment answers `Busy`.
+    pub busy: bool,
 }
 
 impl IndexStat {
@@ -3934,7 +4504,15 @@ impl IndexStat {
             last_access_ms,
             vectors,
             evictable,
+            busy: false,
         }
+    }
+
+    /// Mark the row as read while the fragment's lock was held.
+    #[must_use]
+    pub fn with_busy(mut self, busy: bool) -> Self {
+        self.busy = busy;
+        self
     }
 }
 
@@ -3954,27 +4532,44 @@ pub struct ControlHandle {
 impl ControlHandle {
     /// Snapshot of every open vindex across all shards, one row per
     /// (shard, index). The caller aggregates per logical index as it needs.
-    pub async fn open_indices(&self) -> Vec<IndexStat> {
+    /// An index whose lock is held (a search walk) is reported as of its
+    /// last release, marked `busy`: see [`IndexStat::busy`].
+    ///
+    /// # Errors
+    ///
+    /// A shard that did not answer: the inventory is then unknown, never
+    /// partial.
+    pub async fn open_indices(&self) -> Result<Vec<IndexStat>, ShardError> {
         let mut out = Vec::new();
         for shard in 0..self.shards.inner.n {
-            if let Ok(ShardResp::IndexStats(rows)) =
-                self.shards.call(shard, ShardReq::IndexStats).await
-            {
-                for (key, resident_bytes, last_access_ms, vectors, evictable) in rows {
-                    let (tenant, index) = unscope_key(&key);
-                    out.push(IndexStat::new(
+            // Every shard, or an error: a shard that cannot answer is not
+            // an empty shard, and a total summed over the ones that did
+            // would let a memory policy budget against an inventory it
+            // does not have (the failure was
+            // swallowed and the shard left out).
+            let rows = match self.shards.call(shard, ShardReq::IndexStats).await? {
+                ShardResp::IndexStats(rows) => rows,
+                ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+                ShardResp::Refused(e) => return Err(e),
+                _ => return Err(ShardError::Unavailable),
+            };
+            for row in rows {
+                let (tenant, index) = unscope_key(&row.name);
+                out.push(
+                    IndexStat::new(
                         tenant,
                         index,
                         shard,
-                        resident_bytes,
-                        last_access_ms,
-                        vectors,
-                        evictable,
-                    ));
-                }
+                        row.resident_bytes,
+                        row.last_access_ms,
+                        row.vectors,
+                        row.evictable,
+                    )
+                    .with_busy(row.busy),
+                );
             }
         }
-        out
+        Ok(out)
     }
 
     /// Evict `index` for `tenant` from RAM on every shard. Non-destructive: the
@@ -4003,14 +4598,21 @@ impl ControlHandle {
         Ok(any)
     }
 
-    /// Total resident bytes of all open vindexes across all shards. Convenience
-    /// for a global RAM budget check.
-    pub async fn total_resident_bytes(&self) -> usize {
-        self.open_indices()
-            .await
+    /// Total resident bytes of all open vindexes across all shards, as the
+    /// engine counts them (see [`IndexStat::resident_bytes`]: the payload
+    /// index a filtered search builds is not in it). Convenience for a
+    /// global RAM budget check.
+    ///
+    /// # Errors
+    ///
+    /// A shard that did not answer: the total is then unknown, not smaller.
+    pub async fn total_resident_bytes(&self) -> Result<usize, ShardError> {
+        Ok(self
+            .open_indices()
+            .await?
             .iter()
             .map(|s| s.resident_bytes)
-            .sum()
+            .sum())
     }
 }
 
@@ -5068,7 +5670,7 @@ mod tests {
         // directory removal does not: entry gone, files still there.
         for shard in 0..2 {
             let sdir = dir.path().join(format!("shard-{shard}"));
-            persist_registry_removing(&sdir, &RwLock::new(VindexSet::new()), Some(&orphan))
+            persist_registry_removing(&sdir, &RwLock::new(IdentityCatalogue::new()), Some(&orphan))
                 .unwrap();
         }
 
@@ -5432,6 +6034,43 @@ mod tests {
         );
     }
 
+    /// An integrity walk is O(rows + edges). It may hold the index read lock,
+    /// but it must not occupy the shard runtime while it does so: unrelated KV
+    /// and control traffic on that shard still has to make progress.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_does_not_block_the_shard_runtime() {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let shards = Arc::new(ShardSet::open(dir.path(), 1).unwrap());
+        shards.vindex_create("check-gate", 4, 1, 1).await.unwrap();
+        shards
+            .set(b"still-live", b"yes", Durability::Kernel)
+            .await
+            .unwrap();
+
+        arm_search_gate_at(SearchFailpoint::CheckHoldsTheIndexLock, "check-gate");
+        let checking = {
+            let shards = Arc::clone(&shards);
+            tokio::spawn(async move { shards.check("check-gate").await })
+        };
+        wait_search_reached(SearchFailpoint::CheckHoldsTheIndexLock, "check-gate").await;
+
+        let kv = tokio::time::timeout(Duration::from_secs(2), shards.get(b"still-live")).await;
+        release_search_gate_at(SearchFailpoint::CheckHoldsTheIndexLock, "check-gate");
+        let checked = checking.await.unwrap().unwrap();
+
+        assert!(checked.is_empty(), "the fixture is healthy: {checked:?}");
+        assert_eq!(
+            kv.expect("KV answered while CHECK held the index lock")
+                .unwrap()
+                .as_deref(),
+            Some(&b"yes"[..])
+        );
+    }
+
     /// Set `shard-N` read-only so any operation that must write there fails,
     /// while the other shards succeed. That is the fan-out partial failure.
     #[cfg(test)]
@@ -5528,6 +6167,7 @@ mod tests {
         let resident = |ctl: ControlHandle| async move {
             ctl.open_indices()
                 .await
+                .unwrap()
                 .iter()
                 .map(|s| s.resident_bytes)
                 .sum::<usize>()
@@ -5557,7 +6197,11 @@ mod tests {
             "evicted tenant reopens and serves on next query"
         );
         assert!(
-            ctl.open_indices().await.iter().any(|s| s.index == "t9"),
+            ctl.open_indices()
+                .await
+                .unwrap()
+                .iter()
+                .any(|s| s.index == "t9"),
             "reopened tenant is resident again"
         );
     }
@@ -6682,10 +7326,10 @@ mod tests {
             for id in 0u64..(FLUSH_ROWS as u64 + 64) {
                 idx.insert(id, &tvec(id + 1)).unwrap();
             }
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
 
             // Use a private budget: draining the process-wide semaphore here made
             // unrelated maintenance tests observe BudgetBusy in parallel suites.
@@ -6761,11 +7405,14 @@ mod tests {
             let mut idx = DiskVamanaIndex::create_empty(dir.path(), 4, 64).unwrap();
             idx.set_auto_flush(false);
             idx.insert(1, &[1.0; 4]).unwrap();
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new_with_governor(
-                VectorBackend::Disk(Box::new(idx)),
-                1,
-                Arc::clone(&governor),
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new_with_governor(
+                    VectorBackend::Disk(Box::new(idx)),
+                    1,
+                    Arc::clone(&governor),
+                ),
+            ));
             let began = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mark = Arc::clone(&began);
             let outcome = off_thread_maintenance(
@@ -6810,11 +7457,14 @@ mod tests {
             let mut idx = DiskVamanaIndex::create_empty(dir.path(), 4, 64).unwrap();
             idx.set_auto_flush(false);
             idx.insert(1, &[1.0; 4]).unwrap();
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new_with_governor(
-                VectorBackend::Disk(Box::new(idx)),
-                1,
-                Arc::clone(&governor),
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new_with_governor(
+                    VectorBackend::Disk(Box::new(idx)),
+                    1,
+                    Arc::clone(&governor),
+                ),
+            ));
 
             let in_build = Arc::clone(&governor);
             let failed = try_off_thread_maintenance(
@@ -6914,11 +7564,14 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new_with_governor(
-                VectorBackend::Disk(Box::new(idx)),
-                1,
-                Arc::clone(&governor),
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new_with_governor(
+                    VectorBackend::Disk(Box::new(idx)),
+                    1,
+                    Arc::clone(&governor),
+                ),
+            ));
 
             maintenance_tick_at(&arc, &vdir, 0, false, 1).await;
 
@@ -6947,10 +7600,10 @@ mod tests {
             for id in 0u64..64 {
                 idx.insert(id, &[id as f32; 16]).unwrap();
             }
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
 
             let failed = try_off_thread_maintenance_with_abort(
                 &arc,
@@ -6991,10 +7644,10 @@ mod tests {
             for id in 0u64..64 {
                 idx.insert(id, &[id as f32; 16]).unwrap();
             }
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
 
             // `compact_wal` creates this path as a file. A directory is an
             // inexpensive deterministic I/O failure after the run build, inside
@@ -7063,10 +7716,10 @@ mod tests {
             );
             let live_before = idx.len();
 
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
 
             let old_run = vdir.join("run-0");
             assert!(
@@ -7129,10 +7782,10 @@ mod tests {
             assert_eq!(idx.run_count(), 1);
             let live_before = idx.len();
 
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
 
             let run = vdir.join("run-0");
             let saved = std::fs::metadata(&run).unwrap().permissions();
@@ -7185,10 +7838,10 @@ mod tests {
                 idx.insert(id, &tvec(id + 1)).unwrap();
             }
             idx.consolidate().unwrap().expect_clean();
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
             // Hold the vindex's heavy gate, as an in-flight job would.
             // Clone the handle, DROP the read lock, then acquire: exactly the
             // discipline the production path follows.
@@ -7414,10 +8067,10 @@ mod tests {
             )
             .unwrap();
             idx.set_auto_flush(false);
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
             // The churn shape: refill the delta past the threshold before every
             // tick, so the flush rung is permanently hot.
             let mut worst_runs = 0usize;
@@ -7471,10 +8124,10 @@ mod tests {
                 idx.insert(id, &[mutation as f32; DIM]).unwrap();
             }
             assert_eq!(idx.delta_len(), IDS as usize, "setup is not bounded");
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
 
             maintenance_tick_at(&arc, &vdir, 0, false, SMALL_FLUSH).await;
 
@@ -7532,10 +8185,10 @@ mod tests {
             for id in 0u64..(FLUSH_ROWS as u64 + 100) {
                 idx.insert(id, &tvec(id + 1)).unwrap();
             }
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
 
             // Flush wins even with `idle` set: it is first in the chain, and it
             // does not consolidate, so the tick reports false.
@@ -7637,10 +8290,10 @@ mod tests {
             for id in 20_000u64..(20_000 + FLUSH_ROWS as u64 + 100) {
                 idx.insert(id, &tvec(id + 1)).unwrap();
             }
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
 
             // Flush first, as always.
             assert_eq!(
@@ -7688,10 +8341,10 @@ mod tests {
                 idx.delete(id).unwrap();
             }
             idx.set_auto_flush(false);
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
 
             // The budget can make a single tick skip; retry as the shard loop
             // does, and keep every rung that ran. The verdict is read from
@@ -7743,10 +8396,10 @@ mod tests {
                 idx.run_count()
             );
 
-            let arc: VectorEntry = Arc::new(RwLock::new(Vindex::new(
-                VectorBackend::Disk(Box::new(idx)),
-                4,
-            )));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
 
             // L2: runs fold into one.
             let mut ran = false;
@@ -7824,6 +8477,846 @@ mod tests {
                 "a run id still live"
             );
         }
+    }
+    // ── The fan-out verdicts, on the outcome model ──────────────────────
+
+    fn dim() -> ShardError {
+        ShardError::DimMismatch {
+            index: "docs".into(),
+            expected: 4,
+            got: 3,
+        }
+    }
+
+    fn absent() -> ShardError {
+        ShardError::NotFound {
+            index: "docs".into(),
+        }
+    }
+
+    fn fan(outcomes: Vec<ShardOutcome>) -> FanOut {
+        FanOut {
+            index: "docs".into(),
+            outcomes,
+            identities: Vec::new(),
+        }
+    }
+
+    fn identity(generation: u128, dim: u32) -> IndexIdentity {
+        IndexIdentity {
+            dim,
+            kind: 2,
+            disk: true,
+            l_search: 100,
+            incarnation: Incarnation::from(IndexGeneration::new(generation)),
+        }
+    }
+
+    /// A disk index with `rows` rows in its delta, in `vdir`, wrapped as an
+    /// entry named `name`.
+    fn disk_entry(vdir: &std::path::Path, name: &str, rows: u64) -> VectorEntry {
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            vdir,
+            16,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..rows {
+            idx.insert(id, &[id as f32; 16]).unwrap();
+        }
+        Arc::new(index_lock::IndexLock::new(
+            name,
+            Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+        ))
+    }
+
+    /// A thread that takes the entry's write lock, blocking, the way a
+    /// search walk on the pool does, and holds it until told to let go.
+    /// Returns once the lock is held.
+    fn hold_the_lock(arc: &VectorEntry) -> std::sync::mpsc::Sender<()> {
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let arc = Arc::clone(arc);
+        std::thread::spawn(move || {
+            let guard = arc.write();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(guard);
+        });
+        held_rx.recv().unwrap();
+        release_tx
+    }
+
+    /// A job on a shard-like runtime: single-threaded and driven by its own
+    /// thread, like the worker's. A job that blocks that thread is seen
+    /// from the outside as a runtime that no longer runs anything, which is
+    /// the failure these tests exist to catch, reported as a failure rather
+    /// than as a hang. (`Runtime::block_on` on the owning thread, not
+    /// `Handle::block_on` from elsewhere: only the former drives the timers
+    /// a current-thread runtime's asynchronous acquisitions wait on.)
+    struct ShardLikeJob<T> {
+        handle: tokio::runtime::Handle,
+        done: std::sync::mpsc::Receiver<T>,
+    }
+
+    impl<T: Send + 'static> ShardLikeJob<T> {
+        fn run<F>(job: F) -> Self
+        where
+            F: std::future::Future<Output = T> + Send + 'static,
+        {
+            let (tx, done) = std::sync::mpsc::channel();
+            let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                handle_tx.send(rt.handle().clone()).unwrap();
+                let _ = tx.send(rt.block_on(job));
+            });
+            Self {
+                handle: handle_rx.recv().unwrap(),
+                done,
+            }
+        }
+
+        /// Proof that the runtime is free while the job waits: a task
+        /// spawned on it runs, and the job has not finished.
+        ///
+        /// The wait is generous on purpose. A blocked runtime never runs
+        /// the task, whatever the bound, so a long one costs nothing in
+        /// the failing case and keeps the passing case from turning red
+        /// on a loaded machine (a 500 ms bound failed under the full
+        /// suite).
+        fn runtime_is_free(&self) {
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = Arc::clone(&ran);
+            self.handle.spawn(async move {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !ran.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the runtime ran nothing while the job waited on the lock: it is blocked"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                self.done
+                    .recv_timeout(std::time::Duration::from_millis(50))
+                    .is_err(),
+                "the job waited for the lock"
+            );
+        }
+
+        /// The job's result, or a failure if it does not arrive: a job
+        /// that blocked the runtime it was given must report as a failing
+        /// test and not as a suite that never ends.
+        fn finish(self) -> T {
+            self.done
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the job finished; a timeout here means its runtime was blocked")
+        }
+    }
+
+    #[test]
+    fn maintenance_waits_for_a_held_lock_without_stopping_the_runtime() {
+        // Every lock the off-thread maintenance takes on the runtime -
+        // begin, finish, abort - used to be a blocking acquisition: with a
+        // search walk holding the index's write lock on the pool, the
+        // shard's single thread parked behind it and every request on the
+        // shard with it. Each of the three is now taken asynchronously; a
+        // thread holding the lock the way a walk does keeps only the job
+        // waiting, and the runtime keeps running.
+        let dir = TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-mw");
+        let arc = disk_entry(&vdir, "mw", 64);
+        static BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+        // begin: the lock is held before the job starts.
+        let release = hold_the_lock(&arc);
+        let job = {
+            let arc = Arc::clone(&arc);
+            let d = vdir.clone();
+            ShardLikeJob::run(async move {
+                try_off_thread_maintenance_with_abort_and_budget(
+                    &arc,
+                    "flush",
+                    true,
+                    |b| b.flush_begin(),
+                    move |job| job.build(&d),
+                    |b, built| b.flush_finish(built),
+                    |_| {},
+                    &BUDGET,
+                )
+                .await
+            })
+        };
+        job.runtime_is_free();
+        release.send(()).unwrap();
+        assert_eq!(job.finish().unwrap(), MaintenanceOutcome::Ran);
+
+        // finish: the lock is taken while the build runs off-thread, so
+        // the swap at the end has to wait for it.
+        {
+            let mut g = arc.write();
+            for id in 0..64 {
+                g.backend
+                    .insert(
+                        10_000 + id,
+                        &[id as f32; 16],
+                        VectorVersion::LEGACY,
+                        PayloadRef::Unchanged,
+                    )
+                    .unwrap();
+            }
+        }
+        let (building_tx, building_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let job = {
+            let arc = Arc::clone(&arc);
+            let d = vdir.clone();
+            ShardLikeJob::run(async move {
+                try_off_thread_maintenance_with_abort_and_budget(
+                    &arc,
+                    "flush",
+                    true,
+                    |b| b.flush_begin(),
+                    move |job| {
+                        building_tx.send(()).unwrap();
+                        let _ = go_rx.recv();
+                        job.build(&d)
+                    },
+                    |b, built| b.flush_finish(built),
+                    |_| {},
+                    &BUDGET,
+                )
+                .await
+            })
+        };
+        building_rx.recv().unwrap();
+        let release = hold_the_lock(&arc);
+        go_tx.send(()).unwrap();
+        job.runtime_is_free();
+        release.send(()).unwrap();
+        assert_eq!(job.finish().unwrap(), MaintenanceOutcome::Ran);
+
+        // abort: the build fails while the lock is held; the undo waits.
+        {
+            let mut g = arc.write();
+            for id in 0..64 {
+                g.backend
+                    .insert(
+                        20_000 + id,
+                        &[id as f32; 16],
+                        VectorVersion::LEGACY,
+                        PayloadRef::Unchanged,
+                    )
+                    .unwrap();
+            }
+        }
+        let (building_tx, building_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = {
+            let arc = Arc::clone(&arc);
+            let aborted = Arc::clone(&aborted);
+            ShardLikeJob::run(async move {
+                try_off_thread_maintenance_with_abort_and_budget(
+                    &arc,
+                    "flush",
+                    true,
+                    |b| b.flush_begin(),
+                    move |_job| {
+                        building_tx.send(()).unwrap();
+                        let _ = go_rx.recv();
+                        Err::<skeg_vector::FlushBuilt, _>(std::io::Error::other("no disk"))
+                    },
+                    |b, built| b.flush_finish(built),
+                    move |_| aborted.store(true, std::sync::atomic::Ordering::Relaxed),
+                    &BUDGET,
+                )
+                .await
+            })
+        };
+        building_rx.recv().unwrap();
+        let release = hold_the_lock(&arc);
+        go_tx.send(()).unwrap();
+        job.runtime_is_free();
+        release.send(()).unwrap();
+        let outcome = job.finish();
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(
+            aborted.load(std::sync::atomic::Ordering::Relaxed),
+            "the abort ran once the lock was free"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_sweep_waits_for_a_walk_taken_after_its_delta_read() {
+        // The sweep reads the delta length and then ticks; a walk can take
+        // the lock in between. The tick's acquisitions are asynchronous, so
+        // the sweep waits for the walk and the runtime goes on serving.
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+        let dir = TempDir::new().unwrap();
+        let vindexes: Arc<RwLock<VindexSet>> = Arc::new(RwLock::new(HashMap::new()));
+        // Few rows: the tick this sweep runs must be short, or the test
+        // measures a flush competing with the rest of the suite for the
+        // CPU rather than the wait it is about. The first acquisition the
+        // tick makes - the one this test is for - happens whatever the
+        // delta holds.
+        let arc = disk_entry(&dir.path().join("vindex-sw"), "sw", 64);
+        vindexes.write().insert("sw".to_owned(), Arc::clone(&arc));
+        arm_search_gate_at(SearchFailpoint::SweepBeforeTheTick, "sw");
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let sweeping = {
+                    let vindexes = Arc::clone(&vindexes);
+                    let dir = dir.path().to_path_buf();
+                    tokio::task::spawn_local(async move {
+                        let mut prev = HashMap::new();
+                        worker::idle_maintenance_sweep(&vindexes, &dir, 0, &mut prev).await;
+                    })
+                };
+                wait_search_reached(SearchFailpoint::SweepBeforeTheTick, "sw").await;
+                let release = hold_the_lock(&arc);
+                release_search_gate_at(SearchFailpoint::SweepBeforeTheTick, "sw");
+                // The sweep is now in its tick, waiting for the lock; the
+                // runtime is not. The bound is generous: a blocked runtime
+                // never runs the task, whatever the bound, and a tight one
+                // goes red on a loaded machine instead of on a defect.
+                let other = tokio::task::spawn_local(async { 7 });
+                let got = tokio::time::timeout(std::time::Duration::from_secs(30), other)
+                    .await
+                    .expect("the runtime ran another task while the sweep waited")
+                    .unwrap();
+                assert_eq!(got, 7);
+                assert!(!sweeping.is_finished(), "the sweep waited for the walk");
+                release.send(()).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(120), sweeping)
+                    .await
+                    .expect("the sweep completed once the walk let go")
+                    .unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mirror_is_read_as_one_release_never_a_mix() {
+        // The mirror is two numbers. A reader must never take the bytes of
+        // one release with the rows of another, and must never wait to be
+        // sure of it: the publish fills the cell that is not live and names
+        // it last, so a reader caught in between takes the previous
+        // complete pair and goes on.
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+        let dir = TempDir::new().unwrap();
+        let arc = disk_entry(&dir.path().join("vindex-mx"), "mx", 8);
+        let before = arc.snapshot();
+        arm_search_gate_at(SearchFailpoint::PublishHoldsHalfTheMirror, "mx");
+        let writer = {
+            let arc = Arc::clone(&arc);
+            std::thread::spawn(move || {
+                let mut g = arc.write();
+                for id in 100..140u64 {
+                    g.backend
+                        .insert(
+                            id,
+                            &[id as f32; 16],
+                            VectorVersion::LEGACY,
+                            PayloadRef::Unchanged,
+                        )
+                        .unwrap();
+                }
+                drop(g); // publishes, and parks with the new cell filled
+            })
+        };
+        wait_search_reached(SearchFailpoint::PublishHoldsHalfTheMirror, "mx").await;
+        let during = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking({
+                let arc = Arc::clone(&arc);
+                move || arc.snapshot()
+            }),
+        )
+        .await
+        .expect("a reader inside the publish window answers without waiting")
+        .unwrap();
+        assert_eq!(during, before, "and what it answers is the previous pair");
+        release_search_gate_at(SearchFailpoint::PublishHoldsHalfTheMirror, "mx");
+        writer.join().unwrap();
+        let after = arc.snapshot();
+        assert_eq!(after.vectors, before.vectors + 40);
+        assert!(after.resident_bytes > before.resident_bytes);
+    }
+
+    #[tokio::test]
+    async fn the_idle_sweep_holds_one_entry_at_a_time() {
+        // An eviction succeeds only when no clone of the entry is held, so
+        // a sweep holding every entry for its whole duration - a
+        // consolidate on one index is minutes - would make every index on
+        // the shard unevictable meanwhile. Parked on index "a", the sweep
+        // holds a clone of "a" and of nothing else.
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+        let dir = TempDir::new().unwrap();
+        let vindexes: Arc<RwLock<VindexSet>> = Arc::new(RwLock::new(HashMap::new()));
+        for name in ["sweep-a", "sweep-b"] {
+            let vdir = dir.path().join(format!("vindex-{name}"));
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                16,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            for id in 0..8u64 {
+                idx.insert(id, &[id as f32; 16]).unwrap();
+            }
+            vindexes.write().insert(
+                name.to_owned(),
+                Arc::new(index_lock::IndexLock::new(
+                    "t",
+                    Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+                )),
+            );
+        }
+        let entry = |name: &str| vindexes.read().get(name).cloned().unwrap();
+        let (a, b) = (entry("sweep-a"), entry("sweep-b"));
+        // The map's reference and this test's: two each, before the sweep.
+        assert_eq!(Arc::strong_count(&a), 2);
+        assert_eq!(Arc::strong_count(&b), 2);
+        arm_search_gate_at(SearchFailpoint::SweepHoldsTheEntry, "sweep-a");
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let sweeping = {
+                    let vindexes = Arc::clone(&vindexes);
+                    let dir = dir.path().to_path_buf();
+                    tokio::task::spawn_local(async move {
+                        let mut prev = HashMap::new();
+                        worker::idle_maintenance_sweep(&vindexes, &dir, 0, &mut prev).await;
+                    })
+                };
+                wait_search_reached(SearchFailpoint::SweepHoldsTheEntry, "sweep-a").await;
+                assert_eq!(
+                    Arc::strong_count(&a),
+                    3,
+                    "the sweep holds the entry it is on"
+                );
+                assert_eq!(
+                    Arc::strong_count(&b),
+                    2,
+                    "and no other: an eviction of it would succeed"
+                );
+                release_search_gate_at(SearchFailpoint::SweepHoldsTheEntry, "sweep-a");
+                sweeping.await.unwrap();
+            })
+            .await;
+        assert_eq!(Arc::strong_count(&a), 2, "the sweep let go of everything");
+        assert_eq!(Arc::strong_count(&b), 2);
+    }
+
+    #[test]
+    fn many_waiters_wait_to_be_woken_rather_than_poll() {
+        // An asynchronous acquisition waits to be told of the release; it
+        // does not poll for it. The difference is invisible in a test that
+        // only checks the lock is eventually taken, and very visible in
+        // production: with a thousand requests in flight on a contended
+        // index, a one-millisecond poll is a million timers a second. Each
+        // waiter here should go round its loop about once - it registers
+        // for the notification before it tries, so the release cannot slip
+        // between the two - and the runtime must stay responsive while
+        // they wait.
+        const WAITERS: usize = 64;
+        let dir = TempDir::new().unwrap();
+        let arc = disk_entry(&dir.path().join("vindex-wt"), "wt", 8);
+        let release = hold_the_lock(&arc);
+        let heartbeats = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let job = ShardLikeJob::run({
+            let arc = Arc::clone(&arc);
+            let heartbeats = Arc::clone(&heartbeats);
+            async move {
+                let beating = tokio::spawn(async move {
+                    loop {
+                        heartbeats.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                });
+                let mut waiters = tokio::task::JoinSet::new();
+                for _ in 0..WAITERS {
+                    let arc = Arc::clone(&arc);
+                    waiters.spawn(async move {
+                        let g = arc.read_async().await;
+                        g.backend.len()
+                    });
+                }
+                let mut got = 0;
+                while let Some(done) = waiters.join_next().await {
+                    assert_eq!(done.unwrap(), 8);
+                    got += 1;
+                }
+                beating.abort();
+                (got, arc.contended_rounds())
+            }
+        });
+        // Let them pile up on the lock, then let go.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            heartbeats.load(std::sync::atomic::Ordering::Relaxed) > 5,
+            "the runtime kept running while its tasks waited for the lock"
+        );
+        release.send(()).unwrap();
+        let (got, rounds) = job.finish();
+        assert_eq!(got, WAITERS, "every waiter got the lock");
+        // One round each is the wait working. A poll over those 300 ms
+        // would be ~300 rounds per waiter.
+        assert!(
+            rounds <= (WAITERS * 3) as u64,
+            "waiters polled instead of waiting: {rounds} rounds for {WAITERS} waiters"
+        );
+    }
+
+    #[test]
+    fn a_registry_rewrite_does_not_wait_on_a_walk() {
+        // CREATE and DROP rewrite the registry, which names every index the
+        // shard holds. Reading those names off the indexes themselves would
+        // take each one's lock, on the shard's runtime, under the resident
+        // map's lock: a walk on ANY index would stop the shard, including
+        // its KV. The registry is written from the identity catalogue,
+        // which carries the same fields and no lock.
+        let dir = TempDir::new().unwrap();
+        let held = disk_entry(&dir.path().join("vindex-held"), "held", 8);
+        let catalogue: Arc<RwLock<IdentityCatalogue>> = Arc::new(RwLock::new(HashMap::new()));
+        catalogue
+            .write()
+            .insert("held".to_owned(), held.read().identity());
+        // A walk on "held" keeps its lock for its whole duration.
+        let release = hold_the_lock(&held);
+        let writing = ShardLikeJob::run({
+            let catalogue = Arc::clone(&catalogue);
+            let dir = dir.path().to_path_buf();
+            async move {
+                let wrote = persist_registry(&dir, &catalogue);
+                let kv = tokio::spawn(async { 7 }).await.unwrap();
+                (wrote.is_ok(), kv)
+            }
+        });
+        let (wrote, kv) = writing.finish();
+        assert!(wrote, "the rewrite completed while the index was in use");
+        assert_eq!(kv, 7, "and the runtime went on serving");
+        release.send(()).unwrap();
+        let listed = read_registry(dir.path()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "held");
+        assert_eq!(listed[0].dim, 16);
+    }
+
+    #[test]
+    fn a_cell_refilled_under_a_reader_is_never_read_as_a_pair() {
+        // The mirror's cells are reused. A reader that took one field of a
+        // cell, was suspended, and came back after that cell had been
+        // filled again would return the bytes of one release with the rows
+        // of another - a pair that never existed. The reader is parked
+        // here between its two fields while the ring turns all the way
+        // round, refilling the very cell it chose.
+        use crate::failpoint::{SearchFailpoint, arm_search_gate_at, release_search_gate_at};
+        let dir = TempDir::new().unwrap();
+        let arc = disk_entry(&dir.path().join("vindex-aba"), "aba", 8);
+        let first = arc.snapshot();
+        assert_eq!(first.vectors, 8);
+        arm_search_gate_at(SearchFailpoint::ReaderHoldsHalfTheMirror, "aba");
+        let reading = {
+            let arc = Arc::clone(&arc);
+            std::thread::spawn(move || arc.snapshot())
+        };
+        crate::failpoint::wait_search_reached_blocking(
+            SearchFailpoint::ReaderHoldsHalfTheMirror,
+            "aba",
+        );
+        // Enough publishes to bring the ring round to the reader's cell
+        // and past it, each one a real mutation of the index.
+        for id in 100..108u64 {
+            let mut g = arc.write();
+            g.backend
+                .insert(
+                    id,
+                    &[id as f32; 16],
+                    VectorVersion::LEGACY,
+                    PayloadRef::Unchanged,
+                )
+                .unwrap();
+        }
+        release_search_gate_at(SearchFailpoint::ReaderHoldsHalfTheMirror, "aba");
+        let got = reading.join().unwrap();
+        let after = arc.snapshot();
+        assert_eq!(after.vectors, 16, "eight publishes landed");
+        // Whatever it returns is a pair that was published together: the
+        // one it started on, or one of the ones that landed meanwhile.
+        assert!(
+            got == first || got == after,
+            "a pair that was never published: {got:?} (before {first:?}, after {after:?})"
+        );
+        let mixed = |bytes: &index_lock::ResidentSnapshot, rows: &index_lock::ResidentSnapshot| {
+            got.resident_bytes == bytes.resident_bytes && got.vectors == rows.vectors
+        };
+        assert!(
+            !mixed(&after, &first) && !mixed(&first, &after),
+            "the bytes of one release with the rows of another: {got:?}"
+        );
+    }
+
+    #[test]
+    fn a_publish_in_flight_does_not_stop_the_shards_runtime() {
+        // The index stats and SKEG.STATS read the mirror synchronously, on
+        // the shard's single-threaded runtime. A reader that waited for a
+        // publish in flight would hold that thread for as long as the
+        // publishing thread stays descheduled, taking KV down with it.
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+        let dir = TempDir::new().unwrap();
+        let arc = disk_entry(&dir.path().join("vindex-rt"), "rt", 8);
+        arm_search_gate_at(SearchFailpoint::PublishHoldsHalfTheMirror, "rt");
+        let writer = {
+            let arc = Arc::clone(&arc);
+            std::thread::spawn(move || {
+                let mut g = arc.write();
+                g.backend
+                    .insert(
+                        999,
+                        &[1.0f32; 16],
+                        VectorVersion::LEGACY,
+                        PayloadRef::Unchanged,
+                    )
+                    .unwrap();
+                drop(g);
+            })
+        };
+        // Everything below runs on one shard-like runtime: the read of the
+        // mirror while the publish is parked, then a task standing in for a
+        // KV request. Both must complete.
+        let reading = ShardLikeJob::run({
+            let arc = Arc::clone(&arc);
+            async move {
+                wait_search_reached(SearchFailpoint::PublishHoldsHalfTheMirror, "rt").await;
+                let snapshot = arc.snapshot();
+                let kv = tokio::spawn(async { 7 }).await.unwrap();
+                (snapshot, kv)
+            }
+        });
+        let (snapshot, kv) = reading.finish();
+        assert_eq!(
+            kv, 7,
+            "the runtime went on serving while the publish was parked"
+        );
+        assert_eq!(
+            snapshot.vectors, 8,
+            "the reader took the pair from before the publish"
+        );
+        release_search_gate_at(SearchFailpoint::PublishHoldsHalfTheMirror, "rt");
+        writer.join().unwrap();
+        assert_eq!(arc.snapshot().vectors, 9);
+    }
+
+    #[test]
+    fn the_index_verdict_compares_the_copies_identities() {
+        // The identities the shards answer with are
+        // compared whether the search was routed or not, and a copy taken
+        // on trust that names no incarnation cannot be certified.
+        let mut same = FanOut::new("docs");
+        same.served_as(identity(7, 8));
+        same.serviceable(identity(7, 8));
+        assert!(same.verdict_index_op().is_ok());
+
+        let mut generations = FanOut::new("docs");
+        generations.served_as(identity(7, 8));
+        generations.served_as(identity(8, 8));
+        assert!(matches!(
+            generations.verdict_index_op(),
+            Err(ShardError::IndexInconsistent { .. })
+        ));
+
+        let mut dims = FanOut::new("docs");
+        dims.served_as(identity(7, 8));
+        dims.serviceable(identity(7, 16));
+        assert!(matches!(
+            dims.verdict_index_op(),
+            Err(ShardError::IndexInconsistent { .. })
+        ));
+
+        // Legacy on both, all searched: nothing certifies them as one
+        // index, so they are not merged as one (this
+        // used to pass because nothing was taken on trust).
+        let mut legacy_fan_out = FanOut::new("docs");
+        legacy_fan_out.served_as(identity(0, 8));
+        legacy_fan_out.served_as(identity(0, 8));
+        assert!(matches!(
+            legacy_fan_out.verdict_index_op(),
+            Err(ShardError::IndexPredatesGenerations { .. })
+        ));
+
+        // One legacy copy alone: nothing to compare it with.
+        let mut legacy_alone = FanOut::new("docs");
+        legacy_alone.served_as(identity(0, 8));
+        assert!(legacy_alone.verdict_index_op().is_ok());
+
+        // Legacy on both, one taken on trust: refused.
+        let mut legacy_routed = FanOut::new("docs");
+        legacy_routed.served_as(identity(0, 8));
+        legacy_routed.serviceable(identity(0, 8));
+        assert!(matches!(
+            legacy_routed.verdict_index_op(),
+            Err(ShardError::IndexPredatesGenerations { .. })
+        ));
+
+        // Legacy on one, a generation on the other: one of them was
+        // re-created, two indexes.
+        let mut mixed = FanOut::new("docs");
+        mixed.served_as(identity(0, 8));
+        mixed.served_as(identity(7, 8));
+        assert!(matches!(
+            mixed.verdict_index_op(),
+            Err(ShardError::IndexInconsistent { .. })
+        ));
+
+        // Two legacy copies, and the served one refused the request for the
+        // client's reasons: the index's fault still ranks first, as every
+        // server fault does over a refusal.
+        let mut legacy_refused = FanOut::new("docs");
+        legacy_refused.refused_as(
+            ShardError::DimMismatch {
+                index: "docs".into(),
+                expected: 8,
+                got: 3,
+            },
+            identity(0, 8),
+        );
+        legacy_refused.serviceable(identity(0, 8));
+        assert!(matches!(
+            legacy_refused.verdict_index_op(),
+            Err(ShardError::IndexPredatesGenerations { .. })
+        ));
+
+        // A fault the shards reported still ranks first.
+        let mut faulted = FanOut::new("docs");
+        faulted.served_as(identity(7, 8));
+        faulted.serviceable(identity(8, 8));
+        faulted.failed(ShardError::IndexUnreadable {
+            index: "docs".into(),
+        });
+        assert!(matches!(
+            faulted.verdict_index_op(),
+            Err(ShardError::IndexUnreadable { .. })
+        ));
+    }
+
+    #[test]
+    fn the_index_verdict_follows_presence_then_refusals() {
+        use ShardOutcome::{Absent, Fault, Refused, Served, Serviceable};
+        // A refusal proves presence: absent + refused is incomplete, not
+        // the refusal .
+        assert!(matches!(
+            fan(vec![Absent, Refused(dim())]).verdict_index_op(),
+            Err(ShardError::IndexIncomplete { held: 1, of: 2, .. })
+        ));
+        assert!(matches!(
+            fan(vec![Refused(ShardError::Busy), Absent]).verdict_index_op(),
+            Err(ShardError::IndexIncomplete { held: 1, of: 2, .. })
+        ));
+        // A probe's Serviceable counts as presence too.
+        assert!(matches!(
+            fan(vec![Serviceable, Absent]).verdict_index_op(),
+            Err(ShardError::IndexIncomplete { held: 1, of: 2, .. })
+        ));
+        // ... but not as having run the request: a serviceable shard cannot
+        // disagree with the one that refused .
+        assert!(matches!(
+            fan(vec![Serviceable, Refused(dim())]).verdict_index_op(),
+            Err(ShardError::DimMismatch {
+                expected: 4,
+                got: 3,
+                ..
+            })
+        ));
+        // Coherence is a comparison of values, not of text: two different
+        // refusals that print alike still disagree .
+        let alike = ShardError::InvalidRequest(dim().to_string());
+        assert_eq!(alike.to_string(), dim().to_string());
+        assert!(matches!(
+            fan(vec![Refused(dim()), Refused(alike)]).verdict_index_op(),
+            Err(ShardError::ShardsDisagree { .. })
+        ));
+        // All absent is not found; a fault anywhere wins over everything.
+        assert!(matches!(
+            fan(vec![Absent, Absent]).verdict_index_op(),
+            Err(ShardError::NotFound { .. })
+        ));
+        assert!(matches!(
+            fan(vec![
+                Absent,
+                Fault(ShardError::IndexUnreadable {
+                    index: "docs".into()
+                }),
+                Served
+            ])
+            .verdict_index_op(),
+            Err(ShardError::IndexUnreadable { .. })
+        ));
+        // A retryable refusal is returned for the whole operation.
+        assert!(matches!(
+            fan(vec![Served, Refused(ShardError::Busy)]).verdict_index_op(),
+            Err(ShardError::Busy)
+        ));
+        // A permanent refusal every shard gave alike is that refusal; one
+        // shard served while another refused, or two different refusals,
+        // is the shards disagreeing.
+        assert!(matches!(
+            fan(vec![Refused(dim()), Refused(dim())]).verdict_index_op(),
+            Err(ShardError::DimMismatch { .. })
+        ));
+        assert!(matches!(
+            fan(vec![Served, Refused(dim())]).verdict_index_op(),
+            Err(ShardError::ShardsDisagree { .. })
+        ));
+        assert!(matches!(
+            fan(vec![
+                Refused(dim()),
+                Refused(ShardError::InvalidRequest("x".into()))
+            ])
+            .verdict_index_op(),
+            Err(ShardError::ShardsDisagree { .. })
+        ));
+        assert!(fan(vec![Served, Serviceable]).verdict_index_op().is_ok());
+    }
+
+    #[test]
+    fn the_drop_verdict_tolerates_shards_that_never_had_the_index() {
+        use ShardOutcome::{Absent, Fault, Refused, Served};
+        assert!(fan(vec![Served, Absent]).verdict_drop().is_ok());
+        assert!(fan(vec![Absent, Served]).verdict_drop().is_ok());
+        assert!(matches!(
+            fan(vec![Absent, Absent]).verdict_drop(),
+            Err(ShardError::NotFound { .. })
+        ));
+        assert!(matches!(
+            fan(vec![Served, Fault(ShardError::Unavailable)]).verdict_drop(),
+            Err(ShardError::Unavailable)
+        ));
+        assert!(matches!(
+            fan(vec![Served, Refused(ShardError::Busy)]).verdict_drop(),
+            Err(ShardError::Busy)
+        ));
+        let _ = absent();
     }
 }
 

@@ -1,24 +1,59 @@
 //! The vector data path handlers: vset, vdel, vsearch, vget, the version
 //! probe, the samples the coordinator takes to train a router, live ids,
 //! and the two collections a reshard reads. Each is the arm of `process`
-//! it came from, body unchanged, certified against 4dad6de in the commit
+//! it came from, body unchanged, certified against the pre-split revision
+//! in the commit
 //! that cut it. The rule on not awaiting while the entry's
 //! RefCell is borrowed travels with each body that had it.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use skeg_vector::{PayloadRef, VectorVersion};
+use parking_lot::RwLock;
+use skeg_vector::{PayloadRef, QuantKind, VectorVersion};
 
 use crate::payload::{Filter, parse_fields};
 
 use super::super::{
-    Admitted, BlobScope, IndexGeneration, LiveIdsAnswer, MoveRow, PAYLOAD_DURABILITY, ShardError,
-    ShardResp, StagePayloadError, VectorBackend, attach_payloads, disk_quota_refused,
-    ensure_payload_loaded, get_or_reopen, read_payload_blob, read_registry, search_vindex,
-    stage_payload_blob,
+    Admitted, BlobScope, IndexGeneration, IndexIdentity, LiveIdsAnswer, MoveRow,
+    PAYLOAD_DURABILITY, ShardError, ShardResp, StagePayloadError, VectorBackend, VectorEntry,
+    VindexSet, attach_payloads, disk_quota_refused, ensure_payload_loaded, get_or_reopen,
+    read_payload_blob, search_vindex, stage_payload_blob,
 };
 use super::WorkerCx;
+
+/// The index a request named, or the reply the request gets instead: a
+/// name the shard never had is `NotFound`, a name it has whose files will
+/// not open (or a registry it cannot read) is `IndexUnreadable`, a server
+/// fault, never "not found" (`get_or_reopen`
+/// gave one `None` for both, and a corrupt index answered the client as if
+/// it did not exist).
+pub(in crate::shard) async fn resolve_vindex(
+    vindexes: &RwLock<VindexSet>,
+    dir: &Path,
+    tier: QuantKind,
+    mmap_tier: bool,
+    mmap_graph: bool,
+    read_only: bool,
+    name: &str,
+    memory: &Arc<crate::memory::MemoryGovernor>,
+) -> Result<VectorEntry, ShardError> {
+    // The error is the refusal itself, not the response carrying it: the
+    // response enum is large, and a `Result` carrying it in its `Err` is
+    // what clippy's `result_large_err` refuses at the release gate.
+    match get_or_reopen(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, name, memory,
+    )
+    .await
+    {
+        Ok(Some(arc)) => Ok(arc),
+        Ok(None) => Err(ShardError::NotFound {
+            index: name.to_owned(),
+        }),
+        Err(why) => Err(why.into_error(name)),
+    }
+}
 
 // The arguments are the request's fields; bundling them would be a second
 // ShardReq.
@@ -44,15 +79,20 @@ pub(in crate::shard) async fn on_vset(
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
     // Outer read to look up the entry; clone the Arc and drop the
     // outer lock before taking the per-vindex write. This lets
     // another vindex's ops run in parallel with this one.
-    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
-    let Some(arc) = entry else {
-        return ShardResp::Err(format!("vindex '{name}' not found"));
+    let arc = match resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Ok(arc) => arc,
+        Err(e) => return ShardResp::Refused(e),
     };
 
     // ── Admission, under the write lock ──────────────────────────
@@ -65,13 +105,15 @@ pub(in crate::shard) async fn on_vset(
     // await - and the coordinator holds this row's stripe for the
     // whole span, so nothing else can write this id in between.
     let admitted: Result<Option<Admitted>, ShardError> = {
-        let mut idx = arc.write();
+        let mut idx = arc.write_async().await;
         if idx.backend.dim() != vector.len() {
-            Err(ShardError::InvalidRequest(format!(
-                "vindex '{name}' dim {} but vector has {}",
-                idx.backend.dim(),
-                vector.len()
-            )))
+            Err(ShardError::DimMismatch {
+                index: name.clone(),
+                expected: idx.backend.dim(),
+                got: vector.len(),
+            })
+        } else if let Err(e) = crate::shard::vector::validate_finite_vector(&vector) {
+            Err(e)
         } else if version.is_some_and(|v| v < idx.backend.version_of(id).get()) {
             // A relocation carrying a copy this shard has already
             // moved past. The engine would refuse the vector by
@@ -256,7 +298,7 @@ pub(in crate::shard) async fn on_vset(
 
     // ── W2: the commit point ─────────────────────────────────────
     let committed = {
-        let mut idx = arc.write();
+        let mut idx = arc.write_async().await;
         // The failpoint takes the SAME branch a failing insert takes,
         // rather than returning early: the error path below is what
         // retracts the staged blob, and a test that bypassed it would
@@ -409,17 +451,21 @@ pub(in crate::shard) async fn on_vdel(
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
-    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
-    match entry {
-        None => ShardResp::Err(format!("vindex '{name}' not found")),
-        Some(arc) => {
+    match resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Err(e) => ShardResp::Refused(e),
+        Ok(arc) => {
             // Delete the vector and drop its payload postings under one
             // lock; the blob in the vLog is reclaimed by the await below.
             let (result, held, generation) = {
-                let mut g = arc.write();
+                let mut g = arc.write_async().await;
                 let generation = g.generation;
                 // `version: None` with `effect: Delete` means the
                 // coordinator's owner map had nothing to say about
@@ -537,6 +583,7 @@ pub(in crate::shard) async fn on_vsearch(
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
@@ -544,9 +591,13 @@ pub(in crate::shard) async fn on_vsearch(
     // inline versions used to be written out separately, which meant a
     // fix to one could miss the other and only show up in production,
     // where `workers > 0`, and never in a dev run, where it is 0.
-    let Some(arc) = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await
-    else {
-        return ShardResp::Err(format!("vindex '{name}' not found"));
+    let arc = match resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Ok(arc) => arc,
+        Err(e) => return ShardResp::Refused(e),
     };
     // A test parks the worker here to produce a shard that never
     // answers, which is the only way to prove the caller's deadline
@@ -567,12 +618,22 @@ pub(in crate::shard) async fn on_vsearch(
     // payload-index load below (every live id, every blob after a reopen).
     // Same message as the check that stays in `search_vindex`, so the wire
     // sees one refusal wherever it is raised.
-    let dim = arc.read().backend.dim();
+    let (dim, identity) = {
+        let idx = arc.read_async().await;
+        (idx.backend.dim(), idx.identity())
+    };
     if dim != query.len() {
-        return ShardResp::Err(format!(
-            "vindex '{name}' dim {dim} but query has {}",
-            query.len()
-        ));
+        return ShardResp::VsearchRefused(
+            ShardError::DimMismatch {
+                index: name.clone(),
+                expected: dim,
+                got: query.len(),
+            },
+            identity,
+        );
+    }
+    if let Err(e) = crate::shard::vector::validate_finite_vector(&query) {
+        return ShardResp::VsearchRefused(e, identity);
     }
     let mut payload_index_ns = None;
     if k > 0 && filter.is_some() {
@@ -604,7 +665,15 @@ pub(in crate::shard) async fn on_vsearch(
         Some(pool) => {
             let walk_name = name.clone();
             let reply = match pool.submit(move || {
-                search_vindex(&mut arc.write(), &walk_name, &query, k, l_search, &filter)
+                let mut idx = arc.write();
+                // A test parks the walk here, with the index's write lock
+                // held, to prove the shard's runtime does not wait on it:
+                // eviction, index stats and KV must answer meanwhile.
+                crate::search_gate_blocking_at!(
+                    crate::failpoint::SearchFailpoint::WalkHoldsTheIndexLock,
+                    &walk_name
+                );
+                search_vindex(&mut idx, &walk_name, &query, k, l_search, &filter)
             }) {
                 Ok(reply) => reply,
                 Err(e) => return ShardResp::Err(e.to_owned()),
@@ -614,7 +683,12 @@ pub(in crate::shard) async fn on_vsearch(
                 Err(_) => return ShardResp::Err("vsearch worker task failed".to_owned()),
             }
         }
-        None => search_vindex(&mut arc.write(), &name, &query, k, l_search, &filter),
+        // Inline mode (no pool): the walk itself runs on the runtime, which
+        // is what inline mode means; the acquisition still does not block.
+        None => {
+            arc.with_write(|idx| search_vindex(idx, &name, &query, k, l_search, &filter))
+                .await
+        }
     };
     match hits {
         Err(e) => ShardResp::Err(e),
@@ -627,10 +701,14 @@ pub(in crate::shard) async fn on_vsearch(
             // One lookup per local hit, k of them, off the walk and
             // before any await: the merge upstream cannot rank two
             // copies of an id without them.
-            let (generation, versions): (IndexGeneration, Vec<u64>) = {
-                let idx = versioned.read();
+            // The identity travels with the hits, read under the same
+            // guard as their versions: it names the copy that produced
+            // them, not whatever copy a later look-up would find.
+            let (generation, identity, versions): (IndexGeneration, IndexIdentity, Vec<u64>) = {
+                let idx = versioned.read_async().await;
                 (
                     idx.generation,
+                    idx.identity(),
                     hits.iter()
                         .map(|&(id, _)| idx.backend.version_of(id).get())
                         .collect(),
@@ -659,6 +737,7 @@ pub(in crate::shard) async fn on_vsearch(
                             .map(|((id, score, blob), version)| (id, score, blob, version))
                             .collect(),
                         explain.then_some(stats),
+                        identity,
                     )
                 }
                 Err(e) => ShardResp::Err(e),
@@ -675,14 +754,18 @@ pub(in crate::shard) async fn on_vget(cx: WorkerCx<'_>, name: String, id: u64) -
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
-    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
-    match entry {
-        None => ShardResp::Err(format!("vindex '{name}' not found")),
-        Some(arc) => {
-            let idx = arc.read();
+    match resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Err(e) => ShardResp::Refused(e),
+        Ok(arc) => {
+            let idx = arc.read_async().await;
             match idx.backend.get(id) {
                 Ok(v) => ShardResp::Vector(v),
                 Err(e) => ShardResp::Err(format!("vget failed: {e}")),
@@ -704,14 +787,18 @@ pub(in crate::shard) async fn on_still_current(
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
-    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
-    match entry {
-        None => ShardResp::Err(format!("vindex '{name}' not found")),
-        Some(arc) => {
-            let idx = arc.read();
+    match resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Err(e) => ShardResp::Refused(e),
+        Ok(arc) => {
+            let idx = arc.read_async().await;
             // Live AND unchanged. Not "version has not advanced": a
             // fold drops a tombstone along with the rows it masked, so
             // a deleted row can read back as version 0 - lower than
@@ -736,14 +823,18 @@ pub(in crate::shard) async fn on_sample_vectors(
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
-    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
-    match entry {
-        None => ShardResp::Err(format!("vindex '{name}' not found")),
-        Some(arc) => {
-            let idx = arc.read();
+    match resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Err(e) => ShardResp::Refused(e),
+        Ok(arc) => {
+            let idx = arc.read_async().await;
             let dim = idx.backend.dim() as u32;
             let ids = idx.backend.live_ids();
             let stride = (ids.len() / count.max(1)).max(1);
@@ -779,14 +870,18 @@ pub(in crate::shard) async fn on_graph_sample(
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
-    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
-    match entry {
-        None => ShardResp::Err(format!("vindex '{name}' not found")),
-        Some(arc) => {
-            let idx = arc.read();
+    match resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Err(e) => ShardResp::Refused(e),
+        Ok(arc) => {
+            let idx = arc.read_async().await;
             match &idx.backend {
                 VectorBackend::Disk(i) => {
                     let (nodes, edges) = i.graph_sample(count);
@@ -806,13 +901,17 @@ pub(in crate::shard) async fn on_live_ids(cx: WorkerCx<'_>, name: String) -> Sha
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
-    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
-    match entry {
-        Some(arc) => {
-            let idx = arc.read();
+    match get_or_reopen(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Ok(Some(arc)) => {
+            let idx = arc.read_async().await;
             ShardResp::LiveIds(LiveIdsAnswer::Held {
                 ids: idx
                     .backend
@@ -823,20 +922,9 @@ pub(in crate::shard) async fn on_live_ids(cx: WorkerCx<'_>, name: String) -> Sha
                 high_water: idx.backend.max_version().get(),
             })
         }
-        // Absent, or present and unopenable? The CATALOGUE decides,
-        // the same way a drop decides it. `get_or_reopen` gives the
-        // same `None` for both.
-        None => match read_registry(dir) {
-            Ok(entries) if entries.iter().any(|e| e.name == name) => {
-                ShardResp::LiveIds(LiveIdsAnswer::Unreadable(format!(
-                    "vindex '{name}' is registered on this shard and did not open"
-                )))
-            }
-            Ok(_) => ShardResp::LiveIds(LiveIdsAnswer::Absent),
-            Err(e) => ShardResp::LiveIds(LiveIdsAnswer::Unreadable(format!(
-                "vindex registry unreadable, so whether '{name}' is here is unknown: {e}"
-            ))),
-        },
+        // Absent, or present and unopenable: `get_or_reopen` now says which.
+        Ok(None) => ShardResp::LiveIds(LiveIdsAnswer::Absent),
+        Err(why) => ShardResp::LiveIds(LiveIdsAnswer::Unreadable(why)),
     }
 }
 
@@ -857,17 +945,21 @@ pub(in crate::shard) async fn on_collect_moves(
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
-    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
-    match entry {
-        None => ShardResp::Err(format!("vindex '{name}' not found")),
-        Some(arc) => {
+    match resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Err(e) => ShardResp::Refused(e),
+        Ok(arc) => {
             // Read phase under the read lock; payload blobs from the
             // vlog after, so the lock never spans an await.
             let (mut batch, cursor, generation) = {
-                let idx = arc.read();
+                let idx = arc.read_async().await;
                 let mut ids = idx.backend.live_ids();
                 ids.sort_unstable();
                 let mut out: Vec<MoveRow> = Vec::new();
@@ -928,15 +1020,19 @@ pub(in crate::shard) async fn on_collect_boundary(
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
-    let entry = get_or_reopen(vindexes, dir, tier, mmap_tier, mmap_graph, &name, memory).await;
-    match entry {
-        None => ShardResp::Err(format!("vindex '{name}' not found")),
-        Some(arc) => {
+    match resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Err(e) => ShardResp::Refused(e),
+        Ok(arc) => {
             let (mut batch, cursor, generation) = {
-                let idx = arc.read();
+                let idx = arc.read_async().await;
                 let mut ids = idx.backend.live_ids();
                 ids.sort_unstable();
                 let mut out: Vec<MoveRow> = Vec::new();

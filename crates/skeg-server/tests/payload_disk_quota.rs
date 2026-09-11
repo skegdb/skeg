@@ -629,7 +629,7 @@ async fn two_tenants_on_one_disk_a_at_its_limit_cannot_touch_b() {
 
 // ── A2: the refusal is typed, not smuggled in a Storage string ────────────
 
-/// audit/17 A2: a disk-quota refusal from `stage_payload_blob` used to come
+/// A disk-quota refusal from `stage_payload_blob` must not come
 /// back as `ShardError::Storage("vset payload failed: tenant disk quota
 /// exceeded")` - the exact shape `admission.rs` was built to delete, and one
 /// the debug guard could not catch because the message opens in lowercase.
@@ -706,7 +706,7 @@ async fn a_disk_quota_refusal_on_an_overwrites_carried_blob_is_typed_admission()
 }
 
 /// The KV `SET`/`APPEND` path shares `VLog::set_scoped` with the payload
-/// blob path, and audit/17 A2 asks for "one place": the same typed refusal,
+/// blob path, from one place: the same typed refusal,
 /// not a second classification duplicated at the KV call site.
 #[tokio::test]
 async fn a_disk_quota_refusal_on_a_kv_set_is_also_typed_admission() {

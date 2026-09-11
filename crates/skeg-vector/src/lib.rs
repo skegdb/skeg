@@ -95,7 +95,8 @@ pub use balance::{balanced_kmeans, nearest_centroid};
 pub use flat::FlatIndex;
 pub use ivf_router::IvfRouter;
 pub use quant::{
-    QuantKind, QuantizedVectors, QueryCode, TQ1_HYBRID_MIN_DIM, Tq1ProxyMode, tq1_proxy_mode_for,
+    MAX_VECTOR_DIM, QuantKind, QuantizedVectors, QueryCode, TQ1_HYBRID_MIN_DIM, Tq1ProxyMode,
+    tq1_proxy_mode_for,
 };
 pub use source::{InMemoryVectorSource, MmapVectorSource, VectorSource};
 pub use tq1_control::{SHADOW_EVERY, Tq1ProxyController};

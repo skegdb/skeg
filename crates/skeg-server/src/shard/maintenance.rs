@@ -3,7 +3,7 @@
 //! budget that admits the off-thread builds, and the begin/build/finish
 //! protocol that keeps the shard thread free while a build runs.
 //!
-//! Moved out of `shard/mod.rs` as text; the commit that cut it (5c05739)
+//! Moved out of `shard/mod.rs` as text; the commit that cut it
 //! records the certificate: functions and the `LsmState` impl identical,
 //! the whole region line for line. Items the parent and its siblings use are
 //! `pub(super)` and re-imported in the parent, so `super::*` in the tests
@@ -201,8 +201,11 @@ pub(super) async fn maintenance_tick_at(
     idle: bool,
     flush_rows: usize,
 ) -> Option<Rung> {
+    // Every lock this function and its callees take on the shard's runtime
+    // is taken asynchronously: a search walk holding it on the pool keeps
+    // this task waiting and the runtime free for every other request.
     let state = {
-        let g = arc.read();
+        let g = arc.read_async().await;
         LsmState {
             delta: g.backend.delta_len(),
             wal_records: g.backend.wal_records(),
@@ -237,7 +240,10 @@ pub(super) async fn maintenance_tick_at(
                 // `Failed` must not stop the flush either: that would trade the
                 // starvation this removes for the one below it.
                 if outcome == MaintenanceOutcome::Ran {
-                    arc.read().flush_streak.store(0, Ordering::Relaxed);
+                    arc.read_async()
+                        .await
+                        .flush_streak
+                        .store(0, Ordering::Relaxed);
                     return Some(Rung::RunsMerge);
                 }
             }
@@ -257,7 +263,10 @@ pub(super) async fn maintenance_tick_at(
                 )
                 .await;
                 if merge_due {
-                    arc.read().flush_streak.fetch_add(1, Ordering::Relaxed);
+                    arc.read_async()
+                        .await
+                        .flush_streak
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 return (outcome == MaintenanceOutcome::Ran).then_some(Rung::Flush);
             }
@@ -292,7 +301,9 @@ pub(super) async fn maintenance_tick_at(
                     |b, built| b.consolidate_finish(built),
                 )
                 .await;
-                if ran == MaintenanceOutcome::Ran && arc.read().backend.wants_ivf() {
+                if ran == MaintenanceOutcome::Ran
+                    && arc.with_read(|idx| idx.backend.wants_ivf()).await
+                {
                     // Base changed: rebuild the IVF router off the request path
                     // AND off the write lock. `begin` dups the fd, `build` runs
                     // k-means off-thread, `finish` swaps under a short lock.
@@ -466,7 +477,7 @@ where
     //
     // Cloned under a brief read lock and acquired holding nothing.
     let heavy_sem = if is_budgeted(label) {
-        Some(Arc::clone(&arc.read().heavy))
+        Some(arc.with_read(|idx| Arc::clone(&idx.heavy)).await)
     } else {
         None
     };
@@ -516,7 +527,7 @@ where
     // BEFORE `begin`: begin itself copies the adjacency/survivor maps and can
     // be the first large allocation. There is no await under this lock.
     let (job, memory_permit) = {
-        let mut g = arc.write();
+        let mut g = arc.write_async().await;
         let bytes = g.backend.maintenance_working_set_bytes(label);
         let memory_permit = if bytes == 0 {
             None
@@ -560,14 +571,14 @@ where
     {
         Ok((Ok(b), guards)) => (b, guards),
         result => {
-            {
-                let mut g = arc.write();
+            arc.with_write(|idx| {
                 abort
                     .take()
                     .expect("abort callback is consumed only on failure")(
-                    &mut g.backend
+                    &mut idx.backend
                 );
-            }
+            })
+            .await;
             return match result {
                 Ok((Err(e), _guards)) => Err(format!("{label} build failed: {e}")),
                 Err(e) => Err(format!("{label} build task panicked: {e}")),
@@ -576,7 +587,7 @@ where
         }
     };
     let cleanup = {
-        let mut g = arc.write();
+        let mut g = arc.write_async().await;
         match finish(&mut g.backend, built) {
             Ok(outcome) => outcome,
             // BEFORE the commit point: nothing took effect, so undoing is

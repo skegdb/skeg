@@ -543,6 +543,36 @@ pub enum SearchFailpoint {
     /// answers a `Vsearch`: the caller is waiting on this reply with a pool
     /// permit in hand.
     ShardHoldsTheReply,
+    /// The coordinator of a routed search, after every searched shard has
+    /// answered and before it asks the other shards for their copy's
+    /// identity: the answers in hand name the incarnation they came from.
+    CoordinatorHoldsBeforeProbe,
+    /// The search walk, on the pool thread, after it has taken the index's
+    /// write lock and before it walks: the lock every other reader of the
+    /// index would wait on. A SYNCHRONOUS park (the walk is not async): in
+    /// inline mode (no pool) it would park the shard's runtime itself, so
+    /// a test arming it runs with a pool.
+    WalkHoldsTheIndexLock,
+    /// The idle maintenance sweep, after it has resolved one index's entry
+    /// and before that index's tick: the sweep holds a clone of the entry
+    /// here and of no other.
+    SweepHoldsTheEntry,
+    /// The idle maintenance sweep, after it has read one index's delta
+    /// length and before that index's tick: the window in which a search
+    /// can take the index's lock ahead of the tick.
+    SweepBeforeTheTick,
+    /// The mirror's publish, between its two stores: the window a torn
+    /// read would have to land in. SYNCHRONOUS, in a write guard's `Drop`,
+    /// so a test arms it only for a guard released on the pool.
+    PublishHoldsHalfTheMirror,
+    /// The integrity check, after taking the index read lock and before
+    /// walking the graph. Synchronous because the check itself is synchronous;
+    /// it must run on the blocking pool rather than the shard runtime.
+    CheckHoldsTheIndexLock,
+    /// A reader of the mirror, between its two fields: the window in which
+    /// a refill of the cell it chose would hand it a mixed pair.
+    /// SYNCHRONOUS, like the publish gate.
+    ReaderHoldsHalfTheMirror,
 }
 
 impl SearchFailpoint {
@@ -551,6 +581,13 @@ impl SearchFailpoint {
     const fn bit(self) -> u64 {
         match self {
             SearchFailpoint::ShardHoldsTheReply => 1 << 0,
+            SearchFailpoint::CoordinatorHoldsBeforeProbe => 1 << 1,
+            SearchFailpoint::WalkHoldsTheIndexLock => 1 << 2,
+            SearchFailpoint::SweepHoldsTheEntry => 1 << 3,
+            SearchFailpoint::SweepBeforeTheTick => 1 << 4,
+            SearchFailpoint::PublishHoldsHalfTheMirror => 1 << 5,
+            SearchFailpoint::CheckHoldsTheIndexLock => 1 << 6,
+            SearchFailpoint::ReaderHoldsHalfTheMirror => 1 << 7,
         }
     }
 }
@@ -710,6 +747,40 @@ mod gate_state {
             }
         }
 
+        /// [`KeyedGate::enter`] for a site that is not async: parks the
+        /// calling THREAD, polling the release at [`POLL`] intervals. For a
+        /// site on a pool thread; a site on a runtime thread would park the
+        /// runtime.
+        ///
+        /// # Panics
+        ///
+        /// If the gate is never released within [`MAX_PARK`].
+        pub fn enter_blocking(&self, bit: u64, key: &str, what: &(dyn std::fmt::Debug + Sync)) {
+            if self.any.load(Ordering::Relaxed) & bit == 0 {
+                return;
+            }
+            let waiter = self.with(|entries| {
+                entries
+                    .iter_mut()
+                    .find(|e| e.bit == bit && e.key == key && e.armed)
+                    .map(|e| {
+                        e.fired = true;
+                        e.reached.send_replace(true);
+                        e.release.subscribe()
+                    })
+            });
+            let Some(rx) = waiter else { return };
+            let since = Instant::now();
+            while !*rx.borrow() {
+                assert!(
+                    since.elapsed() < MAX_PARK,
+                    "{what:?} parked at '{key}' for {:?} and was never released",
+                    since.elapsed()
+                );
+                std::thread::sleep(POLL);
+            }
+        }
+
         /// Wait until the site guarded by `bit`/`key` has been ENTERED.
         ///
         /// # Panics
@@ -845,6 +916,15 @@ mod search_gate_state {
         SEARCH.enter(fp.bit(), key, &fp).await;
     }
 
+    /// [`search_gate_at`] for a site that is not async: parks the thread.
+    ///
+    /// # Panics
+    ///
+    /// If the gate is armed and never released; see `KeyedGate::enter_blocking`.
+    pub fn search_gate_blocking_at(fp: SearchFailpoint, key: &str) {
+        SEARCH.enter_blocking(fp.bit(), key, &fp);
+    }
+
     /// Wait until the site guarded by `fp` for `key` is parked in the gate.
     ///
     /// # Panics
@@ -852,6 +932,23 @@ mod search_gate_state {
     /// If `fp` was never armed for `key`, or the site is not reached in time.
     pub async fn wait_search_reached(fp: SearchFailpoint, key: &str) {
         SEARCH.wait_reached(fp.bit(), key, &fp).await;
+    }
+
+    /// [`wait_search_reached`] for a test with no runtime of its own:
+    /// parks the calling thread until the site is entered.
+    ///
+    /// # Panics
+    ///
+    /// If the site is not reached within a generous bound.
+    pub fn wait_search_reached_blocking(fp: SearchFailpoint, key: &str) {
+        let since = std::time::Instant::now();
+        while !fired_search_gate_at(fp, key) {
+            assert!(
+                since.elapsed() < std::time::Duration::from_secs(60),
+                "{fp:?} was not reached for '{key}'"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Let the parked site go on, and disarm it.
@@ -869,7 +966,7 @@ mod search_gate_state {
 #[cfg(any(test, feature = "failpoints"))]
 pub use search_gate_state::{
     arm_search_gate_at, fired_search_gate_at, release_search_gate_at, search_gate_at,
-    wait_search_reached,
+    search_gate_blocking_at, wait_search_reached, wait_search_reached_blocking,
 };
 
 /// PARK at `$fp` for `$key` while the gate is armed.
@@ -911,6 +1008,28 @@ macro_rules! search_gate_at {
 #[macro_export]
 #[cfg(not(any(test, feature = "failpoints")))]
 macro_rules! search_gate_at {
+    ($fp:expr, $key:expr) => {{
+        let _: $crate::failpoint::SearchFailpoint = $fp;
+        let _ = &$key;
+    }};
+}
+
+/// Park the calling THREAD at the search gate `$fp` for `$key` if it is
+/// armed: for a site that is not async (the walk on the pool thread). The
+/// production expansion carries no branch and no call.
+#[macro_export]
+#[cfg(any(test, feature = "failpoints"))]
+macro_rules! search_gate_blocking_at {
+    ($fp:expr, $key:expr) => {
+        $crate::failpoint::search_gate_blocking_at($fp, $key)
+    };
+}
+
+/// The disabled expansion: still names the variant, so a renamed point fails
+/// to compile instead of quietly never parking.
+#[macro_export]
+#[cfg(not(any(test, feature = "failpoints")))]
+macro_rules! search_gate_blocking_at {
     ($fp:expr, $key:expr) => {{
         let _: $crate::failpoint::SearchFailpoint = $fp;
         let _ = &$key;

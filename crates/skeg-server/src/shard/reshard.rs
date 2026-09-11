@@ -261,7 +261,7 @@ impl ShardSet {
                         }
                     }
                     // Swallowing this Vdel's response would count the row moved
-                    // while its stale source copy survives (review finding).
+                    // while its stale source copy survives.
                     crate::fp!(
                         crate::failpoint::WriteFailpoint::ReshardSourceDelete,
                         Err(ShardError::Storage(
@@ -431,7 +431,7 @@ impl ShardSet {
                         // refusal it can produce is handled below as a SKIP -
                         // the one shape that neither strands the maintenance
                         // run nor lets an internal write grow a tenant past
-                        // its limit (audit/20 B3).
+                        // its limit.
                         disk_limit,
                         // A boundary replica: a second physical copy of one
                         // logical row.

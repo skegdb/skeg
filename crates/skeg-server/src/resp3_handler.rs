@@ -50,6 +50,30 @@ fn scoped_vindex_name(tenant: TenantId, name: &str) -> String {
     }
 }
 
+/// The inverse of [`scoped_vindex_name`]: the name a client of `tenant` sees
+/// for a scoped name the shard reported. A name that does not carry this
+/// tenant's prefix is not this tenant's to see and comes back redacted
+/// (an authenticated client read
+/// `<tenant-hex>::docs` in NotFound and DimMismatch;: the
+/// mismatch fell open).
+fn public_vindex_name(tenant: TenantId, scoped: &str) -> String {
+    if tenant.is_zero() {
+        return scoped.to_owned();
+    }
+    let prefix = format!("{tenant}::");
+    match scoped.strip_prefix(&prefix) {
+        Some(public) => public.to_owned(),
+        // Not this tenant's name. The boundary upstream should make this
+        // unreachable; if it is reached, the name is not shown: the client
+        // learns nothing about another tenant, and the log says the
+        // invariant broke (this fell open).
+        None => {
+            warn!(tenant = %tenant, scoped, "an error named an index outside the tenant's scope");
+            "<redacted>".to_owned()
+        }
+    }
+}
+
 /// Reject the tenant-scope separator in a client-supplied index name, then
 /// scope it. `::` is reserved for tenant scoping and is the only way a tenant
 /// prefix enters a name; without this guard an anonymous (`ZERO`) connection
@@ -281,6 +305,7 @@ fn server_capabilities(shards: &ShardSet, tenant_backend: Option<&dyn TenantBack
     crate::capabilities::capabilities(crate::capabilities::ServerProfile {
         version: SKEG_VERSION,
         create_default_kind: DEFAULT_KIND_TQ2,
+        max_dim: skeg_vector::MAX_VECTOR_DIM,
         max_k: crate::shard::MAX_VSEARCH_K,
         max_l: skeg_vector::MAX_L_SEARCH,
         read_only: shards.is_read_only(),
@@ -883,10 +908,9 @@ const NOAUTH_STRICT: &str = "NOAUTH authentication required (server is in strict
 /// refuses, and (in the connection loop, through `must_authenticate_first`)
 /// a frame the decoder cannot read, answer the same `-NOAUTH`, so an
 /// unauthenticated peer learns nothing about the surface, not even which
-/// names exist. Found by
-/// review on 34d23e2: the policy was checked inside the `HELLO` handler
-/// only, so a client that never said `HELLO` ran anything as the anonymous
-/// tenant. `authenticated` is a state of its own, not `tenant != ZERO`: a
+/// names exist. The gate sits after the parse and before both execution
+/// paths, so a client that never says `HELLO` reaches neither.
+/// `authenticated` is a state of its own, not `tenant != ZERO`: a
 /// backend is free to resolve a login to any id.
 fn gate_before_auth(
     parsed: Result<Command, skeg_resp3::CommandError>,
@@ -1136,8 +1160,8 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
         // `SKEG.VSEARCH k=50 WITHPAYLOAD`), and its A2 twin for `SKEG.VGRAPH`
         // (count clamped to 2048, a typical Vamana out-degree of ~64 makes
         // one reply on the order of several MiB - the same hundreds-of-MiB
-        // shape under `PIPELINE_WINDOW`, left open by round 1 with no
-        // structural reason `VGET`/`VSEARCH` did not share). ----
+        // shape under `PIPELINE_WINDOW`, with no structural reason
+        // `VGET`/`VSEARCH` should not share it). ----
         Command::SkegVget { .. } => Some(vget_reply_upper_bound()),
         Command::SkegVsearch { args } => Some(vsearch_reply_upper_bound(args)),
         Command::SkegVgraph { args } => Some(vgraph_reply_upper_bound(args)),
@@ -1700,7 +1724,7 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
         match shards.vindex_info_scoped(&scoped).await {
             Ok(Some(existing)) => return same_or_divergent(&spec, &existing),
             Ok(None) => {}
-            Err(e) => return shard_error(&e),
+            Err(e) => return shard_error(&e, tenant),
         }
     }
     // `scoped` came out of `scope_vindex_or_reject`, which refused the
@@ -1716,11 +1740,11 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
         Err(e @ crate::shard::ShardError::AlreadyExists(_)) if spec.if_not_exists => {
             match shards.vindex_info_scoped(&scoped).await {
                 Ok(Some(existing)) => same_or_divergent(&spec, &existing),
-                Ok(None) => shard_error(&e),
-                Err(e) => shard_error(&e),
+                Ok(None) => shard_error(&e, tenant),
+                Err(e) => shard_error(&e, tenant),
             }
         }
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -1796,7 +1820,7 @@ async fn skeg_vindex_drop(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -
     };
     match shards.vindex_drop(&scoped, tenant_u128(tenant)).await {
         Ok(()) => Frame::ok(),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -1816,7 +1840,7 @@ async fn skeg_vindex_consolidate(args: &[Bytes], shards: &ShardSet, tenant: Tena
     };
     match shards.vindex_consolidate(&scoped).await {
         Ok(()) => Frame::ok(),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -1841,7 +1865,7 @@ async fn skeg_subject_erase(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
         .await
     {
         Ok(n) => Frame::Integer(n as i64),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -1865,7 +1889,7 @@ async fn skeg_tenant_erase(
             Frame::Integer(vindexes as i64),
             Frame::Integer(keys as i64),
         ]),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, caller),
     }
 }
 
@@ -1893,7 +1917,7 @@ async fn skeg_tenant_delete(
         .await
     {
         Ok(counts) => counts,
-        Err(e) => return shard_error(&e),
+        Err(e) => return shard_error(&e, caller),
     };
     let logins = match backend.remove_tenant(target) {
         Ok(n) => n,
@@ -1926,7 +1950,7 @@ async fn skeg_reclaim(
     }
     match shards.reclaim().await {
         Ok(freed) => Frame::Integer(freed as i64),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, caller),
     }
 }
 
@@ -1999,7 +2023,7 @@ async fn skeg_vset(
         .await
     {
         Ok(()) => Frame::ok(),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2150,7 +2174,7 @@ async fn skeg_vmset(
             .iter()
             .map(|r| match r {
                 Ok(()) => Frame::ok(),
-                Err(e) => match shard_error(e) {
+                Err(e) => match shard_error(e, tenant) {
                     Frame::Error(msg) => Frame::Error(cap_item_error(&msg)),
                     other => other,
                 },
@@ -2197,7 +2221,7 @@ async fn skeg_vdel(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame
     match shards.vdel(&scoped, id, tenant_u128(tenant)).await {
         Ok(true) => Frame::Integer(1),
         Ok(false) => Frame::Integer(0),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2229,7 +2253,7 @@ async fn skeg_vget(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame
             Frame::Bulk(bytes.into())
         }
         Ok(None) => Frame::Null,
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2249,7 +2273,7 @@ async fn skeg_vindex_shards(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
     };
     match shards.vindex_per_shard(&scoped).await {
         Ok(lines) => Frame::Bulk(Bytes::from(lines.join("\n") + "\n")),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2267,7 +2291,7 @@ async fn skeg_health(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fra
     };
     match shards.health(&scoped).await {
         Ok(lines) => Frame::Bulk(Bytes::from(lines.join("\n") + "\n")),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2305,7 +2329,7 @@ async fn skeg_vowner(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fra
                 })
                 .collect(),
         ),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2323,7 +2347,7 @@ async fn skeg_check(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fram
     match shards.check(&scoped).await {
         Ok(problems) if problems.is_empty() => Frame::Bulk(Bytes::from("OK\n")),
         Ok(problems) => Frame::Bulk(Bytes::from(problems.join("\n") + "\n")),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2338,7 +2362,7 @@ async fn skeg_vindex_reshard(args: &[Bytes], shards: &ShardSet, tenant: TenantId
     };
     match shards.reshard(&scoped, 0.25, 15, tenant_u128(tenant)).await {
         Ok(moved) => Frame::Integer(moved as i64),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2380,7 +2404,7 @@ async fn skeg_vindex_overlap(
         .await
     {
         Ok(n) => Frame::Integer(n as i64),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2421,7 +2445,7 @@ async fn skeg_vgraph(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fra
             }
             Frame::Bulk(Bytes::from(body))
         }
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2710,7 +2734,7 @@ async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fr
                 None => hits,
             }
         }
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -2996,6 +3020,17 @@ fn render_explain(
             let _ = write!(out, " {label} {}", ms(t));
         }
     }
+    if explained.probe.shards > 0 {
+        // The identity probe of a routed search: the shards it asked and
+        // what the round trip cost, or the most expensive phase of a routed
+        // search stays invisible.
+        let _ = write!(
+            out,
+            " probe {} shards {}",
+            explained.probe.shards,
+            ms(explained.probe.ns)
+        );
+    }
     let _ = writeln!(
         out,
         " merge {} wall {}",
@@ -3030,11 +3065,9 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
     let row = match shards.vindex_info_scoped(&scoped).await {
         Ok(Some(row)) => row,
         Ok(None) => {
-            return Frame::Error(format!(
-                "ERR vindex '{raw_name}' not found; SKEG.VINDEX.LIST lists the indexes you can see"
-            ));
+            return not_found_frame(raw_name);
         }
-        Err(e) => return shard_error(&e),
+        Err(e) => return shard_error(&e, tenant),
     };
     let kind = match QuantKind::from_wire(row.kind).and_then(|k| k.wire_name()) {
         Some(k) => k,
@@ -3157,7 +3190,7 @@ async fn skeg_vindex_list(shards: &ShardSet, tenant: TenantId) -> Frame {
             }
             Frame::Bulk(Bytes::from(body))
         }
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -3177,7 +3210,7 @@ async fn skeg_shards(shards: &ShardSet) -> Frame {
             }
             Frame::Bulk(Bytes::from(body))
         }
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, TenantId::ZERO),
     }
 }
 
@@ -3256,7 +3289,7 @@ async fn skeg_stats(shards: &ShardSet) -> Frame {
             );
             Frame::Bulk(Bytes::from(body))
         }
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, TenantId::ZERO),
     }
 }
 
@@ -3279,10 +3312,18 @@ async fn skeg_stats(shards: &ShardSet) -> Frame {
 ///
 /// Exhaustive: a variant added to `ShardError` does not compile until
 /// somebody says which code word it carries.
-fn shard_error(e: &crate::shard::ShardError) -> Frame {
+/// The one sentence a missing index gets on this wire, from every command
+/// that names one.
+fn not_found_frame(public_name: &str) -> Frame {
+    Frame::Error(format!(
+        "ERR vindex '{public_name}' not found; SKEG.VINDEX.LIST lists the indexes you can see"
+    ))
+}
+
+fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
     // The log level is decided PER ARM, not once at the top. A refusal is
     // caused by the caller and arrives as fast as the caller can send: it
-    // goes to `debug!` with a sampled `warn!` (audit/22 A1), and the
+    // goes to `debug!` with a sampled `warn!`, and the
     // per-kind counters carry the volume. A fault the SERVER had - storage,
     // an unreachable shard - keeps every one of its warn lines, because
     // there is no client throttling those and an operator needs each one.
@@ -3306,10 +3347,81 @@ fn shard_error(e: &crate::shard::ShardError) -> Frame {
         }
         // A name that exists is the caller's mistake, not the server's
         // fault: the same class as an invalid request.
-        crate::shard::ShardError::AlreadyExists(_) => {
-            let msg = e.to_string();
+        // As are a name that exists already, one that does not exist, and a
+        // vector of the wrong dimension. The shard reports its scoped name;
+        // the client gets its public one, and the remedy this wire can run.
+        crate::shard::ShardError::AlreadyExists(index) => {
+            let msg = format!(
+                "vindex '{}' already exists",
+                public_vindex_name(tenant, index)
+            );
             crate::admission::log_invalid_request(&msg);
             Frame::Error(format!("ERR {msg}"))
+        }
+        crate::shard::ShardError::NotFound { index } => {
+            let public = public_vindex_name(tenant, index);
+            crate::admission::log_invalid_request(&format!("vindex '{public}' not found"));
+            not_found_frame(&public)
+        }
+        crate::shard::ShardError::DimMismatch {
+            index,
+            expected,
+            got,
+        } => {
+            let public = public_vindex_name(tenant, index);
+            let msg = format!(
+                "vector dim mismatch: index '{public}' expects {expected}, got {got} \
+                 (SKEG.VINDEX.INFO {public})"
+            );
+            crate::admission::log_invalid_request(&msg);
+            Frame::Error(format!("ERR {msg}"))
+        }
+        // The server's fault, said as such, with the public name and no
+        // diagnosis: paths and I/O errors were logged where they happened.
+        crate::shard::ShardError::IndexUnreadable { index } => {
+            warn!("shard error: {e}");
+            let public = public_vindex_name(tenant, index);
+            Frame::Error(format!(
+                "ERR storage error: vindex '{public}' is registered but cannot be opened"
+            ))
+        }
+        crate::shard::ShardError::IndexStateUnknown { index } => {
+            warn!("shard error: {e}");
+            let public = public_vindex_name(tenant, index);
+            Frame::Error(format!(
+                "ERR storage error: whether vindex '{public}' exists cannot be determined"
+            ))
+        }
+        crate::shard::ShardError::ShardsDisagree { index } => {
+            warn!("shard error: {e}");
+            let public = public_vindex_name(tenant, index);
+            Frame::Error(format!(
+                "ERR storage error: the shards disagree about vindex '{public}'"
+            ))
+        }
+        crate::shard::ShardError::IndexInconsistent { index } => {
+            warn!("shard error: {e}");
+            let public = public_vindex_name(tenant, index);
+            Frame::Error(format!(
+                "ERR storage error: the shards hold different incarnations or configurations \
+                 of vindex '{public}'"
+            ))
+        }
+        crate::shard::ShardError::IndexPredatesGenerations { index } => {
+            warn!("shard error: {e}");
+            let public = public_vindex_name(tenant, index);
+            Frame::Error(format!(
+                "ERR storage error: vindex '{public}' predates index generations: its \
+                 copies cannot be certified as one index; recreate it"
+            ))
+        }
+        crate::shard::ShardError::IndexIncomplete { index, held, of } => {
+            warn!("shard error: {e}");
+            let public = public_vindex_name(tenant, index);
+            Frame::Error(format!(
+                "ERR storage error: vindex '{public}' is held by {held} of {of} shards; a partial \
+                 index is neither served nor reported as missing"
+            ))
         }
         crate::shard::ShardError::Unavailable => {
             warn!("shard error: {e}");
@@ -3421,7 +3533,8 @@ fn read_sum_overflow(keys: usize) -> ReadRefusal {
 fn read_refusal_frame(refusal: &ReadRefusal) -> Frame {
     match refusal {
         ReadRefusal::Admission(a) => Frame::Error(a.wire_message()),
-        ReadRefusal::Shard(e) => shard_error(e),
+        // A KV refusal names no index, so no tenant is needed to descope one.
+        ReadRefusal::Shard(e) => shard_error(e, TenantId::ZERO),
     }
 }
 
@@ -3667,7 +3780,7 @@ async fn kv_set(
         .await
     {
         Ok(()) => Frame::ok(),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -3694,7 +3807,7 @@ async fn kv_append(
         .await
     {
         Ok(len) => Frame::Integer(len as i64),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -3718,7 +3831,7 @@ async fn kv_del(
         match shards.del(k.as_bytes(), DEFAULT_DURABILITY).await {
             Ok(true) => count += 1,
             Ok(false) => {}
-            Err(e) => return shard_error(&e),
+            Err(e) => return shard_error(&e, tenant),
         }
     }
     Frame::Integer(count)
@@ -3754,7 +3867,7 @@ async fn kv_exists(
         .await
     {
         Ok(sizes) => Frame::Integer(sizes.iter().filter(|s| **s > 0).count() as i64),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -3823,7 +3936,7 @@ async fn kv_mset(
         .await
     {
         Ok(()) => Frame::ok(),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, tenant),
     }
 }
 
@@ -3845,6 +3958,7 @@ async fn kv_incr_by(
 }
 
 async fn incr_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: u128) -> Frame {
+    // A KV error names no index, so no tenant is needed to descope one.
     let store = shards.tenant(tenant);
     let current: i64 = match store.get(key).await {
         Ok(Some(b)) => match std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok()) {
@@ -3852,7 +3966,7 @@ async fn incr_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: u128) ->
             None => return Frame::Error("ERR value is not an integer or out of range".into()),
         },
         Ok(None) => 0,
-        Err(e) => return shard_error(&e),
+        Err(e) => return shard_error(&e, TenantId::ZERO),
     };
     let new = match current.checked_add(delta) {
         Some(v) => v,
@@ -3861,7 +3975,7 @@ async fn incr_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: u128) ->
     let body = Bytes::from(new.to_string());
     match store.set(key, &body, DEFAULT_DURABILITY).await {
         Ok(()) => Frame::Integer(new),
-        Err(e) => shard_error(&e),
+        Err(e) => shard_error(&e, TenantId::ZERO),
     }
 }
 
@@ -4266,15 +4380,16 @@ mod tests {
         // it should retry. The refusal arrives typed now, so the code word is
         // derived from the classification rather than read off the front of a
         // string somebody remembered to write.
-        let f = shard_error(&crate::shard::ShardError::Admission(
-            crate::admission::AdmissionError::MemoryAtWrite(
+        let f = shard_error(
+            &crate::shard::ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(
                 crate::memory::MemoryRejected::NoHeadroom {
                     reserved: 1,
                     requested: 2,
                     usable: 1,
                 },
-            ),
-        ));
+            )),
+            TenantId::ZERO,
+        );
         let Frame::Error(s) = f else {
             panic!("an error frame");
         };
@@ -4289,9 +4404,12 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "a refusal reached the wire as prose")]
     fn a_code_word_typed_into_an_invalid_request_is_caught() {
-        let _ = shard_error(&crate::shard::ShardError::InvalidRequest(
-            "BACKPRESSURE this is a refusal wearing the wrong variant".to_owned(),
-        ));
+        let _ = shard_error(
+            &crate::shard::ShardError::InvalidRequest(
+                "BACKPRESSURE this is a refusal wearing the wrong variant".to_owned(),
+            ),
+            TenantId::ZERO,
+        );
     }
 
     #[test]
@@ -4299,12 +4417,13 @@ mod tests {
         // The other half of the same rule, and the reason the classification
         // has to be one decision: a permanent refusal dressed as backpressure
         // is a client that loops.
-        let f = shard_error(&crate::shard::ShardError::Admission(
-            crate::admission::AdmissionError::QuotaExceeded {
+        let f = shard_error(
+            &crate::shard::ShardError::Admission(crate::admission::AdmissionError::QuotaExceeded {
                 tenant: 3,
                 limit: 10,
-            },
-        ));
+            }),
+            TenantId::ZERO,
+        );
         let Frame::Error(s) = f else {
             panic!("an error frame");
         };
@@ -4317,9 +4436,10 @@ mod tests {
 
     #[test]
     fn an_ordinary_error_still_gets_the_generic_code() {
-        let f = shard_error(&crate::shard::ShardError::Storage(
-            "vindex 'x' not found".to_owned(),
-        ));
+        let f = shard_error(
+            &crate::shard::ShardError::Storage("vindex 'x' not found".to_owned()),
+            TenantId::ZERO,
+        );
         let Frame::Error(s) = f else {
             panic!("an error frame");
         };
@@ -4771,7 +4891,7 @@ mod tests {
             shards.vindex_consolidate(name).await.unwrap();
         }
 
-        let stats = shards.control_handle().open_indices().await;
+        let stats = shards.control_handle().open_indices().await.unwrap();
         let rb = |idx: &str| {
             stats
                 .iter()
@@ -5039,9 +5159,11 @@ mod tests {
         let Frame::Error(message) = reply else {
             panic!("a shard that cannot open the index must fail INFO closed, got {reply:?}");
         };
-        assert!(
-            message.contains("shard 0") && message.contains("did not open"),
-            "the error names the shard and the cause: {message}"
+        // Fail-closed, typed, and sanitized: the shard and the I/O error are
+        // in the log at the source, not on the wire.
+        assert_eq!(
+            message,
+            "ERR storage error: vindex 'docs' is registered but cannot be opened"
         );
     }
 
@@ -5193,7 +5315,7 @@ mod tests {
 
     #[tokio::test]
     async fn vindex_info_is_dirty_after_a_delete_from_the_base_until_it_is_folded() {
-        // Reproduced by the reviewer on 3da2c4e: consolidate, then VDEL a
+        // Consolidate, then VDEL a
         // base row; no delta and no run, one tombstone, and dirty said false
         // while the ladder still had a delete-patch to run.
         let (_dir, shards) = fresh_shards().await;
@@ -5872,7 +5994,7 @@ mod tests {
         }
     }
 
-    /// audit/22 A1: a client that keeps sending a refused MSET keeps being
+    /// A client that keeps sending a refused MSET keeps being
     /// refused, and the branch that made CROSSSLOT the ordinary answer must
     /// not turn that into one log line per request. Measured before the fix:
     /// 36 832 refusals/s from one anonymous connection = 4.38 MB/s of log,
@@ -6627,7 +6749,7 @@ mod tests {
 
     #[tokio::test]
     async fn explain_on_a_filtered_search_does_not_claim_an_l() {
-        // Reported on 34fc6ca: the filtered path ignores l_search, yet the
+        // Reported: the filtered path ignores l_search, yet the
         // text said "l 8192 (clamped)" during an exact-scan. No walk, no L.
         let (_dir, shards) = explain_fixture("disk").await;
         let tenant = TenantId::ZERO;
@@ -6686,6 +6808,7 @@ mod tests {
             shards: vec![(0, shard)],
             merge_ns: 50_000,
             wall_ns: 5_000_000,
+            probe: Default::default(),
         };
         let text = render_explain("docs", 9000, &explained, Duration::from_millis(6));
         assert!(text.contains("plan ivf-route shortlist 4096"), "{text}");
@@ -6715,6 +6838,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn explain_shows_what_a_routed_search_paid_to_prove_presence() {
+        use crate::shard::{ProbeCost, SearchBackend, SearchExplain, ShardSearchStats};
+        use skeg_vector::SearchStats;
+        // A routed search asks every shard for its copy's
+        // identity before serving; that round trip is a phase of the search
+        // and appears in the totals line. A full fan-out has no probe and
+        // no line for it.
+        let shard = ShardSearchStats {
+            kind: 2,
+            backend: SearchBackend::Disk,
+            l_index: 37,
+            l_used: Some(37),
+            k_used: 10,
+            rows: 14_000,
+            engine: Some(SearchStats::default()),
+            payload_index_ns: None,
+            filter: None,
+            payload_ns: None,
+        };
+        let routed = SearchExplain {
+            shards: vec![(1, shard)],
+            merge_ns: 50_000,
+            wall_ns: 5_000_000,
+            probe: ProbeCost {
+                shards: 8,
+                ns: 1_200_000,
+            },
+        };
+        let text = render_explain("docs", 9000, &routed, Duration::from_millis(6));
+        assert!(
+            text.contains(" probe 8 shards 1.20ms merge 0.05ms wall 6.00ms\n"),
+            "{text}"
+        );
+        let fan_out = SearchExplain {
+            probe: ProbeCost::default(),
+            ..routed
+        };
+        let text = render_explain("docs", 9000, &fan_out, Duration::from_millis(6));
+        assert!(!text.contains("probe"), "{text}");
+    }
+
     #[tokio::test]
     async fn explain_reports_the_payload_phase_only_with_withpayload() {
         let (_dir, shards) = explain_fixture("disk").await;
@@ -6741,7 +6906,7 @@ mod tests {
 
     #[tokio::test]
     async fn explain_profiles_a_flat_scan_with_its_rows_and_its_time() {
-        // Reported on 34fc6ca: the flat backend had a plan name and nothing
+        // Reported: the flat backend had a plan name and nothing
         // else. A scan has a size and a duration.
         let (_dir, shards) = explain_fixture("flat").await;
         let tenant = TenantId::ZERO;
@@ -6794,7 +6959,7 @@ mod tests {
 
     #[tokio::test]
     async fn explain_claims_no_phase_when_nothing_ran() {
-        // Reported on 141db68: an empty index, a k of zero and a filter
+        // Reported: an empty index, a k of zero and a filter
         // with no match printed walk/scan, rerank, candidates and times.
         let tenant = TenantId::ZERO;
         for backend in ["disk", "flat"] {
@@ -6840,7 +7005,7 @@ mod tests {
             let (_, text) = split_explain(
                 &skeg_vsearch(&search("docs", "3", Some("lang=fr")), &shards, tenant).await,
             );
-            // Round 4 on 73b4385: the filter ran and was timed, so this is
+            // The filter ran and was timed, so this is
             // not "nothing ran"; the search after it was skipped.
             assert!(
                 text.contains("filter matched 0 of 3"),
@@ -6877,7 +7042,7 @@ mod tests {
     #[tokio::test]
     async fn explain_does_not_load_the_payload_index_for_k_zero_and_reports_the_load_when_it_pays_it()
      {
-        // Found by review on d3f17e5: a filtered search rebuilt the whole
+        // A filtered search rebuilt the whole
         // payload index (O(rows), every blob) before `search_vindex` could
         // return "nothing ran" for a k of zero, and on the search that did
         // pay that load EXPLAIN charged the time to no phase at all.
@@ -6985,6 +7150,7 @@ mod tests {
             shards: vec![(0, shard)],
             merge_ns: 10_000,
             wall_ns: 4_000_000,
+            probe: Default::default(),
         };
         let text = render_explain("docs", 0, &explained, Duration::from_millis(4));
         assert!(
@@ -6997,7 +7163,7 @@ mod tests {
 
     #[tokio::test]
     async fn explain_reports_a_delta_phase_only_on_a_walk() {
-        // Reported on 141db68: the filtered plans have no delta phase of
+        // Reported: the filtered plans have no delta phase of
         // their own (delta rows are scored inside the scan), yet the text
         // printed "delta 0.00ms" on them.
         let (_dir, shards) = explain_fixture("disk").await;
@@ -7044,7 +7210,7 @@ mod tests {
 
     #[test]
     fn explain_render_takes_l_from_the_first_shard_that_walked_and_totals_prepare() {
-        // Round 4 on 73b4385: the header read L off shard 0 alone, so an
+        // The header read L off shard 0 alone, so an
         // empty shard 0 hid the L shard 1 walked with; and `prepare` was
         // printed per shard but left out of the total.
         use crate::shard::{SearchBackend, SearchExplain, ShardSearchStats};
@@ -7081,6 +7247,7 @@ mod tests {
             shards: vec![(0, idle), (1, walked)],
             merge_ns: 10_000,
             wall_ns: 1_000_000,
+            probe: Default::default(),
         };
         let text = render_explain("docs", 0, &explained, Duration::from_millis(1));
         assert!(
@@ -7160,7 +7327,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_filtered_search_of_the_wrong_dimension_is_refused_before_the_payload_index_loads() {
-        // Hardening after A3 (970cd76): the dimension mismatch was caught in
+        // Hardening after the EXPLAIN task: the dimension mismatch was caught in
         // search_vindex, after the worker had already rebuilt the payload
         // index for the filter, an O(rows) load that a request refused a
         // moment later had no business paying. The refusal now comes first.
@@ -7184,7 +7351,7 @@ mod tests {
             panic!("a 3-dim query on a 4-dim index must be refused, got {reply:?}");
         };
         assert!(
-            message.contains("dim 4") && message.contains("query has 3"),
+            message.contains("expects 4") && message.contains("got 3"),
             "the refusal names both dimensions: {message}"
         );
         assert_eq!(
@@ -7301,7 +7468,7 @@ mod tests {
         // `kind_constraints` is the engine's own rule, from the function
         // `validate_dim` uses: `multiple` and `2 * multiple` create, `multiple
         // + 1` is refused where the multiple is above one, and the
-        // unconstrained kinds accept a dimension of 3 (round 2 on 34d23e2:
+        // unconstrained kinds accept a dimension of 3.
         // the test hid tq1/tq2/tq4's rules behind a blanket dimension of 8,
         // and the map did not state them).
         let constraints = caps_map(&caps["kind_constraints"]);
@@ -7457,11 +7624,27 @@ mod tests {
         // The limits are the ones the server enforces: L past max_l is
         // refused at CREATE and clamped at VSEARCH, k past max_k is clamped.
         let limits = caps_map(&caps["limits"]);
-        assert_eq!(limits.keys().collect::<Vec<_>>(), ["max_k", "max_l"]);
+        assert_eq!(
+            limits.keys().collect::<Vec<_>>(),
+            ["max_dim", "max_k", "max_l"]
+        );
+        let max_dim = int(&limits["max_dim"]);
         let max_k = int(&limits["max_k"]);
         let max_l = int(&limits["max_l"]);
+        assert_eq!(max_dim, 65_536);
         assert_eq!(max_k, 4096);
         assert_eq!(max_l, 8192);
+        let over_dim = (max_dim + 1).to_string();
+        let refused = skeg_vindex_create(
+            &args(&["too-wide", &over_dim, "int8", "disk"]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(refused, Frame::Error(ref e) if e.contains("65536")),
+            "{refused:?}"
+        );
         let over_l = (max_l + 1).to_string();
         let refused = skeg_vindex_create(
             &args(&[
@@ -7597,7 +7780,7 @@ mod tests {
 
     #[tokio::test]
     async fn capabilities_report_the_access_mode_and_the_auth_policy_of_this_process() {
-        // Round 2 on 34d23e2: the map could not tell a serve (read-only)
+        // The map could not tell a serve (read-only)
         // process from a read-write one, nor a lenient tenant backend from
         // a strict one. `features` stays the build's surface; `access_mode`
         // and `auth` say what this process does with it. The same frame
@@ -7822,5 +8005,605 @@ mod tests {
         assert!(matches!(right, Frame::Map(_)), "{right:?}");
         assert!(authed, "a verified AUTH authenticates");
         assert_eq!(tenant, tid_from_name("acme"));
+    }
+
+    // ── Error semantics: expected value, received value, and the fix ────
+
+    #[tokio::test]
+    async fn non_finite_vectors_are_invalid_requests_on_the_wire() {
+        let (_dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        let bad = vec_arg(&[1.0, f32::NAN, 0.0, 0.0]);
+
+        let set = skeg_vset(
+            &[
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"9"),
+                bad.clone(),
+            ],
+            &shards,
+            tenant,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(set, Frame::Error(ref e) if e.contains("component 1 must be finite")),
+            "VSET: {set:?}"
+        );
+
+        let searched = skeg_vsearch(
+            &[
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                bad,
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(searched, Frame::Error(ref e) if e.contains("component 1 must be finite")),
+            "VSEARCH: {searched:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_dimension_names_the_index_the_expected_and_the_received_and_the_fix() {
+        // The two errors every developer meets on day one. The rule for
+        // every error this release touches: name the expected value, the
+        // received value and the command that resolves it.
+        let (_dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        let set = skeg_vset(
+            &[
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"9"),
+                vec_arg(&[1.0, 0.0, 0.0]),
+            ],
+            &shards,
+            tenant,
+            None,
+        )
+        .await;
+        let Frame::Error(message) = set else {
+            panic!("a 3-dim VSET on a 4-dim index must be refused, got {set:?}");
+        };
+        assert_eq!(
+            message,
+            "ERR vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"
+        );
+        let searched = skeg_vsearch(
+            &[
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                vec_arg(&[1.0, 0.0, 0.0]),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        let Frame::Error(message) = searched else {
+            panic!("a 3-dim VSEARCH on a 4-dim index must be refused, got {searched:?}");
+        };
+        assert_eq!(
+            message,
+            "ERR vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"
+        );
+        // The same, filtered: the check that runs before the payload index
+        // loads says the same words.
+        let filtered = skeg_vsearch(
+            &[
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                vec_arg(&[1.0, 0.0, 0.0]),
+                Bytes::from_static(b"FILTER"),
+                Bytes::from_static(b"lang=en"),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(filtered, Frame::Error(ref e) if e == "ERR vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"),
+            "{filtered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_index_names_the_command_that_lists_them() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        let want = "ERR vindex 'nope' not found; SKEG.VINDEX.LIST lists the indexes you can see";
+        let set = skeg_vset(
+            &[
+                Bytes::from_static(b"nope"),
+                Bytes::from_static(b"1"),
+                vec_arg(&[1.0, 0.0, 0.0, 0.0]),
+            ],
+            &shards,
+            tenant,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(set, Frame::Error(ref e) if e == want),
+            "VSET: {set:?}"
+        );
+        let searched = skeg_vsearch(
+            &[
+                Bytes::from_static(b"nope"),
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"0"),
+                vec_arg(&[1.0, 0.0, 0.0, 0.0]),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(searched, Frame::Error(ref e) if e == want),
+            "VSEARCH: {searched:?}"
+        );
+        let got = skeg_vget(&args(&["nope", "1"]), &shards, tenant).await;
+        assert!(
+            matches!(got, Frame::Error(ref e) if e == want),
+            "VGET: {got:?}"
+        );
+        let info = skeg_vindex_info(b"nope", &shards, tenant).await;
+        assert!(
+            matches!(info, Frame::Error(ref e) if e == want),
+            "INFO: {info:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_registered_index_that_will_not_open_is_not_reported_as_missing() {
+        // `get_or_reopen` answered one `None`
+        // for "never had it" and "have it, cannot open it", and every
+        // handler turned that into NotFound, a permanent client error for
+        // what is the server's fault. Reproduced: disk index, eviction,
+        // graph.vmn corrupted, VGET said not found. VINDEX.INFO already
+        // told the two apart; now the reopen does, for every command.
+        let (dir, shards) = explain_fixture("disk").await;
+        let tenant = TenantId::ZERO;
+        assert!(shards.control_handle().evict(0, "docs").await.unwrap());
+        // The base graph lives under the index directory's live slot.
+        let graph = walkdir_find(&dir.path().join("shard-0").join("vindex-docs"), "graph.vmn")
+            .or_else(|| walkdir_find(dir.path(), "graph.vmn"))
+            .expect("a base graph on disk");
+        std::fs::write(&graph, b"not a graph").unwrap();
+        for (what, reply) in [
+            (
+                "VGET",
+                skeg_vget(&args(&["docs", "1"]), &shards, tenant).await,
+            ),
+            (
+                "VSEARCH",
+                skeg_vsearch(
+                    &[
+                        Bytes::from_static(b"docs"),
+                        Bytes::from_static(b"1"),
+                        Bytes::from_static(b"0"),
+                        vec_arg(&[1.0, 0.0, 0.0, 0.0]),
+                    ],
+                    &shards,
+                    tenant,
+                )
+                .await,
+            ),
+        ] {
+            let Frame::Error(message) = reply else {
+                panic!("{what} on a corrupt index must fail, got {reply:?}");
+            };
+            assert!(
+                !message.contains("not found"),
+                "{what}: a corrupt index is not a missing one: {message}"
+            );
+            assert!(
+                message.contains("did not open") || message.contains("registered"),
+                "{what}: the error says the index is there and broken: {message}"
+            );
+        }
+    }
+
+    /// The first file named `name` under `root`, walking subdirectories.
+    fn walkdir_find(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+        let entries = std::fs::read_dir(root).ok()?;
+        let mut dirs = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|f| f == name) {
+                return Some(path);
+            }
+        }
+        dirs.into_iter().find_map(|d| walkdir_find(&d, name))
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_tenant_reads_its_public_index_names_in_errors() {
+        // The shard works with `<tenant>::docs`
+        // and the message carried it as is; the client that named `docs`
+        // read a name it never wrote. The wire descopes through the inverse
+        // of the helper that scoped it.
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = tid_from_name("acme");
+        let created =
+            skeg_vindex_create(&args(&["docs", "4", "tq2", "disk"]), &shards, tenant).await;
+        assert!(
+            matches!(created, Frame::Simple(ref s) if s == "OK"),
+            "{created:?}"
+        );
+        let set = skeg_vset(
+            &[
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"1"),
+                vec_arg(&[1.0, 0.0, 0.0]),
+            ],
+            &shards,
+            tenant,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(set, Frame::Error(ref e) if e == "ERR vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"),
+            "{set:?}"
+        );
+        let searched = skeg_vsearch(
+            &[
+                Bytes::from_static(b"nope"),
+                Bytes::from_static(b"1"),
+                Bytes::from_static(b"0"),
+                vec_arg(&[1.0, 0.0, 0.0, 0.0]),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(searched, Frame::Error(ref e) if e == "ERR vindex 'nope' not found; SKEG.VINDEX.LIST lists the indexes you can see"),
+            "{searched:?}"
+        );
+        let again = skeg_vindex_create(&args(&["docs", "4", "tq2", "disk"]), &shards, tenant).await;
+        assert!(
+            matches!(again, Frame::Error(ref e) if e == "ERR vindex 'docs' already exists"),
+            "{again:?}"
+        );
+        // And nothing in any of them names the tenant.
+        for reply in [set, searched, again] {
+            let Frame::Error(e) = reply else {
+                unreachable!()
+            };
+            assert!(!e.contains("::"), "{e}");
+        }
+    }
+
+    /// A two-shard disk index with rows on both shards, consolidated (so each
+    /// shard has a base graph on disk) and evicted, ready to be damaged.
+    async fn two_shard_index_evicted(dir: &std::path::Path, tenant: TenantId) -> ShardSet {
+        let shards = ShardSet::open(dir, 2).unwrap();
+        let created =
+            skeg_vindex_create(&args(&["docs", "4", "tq2", "disk"]), &shards, tenant).await;
+        assert!(
+            matches!(created, Frame::Simple(ref s) if s == "OK"),
+            "{created:?}"
+        );
+        let mut on = [false, false];
+        for id in 1..200u64 {
+            let shard = crate::shard::shard_for(&id.to_le_bytes(), 2);
+            if on[shard] {
+                continue;
+            }
+            let set = skeg_vset(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from(id.to_string()),
+                    vec_arg(&[1.0, 0.0, 0.0, id as f32]),
+                ],
+                &shards,
+                tenant,
+                None,
+            )
+            .await;
+            assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
+            on[shard] = true;
+            if on == [true, true] {
+                break;
+            }
+        }
+        let consolidated = skeg_vindex_consolidate(&args(&["docs"]), &shards, tenant).await;
+        assert!(
+            matches!(consolidated, Frame::Simple(ref s) if s == "OK"),
+            "{consolidated:?}"
+        );
+        assert!(
+            shards
+                .control_handle()
+                .evict(tenant_u128(tenant), "docs")
+                .await
+                .unwrap()
+        );
+        shards
+    }
+
+    fn shard_dir(root: &std::path::Path, shard: usize) -> std::path::PathBuf {
+        let dir = root.join(format!("shard-{shard}"));
+        assert!(dir.is_dir(), "{}", dir.display());
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_never_had_the_index_does_not_hide_a_shard_whose_copy_is_corrupt() {
+        // VSEARCH kept the first error by shard
+        // order, so a shard that never had the index (NotFound) hid a shard
+        // whose copy will not open behind "not found". The most severe
+        // error wins, in either order.
+        for (absent, corrupt) in [(0usize, 1usize), (1, 0)] {
+            let dir = TempDir::new().unwrap();
+            let tenant = TenantId::ZERO;
+            let shards = two_shard_index_evicted(dir.path(), tenant).await;
+            // Absence: the registry entry is gone. Corruption: the base graph
+            // is not a graph.
+            std::fs::remove_file(shard_dir(dir.path(), absent).join("vindexes.registry")).unwrap();
+            let graph = walkdir_find(
+                &shard_dir(dir.path(), corrupt).join("vindex-docs"),
+                "graph.vmn",
+            )
+            .expect("a base graph");
+            std::fs::write(&graph, b"not a graph").unwrap();
+            let reply = skeg_vsearch(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from_static(b"1"),
+                    Bytes::from_static(b"0"),
+                    vec_arg(&[1.0, 0.0, 0.0, 1.0]),
+                ],
+                &shards,
+                tenant,
+            )
+            .await;
+            let Frame::Error(message) = reply else {
+                panic!("absent on {absent}, corrupt on {corrupt}: must fail, got {reply:?}");
+            };
+            assert!(
+                message.contains("cannot be opened") && !message.contains("not found"),
+                "absent on {absent}, corrupt on {corrupt}: the corruption wins: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_index_of_an_authenticated_tenant_is_named_publicly() {
+        // The reopen failure travelled as a
+        // string with the shard's scoped name, and the storage error reached
+        // the client as `<tenant-hex>::docs`.
+        let (dir, shards) = fresh_shards().await;
+        let tenant = tid_from_name("acme");
+        let created =
+            skeg_vindex_create(&args(&["docs", "4", "tq2", "disk"]), &shards, tenant).await;
+        assert!(
+            matches!(created, Frame::Simple(ref s) if s == "OK"),
+            "{created:?}"
+        );
+        assert!(
+            shards
+                .control_handle()
+                .evict(tenant_u128(tenant), "docs")
+                .await
+                .unwrap()
+        );
+        let graph = walkdir_find(dir.path(), "graph.vmn").expect("a base graph");
+        std::fs::write(&graph, b"not a graph").unwrap();
+        for (what, reply) in [
+            (
+                "VGET",
+                skeg_vget(&args(&["docs", "1"]), &shards, tenant).await,
+            ),
+            (
+                "VSEARCH",
+                skeg_vsearch(
+                    &[
+                        Bytes::from_static(b"docs"),
+                        Bytes::from_static(b"1"),
+                        Bytes::from_static(b"0"),
+                        vec_arg(&[1.0, 0.0, 0.0, 0.0]),
+                    ],
+                    &shards,
+                    tenant,
+                )
+                .await,
+            ),
+            (
+                "VINDEX.INFO",
+                skeg_vindex_info(b"docs", &shards, tenant).await,
+            ),
+        ] {
+            let Frame::Error(message) = reply else {
+                panic!("{what}: must fail, got {reply:?}");
+            };
+            assert!(
+                message.starts_with("ERR storage error: vindex 'docs' "),
+                "{what}: {message}"
+            );
+            assert!(message.contains("cannot be opened"), "{what}: {message}");
+            assert!(
+                !message.contains("::"),
+                "{what}: no scope on the wire: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_coordinator_verdicts_render_typed_with_the_public_name_and_a_remedy() {
+        // Two verdicts the coordinator reaches on its
+        // own, from the identities the shards answered with. Neither names
+        // a path; the legacy one names what to do.
+        let tenant = tid_from_name("acme");
+        let scoped = scoped_vindex_name(tenant, "docs");
+        let Frame::Error(inconsistent) = shard_error(
+            &crate::shard::ShardError::IndexInconsistent {
+                index: scoped.clone(),
+            },
+            tenant,
+        ) else {
+            panic!("an error frame");
+        };
+        assert_eq!(
+            inconsistent,
+            "ERR storage error: the shards hold different incarnations or configurations \
+             of vindex 'docs'"
+        );
+        let Frame::Error(legacy) = shard_error(
+            &crate::shard::ShardError::IndexPredatesGenerations { index: scoped },
+            tenant,
+        ) else {
+            panic!("an error frame");
+        };
+        assert_eq!(
+            legacy,
+            "ERR storage error: vindex 'docs' predates index generations: its copies cannot \
+             be certified as one index; recreate it"
+        );
+    }
+
+    #[test]
+    fn a_name_outside_the_tenants_scope_is_redacted_not_shown() {
+        // The descope fell open and returned
+        // another tenant's scoped name as it was.
+        let mine = tid_from_name("acme");
+        let other = tid_from_name("globex");
+        assert_eq!(
+            public_vindex_name(mine, &scoped_vindex_name(mine, "docs")),
+            "docs"
+        );
+        let leaked = public_vindex_name(mine, &scoped_vindex_name(other, "secret"));
+        assert_eq!(leaked, "<redacted>");
+        assert!(!leaked.contains("secret") && !leaked.contains("::"));
+        assert_eq!(public_vindex_name(TenantId::ZERO, "docs"), "docs");
+    }
+
+    #[tokio::test]
+    async fn a_healthy_shard_plus_an_absent_one_is_an_incomplete_index_not_a_missing_one() {
+        // The fan-out did not correlate NotFound
+        // with the shards that served, so a healthy shard plus an absent one
+        // answered "not found", the server's inconsistent state blamed on
+        // the client. Both orders; and all absent is still "not found".
+        for absent in [0usize, 1usize] {
+            let dir = TempDir::new().unwrap();
+            let tenant = TenantId::ZERO;
+            let shards = two_shard_index_evicted(dir.path(), tenant).await;
+            std::fs::remove_file(shard_dir(dir.path(), absent).join("vindexes.registry")).unwrap();
+            let query = [
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"1"),
+                Bytes::from_static(b"0"),
+                vec_arg(&[1.0, 0.0, 0.0, 1.0]),
+            ];
+            let Frame::Error(message) = skeg_vsearch(&query, &shards, tenant).await else {
+                panic!("absent on {absent}: a partial index must not be served");
+            };
+            assert_eq!(
+                message,
+                "ERR storage error: vindex 'docs' is held by 1 of 2 shards; a partial index is \
+                 neither served nor reported as missing",
+                "absent on {absent}"
+            );
+            // Maintenance fans out the same way: Done on one shard, absent on
+            // the other, is incomplete too.
+            let Frame::Error(message) =
+                skeg_vindex_consolidate(&args(&["docs"]), &shards, tenant).await
+            else {
+                panic!("absent on {absent}: consolidate over a partial index must not say OK");
+            };
+            assert!(
+                message.contains("held by 1 of 2 shards"),
+                "absent on {absent}: {message}"
+            );
+            assert!(
+                !message.contains("not found"),
+                "absent on {absent}: {message}"
+            );
+        }
+        // All absent: a missing index, the client's to notice.
+        let dir = TempDir::new().unwrap();
+        let tenant = TenantId::ZERO;
+        let shards = two_shard_index_evicted(dir.path(), tenant).await;
+        for shard in 0..2 {
+            std::fs::remove_file(shard_dir(dir.path(), shard).join("vindexes.registry")).unwrap();
+        }
+        let reply = skeg_vsearch(
+            &[
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(b"1"),
+                Bytes::from_static(b"0"),
+                vec_arg(&[1.0, 0.0, 0.0, 1.0]),
+            ],
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(reply, Frame::Error(ref e) if e == "ERR vindex 'docs' not found; SKEG.VINDEX.LIST lists the indexes you can see"),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_registry_says_the_state_is_unknown_and_shows_no_path() {
+        // With the registry corrupt, an index that
+        // was never created was reported as "registered but cannot be
+        // opened", a false statement, with the registry's absolute path in
+        // the message. Presence is unknown, and the diagnosis stays in the
+        // log.
+        let (dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        let registry = shard_dir(dir.path(), 0).join("vindexes.registry");
+        std::fs::write(
+            &registry,
+            b"SKEGREG\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+        )
+        .unwrap();
+        for (what, reply) in [
+            (
+                "VGET",
+                skeg_vget(&args(&["never-created", "1"]), &shards, tenant).await,
+            ),
+            (
+                "VSEARCH",
+                skeg_vsearch(
+                    &[
+                        Bytes::from_static(b"never-created"),
+                        Bytes::from_static(b"1"),
+                        Bytes::from_static(b"0"),
+                        vec_arg(&[1.0, 0.0, 0.0, 0.0]),
+                    ],
+                    &shards,
+                    tenant,
+                )
+                .await,
+            ),
+            (
+                "VINDEX.INFO",
+                skeg_vindex_info(b"never-created", &shards, tenant).await,
+            ),
+        ] {
+            let Frame::Error(message) = reply else {
+                panic!("{what}: must fail, got {reply:?}");
+            };
+            assert_eq!(
+                message,
+                "ERR storage error: whether vindex 'never-created' exists cannot be determined",
+                "{what}"
+            );
+            assert!(!message.contains("registered"), "{what}: {message}");
+            assert!(
+                !message.contains('/'),
+                "{what}: no path on the wire: {message}"
+            );
+        }
     }
 }

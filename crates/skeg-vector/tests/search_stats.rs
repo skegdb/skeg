@@ -76,7 +76,7 @@ fn the_filtered_plan_is_an_exact_scan_below_the_crossover_and_a_route_above() {
 
 #[test]
 fn stats_are_none_only_before_any_work_and_present_for_work_that_scored_nothing() {
-    // Round 4 on 73b4385: `None` had come to mean "no cosine computed",
+    // `None` had come to mean "no cosine computed",
     // and a scan that looked every id up, or a route that mapped and
     // probed, threw its own time away when nothing came of it. `None` is
     // for the returns that precede any work: a `k` of zero, an empty index,
@@ -132,7 +132,7 @@ fn stats_are_none_only_before_any_work_and_present_for_work_that_scored_nothing(
 
 #[test]
 fn a_flat_scan_reports_its_proxy_scan_and_its_rerank_as_separate_phases() {
-    // Round 4 on 73b4385: the quantized flat paths select candidates on
+    // The quantized flat paths select candidates on
     // the proxy and then compute the f32 cosine of the survivors, which
     // is a re-rank, and EXPLAIN said there was none; its scan time also
     // held the re-rank and the sort. The exact path (f32) and the id scan
@@ -281,7 +281,7 @@ fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64, std::time::S
 
 #[test]
 fn a_reopen_with_a_tier_the_index_cannot_take_is_refused_before_anything_is_built() {
-    // Found by review on 138fba4: the create and the flat constructor
+    // The create and the flat constructor
     // validated, the reopen did not, and an embedder reopening with a
     // TurboQuant `bits` this build lacks, or with tq1 over a dimension not
     // divisible by 8, took the process down in the quantizer. The check is
@@ -340,7 +340,7 @@ fn a_reopen_with_a_tier_the_index_cannot_take_is_refused_before_anything_is_buil
 
 #[test]
 fn a_header_with_a_zero_dimension_is_corrupt_data_not_a_panic() {
-    // Found by review on f128b0b: with the dimension zeroed in graph.vmn and
+    // With the dimension zeroed in graph.vmn and
     // vectors.bin, `open` reached the int8 builder's assert. A header is
     // persisted input: zero there is InvalidData, the files stay as they
     // are, and the process stays up.

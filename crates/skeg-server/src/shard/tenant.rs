@@ -106,7 +106,7 @@ impl ShardSet {
             }
         }
         // Erasure must remove derived routers too, or centroids trained on the
-        // erased vectors survive on disk (review P0). Scoped names are
+        // erased vectors survive on disk. Scoped names are
         // `{tenant}::name`; drop every router under this tenant's prefix.
         //
         // The prefix comes from `scope_key`, the same helper that WRITES the

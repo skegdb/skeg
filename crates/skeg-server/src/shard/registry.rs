@@ -2,7 +2,7 @@
 //! layout, and the read, write and persist routines that publish a shard's
 //! catalogue atomically.
 //!
-//! Moved out of `shard/mod.rs` as text; the commit that cut it (3325d55)
+//! Moved out of `shard/mod.rs` as text; the commit that cut it
 //! records the certificate, functions and the whole region alike. Items the parent, its siblings and the catalogue intent use
 //! are `pub(super)`; `MAX_VINDEXES_PER_SHARD` was `pub(crate)` already and
 //! the parent re-exports it as such.
@@ -12,9 +12,7 @@ use std::path::Path;
 use parking_lot::RwLock;
 use skeg_vector::QuantKind;
 
-use super::{
-    IndexGeneration, VectorBackend, VindexSet, scope_key, unscope_key, validate_vindex_name,
-};
+use super::{IdentityCatalogue, IndexGeneration, scope_key, unscope_key, validate_vindex_name};
 
 pub(super) const VINDEX_REGISTRY: &str = "vindexes.registry";
 pub(super) const VINDEX_REGISTRY_V2_MAGIC: [u8; 4] = *b"SVI2";
@@ -291,31 +289,32 @@ pub(super) fn read_registry(dir: &Path) -> std::io::Result<Vec<RegistryEntry>> {
 /// the failure commit-first exists to prevent.
 ///
 /// So a removal is stated, not deduced.
-pub(super) fn persist_registry(dir: &Path, vindexes: &RwLock<VindexSet>) -> std::io::Result<()> {
-    persist_registry_removing(dir, vindexes, None)
+pub(super) fn persist_registry(
+    dir: &Path,
+    catalogue: &RwLock<IdentityCatalogue>,
+) -> std::io::Result<()> {
+    persist_registry_removing(dir, catalogue, None)
 }
 
 /// [`persist_registry`], with `removing` naming an entry that must be dropped
 /// whether or not its directory is still on disk.
 pub(super) fn persist_registry_removing(
     dir: &Path,
-    vindexes: &RwLock<VindexSet>,
+    catalogue: &RwLock<IdentityCatalogue>,
     removing: Option<&str>,
 ) -> std::io::Result<()> {
     use std::collections::BTreeMap;
-    // A registry that will not parse must NOT be rewritten from the resident
-    // map alone. The map holds only what is currently open, so the rewrite
-    // would drop every evicted vindex - turning an unreadable file into a
-    // permanently and silently smaller store. Leave the file for repair and
-    // say so; the next successful read picks the work back up.
+    // A registry that will not parse must NOT be rewritten: the file is the
+    // only record of what this shard is committed to, and a rewrite that
+    // could not read it would be a guess. Leave it for repair and say so;
+    // the next successful read picks the work back up.
     let existing = match read_registry(dir) {
         Ok(entries) => entries,
         Err(e) => {
             tracing::error!(
                 dir = %dir.display(),
                 error = %e,
-                "refusing to rewrite an unreadable vindex registry: rebuilding \
-                 it from the resident set would drop every evicted index"
+                "refusing to rewrite an unreadable vindex registry"
             );
             return Err(e);
         }
@@ -329,19 +328,32 @@ pub(super) fn persist_registry_removing(
             )
         })
         .collect();
+    // The catalogue, not the resident map: it names every index this shard
+    // holds, open or evicted, and carries the fields the registry persists,
+    // so no index has to be opened - and no index's lock has to be taken -
+    // to write the catalogue out. Taking them here, under the map's lock and
+    // on the shard's runtime, would wait on a search walk holding one and
+    // park every request on the shard.
     {
-        let vs = vindexes.read();
-        for (name, entry) in vs.iter() {
-            let vindex = entry.read();
-            if let VectorBackend::Disk(i) = &vindex.backend {
-                by_name.insert(name.clone(), (i.dim(), vindex.kind, vindex.generation));
+        let held = catalogue.read();
+        for (name, identity) in held.iter() {
+            if !identity.disk {
+                continue; // a flat index lives in RAM only and is in no registry
             }
+            by_name.insert(
+                name.clone(),
+                (
+                    identity.dim as usize,
+                    identity.kind,
+                    identity.incarnation.generation(),
+                ),
+            );
         }
     }
-    // The explicit removal first: the resident-map fold above cannot express
-    // it (the index is already out of the map, so it simply is not re-added),
-    // and the directory test below cannot either (the directory is still
-    // there, deleted only after this commit lands).
+    // The explicit removal first: the catalogue fold above cannot express it
+    // (the index is already out of the catalogue, so it simply is not
+    // re-added), and the directory test below cannot either (the directory is
+    // still there, deleted only after this commit lands).
     if let Some(gone) = removing {
         by_name.remove(gone);
     }

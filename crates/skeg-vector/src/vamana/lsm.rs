@@ -539,7 +539,7 @@ impl DiskVamanaIndex {
         // into the new base; post-begin runs replay from the WAL suffix).
         // Atomic base swap: the whole new generation (graph + vectors + tier
         // cache) is installed under one CURRENT flip - never a torn mix of
-        // old and new files (review P0). built.base's fds follow the inodes
+        // old and new files. built.base's fds follow the inodes
         // across the rename.
         // THE COMMIT. One atomic CURRENT flip publishes the whole new
         // generation. Everything above may fail freely; from here the new base
@@ -1162,7 +1162,7 @@ impl DiskVamanaIndex {
         // 3) only then write + fsync run.ok; 4) fsync the directory again so
         // the marker's entry lands last. Reversing 2 and 3 (the old order)
         // risked a marked-but-unreadable run whose rows the WAL had already
-        // compacted away - real data loss (review finding).
+        // compacted away - real data loss.
         for entry in std::fs::read_dir(&d)? {
             let path = entry?.path();
             if path.is_file() {

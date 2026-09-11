@@ -41,6 +41,7 @@ async fn resident_bytes(shards: &ShardSet) -> usize {
         .control_handle()
         .open_indices()
         .await
+        .unwrap()
         .iter()
         .map(|s| s.resident_bytes)
         .sum()

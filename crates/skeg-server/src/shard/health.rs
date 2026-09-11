@@ -11,7 +11,8 @@
 use tokio::sync::oneshot;
 
 use super::{
-    ControlHandle, ShardError, ShardMsg, ShardReq, ShardResp, ShardSet, validate_vindex_name,
+    ControlHandle, FanOut, ShardError, ShardMsg, ShardReq, ShardResp, ShardSet,
+    validate_vindex_name,
 };
 
 impl ShardSet {
@@ -67,12 +68,38 @@ impl ShardSet {
         Ok(rows)
     }
 
-    /// Send a request to every shard and require each to return `Done`.
-    /// Used for VINDEX CREATE/DROP, which every shard must apply.
+    /// Send an index-scoped request to every shard and report the verdict of
+    /// an operation that reads or maintains the index: see
+    /// [`FanOut::verdict_index_op`].
     pub(super) async fn broadcast(
         &self,
-        mut make_req: impl FnMut() -> ShardReq,
+        index: &str,
+        make_req: impl FnMut() -> ShardReq,
     ) -> Result<(), ShardError> {
+        self.broadcast_outcomes(index, make_req)
+            .await?
+            .verdict_index_op()
+    }
+
+    /// Send a DROP to every shard and report the verdict of a drop: see
+    /// [`FanOut::verdict_drop`].
+    pub(super) async fn broadcast_drop(
+        &self,
+        index: &str,
+        make_req: impl FnMut() -> ShardReq,
+    ) -> Result<(), ShardError> {
+        self.broadcast_outcomes(index, make_req)
+            .await?
+            .verdict_drop()
+    }
+
+    /// Send a request to every shard and collect what each answered about
+    /// the index, once all have answered.
+    async fn broadcast_outcomes(
+        &self,
+        index: &str,
+        mut make_req: impl FnMut() -> ShardReq,
+    ) -> Result<FanOut, ShardError> {
         let mut pending = Vec::with_capacity(self.inner.n);
         let senders = self.inner.senders.lock().clone();
         if senders.len() != self.inner.n {
@@ -92,23 +119,16 @@ impl ShardSet {
         // Typed, because `make_req` is a closure: this helper carries
         // whatever request its caller hands it, so a refusal reaching it must
         // survive rather than be flattened into a string on the way out.
-        let mut first_err: Option<ShardError> = None;
+        let mut fan_out = FanOut::new(index);
         for rx in pending {
             match rx.await.map_err(|_| ShardError::Unavailable)? {
-                ShardResp::Done => {}
-                ShardResp::Err(e) => {
-                    first_err.get_or_insert(ShardError::Storage(e));
-                }
-                ShardResp::Refused(e) => {
-                    first_err.get_or_insert(e);
-                }
+                ShardResp::Done => fan_out.served(),
+                ShardResp::Err(e) => fan_out.failed(ShardError::Storage(e)),
+                ShardResp::Refused(e) => fan_out.failed(e),
                 _ => return Err(ShardError::Unavailable),
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        Ok(fan_out)
     }
 
     /// Operational health, per vindex: is maintenance keeping up?

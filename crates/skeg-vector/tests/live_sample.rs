@@ -3,7 +3,7 @@
 //!
 //! `live_ids_with_versions` materialises every live id; a caller that wants
 //! sixty-four of them and takes sixty-four off that vector has still paid
-//! for all of them, under the index's read lock. Measured on 6c42aaf,
+//! for all of them, under the index's read lock. Measured,
 //! `SKEG.VINDEX.INFO` did exactly that. The sample reports how many ids it
 //! visited, and that is what these tests hold to the bound.
 
@@ -78,7 +78,7 @@ fn a_sample_over_a_dirty_index_skips_tombstones_and_overwrites_within_its_budget
 
 #[test]
 fn five_thousand_leading_tombstones_do_not_make_the_sample_walk_them() {
-    // Reproduced by the reviewer on 3da2c4e: the walk stopped when it had
+    // The walk stopped when it had
     // found `limit` live ids, so dead rows in front of the first live one
     // were all visited, under the read lock. The bound is on visits.
     let (_tmp, mut disk) = folded(5_064);
@@ -179,7 +179,7 @@ fn a_flat_index_with_dead_leading_rows_is_bounded_the_same_way() {
 
 #[test]
 fn unfolded_state_is_seen_through_a_flush_in_flight_and_gone_after_a_consolidate() {
-    // Reproduced by the reviewer on 25fc53f: between flush_begin and
+    // Between flush_begin and
     // flush_finish the delta is empty and no run exists yet, and a dirty
     // derived from those counts said false with a build in flight.
     let (tmp, mut disk) = folded(50);

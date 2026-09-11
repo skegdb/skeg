@@ -2,7 +2,7 @@
 //! parser, the live-row set an open shard computes, the reclaim of blobs no
 //! live row names, the exact-name sweep and the prefix sweep.
 //!
-//! Moved out of `shard/mod.rs` as text; the commit that cut it (4f9b4ee)
+//! Moved out of `shard/mod.rs` as text; the commit that cut it
 //! records the certificate, functions and the whole region alike. Items
 //! the worker and the tenant handlers use are `pub(super)`.
 
@@ -108,6 +108,9 @@ type LiveRows = (IndexGeneration, BTreeSet<(u64, u64)>);
 /// then pins WHICH incarnation of it, and a generation is minted by the
 /// server, never spelled by a client. The tenant adds nothing those two do not
 /// already decide, and it is the only part of the key a name can lie about.
+///
+/// Takes each index's lock BLOCKING: for the shard's open, before it serves
+/// anything, when no search can hold one. Not for the request path.
 pub(super) fn collect_live_rows(vindexes: &RwLock<VindexSet>) -> HashMap<String, LiveRows> {
     let vs = vindexes.read();
     vs.iter()

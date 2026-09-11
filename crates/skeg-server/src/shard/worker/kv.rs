@@ -1,6 +1,7 @@
 //! The KV request handlers: get, set, mset, mget, append, delete, sizes and
 //! the per-tenant counts. Each is the arm of `process` it came from, body
-//! unchanged, certified against 4dad6de in the commit that cut it.
+//! unchanged, certified against the pre-split revision in the commit that
+//! cut it.
 //! They touch `vlog` only.
 
 use bytes::Bytes;

@@ -160,7 +160,7 @@ impl ShardSet {
                     return Err(ShardError::AlreadyExists(name));
                 }
                 ShardResp::VindexExists(VindexPresence::Unreadable(why)) => {
-                    return Err(ShardError::Storage(format!("shard {shard}: {why}")));
+                    return Err(why.into_error(&name));
                 }
                 ShardResp::Err(e) => return Err(ShardError::Storage(e)),
                 ShardResp::Refused(e) => return Err(e),
@@ -189,7 +189,7 @@ impl ShardSet {
         // ends up - including after a reshard moves it.
         let generation = mint_generation();
         match self
-            .broadcast(|| ShardReq::VindexCreate {
+            .broadcast(&name, || ShardReq::VindexCreate {
                 name: name.clone(),
                 dim,
                 kind,
@@ -214,7 +214,7 @@ impl ShardSet {
                 // ones being cleaned up.
                 let tenant = unscope_key(&name).0;
                 let undone = self
-                    .broadcast(|| ShardReq::VindexDrop {
+                    .broadcast_drop(&name, || ShardReq::VindexDrop {
                         name: name.clone(),
                         tenant,
                         // The create never returned, so nothing was written
@@ -299,7 +299,7 @@ impl ShardSet {
         crate::catalog_intent::record(&root, crate::catalog_intent::Op::Drop, &name)
             .map_err(intent)?;
         let outcome = self
-            .broadcast(|| ShardReq::VindexDrop {
+            .broadcast_drop(&name, || ShardReq::VindexDrop {
                 name: name.clone(),
                 tenant,
                 credit: if routed {
@@ -322,6 +322,12 @@ impl ShardSet {
                 }
                 crate::catalog_intent::clear(&root, &name).map_err(intent)?;
             }
+            // No shard had it: nothing was dropped, nothing is left to clear,
+            // and the client is told the index does not exist, as it is.
+            Err(e @ ShardError::NotFound { .. }) => {
+                crate::catalog_intent::clear(&root, &name).map_err(intent)?;
+                return Err(e);
+            }
             Err(e) => {
                 // The sidecar describes an index that is at least partly gone,
                 // and the record above guarantees the rest follows. Leaving it
@@ -337,7 +343,7 @@ impl ShardSet {
         }
         // The semantic router is derived state that outlives the shards it
         // describes: without this, recreating the same name inherits stale
-        // centroids and an owner map for gone data (review P0). Drop the
+        // centroids and an owner map for gone data. Drop the
         // sidecar and the in-RAM state, propagating a sidecar-removal error.
         self.drop_router_state(&name).await?;
         Ok(())
@@ -347,7 +353,9 @@ impl ShardSet {
     /// shard. Best effort per shard: failures are logged, not returned, since
     /// the result is only ever an optimisation for the next open.
     pub async fn write_snapshot_and_payload_indexes(&self) {
-        let _ = self.broadcast(|| ShardReq::SnapshotAndPayloadIndexes).await;
+        let _ = self
+            .broadcast("", || ShardReq::SnapshotAndPayloadIndexes)
+            .await;
     }
 
     /// Per-SHARD LSM state for one vindex, one line per shard.
@@ -405,7 +413,7 @@ impl ShardSet {
     pub async fn vindex_consolidate(&self, name: &str) -> Result<(), ShardError> {
         validate_vindex_name(name)?;
         let name = name.to_owned();
-        self.broadcast(|| ShardReq::VindexConsolidate { name: name.clone() })
+        self.broadcast(&name, || ShardReq::VindexConsolidate { name: name.clone() })
             .await
     }
 
@@ -447,7 +455,7 @@ impl ShardSet {
                 ShardResp::VindexInfo(VindexInfoAnswer::Present(row)) => rows.push((shard, *row)),
                 ShardResp::VindexInfo(VindexInfoAnswer::Absent) => absent.push(shard),
                 ShardResp::VindexInfo(VindexInfoAnswer::Unreadable(why)) => {
-                    return Err(ShardError::Storage(format!("shard {shard}: {why}")));
+                    return Err(why.into_error(scoped));
                 }
                 ShardResp::Err(e) => return Err(ShardError::Storage(e)),
                 ShardResp::Refused(e) => return Err(e),
@@ -458,12 +466,11 @@ impl ShardSet {
             return Ok(None);
         }
         if !absent.is_empty() {
-            return Err(ShardError::Storage(format!(
-                "vindex '{scoped}' is held by {} of {} shards (absent on {absent:?}): a partial \
-                 index is not reported as a whole one",
-                rows.len(),
-                self.inner.n
-            )));
+            return Err(ShardError::IndexIncomplete {
+                index: scoped.to_owned(),
+                held: rows.len(),
+                of: self.inner.n,
+            });
         }
         Self::merge_info(rows)
     }
@@ -621,7 +628,7 @@ mod tests {
 
     #[test]
     fn a_sample_budget_splits_into_shares_that_add_up_exactly() {
-        // Reproduced by the reviewer on 25fc53f: ceil(64 / 31) to each of 31
+        // Ceil(64 / 31) to each of 31
         // shards is 93 visits for a budget of 64.
         for shards in 1..=crate::layout_manifest::MAX_SHARDS {
             let shares: Vec<usize> = (0..shards)
@@ -653,8 +660,7 @@ mod tests {
         QUOTA_DIM, quota_row, registry_dim, scoped, set_shard_writable, tvec,
     };
     use crate::shard::{
-        VINDEX_REGISTRY, VindexSet, persist_registry_removing, read_registry, remove_vindex_dir,
-        scope_key,
+        VINDEX_REGISTRY, persist_registry_removing, read_registry, remove_vindex_dir, scope_key,
     };
 
     #[tokio::test]
@@ -1039,7 +1045,12 @@ mod tests {
         crate::catalog_intent::record(dir.path(), crate::catalog_intent::Op::Drop, "gone").unwrap();
         for shard in 0..3 {
             let sdir = dir.path().join(format!("shard-{shard}"));
-            persist_registry_removing(&sdir, &RwLock::new(VindexSet::new()), Some("gone")).unwrap();
+            persist_registry_removing(
+                &sdir,
+                &RwLock::new(crate::shard::IdentityCatalogue::new()),
+                Some("gone"),
+            )
+            .unwrap();
             remove_vindex_dir(&sdir, "gone");
         }
 

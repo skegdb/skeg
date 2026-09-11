@@ -1,4 +1,4 @@
-//! B2 (audit/20): an `MSET` that spans shards must be refused BEFORE the
+//! B2: an `MSET` that spans shards must be refused BEFORE the
 //! first write, not committed shard by shard.
 //!
 //! `MSET` is exposed as a Redis-compatible command, and what that name means
@@ -227,7 +227,7 @@ async fn a_same_shard_mset_on_a_multi_shard_store_is_admitted_and_survives_reope
 }
 
 /// A same-shard batch refused by the tenant's disk quota still writes none of
-/// its members - the property audit/17 closed, re-asserted on a MULTI-shard
+/// its members, re-asserted on a MULTI-shard
 /// store so it is the shard-grouping path being tested and not a store with
 /// one shard where the two are the same thing.
 #[tokio::test]

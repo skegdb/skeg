@@ -1,7 +1,7 @@
 //! The tenant handlers: erasure by tenant and by prefix, the reclaim that
 //! follows, the payload blob count, and the shard's own stats. Each is the
 //! arm of `process` it came from, body unchanged, certified against
-//! 4dad6de in the commit that cut it.
+//! the pre-split revision in the commit that cut it.
 
 use std::collections::BTreeSet;
 
@@ -21,12 +21,14 @@ pub(in crate::shard) async fn on_erase_tenant(
     let WorkerCx {
         vlog,
         vindexes,
+        catalogue,
         dir,
         quota,
         memory,
         tier,
         mmap_tier,
         mmap_graph,
+        read_only,
         ..
     } = cx;
 
@@ -75,6 +77,7 @@ pub(in crate::shard) async fn on_erase_tenant(
         match drop_vindex(
             vlog,
             vindexes,
+            catalogue,
             dir,
             quota,
             &name,
@@ -89,6 +92,7 @@ pub(in crate::shard) async fn on_erase_tenant(
             tier,
             mmap_tier,
             mmap_graph,
+            read_only,
             memory,
         )
         .await
@@ -167,11 +171,17 @@ pub(in crate::shard) async fn on_stats(cx: WorkerCx<'_>) -> ShardResp {
     skeg_telemetry::set_gauge(Gauge::VlogLiveBytes, bytes);
     skeg_telemetry::set_gauge(Gauge::VlogSegmentsLive, vlog.segment_count() as u64);
     skeg_telemetry::set_gauge(Gauge::VlogTotalBytes, vlog.disk_bytes_total());
+    // Off each index's mirror, never through its lock: a search walk holds
+    // that lock for its whole duration, and a STATS scrape that waited on
+    // it here would park every request on the shard's runtime.
     let (n_vec, sz_bytes) = {
         let v = vindexes.read();
         v.values().fold((0u64, 0u64), |(acc_n, acc_b), entry| {
-            let b = &entry.read().backend;
-            (acc_n + b.len() as u64, acc_b + b.approx_ram_bytes())
+            let snap = entry.snapshot();
+            (
+                acc_n + snap.vectors as u64,
+                acc_b + snap.resident_bytes as u64,
+            )
         })
     };
     skeg_telemetry::set_gauge(Gauge::VindexVectors, n_vec);

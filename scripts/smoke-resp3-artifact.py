@@ -95,6 +95,12 @@ class Conn:
             return [self.reply() for _ in range(n)]
         if kind == b",":
             return float(value)
+        if kind == b"#":
+            # RESP3 boolean: the capabilities map HELLO 3 carries since 0.8
+            # has `auth.supported` and `auth.required` as booleans, and the
+            # smoke stopped at its first HELLO without this.
+            assert value in (b"t", b"f"), f"invalid boolean {value!r}"
+            return value == b"t"
         raise AssertionError(f"unsupported RESP type {kind!r}")
 
     def cmd(self, *args):

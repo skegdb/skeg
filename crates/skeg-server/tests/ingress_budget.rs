@@ -1108,7 +1108,7 @@ async fn read_one_reply(s: &mut TcpStream, within: Duration) -> String {
     }
 }
 
-/// audit/19 A1: `SKEG.VSET ... PAYLOAD <blob>` over `MAX_PAYLOAD_BYTES` is
+/// `SKEG.VSET ... PAYLOAD <blob>` over `MAX_PAYLOAD_BYTES` is
 /// refused before it ever reaches the shard - a typed `RequestTooLarge`, not
 /// a silent unbounded store. Without this cap `SKEG.VSEARCH WITHPAYLOAD`'s
 /// reply bound would have nothing honest to multiply `k` by.
@@ -1152,7 +1152,7 @@ async fn a_vset_payload_over_the_cap_is_refused_by_name() {
     fx.stop().await;
 }
 
-/// audit/19 A1, exit criterion: a `SKEG.VSEARCH k WITHPAYLOAD` whose worst
+/// Exit criterion: a `SKEG.VSEARCH k WITHPAYLOAD` whose worst
 /// case (`k` hits, each up to `MAX_PAYLOAD_BYTES`) does not fit this
 /// connection's allowance is refused BEFORE the shard call - proven against
 /// an index name that does NOT exist, so a real shard call would answer
@@ -1182,7 +1182,7 @@ async fn a_max_vsearch_withpayload_reply_too_large_is_refused_before_the_shard_c
     fx.stop().await;
 }
 
-/// audit/19 A1, the reproduced hazard: pipelined `SKEG.VSEARCH k WITHPAYLOAD`
+/// The hazard: pipelined `SKEG.VSEARCH k WITHPAYLOAD`
 /// reads on ONE connection, sent without reading their replies. Before this
 /// fix `reply_upper_bound` returned `None` for a read, so `exec_pipelined`
 /// spawned every one of them unreserved and up to `PIPELINE_WINDOW` (128)
@@ -1368,9 +1368,9 @@ fn vgraph_cmd(name: &str, count: usize) -> Vec<u8> {
     ])
 }
 
-/// audit/19 A2: `SkegVgraph` is pipelineable (`is_pipelineable`) but round 1
-/// left its bound `None`, the same shape A1 closed for `SkegVget`/
-/// `SkegVsearch` with no structural reason `VGRAPH` should differ.
+/// `SkegVgraph` is pipelineable (`is_pipelineable`) and so must carry a
+/// reply bound, like `SkegVget` and `SkegVsearch`: there is no structural
+/// reason `VGRAPH` should differ.
 /// `count` clamps server-side to `[1, 2048]`; a typical Vamana out-degree
 /// (~64) at `count=2048` puts one reply on the order of several MiB, and
 /// `PIPELINE_WINDOW` (128) of those completed and uncharged on one

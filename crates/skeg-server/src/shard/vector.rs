@@ -13,9 +13,29 @@ use tokio::sync::oneshot;
 use crate::payload::Filter;
 
 use super::{
-    ShardError, ShardMsg, ShardReq, ShardResp, ShardSearchStats, ShardSet, VMSET_INFLIGHT,
+    FanOut, ShardError, ShardMsg, ShardReq, ShardResp, ShardSearchStats, ShardSet, VMSET_INFLIGHT,
     probe_default, shard_for, vmset_inflight,
 };
+
+/// Dense vectors enter distance kernels, quantizers and graph routing. Their
+/// values and f32 squared L2 norm must stay finite: otherwise cosine ordering
+/// can become NaN even when each component is finite.
+pub(super) fn validate_finite_vector(vector: &[f32]) -> Result<(), ShardError> {
+    if let Some((component, value)) = vector.iter().enumerate().find(|(_, x)| !x.is_finite()) {
+        return Err(ShardError::InvalidRequest(format!(
+            "vector component {component} must be finite, got {value:?}"
+        )));
+    }
+    let norm_squared = vector
+        .iter()
+        .fold(0.0f32, |sum, value| value.mul_add(*value, sum));
+    if !norm_squared.is_finite() {
+        return Err(ShardError::InvalidRequest(
+            "vector squared L2 norm must be finite in f32".to_owned(),
+        ));
+    }
+    Ok(())
+}
 
 impl ShardSet {
     /// Insert a vector under `id` into `name`. Routes by `id`.
@@ -96,12 +116,12 @@ impl ShardSet {
             // a scan of every shard.
             let placement = self.placement_shared(name).await?;
             // Serialise the whole read-delete-set-record span against a
-            // concurrent routed vset/vdel on the SAME id (review finding).
+            // concurrent routed vset/vdel on the SAME id.
             let _stripe = self.owner_stripe(name, id).lock().await;
             // A wrong-length vector reaches the router BEFORE any shard worker
             // validates the dim; Router::assign would assert and, under
             // panic=abort, kill the whole process for every tenant. Reject it
-            // as a clean error here (found by the security review, C1).
+            // as a clean error here.
             if vector.len() != router.dim {
                 return Err(ShardError::InvalidRequest(format!(
                     "vector has {} dims, index has {}",
@@ -109,6 +129,7 @@ impl ShardSet {
                     router.dim
                 )));
             }
+            validate_finite_vector(&vector)?;
             let owner = router.assign(&vector);
             let old = self.owner_entry_at(&placement, name, id);
             // Allocated UNDER THE STRIPE, and floored by the version the map
@@ -470,7 +491,7 @@ impl ShardSet {
             let version =
                 version.expect("a replica entry only exists on a row the owner map named");
             // A failed replica delete must not report success and drop the map
-            // entry: that would leave a resurrectable ghost (review finding).
+            // entry: that would leave a resurrectable ghost.
             match self
                 .call(
                     usize::from(rep),
@@ -708,7 +729,7 @@ impl ShardSet {
         // (id, cosine, payload, answering shard, version)
         let mut merged: Vec<(u64, f32, Option<Bytes>, usize, u64)> = Vec::new();
         let mut per_shard: Vec<(usize, ShardSearchStats)> = Vec::new();
-        let mut first_err = None;
+        let mut fan_out = FanOut::new(name);
         // Same deadline on the replies. Fail closed on expiry, for the reason
         // written below the loop: a top-k missing one shard is a wrong answer
         // that cannot be recognised as one.
@@ -718,15 +739,18 @@ impl ShardSet {
                 Err(_) => return Err(expired(shard, "answer")),
             };
             match reply {
-                ShardResp::Vsearch(hits, stats) => {
+                ShardResp::Vsearch(hits, stats, identity) => {
+                    fan_out.served_as(identity);
                     merged.extend(hits.into_iter().map(|(id, s, p, v)| (id, s, p, shard, v)));
                     if let Some(stats) = stats {
                         per_shard.push((shard, stats));
                     }
                 }
-                ShardResp::Err(e) => {
-                    first_err.get_or_insert(e);
-                }
+                ShardResp::VsearchRefused(e, identity) => fan_out.refused_as(e, identity),
+                // Added up after every shard has answered, whatever order
+                // they answer in: see `FanOut::verdict`.
+                ShardResp::Err(e) => fan_out.failed(ShardError::Storage(e)),
+                ShardResp::Refused(e) => fan_out.failed(e),
                 _ => return Err(ShardError::Unavailable),
             }
         }
@@ -747,9 +771,69 @@ impl ShardSet {
         // a reasonable thing to want, but it has to be an explicit contract
         // that says so in the response - at minimum a partial flag and which
         // shards failed - not a silent default.
-        if let Some(e) = first_err {
-            return Err(ShardError::Storage(e));
+        // A routed search asked a subset of the shards. The contract ("a
+        // partial index is neither served nor reported as missing", and a
+        // fault on any shard wins) needs to know, for the shards it did NOT
+        // search, that they hold the same index the searched shards
+        // answered from. Every searched shard's answer carries the identity
+        // of the copy that produced its hits; the unsearched shards are
+        // asked for theirs, from RAM, in parallel, under the search's
+        // deadline; the verdict compares them all. What this does not
+        // certify, by decision: the state of the unsearched copies' files.
+        let mut probe = ProbeCost::default();
+        if targets.len() < self.inner.n {
+            // A test parks the coordinator here, between the answers and
+            // the probes, to change the index underneath: the answers
+            // carry the incarnation they came from, and the probes must
+            // not certify them as another.
+            crate::search_gate_at!(
+                crate::failpoint::SearchFailpoint::CoordinatorHoldsBeforeProbe,
+                name
+            );
+            let t_probe = std::time::Instant::now();
+            let unsearched: Vec<usize> = (0..self.inner.n)
+                .filter(|shard| !targets.contains(shard))
+                .collect();
+            let mut pending = Vec::with_capacity(unsearched.len());
+            for &shard in &unsearched {
+                let sender = self.sender(shard)?;
+                let (tx, rx) = oneshot::channel();
+                let req = ShardReq::VindexIdentity {
+                    name: name.to_owned(),
+                };
+                match tokio::time::timeout_at(deadline, sender.send(ShardMsg { req, reply: tx }))
+                    .await
+                {
+                    Ok(sent) => sent.map_err(|_| ShardError::Unavailable)?,
+                    Err(_) => return Err(expired(shard, "accept the identity probe of")),
+                }
+                pending.push((shard, rx));
+            }
+            for (shard, rx) in pending {
+                let reply = match tokio::time::timeout_at(deadline, rx).await {
+                    Ok(reply) => reply.map_err(|_| ShardError::Unavailable)?,
+                    Err(_) => return Err(expired(shard, "answer the identity probe of")),
+                };
+                match reply {
+                    ShardResp::VindexIdentity(super::IdentityAnswer::Present(identity)) => {
+                        fan_out.serviceable(identity);
+                    }
+                    ShardResp::VindexIdentity(super::IdentityAnswer::Absent) => {
+                        fan_out.failed(ShardError::NotFound {
+                            index: name.to_owned(),
+                        });
+                    }
+                    ShardResp::Err(e) => fan_out.failed(ShardError::Storage(e)),
+                    ShardResp::Refused(e) => fan_out.failed(e),
+                    _ => return Err(ShardError::Unavailable),
+                }
+            }
+            probe = ProbeCost {
+                shards: unsearched.len(),
+                ns: t_probe.elapsed().as_nanos() as u64,
+            };
         }
+        fan_out.verdict_index_op()?;
         let t_merge = std::time::Instant::now();
         // Dedup by id, preferring the copy the OWNER MAP calls live.
         //
@@ -817,6 +901,7 @@ impl ShardSet {
             shards: per_shard,
             merge_ns,
             wall_ns: started.elapsed().as_nanos() as u64,
+            probe,
         };
         Ok((merged, explained))
     }
@@ -833,10 +918,28 @@ pub struct SearchExplain {
     pub merge_ns: u64,
     /// From the scatter's start to the merged answer, inside the shard set.
     pub wall_ns: u64,
+    /// The identity probe a routed search ran on every shard; zero shards
+    /// when the search was not routed.
+    pub probe: ProbeCost,
+}
+
+/// What a routed search's identity probe cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbeCost {
+    /// Shards asked for their copy's identity: the ones the search did
+    /// not run on.
+    pub shards: usize,
+    /// The probe's wall time, scatter to last answer.
+    pub ns: u64,
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use crate::shard::{
+        DropCredit, IdentityAnswer, Incarnation, IndexGeneration, IndexIdentity, mint_generation,
+    };
     use std::collections::BTreeSet;
 
     use skeg_core::Durability;
@@ -847,6 +950,79 @@ mod tests {
         QUOTA_DIM, all_ok, filt, flt, ids_of, open_one, payload_of, quota_row, tvec,
     };
     use crate::shard::{IndexStat, scope_key};
+
+    #[tokio::test]
+    async fn non_finite_or_overflowing_vectors_are_refused_before_storage() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        for (i, bad) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("finite-write-{i}");
+            shards.vindex_create(&name, 4, 0, 0).await.unwrap();
+            let result = shards
+                .vset(&name, 7, vec![1.0, bad, 0.0, 0.0], 0, None, None)
+                .await;
+            assert!(
+                matches!(result, Err(ShardError::InvalidRequest(_))),
+                "component {bad:?} was accepted: {result:?}"
+            );
+            assert_eq!(shards.vget(&name, 7).await.unwrap(), None);
+        }
+
+        let missing = shards
+            .vset("missing", 7, vec![f32::NAN, 0.0, 0.0, 0.0], 0, None, None)
+            .await;
+        assert!(
+            matches!(missing, Err(ShardError::NotFound { .. })),
+            "input validation masked index presence: {missing:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_finite_or_overflowing_queries_are_refused_before_scoring() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        shards.vindex_create("finite-query", 4, 0, 0).await.unwrap();
+        shards
+            .vset("finite-query", 7, vec![1.0, 0.0, 0.0, 0.0], 0, None, None)
+            .await
+            .unwrap();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            let result = shards
+                .vsearch(
+                    "finite-query",
+                    vec![1.0, bad, 0.0, 0.0],
+                    1,
+                    0,
+                    0,
+                    false,
+                    None,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(ShardError::InvalidRequest(_))),
+                "component {bad:?} was accepted: {result:?}"
+            );
+        }
+
+        let missing = shards
+            .vsearch(
+                "missing",
+                vec![f32::NAN, 0.0, 0.0, 0.0],
+                1,
+                0,
+                0,
+                false,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(missing, Err(ShardError::NotFound { .. })),
+            "input validation masked index presence: {missing:?}"
+        );
+    }
 
     /// A relocation carries the version it READ, and a shard can already hold
     /// a newer copy of that row: the owner map is derived state and is allowed
@@ -933,12 +1109,12 @@ mod tests {
                 .map(|s| s.resident_bytes)
                 .sum()
         };
-        let before = reported(&shards.control_handle().open_indices().await);
+        let before = reported(&shards.control_handle().open_indices().await.unwrap());
 
         for id in 0..N {
             assert!(!shards.vdel("f", 1_000_000 + id, 0).await.unwrap());
         }
-        let after = reported(&shards.control_handle().open_indices().await);
+        let after = reported(&shards.control_handle().open_indices().await.unwrap());
         assert!(
             after - before < N as usize * 32,
             "{N} deletes of ids the index never held grew it by {} bytes \
@@ -1997,6 +2173,7 @@ mod tests {
         assert!(
             ctl.open_indices()
                 .await
+                .unwrap()
                 .iter()
                 .any(|s| s.index == "ev" && s.evictable),
             "index is resident and evictable before eviction"
@@ -2005,7 +2182,11 @@ mod tests {
         // Evict frees it on every shard that held it.
         assert!(ctl.evict(0, "ev").await.unwrap());
         assert!(
-            ctl.open_indices().await.iter().all(|s| s.index != "ev"),
+            ctl.open_indices()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.index != "ev"),
             "evicted index must not be resident"
         );
         // Evicting again is a no-op (already gone everywhere).
@@ -2015,7 +2196,11 @@ mod tests {
         let after = ids(&shards.vsearch("ev", q, 5, 0, 0, false, None).await.unwrap());
         assert_eq!(before, after, "lazy reopen returns the same results");
         assert!(
-            ctl.open_indices().await.iter().any(|s| s.index == "ev"),
+            ctl.open_indices()
+                .await
+                .unwrap()
+                .iter()
+                .any(|s| s.index == "ev"),
             "reopened index is resident again"
         );
     }
@@ -2923,5 +3108,1106 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids_of(&alice), BTreeSet::from([2, 4]));
+    }
+
+    /// A two-shard disk index "rs" with two orthogonal clusters and a trained
+    /// router, evicted, dropped on `absent_on` alone: what a drop that did
+    /// not reach every shard leaves behind. (It used to delete the registry
+    /// file under the running server, which the shard's own catalogue does
+    /// not see, by decision: an identity probe reads no file.)
+    async fn routed_index_absent_on(dir: &std::path::Path, absent_on: usize) -> ShardSet {
+        let shards = ShardSet::open_mode_with_workers(
+            dir,
+            2,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        shards.vindex_create("rs", 8, 4, 1).await.unwrap();
+        for id in 0..400u64 {
+            shards
+                .vset("rs", id, cluster_vec(id), 0, None, None)
+                .await
+                .unwrap();
+        }
+        shards.reshard("rs", 0.25, 10, 0).await.expect("reshard");
+        assert!(shards.router("rs").is_some(), "a router was trained");
+        assert!(shards.control_handle().evict(0, "rs").await.unwrap());
+        let dropped = shards
+            .call(
+                absent_on,
+                ShardReq::VindexDrop {
+                    name: "rs".into(),
+                    tenant: 0,
+                    credit: DropCredit::Coordinator,
+                    require_present: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(dropped, ShardResp::Done),
+            "the per-shard drop did not answer Done"
+        );
+        assert!(
+            !super::super::registry::read_registry(&dir.join(format!("shard-{absent_on}")))
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "rs"),
+            "the drop left the registry entry"
+        );
+        shards
+    }
+
+    fn cluster_vec(id: u64) -> Vec<f32> {
+        let mut v = vec![0.05f32; 8];
+        v[(id % 2) as usize] = 1.0;
+        v
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_search_proves_presence_on_the_shards_it_does_not_ask() {
+        // With probe 1 the verdict was over the targeted
+        // shard alone, so an absent untargeted shard let a partial index be
+        // served and an absent targeted shard reported it missing. Whichever
+        // shard the router picks, and whichever shard is absent, a partial
+        // index is incomplete.
+        for absent_on in [0usize, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let shards = routed_index_absent_on(dir.path(), absent_on).await;
+            for cluster in [0u64, 1] {
+                let outcome = shards
+                    .vsearch_with_probe("rs", cluster_vec(cluster), 5, 0, 0, false, None, 1)
+                    .await;
+                match outcome {
+                    Err(ShardError::IndexIncomplete { held: 1, of: 2, .. }) => {}
+                    other => panic!(
+                        "absent on {absent_on}, query in cluster {cluster}: a partial index \
+                         must be incomplete, got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn not_found_plus_a_client_refusal_is_an_incomplete_index() {
+        // A refusal proves the shard has the index, so
+        // absent + refused is incomplete, not the refusal. Both orders.
+        for absent_on in [0usize, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let shards = routed_index_absent_on(dir.path(), absent_on).await;
+            // Full fan-out (probe 0), wrong dimension: the present shard
+            // refuses with DimMismatch, the absent one with NotFound.
+            let outcome = shards
+                .vsearch_with_probe("rs", vec![1.0; 3], 5, 0, 0, false, None, 0)
+                .await;
+            match outcome {
+                Err(ShardError::IndexIncomplete { held: 1, of: 2, .. }) => {}
+                other => panic!("absent on {absent_on}: got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partial_index_can_be_dropped() {
+        // Done on a drop means "was there and is gone";
+        // a shard that never had it is not a failure, or a partial index
+        // could never be removed.
+        let dir = tempfile::tempdir().unwrap();
+        let shards = routed_index_absent_on(dir.path(), 0).await;
+        shards
+            .vindex_drop("rs", 0)
+            .await
+            .expect("a partial index drops");
+        let again = shards.vindex_drop("rs", 0).await;
+        assert!(
+            matches!(again, Err(ShardError::NotFound { .. })),
+            "a second drop finds nothing: {again:?}"
+        );
+    }
+
+    /// The routed fixture with nothing removed: complete, evicted.
+    async fn routed_index_complete(dir: &std::path::Path) -> ShardSet {
+        routed_index_named(dir, "rs").await
+    }
+
+    /// [`routed_index_complete`] under another name, for a test whose
+    /// failpoint is keyed by the index name and must not be entered by the
+    /// other tests' searches of "rs" in the same binary.
+    async fn routed_index_named(dir: &std::path::Path, name: &str) -> ShardSet {
+        let shards = ShardSet::open_mode_with_workers(
+            dir,
+            2,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        shards.vindex_create(name, 8, 4, 1).await.unwrap();
+        for id in 0..400u64 {
+            shards
+                .vset(name, id, cluster_vec(id), 0, None, None)
+                .await
+                .unwrap();
+        }
+        shards.reshard(name, 0.25, 10, 0).await.expect("reshard");
+        shards.vindex_consolidate(name).await.expect("consolidate");
+        assert!(shards.control_handle().evict(0, name).await.unwrap());
+        shards
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_search_of_the_wrong_dimension_is_that_refusal_not_a_disagreement() {
+        // The shard the router picked refused with
+        // DimMismatch, the probed shard was counted as if it had served,
+        // and the verdict was ShardsDisagree.
+        let dir = tempfile::tempdir().unwrap();
+        let shards = routed_index_complete(dir.path()).await;
+        for cluster in [0u64, 1] {
+            let mut query = cluster_vec(cluster);
+            query.truncate(3);
+            let outcome = shards
+                .vsearch_with_probe("rs", query, 5, 0, 0, false, None, 1)
+                .await;
+            match outcome {
+                Err(ShardError::DimMismatch {
+                    expected: 8,
+                    got: 3,
+                    ..
+                }) => {}
+                other => panic!("cluster {cluster}: got {other:?}"),
+            }
+        }
+    }
+
+    /// Every file under `root` with its size, mtime and bytes: the on-disk
+    /// inventory a read-only server must leave exactly as it found it.
+    fn inventory(
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, (u64, std::time::SystemTime, Vec<u8>)> {
+        walk(root)
+            .into_iter()
+            .map(|p| {
+                let meta = std::fs::metadata(&p).unwrap();
+                let bytes = std::fs::read(&p).unwrap();
+                (p, (meta.len(), meta.modified().unwrap(), bytes))
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_only_server_reopens_an_evicted_index_without_writing() {
+        // The lazy reopen after an eviction opened the
+        // index writable whatever the server's mode, so a search on a serve
+        // server rebuilt the tier cache, created the delta log and swept
+        // incomplete runs. The inventory is taken with the tier cache
+        // removed and an unfinished run left behind on both shards: the
+        // exact state a writable open changes.
+        let dir = tempfile::tempdir().unwrap();
+        drop(routed_index_complete(dir.path()).await);
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            2,
+            true,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        assert!(shards.is_read_only());
+        assert!(shards.control_handle().evict(0, "rs").await.unwrap());
+        for shard in 0..2 {
+            let vdir = dir.path().join(format!("shard-{shard}")).join("vindex-rs");
+            let caches: Vec<_> = walk(&vdir)
+                .into_iter()
+                .filter(|p| p.ends_with("tier.cache.bin"))
+                .collect();
+            assert!(!caches.is_empty(), "the writable fixture left a tier cache");
+            for cache in caches {
+                std::fs::remove_file(cache).unwrap();
+            }
+            let unfinished = vdir.join("run-7");
+            std::fs::create_dir(&unfinished).unwrap();
+            std::fs::write(unfinished.join("graph.vmn"), b"half written").unwrap();
+        }
+        let before = inventory(dir.path());
+        for cluster in [0u64, 1] {
+            shards
+                .vsearch_with_probe("rs", cluster_vec(cluster), 5, 0, 0, false, None, 1)
+                .await
+                .expect("a read-only search after an eviction serves");
+        }
+        shards
+            .vsearch_with_probe("rs", cluster_vec(0), 5, 0, 0, false, None, 0)
+            .await
+            .expect("a full fan-out reopens the other copy too");
+        assert!(
+            shards.payload_index_loaded(0, "rs").await.is_some()
+                && shards.payload_index_loaded(1, "rs").await.is_some(),
+            "both copies were reopened by the searches"
+        );
+        let after = inventory(dir.path());
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>(),
+            "a read-only reopen creates and removes nothing"
+        );
+        for (path, was) in &before {
+            assert_eq!(
+                &after[path],
+                was,
+                "{} changed under a read-only server",
+                path.display()
+            );
+        }
+        // The same state under a writable server: the inventory the test
+        // compares is one a writable reopen does change, or the equality
+        // above would prove nothing.
+        drop(shards);
+        let writable = ShardSet::open_mode_with_workers(
+            dir.path(),
+            2,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        writable
+            .vsearch_with_probe("rs", cluster_vec(0), 5, 0, 0, false, None, 0)
+            .await
+            .unwrap();
+        let mutated = inventory(dir.path());
+        assert_ne!(
+            before.keys().collect::<Vec<_>>(),
+            mutated.keys().collect::<Vec<_>>(),
+            "a writable open rebuilds the cache and sweeps the unfinished run"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n_routed_searches_never_reopen_the_copy_they_do_not_search() {
+        // The presence probe resolved the index as a
+        // request would, so every routed search reopened the evicted copies
+        // the router had excluded, unbounded and on the search path. The
+        // probe now reads registry and header; the unsearched copy stays
+        // closed however many searches run.
+        let dir = tempfile::tempdir().unwrap();
+        let shards = routed_index_complete(dir.path()).await;
+        let router = shards.router("rs").expect("router");
+        let picked = router.assign(&cluster_vec(0));
+        let unsearched = 1 - picked;
+        for _ in 0..25 {
+            shards
+                .vsearch_with_probe("rs", cluster_vec(0), 5, 0, 0, false, None, 1)
+                .await
+                .expect("a complete routed index serves");
+            assert_eq!(
+                shards.payload_index_loaded(unsearched, "rs").await,
+                None,
+                "the copy the router did not pick was reopened"
+            );
+        }
+        assert!(
+            shards.payload_index_loaded(picked, "rs").await.is_some(),
+            "the picked copy was reopened by the search"
+        );
+    }
+
+    /// Replace shard `shard`'s copy of `rs` with a copy of `dim` and
+    /// `generation`, empty, through the same per-shard requests a create and
+    /// a drop that did not reach every shard would have made. Evicted
+    /// afterwards, like the rest of the fixture.
+    async fn replace_copy_on(
+        shards: &ShardSet,
+        shard: usize,
+        dim: usize,
+        generation: IndexGeneration,
+    ) {
+        let dropped = shards
+            .call(
+                shard,
+                ShardReq::VindexDrop {
+                    name: "rs".into(),
+                    tenant: 0,
+                    credit: DropCredit::Coordinator,
+                    require_present: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(dropped, ShardResp::Done),
+            "the per-shard drop did not answer Done"
+        );
+        let created = shards
+            .call(
+                shard,
+                ShardReq::VindexCreate {
+                    name: "rs".into(),
+                    dim,
+                    kind: skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                    disk: true,
+                    l_search: 100,
+                    generation,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(created, ShardResp::Done),
+            "the per-shard create did not answer Done"
+        );
+        assert!(shards.control_handle().evict(0, "rs").await.unwrap());
+    }
+
+    async fn generation_of(shards: &ShardSet, shard: usize) -> IndexGeneration {
+        match shards
+            .call(shard, ShardReq::VindexIdentity { name: "rs".into() })
+            .await
+            .unwrap()
+        {
+            ShardResp::VindexIdentity(IdentityAnswer::Present(IndexIdentity {
+                incarnation: Incarnation::Known(g),
+                ..
+            })) => g,
+            _ => panic!("shard {shard} answered no known generation"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_replaced_with_the_same_identity_is_still_one_index() {
+        // Control for the divergence tests below: the replaced copy differs
+        // from the fixture's in nothing but what each test varies, so a
+        // refusal there is about that field and not about the helper.
+        for cluster in [0u64, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let shards = routed_index_complete(dir.path()).await;
+            let router = shards.router("rs").expect("router");
+            let unsearched = 1 - router.assign(&cluster_vec(cluster));
+            let generation = generation_of(&shards, unsearched).await;
+            replace_copy_on(&shards, unsearched, 8, generation).await;
+            shards
+                .vsearch_with_probe("rs", cluster_vec(cluster), 5, 0, 0, false, None, 1)
+                .await
+                .unwrap_or_else(|e| panic!("cluster {cluster}: same identity, got {e:?}"));
+            shards
+                .vsearch_with_probe("rs", cluster_vec(cluster), 5, 0, 0, false, None, 0)
+                .await
+                .unwrap_or_else(|e| panic!("cluster {cluster}: same identity in full, got {e:?}"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn damage_to_an_unsearched_copy_surfaces_when_that_copy_is_searched() {
+        // The identity probe reads no file, by decision
+        // (it used to read the registry and the graph header on the shard's
+        // single-threaded runtime). So a copy whose files are damaged is
+        // served around by the searches that do not touch it, and refused
+        // by the search that does. The verdict is the same either way: the
+        // client never gets a partial answer from the damaged copy.
+        for damage in ["corrupt-graph", "missing-dir"] {
+            let dir = tempfile::tempdir().unwrap();
+            let shards = routed_index_complete(dir.path()).await;
+            let router = shards.router("rs").expect("router");
+            let picked = router.assign(&cluster_vec(0));
+            let unsearched = 1 - picked;
+            assert_eq!(
+                router.assign(&cluster_vec(1)),
+                unsearched,
+                "two clusters, two shards"
+            );
+            let vdir = dir
+                .path()
+                .join(format!("shard-{unsearched}"))
+                .join("vindex-rs");
+            match damage {
+                "corrupt-graph" => {
+                    for g in walk(&vdir).into_iter().filter(|p| p.ends_with("graph.vmn")) {
+                        std::fs::write(&g, b"not a graph").unwrap();
+                    }
+                }
+                _ => std::fs::remove_dir_all(&vdir).unwrap(),
+            }
+            shards
+                .vsearch_with_probe("rs", cluster_vec(0), 5, 0, 0, false, None, 1)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{damage} on shard {unsearched}: the search that does not touch it serves, got {e:?}")
+                });
+            assert_eq!(
+                shards.payload_index_loaded(unsearched, "rs").await,
+                None,
+                "the probe opened the damaged copy"
+            );
+            let outcome = shards
+                .vsearch_with_probe("rs", cluster_vec(1), 5, 0, 0, false, None, 1)
+                .await;
+            match outcome {
+                Err(ShardError::IndexUnreadable { .. }) => {}
+                other => {
+                    panic!("{damage} on shard {unsearched}: searching it is a fault, got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_search_is_refused_when_the_copies_are_of_different_generations() {
+        // The shard
+        // the router does not pick holds a copy of another incarnation (a
+        // drop and a create that reached it alone). Both clusters, and
+        // without opening the copy taken on trust.
+        for cluster in [0u64, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let shards = routed_index_complete(dir.path()).await;
+            let router = shards.router("rs").expect("router");
+            let unsearched = 1 - router.assign(&cluster_vec(cluster));
+            let generation = generation_of(&shards, unsearched).await;
+            replace_copy_on(
+                &shards,
+                unsearched,
+                8,
+                IndexGeneration::new(generation.get() + 1),
+            )
+            .await;
+            let outcome = shards
+                .vsearch_with_probe("rs", cluster_vec(cluster), 5, 0, 0, false, None, 1)
+                .await;
+            match outcome {
+                Err(ShardError::IndexInconsistent { .. }) => {}
+                other => panic!(
+                    "cluster {cluster}, shard {unsearched} of another generation: got {other:?}"
+                ),
+            }
+            assert_eq!(
+                shards.payload_index_loaded(unsearched, "rs").await,
+                None,
+                "the probe answered from RAM, without opening"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_search_is_refused_when_the_copies_are_of_different_dimensions() {
+        // The configuration half. When the router picks the copy of the
+        // other dimension, that copy refuses the query; the refusal carries
+        // its identity, and the verdict is still that the copies are not
+        // one index, not "expected 16, got 8" (the other copy expects 8).
+        for cluster in [0u64, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let shards = routed_index_complete(dir.path()).await;
+            let router = shards.router("rs").expect("router");
+            let unsearched = 1 - router.assign(&cluster_vec(cluster));
+            let generation = generation_of(&shards, unsearched).await;
+            replace_copy_on(&shards, unsearched, 16, generation).await;
+            let outcome = shards
+                .vsearch_with_probe("rs", cluster_vec(cluster), 5, 0, 0, false, None, 1)
+                .await;
+            match outcome {
+                Err(ShardError::IndexInconsistent { .. }) => {}
+                other => panic!(
+                    "cluster {cluster}, shard {unsearched} of another dimension: got {other:?}"
+                ),
+            }
+            let other_cluster = 1 - cluster;
+            let outcome = shards
+                .vsearch_with_probe("rs", cluster_vec(other_cluster), 5, 0, 0, false, None, 1)
+                .await;
+            match outcome {
+                Err(ShardError::IndexInconsistent { .. }) => {}
+                other => panic!(
+                    "cluster {other_cluster} searched on the copy of another dimension: got {other:?}"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_fan_out_is_refused_when_the_copies_are_of_different_generations() {
+        // With every shard searched no probe ran and
+        // copies of different incarnations were merged in silence. Every
+        // answer carries its copy's identity now, and the verdict compares
+        // them whether or not the search was routed.
+        let dir = tempfile::tempdir().unwrap();
+        let shards = routed_index_complete(dir.path()).await;
+        let generation = generation_of(&shards, 1).await;
+        replace_copy_on(&shards, 1, 8, IndexGeneration::new(generation.get() + 1)).await;
+        let outcome = shards
+            .vsearch_with_probe("rs", cluster_vec(0), 5, 0, 0, false, None, 0)
+            .await;
+        match outcome {
+            Err(ShardError::IndexInconsistent { .. }) => {}
+            other => panic!("a fan-out over two incarnations: got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hits_of_one_incarnation_are_never_certified_by_probes_of_another() {
+        // The identity used to be read after the
+        // search. A drop and a create between the two left probes that
+        // agreed with each other and hits from an index that no longer
+        // existed. The answer now carries the identity of the copy that
+        // produced its hits; the probes see the new incarnation; they
+        // differ, and the search is a fault, never the old hits.
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+        // A private index name: the gate is keyed by it, and the other
+        // tests' searches of "rs" in this binary must not enter it.
+        let dir = tempfile::tempdir().unwrap();
+        let shards = Arc::new(routed_index_named(dir.path(), "rs-gate").await);
+        arm_search_gate_at(SearchFailpoint::CoordinatorHoldsBeforeProbe, "rs-gate");
+        let searching = {
+            let shards = Arc::clone(&shards);
+            tokio::spawn(async move {
+                shards
+                    .vsearch_with_probe("rs-gate", cluster_vec(0), 5, 0, 0, false, None, 1)
+                    .await
+            })
+        };
+        wait_search_reached(SearchFailpoint::CoordinatorHoldsBeforeProbe, "rs-gate").await;
+        // The searched shard has answered from incarnation A. Replace the
+        // index under the name: incarnation B, with rows of its own.
+        shards.vindex_drop("rs-gate", 0).await.expect("drop");
+        shards
+            .vindex_create("rs-gate", 8, 4, 1)
+            .await
+            .expect("create");
+        for id in 0..40u64 {
+            shards
+                .vset("rs-gate", id, cluster_vec(id), 0, None, None)
+                .await
+                .unwrap();
+        }
+        release_search_gate_at(SearchFailpoint::CoordinatorHoldsBeforeProbe, "rs-gate");
+        let outcome = searching.await.unwrap();
+        match outcome {
+            Err(ShardError::IndexInconsistent { .. }) => {}
+            other => panic!("hits of the dropped incarnation must not be served: got {other:?}"),
+        }
+        // And the new incarnation is served by the next search.
+        shards
+            .vsearch_with_probe("rs-gate", cluster_vec(0), 5, 0, 0, false, None, 1)
+            .await
+            .expect("the new incarnation serves");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_index_leaves_no_identity_behind() {
+        // The identity kept from an eviction is cleared
+        // by the drop, or a probe would answer "present" for an index the
+        // registry no longer lists.
+        let dir = tempfile::tempdir().unwrap();
+        let shards = routed_index_complete(dir.path()).await;
+        for shard in 0..2 {
+            assert!(matches!(
+                shards
+                    .call(shard, ShardReq::VindexIdentity { name: "rs".into() })
+                    .await
+                    .unwrap(),
+                ShardResp::VindexIdentity(IdentityAnswer::Present(_))
+            ));
+        }
+        shards.vindex_drop("rs", 0).await.expect("drop");
+        for shard in 0..2 {
+            assert!(
+                matches!(
+                    shards
+                        .call(shard, ShardReq::VindexIdentity { name: "rs".into() })
+                        .await
+                        .unwrap(),
+                    ShardResp::VindexIdentity(IdentityAnswer::Absent)
+                ),
+                "shard {shard} still answers an identity for a dropped index"
+            );
+        }
+    }
+
+    /// Write shard `shard_dir`'s registry in the `SVI2` shape, which records
+    /// no generation: what a store from before generations holds.
+    fn write_legacy_registry(shard_dir: &std::path::Path, dim: u32) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"SVI2");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(b"rs");
+        bytes.extend_from_slice(&dim.to_le_bytes());
+        bytes.push(
+            skeg_vector::QuantKind::TurboQuant { bits: 2 }
+                .to_wire()
+                .unwrap(),
+        );
+        std::fs::write(shard_dir.join("vindexes.registry"), bytes).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_index_from_before_generations_is_never_merged_across_shards() {
+        // `LEGACY` is the value a pre-generation registry reads as, not an
+        // incarnation, and two such copies cannot be told apart. Searching
+        // both avoids an omission but does not prove they are one index, so
+        // the full fan-out is refused as well; a legacy copy next to a
+        // generational one is two indexes.
+        let dir = tempfile::tempdir().unwrap();
+        drop(routed_index_complete(dir.path()).await);
+        for shard in 0..2 {
+            write_legacy_registry(&dir.path().join(format!("shard-{shard}")), 8);
+        }
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            2,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        for cluster in [0u64, 1] {
+            let outcome = shards
+                .vsearch_with_probe("rs", cluster_vec(cluster), 5, 0, 0, false, None, 1)
+                .await;
+            match outcome {
+                Err(ShardError::IndexPredatesGenerations { .. }) => {}
+                other => {
+                    panic!("cluster {cluster}: a routed search of a legacy index, got {other:?}")
+                }
+            }
+        }
+        let outcome = shards
+            .vsearch_with_probe("rs", cluster_vec(0), 5, 0, 0, false, None, 0)
+            .await;
+        match outcome {
+            Err(ShardError::IndexPredatesGenerations { .. }) => {}
+            other => panic!("a full fan-out over two legacy copies: got {other:?}"),
+        }
+        // One shard re-created since generations existed, the other not.
+        let generation = mint_generation();
+        replace_copy_on(&shards, 1, 8, generation).await;
+        let outcome = shards
+            .vsearch_with_probe("rs", cluster_vec(0), 5, 0, 0, false, None, 0)
+            .await;
+        match outcome {
+            Err(ShardError::IndexInconsistent { .. }) => {}
+            other => panic!("legacy next to generational: got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_search_reports_the_probe_it_paid_for_and_a_fan_out_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let shards = routed_index_complete(dir.path()).await;
+        let (_, routed) = shards
+            .vsearch_explained("rs", cluster_vec(0), 5, 0, 0, false, None, 1, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            routed.probe.shards, 1,
+            "a routed search asks the shard it did not search"
+        );
+        let (_, fan_out) = shards
+            .vsearch_explained("rs", cluster_vec(0), 5, 0, 0, false, None, 0, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            fan_out.probe,
+            ProbeCost::default(),
+            "a full fan-out has nothing to prove"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flat_index_cannot_be_evicted() {
+        // A flat index is in no registry and cannot
+        // be reopened, so "evicting" it destroyed it, and its identity
+        // went on answering "present" for an index that no longer was.
+        let dir = tempfile::tempdir().unwrap();
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            2,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        shards.vindex_create("flat", 8, 4, 0).await.unwrap();
+        shards
+            .vset("flat", 1, cluster_vec(1), 0, None, None)
+            .await
+            .unwrap();
+        let refused = shards.control_handle().evict(0, "flat").await;
+        assert!(
+            matches!(refused, Err(ShardError::InvalidRequest(ref m)) if m.contains("cannot be evicted")),
+            "{refused:?}"
+        );
+        let hits = shards
+            .vsearch_with_probe("flat", cluster_vec(1), 5, 0, 0, false, None, 0)
+            .await
+            .expect("still served");
+        assert_eq!(hits.len(), 1, "the row is still there");
+        // And once dropped, the catalogue no longer answers for it.
+        shards.vindex_drop("flat", 0).await.expect("drop");
+        for shard in 0..2 {
+            assert!(matches!(
+                shards
+                    .call(
+                        shard,
+                        ShardReq::VindexIdentity {
+                            name: "flat".into()
+                        }
+                    )
+                    .await
+                    .unwrap(),
+                ShardResp::VindexIdentity(IdentityAnswer::Absent)
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_legacy_index_searched_with_the_wrong_dimension_is_the_indexs_fault() {
+        // Two legacy copies are the index's fault
+        // whatever the request, and a server fault ranks above the
+        // request's own refusal, as everywhere else in the verdict.
+        let dir = tempfile::tempdir().unwrap();
+        drop(routed_index_complete(dir.path()).await);
+        for shard in 0..2 {
+            write_legacy_registry(&dir.path().join(format!("shard-{shard}")), 8);
+        }
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            2,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        let outcome = shards
+            .vsearch_with_probe("rs", vec![1.0; 3], 5, 0, 0, false, None, 1)
+            .await;
+        assert!(
+            matches!(outcome, Err(ShardError::IndexPredatesGenerations { .. })),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_legacy_index_on_one_shard_has_nothing_to_compare_and_is_served() {
+        // The rule bites only where there are copies to compare: a store
+        // with one shard (the common one) upgrades and searches as before.
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let shards = ShardSet::open_mode_with_workers(
+                dir.path(),
+                1,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap();
+            shards.vindex_create("rs", 8, 4, 1).await.unwrap();
+            for id in 0..50u64 {
+                shards
+                    .vset("rs", id, cluster_vec(id), 0, None, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        write_legacy_registry(&dir.path().join("shard-0"), 8);
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            1,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        )
+        .unwrap();
+        let hits = shards
+            .vsearch_with_probe("rs", cluster_vec(0), 5, 0, 0, false, None, 0)
+            .await
+            .expect("one legacy copy is served");
+        assert_eq!(hits.len(), 5);
+    }
+
+    /// One shard with a search pool, so a walk runs on the pool thread and
+    /// can be parked with the index's write lock held.
+    fn one_pooled_shard(dir: &std::path::Path) -> Arc<ShardSet> {
+        Arc::new(
+            ShardSet::open_mode_with_workers(
+                dir,
+                1,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                1,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The resident bytes of `name` on shard 0, as the inventory reports
+    /// them, with the row's busy flag.
+    async fn resident_of(shards: &ShardSet, name: &str) -> (usize, bool) {
+        // Bounded: a regression that made the stats take the index's lock
+        // would otherwise hang the test behind a parked walk instead of
+        // failing it.
+        let stats = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            shards.control_handle().open_indices(),
+        )
+        .await
+        .expect("the stats answered without waiting on any index")
+        .unwrap();
+        let row = stats
+            .iter()
+            .find(|s| s.index == name)
+            .unwrap_or_else(|| panic!("'{name}' is an open index: {stats:?}"));
+        (row.resident_bytes, row.busy)
+    }
+
+    /// A search parked on the pool thread; awaited after its gate is released.
+    type ParkedWalk = tokio::task::JoinHandle<Result<Vec<(u64, f32, Option<Bytes>)>, ShardError>>;
+
+    /// Park a search of `name` on the pool thread with the index's write
+    /// lock held; returns the task to await after the gate is released.
+    fn park_a_walk(shards: &Arc<ShardSet>, name: &'static str) -> ParkedWalk {
+        crate::failpoint::arm_search_gate_at(
+            crate::failpoint::SearchFailpoint::WalkHoldsTheIndexLock,
+            name,
+        );
+        let shards = Arc::clone(shards);
+        tokio::spawn(async move {
+            shards
+                .vsearch_with_probe(name, cluster_vec(0), 5, 0, 0, false, None, 0)
+                .await
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_index_in_use_is_counted_busy_and_evicted_only_once_free() {
+        // A search walk holds the index's write lock for its whole
+        // duration, on the pool thread. While it does: the stats must
+        // report the index, counted at its full size and marked busy; an
+        // eviction must answer Busy and touch nothing, because "evicted"
+        // means the RAM is free and the RAM of a copy a search holds is
+        // not; and the shard must go on answering everything else. No
+        // stats are read before the walk is parked, so the FIRST row this
+        // test ever reads is the busy one: it must equal what a free read
+        // gives once the walk is released, which a mirror stuck at the
+        // index's creation would not.
+        use crate::failpoint::{SearchFailpoint, release_search_gate_at, wait_search_reached};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let shards = one_pooled_shard(dir.path());
+        shards.vindex_create("lk", 8, 4, 1).await.unwrap();
+        for id in 0..50u64 {
+            shards
+                .vset("lk", id, cluster_vec(id), 0, None, None)
+                .await
+                .unwrap();
+        }
+        shards
+            .set(b"kv", b"alive", Durability::Kernel)
+            .await
+            .unwrap();
+        let ctl = shards.control_handle();
+        let searching = park_a_walk(&shards, "lk");
+        wait_search_reached(SearchFailpoint::WalkHoldsTheIndexLock, "lk").await;
+        let bound = Duration::from_secs(2);
+        // Counted, busy, not evictable this tick: the first read ever.
+        let stats = tokio::time::timeout(bound, ctl.open_indices())
+            .await
+            .expect("index stats answered while the walk held the lock")
+            .unwrap();
+        let row = stats
+            .iter()
+            .find(|s| s.index == "lk")
+            .expect("an index in use is still an open index");
+        assert!(row.busy && !row.evictable, "{row:?}");
+        // An independent truth the busy row must carry: the rows inserted
+        // since the index was created, which a mirror that stopped at the
+        // creation would not know (a busy read equal to a free read is not
+        // enough on its own: a mirror that never moves passes that).
+        assert_eq!(row.vectors, 50, "{row:?}");
+        let busy_bytes = row.resident_bytes;
+        assert_eq!(
+            tokio::time::timeout(bound, ctl.total_resident_bytes())
+                .await
+                .unwrap()
+                .unwrap(),
+            busy_bytes
+        );
+        // Busy, and nothing touched: the copy stays resident, so no
+        // request reopens a second one beside it.
+        let evicted = tokio::time::timeout(bound, ctl.evict(0, "lk"))
+            .await
+            .expect("the eviction answered while the walk held the lock");
+        assert!(matches!(evicted, Err(ShardError::Busy)), "{evicted:?}");
+        assert!(
+            resident_of(&shards, "lk").await.1,
+            "a Busy eviction leaves the copy resident, and in use"
+        );
+        let alive = tokio::time::timeout(bound, shards.get(b"kv"))
+            .await
+            .expect("a KV read on the shard answered while the walk held the lock")
+            .unwrap();
+        assert_eq!(alive.as_deref(), Some(&b"alive"[..]));
+        release_search_gate_at(SearchFailpoint::WalkHoldsTheIndexLock, "lk");
+        let hits = searching
+            .await
+            .unwrap()
+            .expect("the parked search completes");
+        assert_eq!(hits.len(), 5);
+        let (free_bytes, busy) = resident_of(&shards, "lk").await;
+        assert!(!busy);
+        assert!(free_bytes > 0, "the index holds RAM");
+        assert_eq!(
+            busy_bytes, free_bytes,
+            "a first stats read while busy must count the same resident RAM as a free read"
+        );
+        // Free now: the eviction succeeds and the RAM is gone before the
+        // next request reopens the copy.
+        assert!(
+            ctl.evict(0, "lk").await.unwrap(),
+            "evicted once the walk let go"
+        );
+        assert!(
+            ctl.open_indices()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.index != "lk"),
+            "an evicted copy is not an open index"
+        );
+        assert_eq!(
+            ctl.total_resident_bytes().await.unwrap(),
+            0,
+            "its RAM is released"
+        );
+        assert_eq!(
+            shards.payload_index_loaded(0, "lk").await,
+            None,
+            "not reopened yet"
+        );
+        let hits = shards
+            .vsearch_with_probe("lk", cluster_vec(0), 5, 0, 0, false, None, 0)
+            .await
+            .expect("the next search reopens the copy");
+        assert_eq!(hits.len(), 5);
+        assert!(
+            ctl.evict(0, "lk").await.unwrap(),
+            "a second eviction, free again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_resident_mirror_follows_deletes() {
+        // A mutation that is not an insert, with no stats read between the
+        // two readings: deletes on a disk index add tombstones to the
+        // delta, and the engine counts them. The mirror follows, and a
+        // walk parked after them reports the new value, busy.
+        use crate::failpoint::{SearchFailpoint, release_search_gate_at, wait_search_reached};
+        let dir = tempfile::tempdir().unwrap();
+        let shards = one_pooled_shard(dir.path());
+        shards.vindex_create("dl", 8, 4, 1).await.unwrap();
+        for id in 0..200u64 {
+            shards
+                .vset("dl", id, cluster_vec(id), 0, None, None)
+                .await
+                .unwrap();
+        }
+        let (before, _) = resident_of(&shards, "dl").await;
+        for id in 0..100u64 {
+            shards.vdel("dl", id, 0).await.unwrap();
+        }
+        let (after_deletes, busy) = resident_of(&shards, "dl").await;
+        assert!(!busy);
+        assert_ne!(
+            after_deletes, before,
+            "the deletes changed what is resident and the mirror followed"
+        );
+        let searching = park_a_walk(&shards, "dl");
+        wait_search_reached(SearchFailpoint::WalkHoldsTheIndexLock, "dl").await;
+        let (while_busy, busy) = resident_of(&shards, "dl").await;
+        assert!(busy);
+        assert_eq!(
+            while_busy, after_deletes,
+            "busy reports the value after the deletes"
+        );
+        release_search_gate_at(SearchFailpoint::WalkHoldsTheIndexLock, "dl");
+        searching.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_resident_mirror_follows_a_consolidate() {
+        // Maintenance changes the resident RAM under a write guard of its
+        // own (the swap at the end of the build): a consolidate folds the
+        // delta into the graph. The reading after it differs from the
+        // reading before, and a walk parked after it reports the new value.
+        use crate::failpoint::{SearchFailpoint, release_search_gate_at, wait_search_reached};
+        let dir = tempfile::tempdir().unwrap();
+        let shards = one_pooled_shard(dir.path());
+        shards.vindex_create("cs", 8, 4, 1).await.unwrap();
+        for id in 0..400u64 {
+            shards
+                .vset("cs", id, cluster_vec(id), 0, None, None)
+                .await
+                .unwrap();
+        }
+        let (with_delta, _) = resident_of(&shards, "cs").await;
+        shards.vindex_consolidate("cs").await.expect("consolidate");
+        let (consolidated, busy) = resident_of(&shards, "cs").await;
+        assert!(!busy);
+        assert_ne!(
+            consolidated, with_delta,
+            "the consolidate changed what is resident and the mirror followed"
+        );
+        let searching = park_a_walk(&shards, "cs");
+        wait_search_reached(SearchFailpoint::WalkHoldsTheIndexLock, "cs").await;
+        let (while_busy, busy) = resident_of(&shards, "cs").await;
+        assert!(busy);
+        assert_eq!(
+            while_busy, consolidated,
+            "busy reports the consolidated value"
+        );
+        release_search_gate_at(SearchFailpoint::WalkHoldsTheIndexLock, "cs");
+        searching.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_inventory_is_an_error_when_a_shard_cannot_answer() {
+        // `open_indices` accepted only the answers
+        // that came back, so a shard that could not answer was an empty
+        // shard, and the resident total a memory policy budgets against
+        // was smaller than the truth by whatever that shard held.
+        let dir = tempfile::tempdir().unwrap();
+        let shards = one_pooled_shard(dir.path());
+        shards.vindex_create("sh", 8, 4, 1).await.unwrap();
+        shards
+            .vset("sh", 1, cluster_vec(1), 0, None, None)
+            .await
+            .unwrap();
+        let ctl = shards.control_handle();
+        assert!(ctl.total_resident_bytes().await.unwrap() > 0);
+        shards.shutdown().await.expect("shutdown");
+        assert!(
+            matches!(ctl.open_indices().await, Err(ShardError::Unavailable)),
+            "a shard that cannot answer is not an empty shard"
+        );
+        assert!(matches!(
+            ctl.total_resident_bytes().await,
+            Err(ShardError::Unavailable)
+        ));
+    }
+
+    fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    out.extend(walk(&path));
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        out
     }
 }

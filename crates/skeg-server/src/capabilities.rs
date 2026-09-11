@@ -54,6 +54,7 @@ pub(crate) struct ServerProfile<'a> {
     pub version: &'a str,
     /// The kind `VINDEX.CREATE` uses when the request names none.
     pub create_default_kind: u8,
+    pub max_dim: usize,
     pub max_k: usize,
     pub max_l: usize,
     /// Serve mode: every mutation is refused.
@@ -121,6 +122,7 @@ pub(crate) fn capabilities(profile: ServerProfile<'_>) -> Frame {
         (
             bulk_static("limits"),
             Frame::Map(vec![
+                (bulk_static("max_dim"), int(profile.max_dim)),
                 (bulk_static("max_k"), int(profile.max_k)),
                 (bulk_static("max_l"), int(profile.max_l)),
             ]),

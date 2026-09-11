@@ -59,7 +59,7 @@ fn first_open_writes_the_cache() {
 fn second_open_reuses_the_cache_without_rewriting_it() {
     // This used to assert "warm is at least 2x faster than cold". At 800
     // vectors a cold open is about a millisecond, and the serial
-    // qualification of 619e16b measured cold 1.13 ms against warm 0.87 ms:
+    // qualification measured cold 1.13 ms against warm 0.87 ms:
     // a clock, not the cache. What a warm open observably does is leave the
     // cache alone. A rebuild writes it through a temporary file and a
     // rename, which gives the path a new inode; a reuse never touches it.

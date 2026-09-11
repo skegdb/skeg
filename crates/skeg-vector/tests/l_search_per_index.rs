@@ -1,6 +1,6 @@
 //! `L`, the search list length, is a property of one index: set at create,
 //! written in the base graph's header, read back at open, and kept by every
-//! rewrite of the base. Measured on 5be869b: `create_empty_with_tier` took it
+//! rewrite of the base. Measured: `create_empty_with_tier` took it
 //! and the header carried it, but every builder used `disk_build_config()`,
 //! whose `l_search` is the default, so the first consolidate put the index
 //! back to 100.
@@ -118,7 +118,7 @@ fn a_search_with_l_zero_walks_the_indexs_l_and_an_explicit_l_wins() {
 
 #[test]
 fn l_has_one_ceiling_at_create_and_the_same_one_at_open() {
-    // Reproduced by the reviewer on 4dbc44e: any u32 was accepted at
+    // Any u32 was accepted at
     // create, VSEARCH's L=0 then used the persisted value, which bypassed
     // the request-side clamp, and the first non-empty search sized a beam
     // of tens of GiB. The ceiling is one constant in this crate, applied to
@@ -177,7 +177,7 @@ fn l_has_one_ceiling_at_create_and_the_same_one_at_open() {
 
 #[test]
 fn a_search_override_past_the_ceiling_is_refused_before_any_walk() {
-    // Reported on a4f5ce1: the ceiling covered the create and the header
+    // Reported: the ceiling covered the create and the header
     // but not the search override, so a direct consumer of the crate could
     // pass usize::MAX and size the beam from it. The refusal must come
     // before the walk allocates anything: an empty index, whose search
@@ -215,7 +215,7 @@ fn a_search_override_past_the_ceiling_is_refused_before_any_walk() {
 
 #[test]
 fn a_built_index_round_trips_at_the_ceiling_and_is_refused_past_it_before_any_write() {
-    // Reported on a4f5ce1: `VamanaConfig::l_search` was copied into the
+    // Reported: `VamanaConfig::l_search` was copied into the
     // index and written by `save`, and the same HEAD then refused to open
     // what it had written. The refusal is now at the build, so nothing is
     // ever built or written with an L the open would reject.
@@ -261,12 +261,12 @@ fn the_infallible_build_panics_past_the_ceiling_instead_of_building() {
 #[test]
 #[should_panic(expected = "l_search")]
 fn the_quiver_build_refuses_l_past_the_ceiling_before_it_reads_the_input() {
-    // Reported on c145929: the QuIVer wrapper rotated and sign-quantised
+    // Reported: the QuIVer wrapper rotated and sign-quantised
     // the whole dataset and built both sources before the shared check
     // ran. The input here is one the transformation itself cannot
     // accept, a dimension of zero: the sign quantiser chunks the dataset
     // by `dim` and panics on a zero chunk, so the L message is the proof
-    // that the input was not touched (measured on c145929: the panic was
+    // that the input was not touched (measured: the panic was
     // the rotation's "dim must be positive").
     use skeg_vector::{VamanaConfig, VamanaIndex};
     let past = VamanaConfig {

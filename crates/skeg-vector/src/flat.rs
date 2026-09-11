@@ -82,7 +82,8 @@ impl FlatIndex {
     ///
     /// # Panics
     ///
-    /// Panics if `dim == 0`, or if `kind` cannot quantize vectors of `dim`
+    /// Panics if `dim` is outside `1..=`[`crate::MAX_VECTOR_DIM`], or if
+    /// `kind` cannot quantize vectors of `dim`
     /// (a TurboQuant `bits` this crate does not implement, or a dimension
     /// off its packing multiple): the refusal is here, before any row is
     /// stored, not in the quantizer's assert on the first search.

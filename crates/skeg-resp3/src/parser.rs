@@ -187,7 +187,7 @@ fn parse_bulk(body: &[u8]) -> ParseResult {
     // We HAVE end+2 bytes; if they are not the mandatory trailing CRLF the
     // frame is corrupt, not incomplete. Returning Ok(None) here let a bad
     // stream sit in the connection buffer and grow to the memory ceiling
-    // (review P0) - a protocol violation must be an error so the connection
+    // - a protocol violation must be an error so the connection
     // is dropped.
     if &body[end..end + 2] != b"\r\n" {
         return Err(ParseError::Protocol("bulk string missing trailing CRLF"));

@@ -2,7 +2,7 @@
 //! refuses, read off the process.
 //!
 //! The help text, the docs and the 0.7 changelog all say the default tier is
-//! `tq2`. Measured on 6f6c780, both of the then two binaries logged
+//! `tq2`. Measured, both of the then two binaries logged
 //! `tier Int8` in serve mode without `--tier`: `Config` started from `Int8`
 //! and only `--tier` reached `parse_tier`, whose `None` arm returns tq2 and
 //! was never taken. Two mains drifted from one contract in silence; since
@@ -142,7 +142,7 @@ fn a_cli_protocol_wins_over_a_bad_env_protocol() {
 
 #[test]
 fn a_cli_flag_wins_over_a_bad_env_value_for_every_field() {
-    // Reproduced by the reviewer on 15e3a63: only --protocol had the
+    // Only --protocol had the
     // precedence; every other field validated the environment first and
     // exited 2 on a value the flag was about to replace.
     let log = serve_log_env(&["--workers", "1"], &[("SKEG_WORKERS", "bogus")]);
@@ -371,7 +371,7 @@ fn refused(args: &[&str], env: &[(&str, &str)], names: &[&str]) {
 
 #[test]
 fn a_metrics_port_that_is_not_a_port_is_a_configuration_error() {
-    // Reproduced by the reviewer on 1e8a6b4: both became "metrics off" and
+    // Both became "metrics off" and
     // the server went on to open the store, around the fail-fast decision.
     refused(
         &["--metrics-port", "nope"],

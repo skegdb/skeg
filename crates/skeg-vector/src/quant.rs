@@ -46,6 +46,15 @@ impl CodeBacking {
 
 use crate::turboquant::{FastRotation, lm_boundaries_n01, lm_centroids_n01, tq1_adc_swar};
 
+/// Largest dense-vector dimension accepted by the engine.
+///
+/// A dimension controls row buffers, quantizer state, graph-build scratch and
+/// persisted open-path allocations. Keeping it bounded turns an oversized
+/// request or corrupt header into an error instead of an allocator abort.
+/// 65,536 is deliberately far above common embedding sizes while keeping one
+/// f32 row at 256 KiB.
+pub const MAX_VECTOR_DIM: usize = 65_536;
+
 /// PQ codebook training sample cap: k-means trains on at most this many rows.
 const PQ_TRAIN_SAMPLE: usize = 50_000;
 /// Maps an ADC squared-L2 distance to the i32 "greater is closer" proxy
@@ -111,7 +120,7 @@ impl QuantKind {
     /// per byte), `1` for every other wire kind, and `None` for a
     /// `TurboQuant { bits }` this crate does not implement: the shape is
     /// public, so 0, 3 or 255 can be written, and the rule says no instead of
-    /// dividing by it (found by review on 0f59d90: 0, 3 and 8 validated as if
+    /// dividing by it (0, 3 and 8 validated as if
     /// they packed, 9 and 255 panicked on a remainder by zero). The one source
     /// for [`validate_dim`](Self::validate_dim) and for what the server tells a
     /// client (`SKEG.CAPABILITIES`, `kind_constraints`), so the two cannot
@@ -140,13 +149,19 @@ impl QuantKind {
     ///
     /// # Errors
     ///
-    /// Returns a human-readable reason if `dim` is incompatible with this kind.
+    /// Returns a human-readable reason if `dim` is outside
+    /// `1..=`[`MAX_VECTOR_DIM`] or incompatible with this kind.
     pub fn validate_dim(self, dim: usize) -> Result<(), String> {
         // Zero divides evenly by everything and quantizes nothing: refused
-        // for every kind before any packing rule is consulted (found by
-        // review on f128b0b: a zeroed header passed the reopen check).
+        // for every kind before any packing rule is consulted, so a header
+        // claiming zero cannot open.
         if dim == 0 {
             return Err(format!("{self:?} requires a positive dimension (got 0)"));
+        }
+        if dim > MAX_VECTOR_DIM {
+            return Err(format!(
+                "{self:?} supports at most {MAX_VECTOR_DIM} dimensions (got {dim})"
+            ));
         }
         match self {
             QuantKind::TurboQuant { bits } => {
@@ -2430,7 +2445,7 @@ mod tests {
 
     #[test]
     fn unsupported_turboquant_bits_are_refused_before_any_division() {
-        // Found by review on 0f59d90: `required_dim_multiple` divided 8 by
+        // `required_dim_multiple` divided 8 by
         // `bits`, so 0, 3 and 8 validated as if they packed, and 9 and 255
         // panicked on a remainder by zero. `TurboQuant { bits }` is a public
         // shape; the rule has to say no, not divide.
@@ -2458,7 +2473,7 @@ mod tests {
 
     #[test]
     fn a_dimension_of_zero_is_refused_by_every_kind() {
-        // Found by review on f128b0b: `validate_dim` promised a positive
+        // `validate_dim` promised a positive
         // dimension and answered Ok for zero on every kind (0 % anything is
         // 0), so a zeroed header passed the reopen check and panicked in
         // the builder.

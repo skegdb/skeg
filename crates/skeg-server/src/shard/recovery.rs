@@ -2,7 +2,7 @@
 //! start (`recover_vindexes`) and one, lazily, when a request reaches a name
 //! that is registered but not resident (`get_or_reopen`).
 //!
-//! Moved out of `shard/mod.rs` as text; the commit that cut it (61db6b6)
+//! Moved out of `shard/mod.rs` as text; the commit that cut it
 //! records the certificate, functions and the whole region alike. Both
 //! functions are
 //! `pub(super)`: the worker starts with the first, the handlers reach the
@@ -13,11 +13,10 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 use skeg_vector::{DiskVamanaIndex, QuantKind};
-use tracing::error;
 
 use super::{
-    VectorBackend, VectorEntry, Vindex, VindexSet, persist_registry_removing, read_registry,
-    remove_vindex_dir,
+    IdentityCatalogue, ReopenFailure, VectorBackend, VectorEntry, Vindex, VindexSet,
+    persist_registry_removing, read_registry, remove_vindex_dir,
 };
 
 /// Reopen the disk-backed VINDEXes recorded in the registry, with the given
@@ -53,7 +52,7 @@ pub(super) fn recover_vindexes(
                 index = name,
                 "resolving an unfinished catalogue operation by removing the index"
             );
-            persist_registry_removing(dir, &RwLock::new(VindexSet::new()), Some(name))?;
+            persist_registry_removing(dir, &RwLock::new(IdentityCatalogue::new()), Some(name))?;
             remove_vindex_dir(dir, name);
         }
         // Recorded whether or not the entry was still there. A crash between
@@ -87,15 +86,16 @@ pub(super) fn recover_vindexes(
         })?;
         idx.set_auto_flush(false); // flushed off-thread by the maintenance loop
         let generation = entry.generation;
-        set.insert(
-            entry.name,
-            Arc::new(RwLock::new(Vindex::recovered(
+        let lock = crate::shard::index_lock::IndexLock::new(
+            &entry.name,
+            Vindex::recovered(
                 VectorBackend::Disk(Box::new(idx)),
                 kind,
                 generation,
                 Arc::clone(memory),
-            ))),
+            ),
         );
+        set.insert(entry.name, Arc::new(lock));
     }
     Ok((set, resolved))
 }
@@ -108,7 +108,11 @@ pub(super) fn recover_vindexes(
 ///   evicted, not dropped): reopen it. Reopened via `Vindex::recovered`, so its
 ///   payload index rebuilds on the first filtered search, exactly like a
 ///   restart.
-/// - Miss and not in the registry: `None` (a genuine "not found").
+/// - Miss and not in the registry: `Ok(None)`, the one genuine "not found".
+/// - Miss, in the registry, and it will not open (or the registry itself
+///   cannot be read): `Err(why)`. Distinct from absence on purpose: a
+///   corrupt index is the server's fault, and answering "not found" would
+///   hand the client a permanent error for it.
 ///
 /// The shard runs on a single-threaded (`current_thread`) runtime, so a
 /// synchronous `open_with_tier_full` here would block the executor for the whole
@@ -133,13 +137,14 @@ pub(super) async fn get_or_reopen(
     tier: QuantKind,
     mmap_tier: bool,
     mmap_graph: bool,
+    read_only: bool,
     name: &str,
     memory: &Arc<crate::memory::MemoryGovernor>,
-) -> Option<VectorEntry> {
+) -> Result<Option<VectorEntry>, ReopenFailure> {
     // Fast path: resident. Clone + stamp under a short read lock, no await.
     if let Some(entry) = vindexes.read().get(name).cloned() {
-        entry.read().touch();
-        return Some(entry);
+        entry.touch();
+        return Ok(Some(entry));
     }
     // Miss. Only disk-backed indexes survive in the registry and can be
     // reopened; a flat (in-RAM) index that is gone is gone.
@@ -147,16 +152,18 @@ pub(super) async fn get_or_reopen(
     // under a live shard. Log it: returning None would report the index as
     // absent, which is indistinguishable from a name that never existed.
     let registry = match read_registry(dir) {
-        Ok(entries) => entries.into_iter().find(|entry| entry.name == name)?,
+        Ok(entries) => match entries.into_iter().find(|entry| entry.name == name) {
+            Some(entry) => entry,
+            None => return Ok(None),
+        },
         Err(e) => {
-            tracing::error!(
-                dir = %dir.display(),
-                index = name,
-                error = %e,
-                "vindex registry became unreadable while the shard was open: \
-                 cannot reopen this index"
-            );
-            return None;
+            return Err(ReopenFailure::state_unknown(
+                name,
+                format!(
+                    "registry {} unreadable: {e}",
+                    dir.join("vindexes.registry").display()
+                ),
+            ));
         }
     };
     let open_tier = registry.kind.and_then(QuantKind::from_wire).unwrap_or(tier);
@@ -165,19 +172,30 @@ pub(super) async fn get_or_reopen(
         .unwrap_or_else(|| open_tier.to_wire().unwrap_or(1));
     // Reopen OFF the shard thread (see the doc comment). No guard is held here.
     let vdir = dir.join(format!("vindex-{name}"));
+    // Serve mode reopens read-only: the writable open would create the
+    // tier cache and remove incomplete runs under a server that promised
+    // to write nothing.
     let opened = tokio::task::spawn_blocking(move || {
-        DiskVamanaIndex::open_with_tier_full(&vdir, open_tier, mmap_tier, mmap_graph)
+        if read_only {
+            DiskVamanaIndex::open_with_tier_full_read_only(&vdir, open_tier, mmap_tier, mmap_graph)
+        } else {
+            DiskVamanaIndex::open_with_tier_full(&vdir, open_tier, mmap_tier, mmap_graph)
+        }
     })
     .await;
     let mut idx = match opened {
         Ok(Ok(idx)) => idx,
         Ok(Err(e)) => {
-            error!("reopening evicted vindex '{name}' failed: {e}");
-            return None;
+            return Err(ReopenFailure::unreadable(
+                name,
+                format!("did not open: {e}"),
+            ));
         }
         Err(e) => {
-            error!("reopen task for vindex '{name}' panicked: {e}");
-            return None;
+            return Err(ReopenFailure::unreadable(
+                name,
+                format!("reopen task panicked: {e}"),
+            ));
         }
     };
     // Publish under a brief write lock. A racing request may have reopened the
@@ -186,17 +204,20 @@ pub(super) async fn get_or_reopen(
     let mut w = vindexes.write();
     if let Some(entry) = w.get(name).cloned() {
         drop(idx);
-        entry.read().touch();
-        return Some(entry);
+        entry.touch();
+        return Ok(Some(entry));
     }
     idx.set_auto_flush(false); // flushed off-thread by the maintenance loop
-    let entry: VectorEntry = Arc::new(RwLock::new(Vindex::recovered(
-        VectorBackend::Disk(Box::new(idx)),
-        kind,
-        registry.generation,
-        Arc::clone(memory),
-    )));
-    entry.read().touch();
+    let entry: VectorEntry = Arc::new(crate::shard::index_lock::IndexLock::new(
+        name,
+        Vindex::recovered(
+            VectorBackend::Disk(Box::new(idx)),
+            kind,
+            registry.generation,
+            Arc::clone(memory),
+        ),
+    ));
+    entry.touch();
     w.insert(name.to_owned(), entry.clone());
-    Some(entry)
+    Ok(Some(entry))
 }

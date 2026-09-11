@@ -642,6 +642,7 @@ async fn a_reopen_after_a_failed_old_copy_cleanup_still_names_the_new_copy_prima
         .control_handle()
         .open_indices()
         .await
+        .unwrap()
         .iter()
         .filter(|s| s.index == "cl")
         .map(|s| s.vectors)
@@ -954,6 +955,7 @@ async fn an_overlap_that_fails_after_writing_a_replica_does_not_leave_a_ghost() 
         .control_handle()
         .open_indices()
         .await
+        .unwrap()
         .iter()
         .filter(|s| s.index == "gh")
         .map(|s| s.vectors)

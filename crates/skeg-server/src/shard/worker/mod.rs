@@ -21,8 +21,8 @@
 //! | `vector.rs` | vset, vdel, vsearch, vget, version probe, samples, live ids, reshard collections |
 //!
 //! The bodies are the arms of `process` as they were before the split,
-//! certified byte-exact or rustfmt-equal against the commit named in
-//! 4dad6de; each cut's commit records the certificate.
+//! certified byte-exact or rustfmt-equal against the pre-split revision;
+//! each cut's commit records the certificate.
 
 pub(super) mod kv;
 pub(super) mod tenant;
@@ -41,10 +41,11 @@ use tokio::sync::mpsc::Receiver;
 use tracing::error;
 
 use super::{
-    COMPACTION_INTERVAL, MAX_INFLIGHT_PER_SHARD, Rung, SNAPSHOT_INTERVAL, ShardMsg, ShardReady,
-    ShardReq, ShardResp, VectorEntry, VindexSet, VsearchPool, collect_live_rows,
-    idle_maint_interval, maintenance_tick, reclaim_orphan_blobs, recover_vindexes,
-    snapshot_and_payload_indexes, sweep_payload_blobs, unscope_key, warm_payload_indexes,
+    COMPACTION_INTERVAL, IdentityCatalogue, MAX_INFLIGHT_PER_SHARD, Rung, SNAPSHOT_INTERVAL,
+    ShardMsg, ShardReady, ShardReq, ShardResp, VectorEntry, VindexSet, VsearchPool,
+    collect_live_rows, idle_maint_interval, maintenance_tick, reclaim_orphan_blobs,
+    recover_vindexes, snapshot_and_payload_indexes, sweep_payload_blobs, unscope_key,
+    warm_payload_indexes,
 };
 
 /// Everything a request handler may touch, by reference. `Copy` so a
@@ -54,6 +55,14 @@ use super::{
 pub(super) struct WorkerCx<'a> {
     pub(super) vlog: &'a VLog,
     pub(super) vindexes: &'a RwLock<VindexSet>,
+    /// The identity of every index this shard holds, resident or evicted:
+    /// what an identity probe reads, and all it reads. Built at start from
+    /// what recovery opened (every registry entry, fail-closed), extended
+    /// by a create, cut by a drop; an eviction closes the index and leaves
+    /// its identity here. Never read through a `Vindex` lock: a search
+    /// walk holds that lock for its whole duration, and a probe that
+    /// waited on it would stall this shard's runtime.
+    pub(super) catalogue: &'a RwLock<IdentityCatalogue>,
     pub(super) dir: &'a Path,
     pub(super) vsearch_pool: Option<&'a VsearchPool>,
     pub(super) quota: &'a Arc<crate::quota::TenantVectorQuota>,
@@ -61,6 +70,49 @@ pub(super) struct WorkerCx<'a> {
     pub(super) tier: QuantKind,
     pub(super) mmap_tier: bool,
     pub(super) mmap_graph: bool,
+    /// Serve mode: a lazy reopen must open read-only too, or it writes the
+    /// tier cache and removes incomplete runs under a server that promised
+    /// to write nothing .
+    pub(super) read_only: bool,
+}
+
+/// One pass of the idle maintenance loop over the resident indexes.
+///
+/// Each entry is resolved by name as the sweep gets to it, and the clone is
+/// gone before the next: a sweep that cloned every entry up front held them
+/// all for its whole duration - a consolidate on one index is minutes - and
+/// an eviction, which succeeds only when no clone is held, answered Busy for
+/// every index on the shard meanwhile .
+/// Every lock it and the tick take, they take asynchronously: a walk holding
+/// one keeps this task waiting and the runtime free. Testing the lock here
+/// and taking it in the tick would prove nothing: a walk can take it in
+/// between.
+pub(in crate::shard) async fn idle_maintenance_sweep(
+    vindexes: &RwLock<VindexSet>,
+    dir: &Path,
+    shard_id: usize,
+    prev: &mut HashMap<String, usize>,
+) {
+    let names: Vec<String> = vindexes.read().keys().cloned().collect();
+    for name in names {
+        let Some(arc) = vindexes.read().get(&name).cloned() else {
+            continue; // dropped or evicted since the sweep listed it
+        };
+        crate::search_gate_at!(crate::failpoint::SearchFailpoint::SweepHoldsTheEntry, &name);
+        let delta = arc.with_read(|idx| idx.backend.delta_len()).await;
+        // A test parks the sweep here, delta in hand, and starts a walk on
+        // this index before the tick: the tick must wait for that walk
+        // without stalling the shard.
+        crate::search_gate_at!(crate::failpoint::SearchFailpoint::SweepBeforeTheTick, &name);
+        // Idle == delta unchanged since the previous tick.
+        let idle = prev.insert(name.clone(), delta) == Some(delta);
+        let vdir = dir.join(format!("vindex-{name}"));
+        // Only a fold resets the idle tracking: a flush or a patch leaves
+        // the delta accounting as it was.
+        if maintenance_tick(&arc, &vdir, shard_id, idle).await == Some(Rung::Consolidate) {
+            prev.insert(name, 0); // folded
+        }
+    }
 }
 
 // With `read_only` set the shard rejects every mutation and skips background
@@ -162,6 +214,15 @@ pub(super) fn run_shard(
             }
         };
         let vindexes: Arc<RwLock<VindexSet>> = vindexes;
+        // Nothing else runs on this shard yet, so the per-index reads
+        // below contend with no one.
+        let catalogue: Arc<RwLock<IdentityCatalogue>> = Arc::new(RwLock::new(
+            vindexes
+                .read()
+                .iter()
+                .map(|(name, entry)| (name.clone(), entry.read().identity()))
+                .collect(),
+        ));
         // The registry entry and the directory went during recovery, which is
         // what stops the index being served. Its payload blobs are KV keys and
         // need the VLog, so they go here - otherwise finishing a drop would
@@ -348,23 +409,7 @@ pub(super) fn run_shard(
                                     break;
                                 }
                             }
-                            let snap: Vec<(String, VectorEntry)> = {
-                                let g = kvindexes.read();
-                                g.iter().map(|(n, a)| (n.clone(), a.clone())).collect()
-                            };
-                            for (name, arc) in snap {
-                                let delta = arc.read().backend.delta_len();
-                                // Idle == delta unchanged since the previous tick.
-                                let idle = prev.insert(name.clone(), delta) == Some(delta);
-                                let vdir = kdir.join(format!("vindex-{name}"));
-                                // Only a fold resets the idle tracking: a flush or
-                                // a patch leaves the delta accounting as it was.
-                                if maintenance_tick(&arc, &vdir, shard_id, idle).await
-                                    == Some(Rung::Consolidate)
-                                {
-                                    prev.insert(name, 0); // folded
-                                }
-                            }
+                            idle_maintenance_sweep(&kvindexes, &kdir, shard_id, &mut prev).await;
                         }
                     });
                 }
@@ -388,6 +433,7 @@ pub(super) fn run_shard(
                         .expect("inflight semaphore is never closed");
                     let vlog = vlog.clone();
                     let vindexes = vindexes.clone();
+                    let catalogue = catalogue.clone();
                     let dir = dir.clone();
                     let quota = quota.clone();
                     let memory_task = memory.clone();
@@ -403,6 +449,7 @@ pub(super) fn run_shard(
                             crate::shard::worker::WorkerCx {
                                 vlog: &vlog,
                                 vindexes: &vindexes,
+                                catalogue: &catalogue,
                                 dir: &dir,
                                 vsearch_pool: vsearch_pool.as_deref(),
                                 quota: &quota,
@@ -410,6 +457,7 @@ pub(super) fn run_shard(
                                 tier,
                                 mmap_tier,
                                 mmap_graph,
+                                read_only,
                             },
                             msg.req,
                             read_only,
@@ -587,6 +635,7 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::VindexList
         | ShardReq::VindexInfo { .. }
         | ShardReq::VindexExists { .. }
+        | ShardReq::VindexIdentity { .. }
         | ShardReq::VindexCheck { .. }
         | ShardReq::WantsIvf { .. }
         | ShardReq::VindexDrop { .. }
@@ -633,6 +682,9 @@ async fn process(
             crate::shard::worker::vindex::on_vindex_check(cx, name).await
         }
         ShardReq::VindexList => crate::shard::worker::vindex::on_vindex_list(cx).await,
+        ShardReq::VindexIdentity { name } => {
+            crate::shard::worker::vindex::on_vindex_identity(cx, &name)
+        }
         ShardReq::VindexExists { name } => {
             crate::shard::worker::vindex::on_vindex_exists(cx, name).await
         }

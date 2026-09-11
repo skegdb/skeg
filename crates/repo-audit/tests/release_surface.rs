@@ -67,7 +67,7 @@ fn the_workspace_ships_one_server_executable() {
 /// The compose example is the deployment an operator copies. Each skeg
 /// service must publish the port of the wire it actually speaks: 7379 with
 /// `--protocol native`, 6379 with the RESP3 default and no such flag.
-/// Measured on d455b52: the demo service published 7379 with no protocol
+/// Measured: the demo service published 7379 with no protocol
 /// flag, so it served RESP3 on the native port, and the commented
 /// alternative said native and published 6379. Two services must also not
 /// share one writable volume: one store has one writer.

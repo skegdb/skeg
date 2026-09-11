@@ -272,10 +272,28 @@ fn shard_err_to_response(req_id: u64, e: &ShardError) -> Bytes {
         }
         // A name that exists is the caller's mistake, not the server's
         // fault: the same class as an invalid request.
-        ShardError::AlreadyExists(_) => {
+        // The native wire names are raw (it is always tenant zero), so the
+        // shard's name is the public one; the remedies are the native ops:
+        // VindexList exists, VindexInfo does not, so the dimension error
+        // names none.
+        ShardError::AlreadyExists(_) | ShardError::DimMismatch { .. } => {
             let msg = e.to_string();
             crate::admission::log_invalid_request(&msg);
             (ErrCode::InvalidRequest, msg)
+        }
+        ShardError::NotFound { .. } => {
+            let msg = format!("{e}; VindexList lists the indexes");
+            crate::admission::log_invalid_request(&msg);
+            (ErrCode::NotFound, msg)
+        }
+        ShardError::IndexUnreadable { .. }
+        | ShardError::IndexStateUnknown { .. }
+        | ShardError::IndexIncomplete { .. }
+        | ShardError::ShardsDisagree { .. }
+        | ShardError::IndexInconsistent { .. }
+        | ShardError::IndexPredatesGenerations { .. } => {
+            warn!("shard error: {e}");
+            (ErrCode::Internal, e.to_string())
         }
         ShardError::Unavailable => {
             warn!("shard error: {e}");

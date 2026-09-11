@@ -118,8 +118,7 @@ impl ShardSet {
     /// tenant's `max_disk_bytes`. One batch is one shard's portion (a
     /// spanning batch never gets this far), so the sum is checked and
     /// reserved once, atomically, before the first byte is written: a batch
-    /// that would cross the limit writes NONE of its members (audit/17
-    /// round 2).
+    /// that would cross the limit writes NONE of its members.
     ///
     /// # Errors
     ///

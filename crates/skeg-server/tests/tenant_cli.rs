@@ -406,7 +406,7 @@ fn one_binary_serves_two_isolated_tenants_and_refuses_the_anonymous() {
     let _ = child.wait();
 }
 
-/// Found by review on 34d23e2, reproduced on the strict binary: the strict
+/// The strict
 /// policy was checked inside the `HELLO` handler only, so a connection that
 /// never said `HELLO` ran `GET`, `SKEG.CAPABILITIES` and the rest as the
 /// anonymous tenant. The barrier now sits before both execution paths.

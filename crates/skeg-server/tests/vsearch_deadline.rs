@@ -112,7 +112,7 @@ async fn the_permit_comes_back_when_the_deadline_fires() {
     // "queue is full", a different bound from the permit under test. Retry
     // that one refusal within the same bound: a permit the first search
     // kept would show as a wait on the pool's semaphore, which this loop
-    // does not absorb. Measured under the parallel qualification of d455b52:
+    // does not absorb. Measured under the parallel qualification:
     // one refusal, then the search ran.
     let started = Instant::now();
     let second = loop {
