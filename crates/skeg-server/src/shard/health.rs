@@ -11,8 +11,8 @@
 use tokio::sync::oneshot;
 
 use super::{
-    ControlHandle, FanOut, ShardError, ShardMsg, ShardReq, ShardResp, ShardSet,
-    validate_vindex_name,
+    ControlHandle, CopiesVerdict, FanOut, IdentityAnswer, ShardError, ShardMsg, ShardReq,
+    ShardResp, ShardSet, validate_vindex_name, verdict_over_copies,
 };
 
 impl ShardSet {
@@ -204,6 +204,10 @@ impl ShardSet {
             tot_live_rows += row.run_live;
             tot_dead += row.run_dead;
         }
+        // Asked of the shards now, not remembered from the open: a create
+        // under this name since then changes the answer, and a remembered
+        // one would be wrong for as long as the process lives.
+        let copies = self.copies_verdict(name).await?;
         // An index absent everywhere is not healthy - it is missing. Saying
         // OK over nothing is exactly the class of lie this command exists to
         // stop telling.
@@ -228,6 +232,12 @@ impl ShardSet {
             "PARTIAL"
         } else if worst_debt >= 0.25 {
             "CRITICAL"
+        } else if copies != CopiesVerdict::OneIndex {
+            // The files are intact and no search of the index is served:
+            // nothing certifies the copies as one index, and serving an
+            // answer would mean merging what may be two. Not something an
+            // operator can wait out, and not something maintenance fixes.
+            "CRITICAL"
         } else if worst_debt >= 0.10 || worst_runs >= 4 {
             "DEGRADED"
         } else {
@@ -248,6 +258,21 @@ impl ShardSet {
                 present.len(),
                 self.inner.n
             ));
+        }
+        match copies {
+            CopiesVerdict::OneIndex => {}
+            CopiesVerdict::Uncertified { copies } => out.push(format!(
+                "legacy_multi_shard_unadopted {copies} of {} shards; nothing \
+                 tells the copies apart, so every search of it is refused, \
+                 recreate it",
+                self.inner.n
+            )),
+            CopiesVerdict::NotOneIndex { copies } => out.push(format!(
+                "copies_are_not_one_index {copies} of {} shards; they differ \
+                 in incarnation or configuration, so every search of it is \
+                 refused, recreate it",
+                self.inner.n
+            )),
         }
         out.push(format!(
             "run_debt_ratio {worst_debt:.3} shard {worst_debt_shard}"
@@ -291,13 +316,19 @@ impl ShardSet {
         ));
         out.push(format!(
             "reason {}",
-            match state {
+            match (state, copies) {
+                ("CRITICAL", CopiesVerdict::Uncertified { .. }) =>
+                    "the copies of this index name no incarnation: nothing tells them apart, so every search of it is refused. Recreate it.",
+                ("CRITICAL", CopiesVerdict::NotOneIndex { .. }) =>
+                    "the shards hold different incarnations or configurations under this name: every search of it is refused. Recreate it.",
+                _ => match state {
                 "PARTIAL" =>
                     "the index is missing on at least one shard: part of the corpus cannot be searched at all",
                 "CRITICAL" =>
                     "run debt is a quarter of the live count or more: search scans run segments instead of walking them, and maintenance is behind",
                 "DEGRADED" => "runs are accumulating: a merge is due",
                 _ => "maintenance is keeping up",
+                },
             }
         ));
         Ok(out)
@@ -310,6 +341,31 @@ impl ShardSet {
     /// # Errors
     ///
     /// Returns an error if the name is invalid or a shard is unavailable.
+    /// What the copies of `name` are, taken together: one index, or one of
+    /// the two states in which no search of it is served.
+    ///
+    /// Read from each shard's catalogue, which is in memory and costs no
+    /// file, and read NOW: a name recreated since the store opened is an
+    /// index like any other, and a remembered verdict would go on naming it
+    /// for as long as the process lived.
+    async fn copies_verdict(&self, name: &str) -> Result<CopiesVerdict, ShardError> {
+        let mut copies = Vec::with_capacity(self.inner.n);
+        for shard in 0..self.inner.n {
+            let answer = self
+                .call(
+                    shard,
+                    ShardReq::VindexIdentity {
+                        name: name.to_owned(),
+                    },
+                )
+                .await?;
+            if let ShardResp::VindexIdentity(IdentityAnswer::Present(identity)) = answer {
+                copies.push(identity);
+            }
+        }
+        Ok(verdict_over_copies(&copies))
+    }
+
     pub async fn check(&self, name: &str) -> Result<Vec<String>, ShardError> {
         validate_vindex_name(name)?;
         // An fsck that answers "healthy" for an index that does not exist is
@@ -368,6 +424,25 @@ impl ShardSet {
                 _ => return Err(ShardError::Unavailable),
             }
         }
+        // An index whose copies name no incarnation is intact on every
+        // shard and still not searchable by route: nothing can certify the
+        // copies as one index. That is a finding, and the report exists to
+        // name findings the files themselves cannot show.
+        match self.copies_verdict(name).await? {
+            CopiesVerdict::OneIndex => {}
+            CopiesVerdict::Uncertified { copies } => out.push(format!(
+                "held by {copies} of {} shards with no incarnation to compare \
+                 (written before index generations): every search of it is \
+                 refused; recreate it",
+                self.inner.n
+            )),
+            CopiesVerdict::NotOneIndex { copies } => out.push(format!(
+                "{copies} of {} shards hold copies that differ in incarnation \
+                 or configuration under this name: every search of it is \
+                 refused; recreate it",
+                self.inner.n
+            )),
+        }
         // Coordinator-side: a routed vindex's owner map must name shards that
         // are in range, and its router's dim must match the index. Both have
         // bitten before, so both are checked, not assumed.
@@ -407,5 +482,445 @@ impl ShardSet {
         ControlHandle {
             shards: self.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::super::vector::tests::write_legacy_registry_named;
+    use super::super::{
+        DropCredit, Incarnation, IndexGeneration, IndexIdentity, ShardError, ShardReady, ShardReq,
+        ShardResp, ShardSet, report_copies_that_are_not_one_index,
+    };
+
+    /// A store of `shards` shards holding one disk index "lg", closed.
+    async fn store_with_an_index(dir: &Path, shards: usize) {
+        let set = open(dir, shards);
+        set.vindex_create("lg", 8, 4, 1).await.unwrap();
+        for id in 0..40u64 {
+            let mut v = vec![0.05f32; 8];
+            v[(id % 8) as usize] = 1.0;
+            set.vset("lg", id, v, 0, None, None).await.unwrap();
+        }
+        drop(set);
+    }
+
+    fn open(dir: &Path, shards: usize) -> ShardSet {
+        ShardSet::open_mode_with_workers(
+            dir,
+            shards,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            0,
+        )
+        .unwrap()
+    }
+
+    /// Rewrite every shard's registry in the pre-generation shape: what a
+    /// store written before index generations holds.
+    fn make_it_legacy(dir: &Path, shards: usize) {
+        for shard in 0..shards {
+            write_legacy_registry_named(&dir.join(format!("shard-{shard}")), "lg", 8);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_and_check_tell_the_truth_about_an_uncertified_legacy_index() {
+        // Held by more than one shard with nothing to tell the copies apart,
+        // a routed search of it is refused. An operator must be able to see
+        // that before a search finds it: both reports name it, and the
+        // health state must agree that no multi-shard search can serve it.
+        let dir = tempfile::TempDir::new().unwrap();
+        store_with_an_index(dir.path(), 2).await;
+        make_it_legacy(dir.path(), 2);
+        let set = open(dir.path(), 2);
+        let health = set.health("lg").await.expect("health");
+        assert!(
+            health.iter().any(|l| l.starts_with("state CRITICAL")),
+            "{health:?}"
+        );
+        let named = health
+            .iter()
+            .find(|l| l.starts_with("legacy_multi_shard_unadopted"))
+            .unwrap_or_else(|| panic!("{health:?}"));
+        assert!(
+            named.contains("2 of 2 shards")
+                && named.contains("every search")
+                && named.contains("recreate it"),
+            "{named}"
+        );
+        assert!(
+            health
+                .iter()
+                .any(|l| l.starts_with("reason ") && l.contains("every search")),
+            "{health:?}"
+        );
+        let problems = set.check("lg").await.expect("check");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("no incarnation to compare")
+                    && p.contains("every search")
+                    && p.contains("recreate it")),
+            "{problems:?}"
+        );
+        assert!(matches!(
+            set.vsearch_with_probe("lg", vec![0.05; 8], 5, 0, 0, false, None, 0)
+                .await,
+            Err(ShardError::IndexPredatesGenerations { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_shard_or_a_generation_is_named_by_neither_report() {
+        // One shard has nothing to compare, and copies that name their
+        // incarnation are one index: neither is a finding.
+        for (shards, legacy) in [(1usize, true), (2, false)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            store_with_an_index(dir.path(), shards).await;
+            if legacy {
+                make_it_legacy(dir.path(), shards);
+            }
+            let set = open(dir.path(), shards);
+            let health = set.health("lg").await.expect("health");
+            assert!(
+                !health.iter().any(|l| l.starts_with("legacy_multi_shard")),
+                "shards {shards}, legacy {legacy}: {health:?}"
+            );
+            let problems = set.check("lg").await.expect("check");
+            assert!(
+                !problems.iter().any(|p| p.contains("no incarnation")),
+                "shards {shards}, legacy {legacy}: {problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_the_store_names_a_legacy_index_held_by_more_than_one_shard() {
+        // The refusal a routed search gives is the first place an operator
+        // would otherwise learn of this, and by then it is a production
+        // surprise. The store says so when it opens, whatever its mode.
+        for read_only in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(store_with_an_index(dir.path(), 2));
+            make_it_legacy(dir.path(), 2);
+            // The capture is per thread, and the open happens on this one.
+            let (counts, guard) = crate::admission::capture::counting();
+            let set = ShardSet::open_mode_with_workers(
+                dir.path(),
+                2,
+                read_only,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                0,
+            )
+            .unwrap();
+            let lines = counts.warn_lines();
+            drop(guard);
+            let named = lines
+                .iter()
+                .find(|l| l.contains("LEGACY_MULTI_SHARD_UNADOPTED"))
+                .unwrap_or_else(|| panic!("read_only {read_only}: {lines:?}"));
+            assert!(named.contains("index=lg"), "{named}");
+            assert!(
+                named.contains("shards=2") && named.contains("of=2"),
+                "{named}"
+            );
+            assert!(named.contains("dim=8"), "{named}");
+            assert!(named.contains("kind=4"), "{named}");
+            drop(set);
+        }
+    }
+
+    #[test]
+    fn opening_mixed_legacy_and_generated_copies_names_the_inconsistency() {
+        // A known incarnation and an unknown one are two indexes under one
+        // name. The readiness report has both identities, so startup must
+        // expose that state before the first search discovers it.
+        let dir = tempfile::TempDir::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(store_with_an_index(dir.path(), 2));
+        write_legacy_registry_named(&dir.path().join("shard-0"), "lg", 8);
+
+        let (counts, guard) = crate::admission::capture::counting();
+        let set = open(dir.path(), 2);
+        let lines = counts.warn_lines();
+        drop(guard);
+        let named = lines
+            .iter()
+            .find(|line| line.contains("INDEX_INCONSISTENT") && line.contains("index=lg"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(
+            named.contains("shards=2") && named.contains("of=2"),
+            "{named}"
+        );
+        drop(set);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_and_check_do_not_call_mixed_incarnations_healthy() {
+        // The engine refuses these copies as different indexes. Operational
+        // reports must not answer OK or an empty problem list for the same
+        // state.
+        let dir = tempfile::TempDir::new().unwrap();
+        store_with_an_index(dir.path(), 2).await;
+        write_legacy_registry_named(&dir.path().join("shard-0"), "lg", 8);
+        let set = open(dir.path(), 2);
+
+        assert!(matches!(
+            set.vsearch_with_probe("lg", vec![0.05; 8], 5, 0, 0, false, None, 0)
+                .await,
+            Err(ShardError::IndexInconsistent { .. })
+        ));
+        let health = set.health("lg").await.expect("health");
+        let problems = set.check("lg").await.expect("check");
+        assert!(
+            !health.iter().any(|line| line == "state OK") && !problems.is_empty(),
+            "health {health:?}; check {problems:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_shard_is_not_counted_as_a_conflicting_copy() {
+        // Two differing copies among three shards are still inconsistent,
+        // but the absent shard does not hold a third conflicting copy.
+        let dir = tempfile::TempDir::new().unwrap();
+        store_with_an_index(dir.path(), 3).await;
+        let set = open(dir.path(), 3);
+        let dropped = set
+            .call(
+                2,
+                ShardReq::VindexDrop {
+                    name: "lg".into(),
+                    tenant: 0,
+                    credit: DropCredit::Coordinator,
+                    require_present: true,
+                },
+            )
+            .await
+            .expect("drop request");
+        assert!(matches!(dropped, ShardResp::Done));
+        drop(set);
+        write_legacy_registry_named(&dir.path().join("shard-0"), "lg", 8);
+
+        let set = open(dir.path(), 3);
+        let health = set.health("lg").await.expect("health");
+        let line = health
+            .iter()
+            .find(|line| line.starts_with("copies_are_not_one_index"))
+            .unwrap_or_else(|| panic!("{health:?}"));
+        assert!(line.contains("2 of 3 shards"), "{line}");
+    }
+
+    #[test]
+    fn an_inconsistent_startup_warning_names_both_configurations() {
+        // A warning that says configurations differ but prints only one of
+        // them does not tell the operator what differs or which copy to
+        // investigate.
+        let identity = |dim, kind, generation| IndexIdentity {
+            dim,
+            kind,
+            disk: true,
+            l_search: 100,
+            incarnation: Incarnation::Known(IndexGeneration::new(generation)),
+        };
+        let reports = [
+            ShardReady {
+                indexes: vec![("lg".into(), identity(768, 4, 1))],
+                ..ShardReady::default()
+            },
+            ShardReady {
+                indexes: vec![("lg".into(), identity(1536, 2, 2))],
+                ..ShardReady::default()
+            },
+        ];
+        let (counts, guard) = crate::admission::capture::counting();
+        report_copies_that_are_not_one_index(&reports, 2);
+        let lines = counts.warn_lines();
+        drop(guard);
+        let line = lines
+            .iter()
+            .find(|line| line.contains("INDEX_INCONSISTENT"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(line.contains("768") && line.contains("1536"), "{line}");
+    }
+
+    #[test]
+    fn the_warning_lists_the_copies_in_shard_order_whatever_order_they_arrived() {
+        // Receipts arrive in scheduling order, so two runs of the same
+        // store would otherwise print the same conflict two ways, and a
+        // line read from a log could not be compared with another.
+        let identity = |dim| IndexIdentity {
+            dim,
+            kind: 4,
+            disk: true,
+            l_search: 100,
+            incarnation: Incarnation::Known(IndexGeneration::new(u128::from(dim))),
+        };
+        // Shard 1's receipt first, as a scheduler may well deliver it.
+        let reports = [
+            ShardReady {
+                shard: 1,
+                indexes: vec![("lg".into(), identity(16))],
+                ..ShardReady::default()
+            },
+            ShardReady {
+                shard: 0,
+                indexes: vec![("lg".into(), identity(8))],
+                ..ShardReady::default()
+            },
+        ];
+        let (counts, guard) = crate::admission::capture::counting();
+        report_copies_that_are_not_one_index(&reports, 2);
+        let lines = counts.warn_lines();
+        drop(guard);
+        let line = lines
+            .iter()
+            .find(|line| line.contains("INDEX_INCONSISTENT"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        let zero = line.find("shard 0:").unwrap_or_else(|| panic!("{line}"));
+        let one = line.find("shard 1:").unwrap_or_else(|| panic!("{line}"));
+        assert!(zero < one, "listed out of shard order: {line}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_inconsistent_warning_maps_each_configuration_to_its_shard() {
+        // Receipt order is scheduling order, not shard order. Listing two
+        // configurations without their shard ids does not identify where
+        // either conflicting copy lives.
+        let dir = tempfile::TempDir::new().unwrap();
+        store_with_an_index(dir.path(), 2).await;
+        let set = open(dir.path(), 2);
+        assert!(matches!(
+            set.call(
+                1,
+                ShardReq::VindexDrop {
+                    name: "lg".into(),
+                    tenant: 0,
+                    credit: DropCredit::Coordinator,
+                    require_present: true,
+                },
+            )
+            .await
+            .expect("drop request"),
+            ShardResp::Done
+        ));
+        assert!(matches!(
+            set.call(
+                1,
+                ShardReq::VindexCreate {
+                    name: "lg".into(),
+                    dim: 16,
+                    kind: skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                    disk: true,
+                    l_search: 100,
+                    generation: IndexGeneration::new(u128::MAX),
+                },
+            )
+            .await
+            .expect("create request"),
+            ShardResp::Done
+        ));
+        drop(set);
+
+        let (counts, guard) = crate::admission::capture::counting();
+        let set = open(dir.path(), 2);
+        let lines = counts.warn_lines();
+        drop(guard);
+        let line = lines
+            .iter()
+            .find(|line| line.contains("INDEX_INCONSISTENT"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(line.contains("shard 0: dim 8"), "{line}");
+        assert!(line.contains("shard 1: dim 16"), "{line}");
+        drop(set);
+    }
+
+    #[test]
+    fn a_legacy_warning_names_every_shard_that_holds_an_uncertified_copy() {
+        // Uncertified copies need the same actionable location as copies
+        // that differ: a count alone does not say which shard must be
+        // recreated or inspected.
+        let dir = tempfile::TempDir::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(store_with_an_index(dir.path(), 2));
+        make_it_legacy(dir.path(), 2);
+
+        let (counts, guard) = crate::admission::capture::counting();
+        let set = open(dir.path(), 2);
+        let lines = counts.warn_lines();
+        drop(guard);
+        let line = lines
+            .iter()
+            .find(|line| line.contains("LEGACY_MULTI_SHARD_UNADOPTED"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(line.contains("shard 0: dim 8"), "{line}");
+        assert!(line.contains("shard 1: dim 8"), "{line}");
+        drop(set);
+    }
+
+    #[test]
+    fn opening_a_store_that_is_not_legacy_names_nothing() {
+        for (shards, legacy) in [(1usize, true), (2, false)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(store_with_an_index(dir.path(), shards));
+            if legacy {
+                make_it_legacy(dir.path(), shards);
+            }
+            let (counts, guard) = crate::admission::capture::counting();
+            let set = open(dir.path(), shards);
+            let lines = counts.warn_lines();
+            drop(guard);
+            assert!(
+                !lines.iter().any(|l| l.contains("LEGACY_MULTI_SHARD")),
+                "shards {shards}, legacy {legacy}: {lines:?}"
+            );
+            drop(set);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reports_read_the_present_not_the_open() {
+        // Recreating the index under the same name makes it an index like
+        // any other. A state remembered from the open would go on naming it
+        // for as long as the process lived.
+        let dir = tempfile::TempDir::new().unwrap();
+        store_with_an_index(dir.path(), 2).await;
+        make_it_legacy(dir.path(), 2);
+        let set = open(dir.path(), 2);
+        assert!(
+            set.health("lg")
+                .await
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("legacy_multi_shard")),
+            "the store opened legacy"
+        );
+        set.vindex_drop("lg", 0).await.expect("drop");
+        set.vindex_create("lg", 8, 4, 1).await.expect("create");
+        let health = set.health("lg").await.expect("health");
+        assert!(
+            !health.iter().any(|l| l.starts_with("legacy_multi_shard")),
+            "{health:?}"
+        );
     }
 }

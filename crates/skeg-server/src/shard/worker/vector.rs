@@ -1,10 +1,7 @@
 //! The vector data path handlers: vset, vdel, vsearch, vget, the version
 //! probe, the samples the coordinator takes to train a router, live ids,
-//! and the two collections a reshard reads. Each is the arm of `process`
-//! it came from, body unchanged, certified against the pre-split revision
-//! in the commit
-//! that cut it. The rule on not awaiting while the entry's
-//! RefCell is borrowed travels with each body that had it.
+//! and the two collections a reshard reads. Index guards are released before
+//! every unrelated await so one request cannot hold the index across I/O.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -475,10 +472,9 @@ pub(in crate::shard) async fn on_vdel(
                 // whether it holds the row at all, and this is that
                 // check, under the same write lock the delete would
                 // take. An id it never held gets a no-op: no
-                // version allocated, no WAL record, no tombstone
-                // (P0-B, audit 16). A relocation (`Move`/`Replica`)
-                // always carries its own version and never reaches
-                // this branch.
+                // version allocated, no WAL record, no tombstone. A
+                // relocation (`Move`/`Replica`) always carries its own
+                // version and never reaches this path.
                 if version.is_none()
                     && matches!(effect, crate::quota::QuotaEffect::Delete)
                     && !g.backend.contains(id)

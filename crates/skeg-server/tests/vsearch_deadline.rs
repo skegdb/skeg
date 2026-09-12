@@ -4,8 +4,7 @@
 //! `vsearch_with_probe` scatters to every shard and awaits each reply. With
 //! no bound on that wait, one worker stuck in a fold or a channel that does
 //! not drain keeps the search open indefinitely, and with the admission pool
-//! on, keeps its permit: the service exhausts one search at a time. This is
-//! the server-side face of the failure class audit 33 recorded for tests.
+//! on, keeps its permit: the service exhausts one search at a time.
 //!
 //! The stall is produced, not simulated: a keyed gate parks the worker after
 //! it resolved the vindex and before it answers.

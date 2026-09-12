@@ -450,7 +450,7 @@ fn main() {
     let rss = rss_mib_codes_only(n, dim, kind, false);
     println!("skeg-flat-tq4-row,{qps:.1},{recall10:.4},{recall1:.4},{rss:.2}");
 
-    // tq4 block (this branch's new candidate)
+    // tq4 block layout
     let (qps, got) = run_block_search(&corpus, &queries, &centroids, dim, k);
     let recall10 = recall_at(&got, &truth, k);
     let recall1 = recall_at(&got, &truth, 1);

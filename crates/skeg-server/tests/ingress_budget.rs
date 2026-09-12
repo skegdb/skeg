@@ -1187,18 +1187,18 @@ async fn a_max_vsearch_withpayload_reply_too_large_is_refused_before_the_shard_c
 /// fix `reply_upper_bound` returned `None` for a read, so `exec_pipelined`
 /// spawned every one of them unreserved and up to `PIPELINE_WINDOW` (128)
 /// complete, payload-bearing replies could sit in `inflight` never charged -
-/// the auditor measured 20,809,984 bytes of them under a 4 MiB class. Now
+/// 20,809,984 bytes were observed under a 4 MiB class. Now
 /// each pipelined read's bound is summed into `reply_reserved` before it is
 /// allowed to run, so a class that cannot afford them all refuses the
 /// requests it cannot afford instead of quietly completing and holding
 /// every one.
 ///
-/// `k=1` here, not the auditor's `k=50`: this test's bound is the WORST
+/// `k=1` here rather than `k=50`: this test's bound is the WORST
 /// CASE (`MAX_PAYLOAD_BYTES` per hit, since the reservation cannot know a
 /// real stored payload is smaller), so even `k=1 WITHPAYLOAD` already
 /// reserves past a megabyte - the point is proving the PIPELINE WINDOW's
 /// running sum is enforced (several small, real reservations exhausting a
-/// class together), not reproducing the auditor's exact numbers.
+/// class together), not reproducing one benchmark's exact numbers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipelined_vsearch_withpayload_reads_are_reserved_not_left_uncharged() {
     const DIM: usize = 8;
@@ -1207,7 +1207,7 @@ async fn pipelined_vsearch_withpayload_reads_are_reserved_not_left_uncharged() {
 
     // Sized to admit a handful of k=1 WITHPAYLOAD reservations
     // (MAX_PAYLOAD_BYTES-bounded, chunk-rounded to a bit over 2.5 MiB each)
-    // but not all 20 of them summed - the class the auditor used was
+    // but not all 20 of them summed - the measured class was
     // 4 MiB for k=50; this is a different point on the same curve, chosen
     // so the test does not depend on exactly how many of BURST get through,
     // only that some do and some do not.
@@ -1230,7 +1230,7 @@ async fn pipelined_vsearch_withpayload_reads_are_reserved_not_left_uncharged() {
 
     // The burst: BURST pipelined VSEARCH k=K WITHPAYLOAD requests, written
     // back to back on one connection with nothing read from it yet - the
-    // exact shape the auditor reproduced.
+    // exact unconsumed-reply shape this test controls.
     let mut conn = TcpStream::connect(addr).await.expect("connect");
     let request = vsearch_withpayload("pipeline-idx", K, DIM);
     for _ in 0..BURST {
@@ -1382,7 +1382,7 @@ fn vgraph_cmd(name: &str, count: usize) -> Vec<u8> {
 /// before they run (the class cannot hold all of `BURST`) - the same "some,
 /// not all, not none" shape the VSEARCH pipeline test proves.
 ///
-/// # Why the failpoint (audit 20, B7)
+/// # Why the failpoint
 ///
 /// This test used to depend on the kernel. The connection loop drains its
 /// pipeline whenever the decoder runs out of bytes, so whether several

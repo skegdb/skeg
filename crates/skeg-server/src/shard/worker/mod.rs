@@ -20,9 +20,8 @@
 //! | `tenant.rs` | erase by tenant and by prefix, reclaim, payload blob count, stats |
 //! | `vector.rs` | vset, vdel, vsearch, vget, version probe, samples, live ids, reshard collections |
 //!
-//! The bodies are the arms of `process` as they were before the split,
-//! certified byte-exact or rustfmt-equal against the pre-split revision;
-//! each cut's commit records the certificate.
+//! `process` remains the exhaustive dispatcher; handlers own the behavior for
+//! their request family and expose no surface outside the shard module.
 
 pub(super) mod kv;
 pub(super) mod tenant;
@@ -245,7 +244,18 @@ pub(super) fn run_shard(
         // Skipped entirely in read-only: it admits no writes, so there is no
         // quota to enforce and nothing to reclaim, and this is the one O(rows)
         // pass in a serve-mode open.
-        let mut report = ShardReady::default();
+        let mut report = ShardReady {
+            shard: shard_id,
+            // Whatever the mode: the coordinator's reading of it - whether
+            // a name is the same index on every shard - does not depend on
+            // whether this store admits writes.
+            indexes: catalogue
+                .read()
+                .iter()
+                .map(|(name, identity)| (name.clone(), *identity))
+                .collect(),
+            ..ShardReady::default()
+        };
         if !read_only {
             let live = collect_live_rows(&vindexes);
             for (name, (_, rows)) in &live {

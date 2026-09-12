@@ -1,8 +1,6 @@
 //! The vindex lifecycle handlers: create, drop, list, check, consolidate,
-//! evict, the registry snapshot, and the three small questions the
-//! coordinator asks (wants IVF, payload loaded, index stats). Each is the
-//! arm of `process` it came from, body unchanged, certified against
-//! the pre-split revision in the commit that cut it.
+//! evict, the registry snapshot, and the small questions the coordinator asks
+//! about an index.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,22 +26,17 @@ pub(in crate::shard) const INFO_MAX_VALUES_PER_FIELD: usize = 256;
 /// on the blocking pool must not be one an operator cannot bound.
 const INFO_WALK_MAX_ENTRIES: usize = 4096;
 
-/// Does this shard hold `name`? Resident, or named by the registry; read
-/// without opening anything, so a create can ask every shard before it
-/// fans out and refuse an existing name without touching it.
+/// Does this shard hold `name`? The catalogue contains every resident and
+/// evicted index after the fail-closed readiness barrier, so a create can ask
+/// every shard without opening an index or reading its registry again.
 pub(in crate::shard) async fn on_vindex_exists(cx: WorkerCx<'_>, name: String) -> ShardResp {
-    let WorkerCx { vindexes, dir, .. } = cx;
-    if vindexes.read().contains_key(&name) {
-        return ShardResp::VindexExists(VindexPresence::Present);
-    }
-    ShardResp::VindexExists(match read_registry(dir) {
-        Ok(entries) if entries.iter().any(|e| e.name == name) => VindexPresence::Present,
-        Ok(_) => VindexPresence::Absent,
-        Err(e) => VindexPresence::Unreadable(ReopenFailure::state_unknown(
-            &name,
-            format!("registry unreadable: {e}"),
-        )),
-    })
+    let WorkerCx { catalogue, .. } = cx;
+    let presence = if catalogue.read().contains_key(&name) {
+        VindexPresence::Present
+    } else {
+        VindexPresence::Absent
+    };
+    ShardResp::VindexExists(presence)
 }
 
 /// `VindexIdentity` on this shard: the identity of this shard's copy of
@@ -69,9 +62,10 @@ pub(in crate::shard) fn on_vindex_identity(cx: WorkerCx<'_>, name: &str) -> Shar
 /// Every number is read off what already exists: the open index, its files
 /// on disk, the generation it was minted with (whose high 64 bits are the
 /// mint time), and a bounded sample of its payload blobs. Nothing is
-/// recorded for this command and no format changes. The read lock is held
-/// only for the in-memory reads; the directory walk runs on the blocking
-/// pool and the blob reads after the lock is gone.
+/// recorded for this command and no format changes. Reading the live base
+/// timestamp requires filesystem I/O, so the index snapshot and its lock run
+/// on the blocking pool; the directory walk does too, and blob reads happen
+/// after the lock is gone.
 pub(in crate::shard) async fn on_vindex_info(
     cx: WorkerCx<'_>,
     name: String,
@@ -99,15 +93,22 @@ pub(in crate::shard) async fn on_vindex_info(
         Ok(None) => return ShardResp::VindexInfo(VindexInfoAnswer::Absent),
         Err(why) => return ShardResp::VindexInfo(VindexInfoAnswer::Unreadable(why)),
     };
-    let (mut row, generation, sample, base_written) = {
-        let idx = arc.read_async().await;
+    let info_name = name.clone();
+    let (mut row, generation, sample, base_written) = match tokio::task::spawn_blocking(move || {
+        let idx = arc.read();
         let backend = &idx.backend;
         let (r, l, base_written) = match backend {
-            VectorBackend::Disk(d) => (
-                d.max_degree() as u32,
-                d.l_search() as u32,
-                d.base_graph_modified(),
-            ),
+            VectorBackend::Disk(d) => {
+                crate::search_gate_blocking_at!(
+                    crate::failpoint::SearchFailpoint::InfoHoldsTheIndexLock,
+                    &info_name
+                );
+                (
+                    d.max_degree() as u32,
+                    d.l_search() as u32,
+                    d.base_graph_modified(),
+                )
+            }
             VectorBackend::Flat(_) => (0, 0, Ok(None)),
         };
         let row = VindexInfoRow {
@@ -135,6 +136,13 @@ pub(in crate::shard) async fn on_vindex_info(
         };
         let sample = backend.sample_live_ids_with_versions(sample_rows);
         (row, idx.generation, sample, base_written)
+    })
+    .await
+    {
+        Ok(info) => info,
+        Err(e) => {
+            return ShardResp::Err(format!("vindex info worker task failed: {e}"));
+        }
     };
 
     // The live base graph's write time: a consolidate rewrites it, a flush
@@ -412,8 +420,7 @@ pub(in crate::shard) async fn on_vindex_drop(
 pub(in crate::shard) async fn on_vindex_list(cx: WorkerCx<'_>) -> ShardResp {
     let WorkerCx {
         vindexes,
-        dir,
-        tier,
+        catalogue,
         ..
     } = cx;
 
@@ -454,50 +461,35 @@ pub(in crate::shard) async fn on_vindex_list(cx: WorkerCx<'_>) -> ShardResp {
             base: backend.main_len() as u64,
         });
     }
-    // Then the catalogue entries that are NOT resident. Only disk
-    // indexes are ever in the registry, so backend is known; dim and
-    // kind are recorded there too. Everything else is a property of the
-    // open index and is left at zero - `shards_resident: 0` is what
-    // tells the reader those zeros were not measured.
-    //
-    // Fail-closed, like the shard open and like VSEARCH: a registry
-    // that will not parse must not become a silently shorter list,
-    // which is indistinguishable from a store that lost indexes.
+    // Then the catalogue entries that are not resident. The catalogue was
+    // built fail-closed at readiness and follows every create and drop, so a
+    // control-plane read never has to reopen the registry on the shard
+    // runtime. Everything beyond identity belongs to an open index and stays
+    // zero; `shards_resident: 0` tells the reader it was not measured.
     let resident: std::collections::HashSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-    let extra: Vec<VindexRow> = match read_registry(dir) {
-        Ok(entries) => entries
-            .into_iter()
-            .filter(|e| !resident.contains(e.name.as_str()))
-            .map(|e| VindexRow {
-                name: e.name,
-                shards_resident: 0,
-                shards_total: 1, // placeholder; the coordinator sets it
-                dim: e.dim as u32,
-                // Resolved the way the open resolves it. A hardcoded
-                // fallback made the same index report one kind while
-                // evicted and another while resident, on any registry
-                // entry old enough to predate the kind byte.
-                kind: e.kind.unwrap_or_else(|| tier.to_wire().unwrap_or(1)),
-                backend: 1,
-                n_vectors: 0,
-                delta: 0,
-                runs: 0,
-                run_rows: 0,
-                max_run_rows: 0,
-                run_debt_ratio: 0.0,
-                run_live: 0,
-                run_dead: 0,
-                tombs: 0,
-                base: 0,
-            })
-            .collect(),
-        Err(e) => {
-            return ShardResp::Err(format!(
-                "vindex registry unreadable, refusing to return a \
-                 possibly short list: {e}"
-            ));
-        }
-    };
+    let extra: Vec<VindexRow> = catalogue
+        .read()
+        .iter()
+        .filter(|(name, _)| !resident.contains(name.as_str()))
+        .map(|(name, identity)| VindexRow {
+            name: name.clone(),
+            shards_resident: 0,
+            shards_total: 1, // placeholder; the coordinator sets it
+            dim: identity.dim,
+            kind: identity.kind,
+            backend: u8::from(identity.disk),
+            n_vectors: 0,
+            delta: 0,
+            runs: 0,
+            run_rows: 0,
+            max_run_rows: 0,
+            run_debt_ratio: 0.0,
+            run_live: 0,
+            run_dead: 0,
+            tombs: 0,
+            base: 0,
+        })
+        .collect();
     rows.extend(extra);
     // Stable order so the TUI doesn't flicker between polls.
     rows.sort_by(|a, b| a.name.cmp(&b.name));
@@ -691,7 +683,9 @@ pub(in crate::shard) async fn on_evict(cx: WorkerCx<'_>, name: String) -> ShardR
     let mut resident = vindexes.write();
     match resident.get(&name) {
         None => ShardResp::Evicted(false),
-        Some(entry) if Arc::strong_count(entry) > 1 => ShardResp::Refused(ShardError::Busy),
+        Some(entry) if super::super::index_is_busy_for_eviction(entry) => {
+            ShardResp::Refused(ShardError::Busy)
+        }
         Some(_) => {
             let last = resident.remove(&name);
             drop(last);
@@ -716,7 +710,7 @@ pub(in crate::shard) async fn on_index_stats(cx: WorkerCx<'_>) -> ShardResp {
         .read()
         .iter()
         .map(|(name, entry)| {
-            let busy = entry.is_busy();
+            let busy = super::super::index_is_busy_for_eviction(entry);
             let snap = entry.snapshot();
             ShardIndexStats {
                 name: name.clone(),

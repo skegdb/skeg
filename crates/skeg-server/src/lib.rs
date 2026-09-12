@@ -224,10 +224,11 @@ impl Server {
     ///
     /// A test seam, for the same reason as [`Server::with_ingress_budget`]:
     /// the alternative is an environment variable, which is process-wide and
-    /// therefore shared by every test in the binary.
+    /// therefore shared by every test in the binary. Values outside the
+    /// semaphore's supported range are clamped to it.
     #[must_use]
     pub fn with_max_connections(mut self, n: usize) -> Self {
-        self.max_connections = n.max(1);
+        self.max_connections = bounded_max_connections(n);
         self
     }
 
@@ -632,14 +633,24 @@ async fn admit_or_refuse(
 /// can hold its floor of the ingress budget for as long as it is open.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
-/// `SKEG_MAX_CONNECTIONS`, or the default. An unparseable or zero value is
-/// "not set": a typo must not become a server that accepts nothing.
+/// `SKEG_MAX_CONNECTIONS`, or the default. An unparseable value or one outside
+/// the semaphore's supported range is "not set".
 fn max_connections_from_env() -> usize {
     std::env::var("SKEG_MAX_CONNECTIONS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
+        .and_then(valid_max_connections)
         .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+}
+
+fn valid_max_connections(n: usize) -> Option<usize> {
+    (1..=tokio::sync::Semaphore::MAX_PERMITS)
+        .contains(&n)
+        .then_some(n)
+}
+
+fn bounded_max_connections(n: usize) -> usize {
+    n.clamp(1, tokio::sync::Semaphore::MAX_PERMITS)
 }
 
 fn shutdown_timeout_from_env() -> Duration {
@@ -685,5 +696,26 @@ fn tune_socket(stream: &TcpStream) {
         .with_interval(Duration::from_secs(10));
     if let Err(e) = sock.set_tcp_keepalive(&ka) {
         warn!("set_tcp_keepalive failed: {e}");
+    }
+}
+
+#[cfg(test)]
+mod configuration_tests {
+    use super::{DEFAULT_MAX_CONNECTIONS, bounded_max_connections, valid_max_connections};
+
+    #[test]
+    fn connection_limit_cannot_exceed_the_semaphore_capacity() {
+        let max = tokio::sync::Semaphore::MAX_PERMITS;
+        assert_eq!(valid_max_connections(0), None);
+        assert_eq!(valid_max_connections(1), Some(1));
+        assert_eq!(valid_max_connections(max), Some(max));
+        assert_eq!(valid_max_connections(max + 1), None);
+        assert_eq!(valid_max_connections(usize::MAX), None);
+        assert!(
+            valid_max_connections(DEFAULT_MAX_CONNECTIONS).is_some(),
+            "the compiled default must remain constructible"
+        );
+        assert_eq!(bounded_max_connections(0), 1);
+        assert_eq!(bounded_max_connections(usize::MAX), max);
     }
 }

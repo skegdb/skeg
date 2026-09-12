@@ -2,11 +2,8 @@
 //! start (`recover_vindexes`) and one, lazily, when a request reaches a name
 //! that is registered but not resident (`get_or_reopen`).
 //!
-//! Moved out of `shard/mod.rs` as text; the commit that cut it
-//! records the certificate, functions and the whole region alike. Both
-//! functions are
-//! `pub(super)`: the worker starts with the first, the handlers reach the
-//! second.
+//! Both entry points are `pub(super)`: the worker starts with the first and
+//! request handlers reach the second. Recovery details remain private here.
 
 use std::path::Path;
 use std::sync::Arc;

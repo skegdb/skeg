@@ -521,8 +521,8 @@ pub use admission_at_state::{
 /// placement of an index is being replaced", and a failure cannot express it -
 /// there is nothing wrong with the publish, the whole point is that it takes
 /// time and something else runs during it. So the site parks until the test
-/// releases it, which turns a microsecond-wide window that reproduced in
-/// 30-70% of runs (audit 18) into a window the test opens and closes by hand.
+/// releases it, which turns a microsecond-wide race window into one the test
+/// opens and closes by hand.
 ///
 /// KEYED on the vindex name, and process-wide: the publish runs on whatever
 /// task called it, which is never the thread that armed the gate.
@@ -569,6 +569,10 @@ pub enum SearchFailpoint {
     /// walking the graph. Synchronous because the check itself is synchronous;
     /// it must run on the blocking pool rather than the shard runtime.
     CheckHoldsTheIndexLock,
+    /// VINDEX.INFO, after taking the index read lock and before reading the
+    /// active base graph's filesystem timestamp. The lock and filesystem work
+    /// must live on the blocking pool.
+    InfoHoldsTheIndexLock,
     /// A reader of the mirror, between its two fields: the window in which
     /// a refill of the cell it chose would hand it a mixed pair.
     /// SYNCHRONOUS, like the publish gate.
@@ -588,6 +592,7 @@ impl SearchFailpoint {
             SearchFailpoint::PublishHoldsHalfTheMirror => 1 << 5,
             SearchFailpoint::CheckHoldsTheIndexLock => 1 << 6,
             SearchFailpoint::ReaderHoldsHalfTheMirror => 1 << 7,
+            SearchFailpoint::InfoHoldsTheIndexLock => 1 << 8,
         }
     }
 }

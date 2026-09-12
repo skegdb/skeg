@@ -440,7 +440,7 @@ impl ShardSet {
         // them, and a rebuild publishing in any of those gaps made the delete
         // address a shard the row had already left: `Existed(false)` to the
         // client, the entry never removed, and the row still live and
-        // searchable (SD2, audit 18).
+        // searchable.
         let placement = self.placement_shared(name).await?;
         // Serialise against a concurrent vset on the same id. Taken whether or
         // not the index is routed: the delete is now a commit followed by a
@@ -462,7 +462,7 @@ impl ShardSet {
         // under its own write lock, exactly like an unrouted `vset`
         // (`version: None`, `shard.rs:7172`). An id neither this shard nor
         // any owner map has ever seen then costs nothing - no version, no
-        // WAL record, no tombstone (P0-B, audit 16).
+        // WAL record, no tombstone.
         let known = self.owner_entry_at(&placement, name, id).map(|(_, _, v)| v);
         let version = known.map(|known| self.next_version(name, known));
         let req = ShardReq::Vdel {
@@ -934,7 +934,7 @@ pub struct ProbeCost {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::shard) mod tests {
     use std::sync::Arc;
 
     use crate::shard::{
@@ -3727,11 +3727,20 @@ mod tests {
     /// Write shard `shard_dir`'s registry in the `SVI2` shape, which records
     /// no generation: what a store from before generations holds.
     fn write_legacy_registry(shard_dir: &std::path::Path, dim: u32) {
+        write_legacy_registry_named(shard_dir, "rs", dim);
+    }
+
+    /// [`write_legacy_registry`] for a name of the caller's choosing.
+    pub(in crate::shard) fn write_legacy_registry_named(
+        shard_dir: &std::path::Path,
+        name: &str,
+        dim: u32,
+    ) {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"SVI2");
         bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(b"rs");
+        bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
         bytes.extend_from_slice(&dim.to_le_bytes());
         bytes.push(
             skeg_vector::QuantKind::TurboQuant { bits: 2 }

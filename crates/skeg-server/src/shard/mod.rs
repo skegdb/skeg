@@ -15,8 +15,7 @@
 //! point op goes and written to RECORD where it put a row, while
 //! `rebuild_owner_maps` replaces the whole thing from a fresh scan. Ordering
 //! those two is not optional: a publish that lands between a decision and its
-//! commit silently undoes the commit (audit 20 §B0, `docs/adr-placement-
-//! authority.md`).
+//! commit can silently undo it (`docs/adr-placement-authority.md`).
 //!
 //! So each index has ONE authority - `ShardSetInner::placement`, a
 //! `tokio::sync::RwLock` per SCOPED NAME:
@@ -68,11 +67,7 @@
 //!
 //! Methods a sibling file needs that are not public API are `pub(super)`;
 //! the handlers, reached from `process`, are `pub(in crate::shard)`; nothing
-//! is widened further than that. Every file here was cut out of this one as
-//! text, and each cut's commit records the certificate (bodies identical
-//! against the previous commit, or against the pre-split revision for the
-//! handlers) from
-//! the checkers that lived in `scripts/` during the split and left with it.
+//! is widened further than that.
 
 mod blobs;
 use blobs::{
@@ -381,6 +376,10 @@ impl Vindex {
 
 type VectorEntry = Arc<index_lock::IndexLock>;
 type VindexSet = HashMap<String, VectorEntry>;
+
+fn index_is_busy_for_eviction(entry: &VectorEntry) -> bool {
+    entry.is_busy() || Arc::strong_count(entry) > 1
+}
 /// The identity of every index this shard holds, resident or evicted, by
 /// scoped name: the registry's entries plus the flat indexes that live in
 /// RAM only. Filled at start from what recovery opened, extended by a
@@ -398,10 +397,9 @@ pub(crate) struct ShardIndexStats {
     last_access_ms: u64,
     vectors: usize,
     evictable: bool,
-    /// A guard was held when the row was read (a search walk holds a write
-    /// guard for its whole duration): `resident_bytes` and `vectors` are as
-    /// of the previous write release, the RAM is held and counted, and the
-    /// index is not evictable this tick.
+    /// A request held a reference or guard when the row was read. The mirror
+    /// remains available without waiting, the RAM is held and counted, and
+    /// the index is not evictable this tick.
     busy: bool,
 }
 
@@ -1643,8 +1641,7 @@ enum ShardReq {
     /// `(original_index, key)` pairs whose on-disk RECORD SIZE is wanted, plus
     /// the tenant. Answered from the index: no segment is read, nothing is
     /// allocated for a value. This is the preflight half of a KV read - the
-    /// caller sums these, reserves the sum, and only then asks for the values
-    /// (audit 20 B1).
+    /// caller sums these, reserves the sum, and only then asks for the values.
     ValueSizes(Vec<(usize, Bytes)>, u128),
     /// `(original_index, key, max_record_bytes)` triples for a multi-get
     /// fragment, plus the tenant. Each key's record must still fit the bound
@@ -2222,9 +2219,8 @@ enum ShardResp {
     /// NOT the place for a refusal. A refusal written here reaches the client
     /// as `ERR <text>` on RESP3 and `ErrCode::Internal` on the native wire,
     /// whatever it was about, and walks past the classification in
-    /// [`crate::admission`] without anything saying so - which is exactly the
-    /// hole this branch was opened to close, in the one shape the type system
-    /// still allows. Anything the server DECIDES to decline goes in
+    /// [`crate::admission`] without anything saying so. Anything the server
+    /// DECIDES to decline goes in
     /// [`ShardResp::Refused`]; this carries what went wrong while it tried.
     Err(String),
     /// A refusal decided before any of the work happened, carried TYPED so
@@ -3032,11 +3028,143 @@ fn unscope_key(key: &str) -> (u128, String) {
 ///   owner map's rule: one entry per logical id, however many copies exist.
 #[derive(Debug, Default)]
 struct ShardReady {
+    /// Which shard sent it. The coordinator collects the receipts in the
+    /// order they arrive, which is scheduling order, so nothing downstream
+    /// can name a shard without this.
+    shard: usize,
     /// `(scoped name, live rows here)` for the hash-placed indexes.
     counts: Vec<(String, u64)>,
     /// `(scoped name, live ids here)` for the routed ones. Ids rather than a
     /// count, because only the union across shards is the answer.
     routed_ids: Vec<(String, Vec<u64>)>,
+    /// Every index this shard holds, with the identity it holds it under.
+    /// Reported whatever the mode: what the coordinator decides from it -
+    /// which names are the same index on every shard - is as true of a
+    /// store opened read-only as of one opened to write.
+    indexes: Vec<(String, IndexIdentity)>,
+}
+
+/// What the copies of one name, taken together, are.
+///
+/// The same reading the search path makes (see
+/// [`IndexIdentity::agreement`]), in one place, so what an operator is
+/// told at the open and by the reports cannot drift from what a search
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopiesVerdict {
+    /// One index: the copies agree, or there is only one.
+    OneIndex,
+    /// Two or more copies that name no incarnation. Nothing can tell them
+    /// apart, so no search is served: not a routed one, and not a full
+    /// fan-out either, which would merge two indexes into one answer.
+    Uncertified { copies: usize },
+    /// Copies that differ in incarnation or configuration: two indexes
+    /// under one name. `copies` is how many were found, which is not the
+    /// shard count when the index is missing on some shard.
+    NotOneIndex { copies: usize },
+}
+
+/// Read [`CopiesVerdict`] off the identities of one name's copies.
+pub(crate) fn verdict_over_copies(copies: &[IndexIdentity]) -> CopiesVerdict {
+    let Some(first) = copies.first() else {
+        return CopiesVerdict::OneIndex;
+    };
+    let mut uncertified = false;
+    for other in &copies[1..] {
+        match first.agreement(other) {
+            Agreement::Same => {}
+            Agreement::Different => {
+                return CopiesVerdict::NotOneIndex {
+                    copies: copies.len(),
+                };
+            }
+            Agreement::Unknown => uncertified = true,
+        }
+    }
+    if uncertified {
+        CopiesVerdict::Uncertified {
+            copies: copies.len(),
+        }
+    } else {
+        CopiesVerdict::OneIndex
+    }
+}
+
+/// Every copy of one index, as `shard N: dim/kind/L/backend/incarnation`,
+/// in shard order: which copies disagree, and where each one lives.
+fn describe_copies(copies: &[(usize, IndexIdentity)]) -> String {
+    copies
+        .iter()
+        .map(|(shard, i)| {
+            let incarnation = match i.incarnation {
+                Incarnation::Known(g) => g.to_string(),
+                Incarnation::LegacyUnknown => "legacy".to_owned(),
+            };
+            let backend = if i.disk { "disk" } else { "flat" };
+            format!(
+                "shard {shard}: dim {} kind {} L {} {backend} incarnation \
+                 {incarnation}",
+                i.dim, i.kind, i.l_search
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Name, at startup, every index whose copies are not one index: copies
+/// that name no incarnation, and copies that differ from one another.
+///
+/// Either way no search of the index is served, so an operator who learns
+/// of it here can plan the recreate instead of meeting it in production.
+/// An index on one shard has nothing to compare and is not named.
+fn report_copies_that_are_not_one_index(reports: &[ShardReady], n_shards: usize) {
+    let mut held: HashMap<&str, Vec<(usize, IndexIdentity)>> = HashMap::new();
+    for report in reports {
+        for (name, identity) in &report.indexes {
+            held.entry(name.as_str())
+                .or_default()
+                .push((report.shard, *identity));
+        }
+    }
+    for (scoped, mut copies) in held {
+        // By shard, not by whichever receipt arrived first.
+        copies.sort_unstable_by_key(|(shard, _)| *shard);
+        let (tenant, name) = unscope_key(scoped);
+        let first = copies[0].1;
+        let identities: Vec<IndexIdentity> = copies.iter().map(|(_, i)| *i).collect();
+        match verdict_over_copies(&identities) {
+            CopiesVerdict::OneIndex => {}
+            CopiesVerdict::Uncertified { copies: held_by } => tracing::warn!(
+                state = "LEGACY_MULTI_SHARD_UNADOPTED",
+                index = %name,
+                tenant,
+                shards = held_by,
+                of = n_shards,
+                dim = first.dim,
+                kind = first.kind,
+                // Which shards hold it, as for copies that differ: a count
+                // does not say which shard to look at or recreate.
+                copies = %describe_copies(&copies),
+                "this index predates index generations and is held by more than \
+                 one shard: nothing tells its copies apart, so every search of \
+                 it is refused. Recreate it to search it."
+            ),
+            CopiesVerdict::NotOneIndex { copies: held_by } => tracing::warn!(
+                state = "INDEX_INCONSISTENT",
+                index = %name,
+                tenant,
+                shards = held_by,
+                of = n_shards,
+                // Every copy, not the first: a warning that says the
+                // configurations differ and prints one of them names
+                // neither what differs nor which copy to look at.
+                copies = %describe_copies(&copies),
+                "the shards hold copies of different incarnations or \
+                 configurations under this name: every search of it is \
+                 refused. Recreate it."
+            ),
+        }
+    }
 }
 
 /// Drop one vindex by its scoped map key, reclaiming its vector quota and its
@@ -3086,19 +3214,12 @@ async fn drop_vindex(
     let target = match resident {
         Some(arc) => DropTarget::Live(arc),
         None => {
-            // Not resident. The catalogue decides existence, and it must be
-            // READ, not guessed: an unreadable registry cannot be reported as
-            // "no such index" when the index may well be there.
-            let listed = read_registry(dir)
-                .map_err(|e| {
-                    format!("vindex registry unreadable, refusing to decide whether '{name}' exists: {e}")
-                })?
-                .into_iter()
-                .any(|entry| entry.name == name);
+            // Not resident. Readiness built the catalogue fail-closed and
+            // create/drop update it with the registry commit, so it is the
+            // process-lifetime answer without synchronous filesystem work.
+            let listed = catalogue.read().contains_key(name);
             if !listed {
-                // Not listed, so not held: the catalogue must not say
-                // otherwise (an entry the registry pruned under a live
-                // shard, or a flat index that was never listed).
+                // Not catalogued means not held by this live shard.
                 catalogue.write().remove(name);
                 return Ok(false);
             }
@@ -3367,8 +3488,8 @@ struct ShardSetInner {
     /// The owner stripe above serialises two point ops on the same id. It says
     /// nothing about a REBUILD, which touches every id of an index and takes no
     /// stripe at all - so a publish could land between a point op's decision
-    /// and its commit and undo the commit (audit 20 §B0). This is what orders
-    /// them: shared for a decision-and-commit, exclusive for a rebuild.
+    /// and its commit and undo it. The placement authority orders them: shared
+    /// for a decision-and-commit, exclusive for a rebuild.
     ///
     /// Per name, so a reshard of one tenant's index does not stall another
     /// tenant's point ops (SD5). The outer `parking_lot::Mutex` guards only the
@@ -3826,6 +3947,7 @@ impl ShardSet {
                 "shard startup failed: {msg}"
             )));
         }
+        report_copies_that_are_not_one_index(&reports, n_shards);
         // ── The vector quota, put back before anything can spend it ──────
         //
         // `TenantVectorQuota` is process state and used to start every open
@@ -4092,10 +4214,9 @@ impl ShardSet {
     }
 
     /// The per-name body: scan every shard, then publish - all of it under the
-    /// caller's EXCLUSIVE authority for this index, which is the whole point.
-    /// The scan awaits one round trip per shard, and a publish that replaced
-    /// the map without holding the authority across that window is what let a
-    /// concurrent point op's commit be undone (audit 20 §B0).
+    /// caller's EXCLUSIVE authority for this index. The scan awaits one round
+    /// trip per shard; the authority must span that window so publishing the
+    /// rebuilt map cannot undo a concurrent point operation.
     async fn rebuild_owner_map_locked(
         &self,
         name: &str,
@@ -4471,12 +4592,10 @@ pub struct IndexStat {
     pub vectors: usize,
     /// True if the fragment can be evicted and lazily reopened (disk-backed).
     pub evictable: bool,
-    /// A read or write lock on the fragment was held when this row was read
-    /// (a search walk holds a write guard for its whole duration):
-    /// `resident_bytes` and `vectors` are as of the previous write release,
-    /// bounded by one mutation and never older; `last_access_ms` is always
-    /// current; the RAM is held and counted; `evictable` is false for this
-    /// tick, and an eviction of the fragment answers `Busy`.
+    /// A request held a reference or a read/write lock on the fragment when
+    /// this row was read. `resident_bytes` and `vectors` come from the mirror;
+    /// `last_access_ms` is current; the RAM is held and counted; `evictable`
+    /// is false for this tick, and an eviction of the fragment answers `Busy`.
     pub busy: bool,
 }
 
@@ -4508,7 +4627,7 @@ impl IndexStat {
         }
     }
 
-    /// Mark the row as read while the fragment's lock was held.
+    /// Mark the row as read while the fragment could not be evicted.
     #[must_use]
     pub fn with_busy(mut self, busy: bool) -> Self {
         self.busy = busy;
@@ -4532,8 +4651,8 @@ pub struct ControlHandle {
 impl ControlHandle {
     /// Snapshot of every open vindex across all shards, one row per
     /// (shard, index). The caller aggregates per logical index as it needs.
-    /// An index whose lock is held (a search walk) is reported as of its
-    /// last release, marked `busy`: see [`IndexStat::busy`].
+    /// An index held by a request is reported from its mirror and marked
+    /// `busy`: see [`IndexStat::busy`].
     ///
     /// # Errors
     ///
@@ -4721,12 +4840,35 @@ impl ShardTenantView<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_resolved_index_is_busy_for_eviction_before_it_takes_the_index_lock() {
+        let entry = std::sync::Arc::new(super::index_lock::IndexLock::new(
+            "resolved",
+            super::Vindex::new(
+                super::VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(
+                    4,
+                    skeg_vector::QuantKind::F32,
+                ))),
+                0,
+            ),
+        ));
+        assert!(!super::index_is_busy_for_eviction(&entry));
+
+        let request = std::sync::Arc::clone(&entry);
+        assert!(
+            super::index_is_busy_for_eviction(&entry),
+            "a resolved request can make eviction refuse before it takes a guard"
+        );
+
+        drop(request);
+        assert!(!super::index_is_busy_for_eviction(&entry));
+    }
+
     mod placement_registry {
         use crate::shard::ShardSet;
 
-        /// audit 24 A1: a point op queued behind a drop resolved the lock
-        /// before the drop removed it; served on that orphan it recreated the
-        /// dropped index's owner map. It must answer as a dropped index does.
+        /// A point operation queued behind a drop must not recreate the
+        /// dropped index's owner map when it resumes.
         #[tokio::test]
         async fn a_point_op_queued_behind_a_drop_does_not_recreate_the_index() {
             let dir = tempfile::tempdir().unwrap();
@@ -4771,8 +4913,7 @@ mod tests {
             );
         }
 
-        /// audit 24 A2: `VGET` on a name that does not exist left a registry
-        /// entry behind for ever.
+        /// Looking up names that do not exist must not retain placement locks.
         #[tokio::test]
         async fn unknown_names_leave_no_placement_entry_behind() {
             let dir = tempfile::tempdir().unwrap();
@@ -6786,8 +6927,8 @@ mod tests {
     }
 
     // Filtered search stays exactly correct across sustained churn + periodic
-    // consolidation - the maintenance path this branch refactored (cheap begin,
-    // prebuilt-segment finish). After each consolidate a filtered query must
+    // consolidation with the begin/build/finish maintenance protocol. After
+    // each consolidate a filtered query must
     // return EXACTLY the live matching set: no dead id, no wrong-group leak,
     // none missing.
     #[tokio::test]

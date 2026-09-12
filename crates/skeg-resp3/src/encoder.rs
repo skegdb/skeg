@@ -68,8 +68,8 @@ pub fn encode_frame(frame: &Frame, version: ProtoVersion, out: &mut BytesMut) {
         Frame::Push(items) => {
             // Push is server-initiated and only meaningful to RESP3 clients
             // that opted in. For RESP2 we downgrade to plain array - the
-            // server-side dispatch is expected to gate push emission on
-            // RESP3, so this branch is mostly defensive.
+            // server-side dispatch gates push emission on RESP3; the fallback
+            // still keeps direct encoder use valid under RESP2.
             let marker = if version.is_resp3() { b'>' } else { b'*' };
             write_seq(marker, items, version, out);
         }

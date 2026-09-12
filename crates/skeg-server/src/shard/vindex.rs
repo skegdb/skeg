@@ -276,9 +276,9 @@ impl ShardSet {
         // branch of `drop_vindex` already strikes, logged the same way.
         //
         // Under the SHARED placement authority, which is what makes the count
-        // a count of the whole index: a reshard used to be able to publish a
-        // half-migrated map underneath this read, and the tenant then stayed
-        // charged for every row the loop had not reached (SD4, audit 20 §B0(c)).
+        // a count of the whole index: a half-migrated owner map must not be
+        // published underneath this read or the tenant remains charged for
+        // rows the migration has not reached.
         let routed = self.inner.routers.read().contains_key(&name);
         let logical = if routed {
             match self.placement_shared(&name).await {
@@ -1454,6 +1454,110 @@ mod tests {
                 "shard {i}: the catalogue still names the erased tenant's index"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_live_catalogue_serves_control_plane_reads_without_reopening_the_registry() {
+        const TENANT: u128 = 27;
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let name = scope_key(TENANT, "catalogued");
+        shards.vindex_create_scoped(&name, 4, 1, 1).await.unwrap();
+        shards
+            .vset(&name, 1, vec![1.0, 0.0, 0.0, 0.0], TENANT, None, None)
+            .await
+            .unwrap();
+        shards.vindex_consolidate(&name).await.unwrap();
+        assert!(
+            shards
+                .control_handle()
+                .evict(TENANT, "catalogued")
+                .await
+                .unwrap(),
+            "fixture: the disk index must be evicted before the registry is damaged"
+        );
+
+        for shard in 0..2 {
+            std::fs::write(
+                dir.path().join(format!("shard-{shard}/{VINDEX_REGISTRY}")),
+                b"unreadable while the process keeps its catalogue",
+            )
+            .unwrap();
+        }
+
+        let duplicate = shards.vindex_create_scoped(&name, 4, 1, 1).await;
+        assert!(
+            matches!(duplicate, Err(ShardError::AlreadyExists { .. })),
+            "the in-memory catalogue still knows the name: {duplicate:?}"
+        );
+        let listed = shards.vindex_list().await.unwrap();
+        assert!(
+            listed.iter().any(|row| row.name == name),
+            "an evicted index held by the live process must remain visible"
+        );
+    }
+
+    #[tokio::test]
+    async fn tenant_erasure_finds_flat_indexes_in_the_live_catalogue() {
+        const TENANT: u128 = 28;
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let name = scope_key(TENANT, "flat-catalogued");
+        shards.vindex_create_scoped(&name, 4, 0, 0).await.unwrap();
+        for shard in 0..2 {
+            std::fs::write(
+                dir.path().join(format!("shard-{shard}/{VINDEX_REGISTRY}")),
+                b"unreadable but unrelated to an in-memory flat index",
+            )
+            .unwrap();
+        }
+
+        let (dropped, _) = shards
+            .erase_tenant(TENANT, Durability::Kernel)
+            .await
+            .unwrap();
+        assert!(dropped > 0, "tenant erasure must include the flat index");
+        assert!(
+            !shards
+                .vindex_list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.name == name),
+            "the erasure must remove the catalogue entry"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vindex_info_filesystem_work_does_not_stop_the_shard_runtime() {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let shards = Arc::new(ShardSet::open(dir.path(), 1).unwrap());
+        shards.vindex_create("info-io", 4, 1, 1).await.unwrap();
+        shards
+            .set(b"kv", b"alive", Durability::Kernel)
+            .await
+            .unwrap();
+
+        arm_search_gate_at(SearchFailpoint::InfoHoldsTheIndexLock, "info-io");
+        let info_shards = Arc::clone(&shards);
+        let info = tokio::spawn(async move { info_shards.vindex_info_scoped("info-io").await });
+        wait_search_reached(SearchFailpoint::InfoHoldsTheIndexLock, "info-io").await;
+
+        let kv = tokio::time::timeout(Duration::from_millis(500), shards.get(b"kv")).await;
+        release_search_gate_at(SearchFailpoint::InfoHoldsTheIndexLock, "info-io");
+        assert!(info.await.unwrap().unwrap().is_some());
+        assert_eq!(
+            kv.expect("KV must run while INFO waits on filesystem work")
+                .unwrap()
+                .as_deref(),
+            Some(b"alive".as_slice())
+        );
     }
 
     #[tokio::test]

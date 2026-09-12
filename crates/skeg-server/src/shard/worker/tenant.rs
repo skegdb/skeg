@@ -1,15 +1,12 @@
 //! The tenant handlers: erasure by tenant and by prefix, the reclaim that
-//! follows, the payload blob count, and the shard's own stats. Each is the
-//! arm of `process` it came from, body unchanged, certified against
-//! the pre-split revision in the commit that cut it.
+//! follows, the payload blob count, and the shard's own stats.
 
 use std::collections::BTreeSet;
 
 use skeg_core::Durability;
 
 use super::super::{
-    DropCredit, ShardResp, count_payload_blobs, drop_vindex, read_registry, sweep_prefix,
-    unscope_key,
+    DropCredit, ShardResp, count_payload_blobs, drop_vindex, sweep_prefix, unscope_key,
 };
 use super::WorkerCx;
 
@@ -43,35 +40,16 @@ pub(in crate::shard) async fn on_erase_tenant(
     // and leave the index pointing at a hole. Dropping the index first
     // reclaims its blobs and its vector quota through the same path a
     // VINDEX.DROP takes, and leaves nothing dangling.
-    // The tenant's indexes come from the CATALOGUE, unioned with the
-    // resident map. Walking the map alone skipped every evicted index:
-    // the sweep below then deleted its payload blobs - they are KV keys
-    // under this tenant's prefix - and left the vectors on disk while
-    // the call reported success. For an erasure that is the whole point
-    // of the operation, so the registry read is fail-closed: an
-    // unreadable catalogue must not become a successful erasure.
-    let mut mine: BTreeSet<String> = match read_registry(dir) {
-        Ok(entries) => entries
-            .into_iter()
-            .map(|entry| entry.name)
-            .filter(|k| unscope_key(k).0 == tenant)
-            .collect(),
-        Err(e) => {
-            return ShardResp::Err(format!(
-                "vindex registry unreadable, refusing to report a \
-                 partial erasure: {e}"
-            ));
-        }
-    };
-    // Flat (in-RAM) indexes are never in the registry, so the resident
-    // map is still authoritative for them.
-    mine.extend(
-        vindexes
-            .read()
-            .keys()
-            .filter(|k| unscope_key(k).0 == tenant)
-            .cloned(),
-    );
+    // The catalogue contains every resident and evicted disk index plus the
+    // flat indexes that exist only in RAM. It was built fail-closed before the
+    // shard became ready and follows create/drop commits, so it is the one
+    // complete process-lifetime inventory for tenant erasure.
+    let mine: BTreeSet<String> = catalogue
+        .read()
+        .keys()
+        .filter(|k| unscope_key(k).0 == tenant)
+        .cloned()
+        .collect();
     let mut dropped = 0u64;
     for name in mine {
         match drop_vindex(

@@ -1,7 +1,7 @@
-//! B1 (audit 20, CWE-400): what a KV READ is allowed to allocate.
+//! What a KV READ is allowed to allocate (CWE-400).
 //!
 //! `SKEG.VSET`/`SKEG.VMSET`/`SKEG.VSEARCH` reserve a bound taken from the
-//! request before they run (P0-A, audit 19). `GET` and `MGET` did not: they
+//! request before they run. `GET` and `MGET` did not: they
 //! are not pipelineable, so no ONE connection can accumulate several of them,
 //! and the reasoning stopped there. It should not have. A single
 //! `MGET k1 k2 ... kn` names `n` keys in a few hundred bytes and each value
@@ -321,8 +321,8 @@ async fn a_huge_mget_is_refused_before_any_value_is_fetched() {
 async fn an_mget_inside_the_allowance_is_answered_in_full() {
     // This one MATERIALISES a megabyte of values, so it moves
     // `KvReadBytesFetched` - the counter three tests below assert a zero
-    // delta on. Taking the turn is what stops it being their flake (audit 25,
-    // F3): the same shape B7 has just removed from `ingress_budget.rs`.
+    // delta on. Taking the turn prevents concurrent counter tests from
+    // attributing these bytes to their own request.
     let _turn = COUNTER_TESTS.lock().await;
     let ingress = budget(CAP);
     let (addr, fx) = resp3_server(&ingress, 8).await;
@@ -409,8 +409,7 @@ async fn n_concurrent_mgets_never_overshoot_the_class() {
     // thirty-two (8 MiB of reply, ~16 MiB charged, twice the allowance).
     // That makes BOTH outcomes structural rather than a race for the class:
     // four must be answered and four must be refused whatever the scheduler
-    // does, so the refusal branch this test documents is actually taken -
-    // audit 25, F4, the same demand B7 makes of its twin.
+    // does, so the refusal branch this test documents is actually taken.
     const NARROW: usize = 4;
     const WIDE: usize = 4;
     let _turn = COUNTER_TESTS.lock().await;
@@ -598,8 +597,8 @@ async fn a_native_get_is_served_through_the_bounded_read() {
     fx.stop().await;
 }
 
-/// `SKEG.VGET` on RESP3 reserves `MAX_VGET_VECTOR_BYTES` before dispatch
-/// (audit 19 A1). The native `Op::Vget` answers with the same vector and had
+/// `SKEG.VGET` on RESP3 reserves `MAX_VGET_VECTOR_BYTES` before dispatch.
+/// The native `Op::Vget` answers with the same vector and had
 /// no bound at all: B1 asks for the native equivalents to match.
 ///
 /// Proven against an index that does NOT exist, so a real shard call would
@@ -640,12 +639,12 @@ async fn a_native_vget_is_reserved_before_the_shard_call() {
 
 // ------------------------------------------- the read must survive a writer
 
-/// audit 25, F1 (CWE-703). The stale-length guard fails CLOSED, which is the
+/// The stale-length guard fails closed (CWE-703), which is the
 /// right direction - but it used to fail closed on a legitimate request. If
 /// another client rewrote the key between this read's measurement and its
 /// fetch, the read was refused outright, with no retry and with a message
 /// (`... send it in smaller pieces`) that a four-byte `GET` cannot act on.
-/// The auditor measured 14 refusals in 4000 reads under a writer alternating
+/// The reproducer observed 14 refusals in 4000 reads under a writer alternating
 /// 1 KiB and 256 KiB, and 8 in 4000 under `DEL`+`SET`, where an absent key
 /// measures as `0` and any value written in the window is therefore refused
 /// with certainty.
@@ -748,7 +747,7 @@ async fn a_value_rewritten_under_a_read_is_still_answered() {
 
 // ------------------------------------------- what the preflight itself costs
 
-/// audit 25, F2 (CWE-400), first half. `MGET` had no arity cap at all: the
+/// `MGET` needs an arity cap before preflight allocation (CWE-400): the
 /// wire cost of a key is about nine bytes (`$1\r\nk\r\n`) and the preflight
 /// then builds a `ScopedKey`, a `Bytes`, a per-shard bucket entry and a
 /// `u32` for each of them - about twenty times the request, before anything
@@ -787,7 +786,7 @@ async fn an_mget_past_the_key_cap_is_refused_before_anything_is_allocated() {
     fx.stop().await;
 }
 
-/// audit 25, F2, second half. The preflight's OWN allocation - one
+/// The preflight's own allocation - one
 /// `ScopedKey`, one `Bytes`, one bucket entry and one `u32` per key, then the
 /// bounded batch's triples - is proportional to the key count and was taken
 /// before `grow_to` had granted anything. A wide `MGET` of keys that do not

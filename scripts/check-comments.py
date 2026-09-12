@@ -25,9 +25,14 @@ SHA = re.compile(r"\b(?=[a-f0-9]*[a-f])(?=[a-f0-9]*[0-9])[a-f0-9]{7,40}\b")
 PROCESS = re.compile(
     r"\b(found|reported|reproduced|measured|seen|caught)\s+by\s+(the\s+)?"
     r"(code\s+|security\s+)?(review|reviewer|self-audit|audit)"
-    r"|\baudit/\d+"
+    r"|\baudit(?:/|\s+)\d+\b"
+    r"|\bauditor\b"
     r"|\bround \d+\b"
-    r"|\bthe reviewer\b",
+    r"|\bthe reviewer\b"
+    r"|\bcertified against\b"
+    r"|\bpre-split revision\b"
+    r"|\bthis branch\b"
+    r"|\bthe commit that (?:cut|moved|split)\b",
     re.IGNORECASE,
 )
 # What a botched deletion leaves behind.

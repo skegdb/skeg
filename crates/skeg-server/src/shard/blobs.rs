@@ -2,9 +2,8 @@
 //! parser, the live-row set an open shard computes, the reclaim of blobs no
 //! live row names, the exact-name sweep and the prefix sweep.
 //!
-//! Moved out of `shard/mod.rs` as text; the commit that cut it
-//! records the certificate, functions and the whole region alike. Items
-//! the worker and the tenant handlers use are `pub(super)`.
+//! Items used by the worker and tenant handlers are `pub(super)`; all other
+//! payload storage details remain private to this module.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -154,8 +153,8 @@ pub(super) fn collect_live_rows(vindexes: &RwLock<VindexSet>) -> HashMap<String,
 /// the number of blobs or of orphans, so a store with a large keyspace and no
 /// vindexes pays for it too.
 ///
-/// Measured 2026-09-03, release, macOS arm64, by an auditor isolating the pass
-/// behind an env var: at 20k blobs the difference is UNDER THE NOISE (best of
+/// Measured 2026-09-03 in release on macOS arm64 with the pass isolated behind
+/// an env var: at 20k blobs the difference is UNDER THE NOISE (best of
 /// three, 2,81 s with against 3,02 s without) and at 80k a single pair gives
 /// +220 ms on a 14,1 s open. Neither of those opens is anywhere near the
 /// 14 ms / 2,1 s cold-start budget to begin with - the cost is dominated by

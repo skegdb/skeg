@@ -396,9 +396,9 @@ fn native_reply_upper_bound(op: skeg_proto::Op) -> Option<usize> {
         Op::Set | Op::Del | Op::Vset | Op::Vdel | Op::VindexCreate | Op::VindexDrop => Some(512),
         // The one read whose worst case IS knowable from the request: a
         // vector, and the ceiling on one is a constant
-        // (`MAX_VGET_VECTOR_BYTES`). RESP3 has reserved it since audit 19 A1;
-        // this wire answers with the same bytes and had no bound at all, so a
-        // client could get a weaker admission by choosing the protocol.
+        // (`MAX_VGET_VECTOR_BYTES`). RESP3 reserves the same bound; this wire
+        // answers with the same bytes, so protocol choice cannot weaken
+        // admission.
         Op::Vget => Some(crate::resp3_handler::vget_reply_upper_bound()),
         _ => None,
     }
@@ -472,7 +472,7 @@ async fn dispatch(
 
         // Through the same preflight the RESP3 wire runs: the value's length
         // comes from the index, the reply is reserved for it, and only then
-        // is the value read (audit 20 B1). `TenantId::ZERO` because this
+        // is the value read. `TenantId::ZERO` because this
         // listener has no tenant - `scope_key` leaves the key byte-identical
         // for it, so the store sees exactly what it saw before.
         skeg_proto::Op::Get => match decode_key_payload(payload) {
@@ -802,9 +802,8 @@ mod tests {
         );
     }
 
-    /// audit 25 R6: a native MGET whose values sum past one frame was built,
-    /// charged and then unparseable by any conforming client. Now the
-    /// preflight refuses it by name before a value is fetched.
+    /// A native MGET whose values exceed one frame is refused by preflight
+    /// before any value is fetched.
     #[tokio::test]
     async fn a_native_mget_reply_that_would_not_fit_one_frame_is_refused_before_the_fetch() {
         let dir = tempfile::TempDir::new().unwrap();

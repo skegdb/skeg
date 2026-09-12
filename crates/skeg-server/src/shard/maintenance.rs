@@ -3,11 +3,8 @@
 //! budget that admits the off-thread builds, and the begin/build/finish
 //! protocol that keeps the shard thread free while a build runs.
 //!
-//! Moved out of `shard/mod.rs` as text; the commit that cut it
-//! records the certificate: functions and the `LsmState` impl identical,
-//! the whole region line for line. Items the parent and its siblings use are
-//! `pub(super)` and re-imported in the parent, so `super::*` in the tests
-//! still sees them.
+//! Items shared with sibling shard modules are `pub(super)` and re-imported
+//! by the parent; the begin/build/finish state remains private here.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -347,17 +344,23 @@ pub(super) async fn maintenance_tick_at(
 fn fold_budget() -> &'static tokio::sync::Semaphore {
     static BUDGET: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     BUDGET.get_or_init(|| {
-        let n = std::env::var("SKEG_FOLD_CONCURRENCY")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-            // In the test binary dozens of tests fold in parallel and two
-            // process-wide permits would be contended for the whole run,
-            // starving every tick-outcome assertion. The parking behaviour is
-            // still proven by the test that drains all permits explicitly.
-            .unwrap_or(if cfg!(test) { 64 } else { 2 });
+        // In the test binary dozens of tests fold in parallel and two
+        // process-wide permits would be contended for the whole run,
+        // starving every tick-outcome assertion. The parking behaviour is
+        // still proven by the test that drains all permits explicitly.
+        let default = if cfg!(test) { 64 } else { 2 };
+        let n = valid_fold_concurrency(
+            std::env::var("SKEG_FOLD_CONCURRENCY").ok().as_deref(),
+            default,
+        );
         tokio::sync::Semaphore::new(n)
     })
+}
+
+fn valid_fold_concurrency(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(n))
+        .unwrap_or(default)
 }
 
 /// Which maintenance kinds count against the fold budget.
@@ -688,5 +691,21 @@ where
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceFailures);
             MaintenanceOutcome::Failed
         }
+    }
+}
+
+#[cfg(test)]
+mod configuration_tests {
+    use super::valid_fold_concurrency;
+
+    #[test]
+    fn fold_concurrency_cannot_exceed_the_semaphore_capacity() {
+        let max = tokio::sync::Semaphore::MAX_PERMITS;
+        assert_eq!(valid_fold_concurrency(None, 2), 2);
+        assert_eq!(valid_fold_concurrency(Some("0"), 2), 2);
+        assert_eq!(valid_fold_concurrency(Some("bad"), 2), 2);
+        assert_eq!(valid_fold_concurrency(Some(&max.to_string()), 2), max);
+        assert_eq!(valid_fold_concurrency(Some(&(max + 1).to_string()), 2), 2);
+        assert_eq!(valid_fold_concurrency(Some(&usize::MAX.to_string()), 2), 2);
     }
 }

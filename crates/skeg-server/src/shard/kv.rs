@@ -270,8 +270,8 @@ impl ShardSet {
     /// The padded on-disk record size of each key that exists, WITHOUT
     /// reading any of them.
     ///
-    /// The preflight half of a KV read (audit 20 B1): a caller sums these,
-    /// reserves the sum against its connection budget, and only then asks for
+    /// The preflight half of a KV read: a caller sums these, reserves the sum
+    /// against its connection budget, and only then asks for
     /// the values with [`ShardSet::mget_bounded`]. Absent keys are reported as
     /// `0` - there is nothing to reserve for a reply element that will be a
     /// null.

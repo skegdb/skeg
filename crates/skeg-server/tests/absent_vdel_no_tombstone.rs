@@ -6,7 +6,7 @@
 //! `absent_tombstones`; the disk (vamana) backend records it as a WAL append
 //! plus an entry in `tombstones`. Neither ever reclaims it or caps it: a
 //! client authorised to write can grow either structure without bound and
-//! without consuming `max_vectors` (audit 16, P0-B).
+//! without consuming `max_vectors`.
 //!
 //! The fix: under the id's owner stripe, an id absent from the owner map (a
 //! routed index that has not migrated it here, or has never held it) defers

@@ -42,6 +42,16 @@ class CheckerTests(unittest.TestCase):
         ]:
             self.assertEqual(len(self.write(body + "fn a() {}\n")), 1, body)
 
+    def test_process_shorthand_is_a_finding(self):
+        for body in [
+            "// audit 20 B1 named this case.\n",
+            "/// The auditor measured the allocation.\n",
+            "//! Certified against the pre-split revision.\n",
+            "// This branch changed the maintenance path.\n",
+            "// Recorded in the commit that cut the module.\n",
+        ]:
+            self.assertEqual(len(self.write(body + "fn a() {}\n")), 1, body)
+
     def test_a_fragment_left_by_an_edit_is_a_finding(self):
         for body in ["// .\n", "// ).\n", "// the shard (\n", "// , and the rest.\n"]:
             self.assertEqual(len(self.write(body + "fn a() {}\n")), 1, body)

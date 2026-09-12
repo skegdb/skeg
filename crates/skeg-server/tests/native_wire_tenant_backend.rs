@@ -29,7 +29,7 @@ impl TenantBackend for NoTenants {
 
 /// Bounded on purpose. Before the guard exists `run()` never returns - it
 /// serves - and an unbounded await here would hang the suite instead of
-/// failing it, which is the exact failure class audit 33 recorded.
+/// failing it, so a missing guard becomes a bounded test failure.
 const REFUSAL_DEADLINE: Duration = Duration::from_secs(5);
 
 #[tokio::test]

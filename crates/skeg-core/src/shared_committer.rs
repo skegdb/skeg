@@ -1122,11 +1122,8 @@ mod tests {
     /// A `Relaxed` batch does not sync ON THE BATCH PATH. That is the tier
     /// doing its job, and it is what keeps a compaction relocation cheap.
     ///
-    /// The second half used to assert that an explicit `flush()` after it did
-    /// not sync either, and that assertion WAS the bug audit 23 named: a
-    /// barrier is not the batch's tier, and answering `Ok` to one over bytes
-    /// nothing had synced confirmed a barrier that never happened. It now pins
-    /// the opposite, which is why this test changed rather than moved.
+    /// An explicit `flush()` afterwards is a barrier independent of the
+    /// batch's tier, so it must sync bytes that the relaxed batch left dirty.
     #[tokio::test]
     async fn test_relaxed_alone_skips_fsync_until_a_barrier_asks() {
         let dir = TempDir::new().unwrap();

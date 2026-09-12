@@ -3587,9 +3587,9 @@ mod tests {
         assert_eq!(v.record_size(b"absent"), None);
     }
 
-    /// The stale-length guard (audit 20 B1, SD3). A caller reserves for the
-    /// size it measured; if the record is larger than that when the read
-    /// happens, nothing is read and the caller is told the real size.
+    /// A caller reserves for the size it measured; if the record is larger
+    /// when the read happens, nothing is read and the caller is told the real
+    /// size.
     #[tokio::test]
     async fn a_record_over_its_bound_is_refused_without_being_read() {
         let dir = TempDir::new().unwrap();

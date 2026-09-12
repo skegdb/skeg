@@ -1153,8 +1153,8 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
         // (`encode_frame`'s buffer) and misses the first (the fetch itself).
         // Because `SkegVget`/`SkegVsearch`/`SkegVgraph` are pipelineable
         // (`is_pipelineable`), a `Some` bound here also sums into
-        // `reply_reserved` for the pipeline window - closing audit 19 A1's
-        // reproduced hazard: up to `PIPELINE_WINDOW` completed,
+        // `reply_reserved` for the pipeline window: up to `PIPELINE_WINDOW`
+        // completed,
         // payload-bearing reads sitting in `inflight` uncharged (measured at
         // 20,809,984 bytes under a 4 MiB class, 100 pipelined
         // `SKEG.VSEARCH k=50 WITHPAYLOAD`), and its A2 twin for `SKEG.VGRAPH`

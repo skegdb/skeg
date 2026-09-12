@@ -348,8 +348,8 @@ impl AdmissionError {
 //
 // A refusal is caused BY THE CLIENT, and a client that keeps causing it keeps
 // causing it at whatever rate it can send. Logging one line per refusal turns
-// a 54-byte request into ~119 bytes of log: measured on this branch's own
-// path, one anonymous connection produced 36 832 refusals/s = 4.38 MB/s of
+// a 54-byte request into ~119 bytes of log: one anonymous connection on this
+// path produced 36 832 refusals/s = 4.38 MB/s of
 // log, 2.2x amplification over the bytes it sent.
 // The refusals are already counted, and a counter costs one atomic per
 // refusal however fast they arrive; the log is the channel that does not
@@ -520,6 +520,9 @@ pub(crate) mod capture {
     pub(crate) struct Counts {
         warn: Arc<AtomicUsize>,
         debug: Arc<AtomicUsize>,
+        /// Every warning's fields, rendered, for a test that has to see
+        /// WHICH warning was emitted and not only how many.
+        warn_lines: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl Counts {
@@ -528,6 +531,10 @@ pub(crate) mod capture {
         }
         pub(crate) fn debugs(&self) -> usize {
             self.debug.load(Ordering::Relaxed)
+        }
+        /// The warnings seen so far, each as its fields rendered in order.
+        pub(crate) fn warn_lines(&self) -> Vec<String> {
+            self.warn_lines.lock().expect("not poisoned").clone()
         }
     }
 
@@ -546,6 +553,14 @@ pub(crate) mod capture {
             let level = *event.metadata().level();
             if level == Level::WARN {
                 self.0.warn.fetch_add(1, Ordering::Relaxed);
+                let mut line = String::new();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        use std::fmt::Write;
+                        let _ = write!(line, "{}={value:?} ", field.name());
+                    },
+                );
+                self.0.warn_lines.lock().expect("not poisoned").push(line);
             } else if level == Level::DEBUG {
                 self.0.debug.fetch_add(1, Ordering::Relaxed);
             }

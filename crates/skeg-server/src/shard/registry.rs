@@ -2,10 +2,8 @@
 //! layout, and the read, write and persist routines that publish a shard's
 //! catalogue atomically.
 //!
-//! Moved out of `shard/mod.rs` as text; the commit that cut it
-//! records the certificate, functions and the whole region alike. Items the parent, its siblings and the catalogue intent use
-//! are `pub(super)`; `MAX_VINDEXES_PER_SHARD` was `pub(crate)` already and
-//! the parent re-exports it as such.
+//! Items used by the parent, sibling modules and catalogue intent are
+//! `pub(super)`; the parent exposes `MAX_VINDEXES_PER_SHARD` at crate scope.
 
 use std::path::Path;
 

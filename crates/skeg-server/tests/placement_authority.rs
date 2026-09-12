@@ -14,8 +14,8 @@
 //!     entry overwritten by the pre-scan copy, which points at the shard the
 //!     VSET's own cleanup just emptied: an acknowledged write nobody can read.
 //!
-//! Audit 18 reproduced both by racing a reshard against point ops, in 30-70% of
-//! runs. The window is microseconds wide, so the tests here do not race it:
+//! Both failures reproduce by racing a reshard against point operations. The
+//! window is microseconds wide, so the tests here do not race it:
 //! `PlacementFailpoint::OwnerMapPublish` PARKS the publish inside the exclusive
 //! section, immediately before the wholesale insert, and the test decides what
 //! runs during it.
