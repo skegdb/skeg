@@ -29,6 +29,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---------- runtime ----------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
+# The commit this image was built from, as a label, so a receipt can bind the
+# image it ran to a source tree instead of to a tag that anything can move:
+#   docker build --build-arg SOURCE_SHA=$(git rev-parse HEAD) -t skeg:<tag> .
+# `scripts/check-compose-healthcheck.py --require-source-binding` refuses an
+# image whose label does not name the checkout it is certifying.
+ARG SOURCE_SHA=unknown
+LABEL org.skegdb.source.sha=$SOURCE_SHA \
+      org.opencontainers.image.revision=$SOURCE_SHA
+
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
@@ -61,14 +70,21 @@ ENV SKEG_ADDR=0.0.0.0:6379 \
 
 # A connection accepted is a store recovered: both bind paths open and recover
 # every shard BEFORE the listener binds, so this answers "ready", not just
-# "the process exists". The port comes from SKEG_ADDR, so an instance moved to
-# another port does not go unhealthy against a number written here. The image
-# has no redis-cli, curl or nc; bash's /dev/tcp needs none of them, and a
-# connect is wire-agnostic - it holds for --protocol native too.
+# "the process exists". A connect needs no client in the image (there is no
+# redis-cli, curl or nc in debian:bookworm-slim) and is wire-agnostic, so it
+# holds under --protocol native too.
+#
+# The endpoint is the one the listener actually bound: the server writes it to
+# SKEG_LISTEN_FILE after the bind, which is the only place it is known -
+# `--addr` overrides SKEG_ADDR, and `--protocol` changes its default. SKEG_ADDR
+# is the fallback for a container whose entrypoint was replaced. Either way the
+# address is normalised the way bash needs it: no brackets, and a wildcard bind
+# probed on the loopback of its family.
 #
 # start-period covers recovery of a large store: until it ends a failing check
 # does not count against retries.
+ENV SKEG_LISTEN_FILE=/tmp/skeg.listen
 HEALTHCHECK --interval=10s --timeout=3s --start-period=120s --retries=3 \
-    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/${SKEG_ADDR##*:}'
+    CMD bash -c 'h=""; p=""; if [ -n "${SKEG_LISTEN_FILE:-}" ] && [ -r "${SKEG_LISTEN_FILE}" ]; then read -r h p < "${SKEG_LISTEN_FILE}"; fi; if [ -z "$h" ] || [ -z "$p" ]; then h=${SKEG_ADDR%:*}; p=${SKEG_ADDR##*:}; fi; h=${h#[}; h=${h%]}; case "$h" in ""|0.0.0.0) h=127.0.0.1;; ::|0:0:0:0:0:0:0:0) h=::1;; esac; exec 3<>/dev/tcp/$h/$p'
 
 ENTRYPOINT ["/usr/local/bin/skeg"]

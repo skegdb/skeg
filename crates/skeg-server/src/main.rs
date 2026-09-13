@@ -357,9 +357,50 @@ fn parse_tier(arg: Option<&str>) -> Result<QuantKind, String> {
     })
 }
 
-/// A boolean environment variable: absent or empty is `false`; anything
-/// else must be one of the spellings below, or it is a configuration error
-/// rather than a silent `false`.
+/// The address a client on this host can connect to, and the port, out of the
+/// address the listener actually bound.
+///
+/// A wildcard bind is not a destination: `0.0.0.0` becomes `127.0.0.1` and
+/// `::` becomes `::1`, each the loopback of the family that was bound. Any
+/// other address is already a destination and is passed through. The host
+/// carries no brackets, because every consumer of this - `redis-cli -h`,
+/// bash's `/dev/tcp/HOST/PORT` - wants the bare literal.
+fn probe_endpoint(addr: std::net::SocketAddr) -> (String, u16) {
+    let host = if addr.ip().is_unspecified() {
+        match addr {
+            std::net::SocketAddr::V4(_) => "127.0.0.1".to_owned(),
+            std::net::SocketAddr::V6(_) => "::1".to_owned(),
+        }
+    } else {
+        addr.ip().to_string()
+    };
+    (host, addr.port())
+}
+
+/// Record the endpoint a health check or a supervisor should probe, when
+/// `SKEG_LISTEN_FILE` names a path: `HOST PORT`, one line, space separated.
+///
+/// It exists because everything else that could be read instead is a guess.
+/// `SKEG_ADDR` is not the effective address (`--addr` overrides it, and
+/// `--protocol` changes its default), and a container's health check cannot
+/// see the flags the entrypoint was given. What the listener bound is known
+/// only here, after the bind.
+///
+/// A path that cannot be written is reported and does not stop the server:
+/// the store is open and the port is accepting, which is what the process was
+/// started to do.
+fn record_listen_endpoint(host: &str, port: u16) {
+    let Some(path) = std::env::var_os("SKEG_LISTEN_FILE") else {
+        return;
+    };
+    if let Err(why) = std::fs::write(&path, format!("{host} {port}\n")) {
+        tracing::warn!(
+            "SKEG_LISTEN_FILE {}: {why}; a health check that reads it will not find this endpoint",
+            std::path::Path::new(&path).display()
+        );
+    }
+}
+
 /// Three lines on stdout, for the operator who started the process: what is
 /// running and where, what it found in the data directory, and one command to
 /// type next.
@@ -374,24 +415,17 @@ fn parse_tier(arg: Option<&str>) -> Result<QuantKind, String> {
 /// broken pipe, and a greeting is not a reason to refuse to serve. `skeg |
 /// head -3` and a log reader that exits both close the pipe.
 async fn print_startup_summary(server: &Server, cfg: &Config) {
-    let addr = match server.local_addr() {
-        Ok(a) => a.to_string(),
-        // Never seen in practice; printing the requested address is better
-        // than printing nothing, and the wire and store lines still hold.
-        Err(_) => cfg.addr.clone(),
-    };
+    let bound = server.local_addr().ok();
+    let shown = bound.map_or_else(|| cfg.addr.clone(), |a| a.to_string());
+    let endpoint = bound.map(probe_endpoint);
+    if let Some((host, port)) = endpoint.as_ref() {
+        record_listen_endpoint(host, *port);
+    }
     let mode = if cfg.serve { ", serve: read-only" } else { "" };
-    let mut out = std::io::stdout().lock();
-    let mut say = |line: &str| {
-        let _ = writeln!(out, "{line}");
-    };
-    say(&format!(
-        "skeg {} listening on {addr} ({}{mode})",
-        env!("CARGO_PKG_VERSION"),
-        cfg.protocol
-    ));
     // What is in the store, not what could be: an empty count is the signal
-    // that the data directory is not the one the operator meant.
+    // that the data directory is not the one the operator meant. Collected
+    // before stdout is locked - that lock is process-global and blocking, and
+    // nothing else should wait on this await behind it.
     let store = match server.shards().vindex_list().await {
         Ok(rows) if rows.len() == 1 => "1 index".to_owned(),
         Ok(rows) => format!("{} indexes", rows.len()),
@@ -401,21 +435,42 @@ async fn print_startup_summary(server: &Server, cfg: &Config) {
         .tier
         .wire_name()
         .map_or_else(|| format!("{:?}", cfg.tier), std::borrow::ToOwned::to_owned);
+    let next = match (cfg.protocol, endpoint) {
+        // The endpoint the listener actually bound, not the one that was
+        // asked for: a wildcard bind has no destination of its own, and
+        // `--addr` may have moved the port the environment named.
+        (Protocol::Resp3, Some((host, port))) => {
+            let mut line = format!("next: redis-cli -3 -h {host} -p {port} SKEG.VINDEX.LIST");
+            // Under strict tenant auth every frame but the login is refused,
+            // so the bare command would answer NOAUTH. The credential is the
+            // operator's and is never echoed here.
+            if cfg.tenant_strict {
+                line.push_str(" (after HELLO 3 AUTH <tenant> <password>)");
+            }
+            line
+        }
+        // redis-cli cannot speak the native wire, and a command that fails is
+        // worse than none: the clients that can are documented.
+        (Protocol::Native, _) => {
+            "next: native clients are listed in docs/getting-started.md".to_owned()
+        }
+        // No bound address to name: the two lines above still hold.
+        (Protocol::Resp3, None) => "next: see docs/getting-started.md".to_owned(),
+    };
+    let mut out = std::io::stdout().lock();
+    let mut say = |line: &str| {
+        let _ = writeln!(out, "{line}");
+    };
+    say(&format!(
+        "skeg {} listening on {shown} ({}{mode})",
+        env!("CARGO_PKG_VERSION"),
+        cfg.protocol
+    ));
     say(&format!(
         "data-dir {}: {store}, default tier {tier}",
         cfg.data_dir
     ));
-    match cfg.protocol {
-        // The port alone: redis-cli defaults to 127.0.0.1, which is a
-        // destination even when the server bound 0.0.0.0.
-        Protocol::Resp3 => say(&format!(
-            "next: redis-cli -3 -p {} SKEG.VINDEX.LIST",
-            addr.rsplit(':').next().unwrap_or("6379")
-        )),
-        // redis-cli cannot speak this wire, and a command that fails is
-        // worse than none: the clients that can are documented.
-        Protocol::Native => say("next: native clients are listed in docs/getting-started.md"),
-    }
+    say(&next);
 }
 
 /// Parse a `--mode` / `SKEG_MODE` value into "is this a serve process".
@@ -428,6 +483,9 @@ fn parse_mode(value: &str) -> Result<bool, String> {
     }
 }
 
+/// A boolean environment variable: absent or empty is `false`; anything
+/// else must be one of the spellings below, or it is a configuration error
+/// rather than a silent `false`.
 fn env_bool(name: &str) -> Result<bool, String> {
     match std::env::var(name).as_deref() {
         Err(_) | Ok("") | Ok("0") | Ok("false") | Ok("off") | Ok("no") => Ok(false),

@@ -970,3 +970,106 @@ fn a_closed_stdout_does_not_stop_the_server() {
     };
     assert!(reply.starts_with("+PONG"), "{reply:?}");
 }
+
+/// The endpoint the server recorded in `SKEG_LISTEN_FILE`, as host and port.
+fn listen_file(path: &std::path::Path) -> (String, u16) {
+    let text = std::fs::read_to_string(path).expect("the server wrote the listen file");
+    let mut parts = text.split_whitespace();
+    let host = parts.next().expect("a host").to_owned();
+    let port = parts
+        .next()
+        .expect("a port")
+        .parse()
+        .expect("a port number");
+    (host, port)
+}
+
+#[test]
+fn the_listen_file_records_the_endpoint_that_was_bound_not_the_one_asked_for() {
+    // What a container's health check has to probe. It cannot read the flags
+    // the entrypoint was given, and SKEG_ADDR is not the answer: `--addr`
+    // overrides it, and a wildcard address is not a destination at all. The
+    // server knows the endpoint after the bind and nowhere earlier.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("listen");
+    let (_guard, lines) = summary_at(
+        dir.path(),
+        &[],
+        &[
+            ("SKEG_LISTEN_FILE", file.to_str().expect("utf-8 path")),
+            // A port the server must NOT report, because the flag replaces it.
+            ("SKEG_ADDR", "0.0.0.0:6399"),
+        ],
+    );
+    let (host, port) = listen_file(&file);
+    assert_eq!(
+        port,
+        port_of(&lines),
+        "the recorded port is the bound one, not SKEG_ADDR's"
+    );
+    assert_eq!(host, "127.0.0.1", "and a connectable host: {host}");
+    let mut stream = TcpStream::connect((host.as_str(), port)).expect("connect");
+    assert!(resp(&mut stream, &["PING"]).starts_with("+PONG"));
+}
+
+#[test]
+fn a_wildcard_or_ipv6_bind_is_recorded_as_a_destination() {
+    // `0.0.0.0` and `::` are not addresses anything can connect to, and an
+    // IPv6 server is not reachable at 127.0.0.1: a check that assumes either
+    // calls a healthy server unhealthy.
+    // `[::]` is the case a mapping that always answers 127.0.0.1 would pass
+    // silently: an IPv6 wildcard whose loopback is ::1, not 127.0.0.1.
+    for (bind, want_host) in [
+        ("0.0.0.0:0", "127.0.0.1"),
+        ("[::1]:0", "::1"),
+        ("[::]:0", "::1"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("listen");
+        let mut cmd = Command::new(BIN);
+        cmd.args(["--addr", bind, "--data-dir"])
+            .arg(dir.path())
+            .env_remove("RUST_LOG")
+            .env_remove("SKEG_ADDR")
+            .env("SKEG_SHARDS", "1")
+            .env("SKEG_LISTEN_FILE", &file)
+            // 0.0.0.0 is not loopback, and an unauthenticated server refuses
+            // to bind it without the operator saying so.
+            .env("SKEG_ALLOW_UNAUTHENTICATED_NETWORK", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let child = cmd.spawn().expect("spawn the server");
+        let mut guard = Guard {
+            child,
+            _data: Some(dir),
+        };
+        let stdout = guard.child.stdout.take().expect("piped stdout");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = rx
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("{bind}: no startup summary in 20s"));
+            if line.starts_with("next:") {
+                assert!(
+                    line.contains(&format!("-h {want_host}")),
+                    "{bind}: the advertised command must name a reachable host: {line}"
+                );
+                break;
+            }
+        }
+        let (host, port) = listen_file(&file);
+        assert_eq!(host, want_host, "{bind}: recorded host");
+        let mut stream = TcpStream::connect((host.as_str(), port))
+            .unwrap_or_else(|e| panic!("{bind}: the recorded endpoint must answer: {e}"));
+        assert!(resp(&mut stream, &["PING"]).starts_with("+PONG"), "{bind}");
+    }
+}
