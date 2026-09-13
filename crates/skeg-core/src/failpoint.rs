@@ -63,6 +63,33 @@ pub enum CommitFailpoint {
     SharedBatchSync,
 }
 
+/// Points on the reclaim path, keyed by the source segment's FILE, like the
+/// commit points and for the same reason: a segment id is unique within one
+/// store and two tests in one binary both start at the low ids, so an id
+/// would let one test's arming stop the other's reclaim. A store-wide
+/// reclaim walks several segments in one call, and what a test needs is to
+/// stop one of them from finishing while the ones before it finish for
+/// real.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReclaimFailpoint {
+    /// The unlink of one source segment, after its relocations are durable:
+    /// the step whose failure must leave the segment exactly as it was, on
+    /// disk and in the inventory, so a later pass tries it again instead of
+    /// reporting success over a file it never removed.
+    SourceUnlink,
+}
+
+impl ReclaimFailpoint {
+    /// This point's bit in the registry, which it shares with
+    /// [`CommitFailpoint`]: one registry, disjoint bits.
+    #[cfg(any(test, feature = "failpoints"))]
+    const fn bit(self) -> u64 {
+        match self {
+            ReclaimFailpoint::SourceUnlink => 1 << 8,
+        }
+    }
+}
+
 impl CommitFailpoint {
     /// This point's bit in the registry. Exhaustive on purpose: a new variant
     /// does not compile until it is given a bit.
@@ -223,10 +250,97 @@ mod state {
                 .any(|e| e.bit == fp.bit() && e.key == key && e.fired)
         })
     }
+
+    /// [`arm_at`] for a reclaim point, keyed by segment id.
+    pub fn arm_reclaim_at(fp: super::ReclaimFailpoint, key: u64) {
+        with(|entries| {
+            match entries
+                .iter_mut()
+                .find(|e| e.bit == fp.bit() && e.key == key)
+            {
+                Some(e) => {
+                    assert!(!e.armed, "{fp:?} is already armed for this segment");
+                    e.armed = true;
+                    e.fired = false;
+                }
+                None => entries.push(Entry {
+                    bit: fp.bit(),
+                    key,
+                    armed: true,
+                    fired: false,
+                }),
+            }
+            refresh_any(entries);
+        });
+    }
+
+    /// Is the reclaim point `fp` armed for segment `key`? Records the hit.
+    pub fn reclaim_armed_at(fp: super::ReclaimFailpoint, key: u64) -> bool {
+        if ANY.load(Ordering::Relaxed) & fp.bit() == 0 {
+            return false;
+        }
+        with(|entries| {
+            match entries
+                .iter_mut()
+                .find(|e| e.bit == fp.bit() && e.key == key && e.armed)
+            {
+                Some(e) => {
+                    e.fired = true;
+                    true
+                }
+                None => false,
+            }
+        })
+    }
+
+    /// Stop the reclaim point `fp` failing for `key`. A test disarms before
+    /// it asserts: the key is an `Arc` address, which the allocator is free
+    /// to hand to another file once this one is dropped, and an arming left
+    /// behind would then stop an unrelated reclaim.
+    pub fn disarm_reclaim_at(fp: super::ReclaimFailpoint, key: u64) {
+        with(|entries| {
+            if let Some(e) = entries
+                .iter_mut()
+                .find(|e| e.bit == fp.bit() && e.key == key)
+            {
+                e.armed = false;
+            }
+            refresh_any(entries);
+        });
+    }
+
+    /// Did the reclaim point `fp` fire for segment `key`?
+    pub fn fired_reclaim_at(fp: super::ReclaimFailpoint, key: u64) -> bool {
+        with(|entries| {
+            entries
+                .iter()
+                .any(|e| e.bit == fp.bit() && e.key == key && e.fired)
+        })
+    }
 }
 
 #[cfg(any(test, feature = "failpoints"))]
-pub use state::{arm_at, disarm_at, fired_at};
+pub use state::{arm_at, arm_reclaim_at, disarm_at, disarm_reclaim_at, fired_at, fired_reclaim_at};
+
+/// Is the reclaim point `fp` armed for the segment `key` names?
+///
+/// A value, not a `return`, for the same reason [`hit`] is: the site has a
+/// receipt to leave consistent, so the hit becomes the error the real
+/// syscall would have produced.
+#[cfg(any(test, feature = "failpoints"))]
+#[must_use]
+pub fn reclaim_hit(fp: ReclaimFailpoint, key: u64) -> bool {
+    state::reclaim_armed_at(fp, key)
+}
+
+/// The production expansion: no state, no branch, and the variant is still
+/// type-checked.
+#[cfg(not(any(test, feature = "failpoints")))]
+#[must_use]
+pub const fn reclaim_hit(fp: ReclaimFailpoint, key: u64) -> bool {
+    let _ = (fp, key);
+    false
+}
 
 /// Is `fp` armed for the file `key` names?
 ///

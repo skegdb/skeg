@@ -278,6 +278,22 @@ mod tests {
     }
 
     #[test]
+    fn test_snapshot_earlier_version_is_refused() {
+        // A snapshot laid out by another version cannot be read as this one:
+        // the fields would land in the wrong places. Refusing it costs one
+        // full scan at the first open and loses nothing.
+        let mut buf = encode(0, 0, 1, &[(b"k".to_vec(), entry(0, 0))]);
+        buf[4] = VERSION - 1;
+        let crc = crc32c(&buf[..buf.len() - 4]);
+        let n = buf.len();
+        buf[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert!(
+            decode(&buf).is_none(),
+            "an earlier version must be refused, not read"
+        );
+    }
+
+    #[test]
     fn test_snapshot_write_read_atomic() {
         let dir = TempDir::new().unwrap();
         let entries = vec![

@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use skeg_core::S3Fifo;
 use skeg_server::memory::Budget;
 use skeg_server::shard::{ShardError, ShardSet};
 
@@ -21,6 +22,61 @@ fn row(id: usize, dim: usize) -> Vec<f32> {
     (0..dim)
         .map(|column| ((id.wrapping_mul(31) ^ column.wrapping_mul(17)) % 997) as f32 / 997.0)
         .collect()
+}
+
+/// The hot-key cache's queues, under invalidation that never evicts.
+///
+/// Two million distinct keys inserted and removed, with one sentinel entry kept
+/// alive so the cache never empties - an empty cache drops its queues whole,
+/// which would hide exactly what this measures. Live bytes stay under a
+/// mebibyte throughout: anything the container spends beyond that is structure,
+/// and before the queues were bounded the tokens alone passed 512 MiB.
+#[test]
+#[ignore = "must run through scripts/check-maintenance-cgroup.sh"]
+fn cache_remove_churn_stays_alive_under_the_cgroup_budget() {
+    let declared_limit = setting("SKEG_CGROUP_LIMIT_MIB", 0);
+    assert!(
+        matches!(declared_limit, 256 | 512),
+        "runner must name the real 256/512 MiB cgroup limit"
+    );
+    let cycles = setting("SKEG_CGROUP_CACHE_CYCLES", 2_000_000);
+    let key_len = setting("SKEG_CGROUP_CACHE_KEY_BYTES", 256);
+
+    let mut cache: S3Fifo<u32> = S3Fifo::new(4 << 20);
+    // The sentinel: one entry that is never removed, so the map is never empty.
+    cache.insert(b"sentinel", 1, 4);
+
+    let mut peak_live = 0usize;
+    let mut peak_stale = 0usize;
+    let mut peak_structural = 0usize;
+    let mut key = vec![b'k'; key_len];
+    for i in 0..cycles {
+        key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        cache.insert(&key, 2, 4);
+        cache.remove(&key);
+        let (_tokens, structural, stale, ceiling) = cache.queue_state();
+        peak_live = peak_live.max(cache.current_bytes());
+        peak_stale = peak_stale.max(stale);
+        peak_structural = peak_structural.max(structural);
+        assert!(
+            stale <= ceiling,
+            "cycle {i}: stale queue bytes {stale} over the declared ceiling {ceiling}"
+        );
+    }
+
+    assert_eq!(
+        cache.get(b"sentinel"),
+        Some(1),
+        "the sentinel must survive the churn"
+    );
+    assert!(
+        peak_live < (1 << 20),
+        "the live set must stay under a mebibyte: peaked at {peak_live}"
+    );
+    println!(
+        "cache churn: cycles={cycles} key_bytes={key_len} \
+         peak_live={peak_live} peak_stale={peak_stale} peak_structural={peak_structural}"
+    );
 }
 
 #[tokio::test]

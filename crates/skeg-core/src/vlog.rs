@@ -126,12 +126,34 @@ impl BatchGate {
     }
 }
 
-/// A read handle on a segment file, plus its tracked live-bytes counter.
+/// A read handle on a segment file, plus what is known about its contents
+/// without reading it.
 struct ReadSegment {
     id: u16,
     file: Arc<PlatformFile>,
     /// Bytes of records the index currently points into this segment.
     live: Cell<u64>,
+    /// Padded bytes of every record ever appended to this segment: its
+    /// logical length, and the only place it is known. The FILE's length is
+    /// not that number: a segment is preallocated to the rotation cap and
+    /// never truncated back, so its length reports the cap whatever it holds.
+    /// Every decision about what a segment is worth divides by this, never by
+    /// the file length.
+    used: Cell<u64>,
+    /// Padded bytes of the tombstones among them. A tombstone is not live,
+    /// and a reclaim cannot give its bytes back either while the key stays
+    /// deleted: it has to carry it forward. Counting it here is what keeps
+    /// such a segment from being chosen again and again.
+    tombs: Cell<u64>,
+    /// Has this process read this segment in full?
+    ///
+    /// `used` and `tombs` are only as good as the reading that produced them.
+    /// A segment the recovery scan read, or one this process filled itself,
+    /// has numbers that mean something. A segment a snapshot let recovery skip
+    /// has zeros that mean nothing, and treating those zeros as "holds
+    /// nothing" would hide its dead bytes for the life of the store - so
+    /// until it has been read, it is always worth reading.
+    verified: Cell<bool>,
 }
 
 /// The currently-appended segment and its committer.
@@ -166,6 +188,21 @@ struct VLogInner {
     /// full segment), so the fast path skips the lock entirely and only a
     /// rotation pays for it; the body re-checks the fill under the lock.
     rotate_lock: tokio::sync::Mutex<()>,
+    /// Held for reading by every write from the moment it takes a timestamp
+    /// to the moment its index entry is published, and for writing by
+    /// `write_snapshot` while it captures.
+    ///
+    /// A write reserves its bytes in the active segment before it waits on the
+    /// IO, and publishes its index entry after. A snapshot taken in that window
+    /// would record a high-water mark covering a record its entries do not
+    /// mention: recovery would resume past that record and the write, already
+    /// acknowledged, would be gone. Reads are shared, so writes stay concurrent
+    /// with each other and only the snapshot - which is rare - waits.
+    ///
+    /// Take it in the function that publishes, never around another guard of
+    /// it: tokio's `RwLock` prefers writers, so a second read acquired in a
+    /// task that already holds one waits for ever behind a pending snapshot.
+    publication: tokio::sync::RwLock<()>,
     /// Serialises `append`'s read-modify-write. Requests run concurrently on the
     /// shard, so two appends to the same key would otherwise both read the old
     /// value and both write old+delta, silently dropping one delta. Held across
@@ -200,15 +237,31 @@ pub struct RecoveredFrom {
     pub tail_keys: AHashSet<Vec<u8>>,
 }
 
-/// Ceiling on the bytes of key material tracked from the log tail. Past it the
-/// set is dropped and no stamped cache is reusable.
+/// Ceiling on the memory one recovery will spend summarising the log after a
+/// snapshot. Past it the snapshot is abandoned and the whole log is read.
 ///
 /// A long tail means the snapshot is stale, so the full scan is the honest
-/// path; holding an unbounded key set to avoid it would trade a slow open for
+/// path; holding an unbounded summary to avoid it would trade a slow open for
 /// an unbounded allocation at the worst possible moment. Bounded in bytes and
-/// not in keys because key length is not fixed: a million keys is a small set
-/// or a huge one depending on what is in them.
+/// not in keys because key length is not fixed: a million keys is a small
+/// summary or a huge one depending on what is in them.
 const MAX_TRACKED_TAIL_BYTES: usize = 64 << 20;
+
+/// What summarising one key of the tail costs beyond the key's own bytes: the
+/// `Vec` and the winning record in the table (~56 bytes plus the table's
+/// slack), and the entry in the key set handed to a caller afterwards.
+const TAIL_SUMMARY_OVERHEAD: usize = 128;
+
+/// What one key of the tail costs the summary, in memory.
+///
+/// The key's bytes count TWICE because both the winners table and the key set
+/// built from it hold a copy, and the fixed part is charged even for an empty
+/// key: the ceiling has to bound the number of entries as well as the key
+/// material, or a few million short keys would sail past a limit expressed in
+/// key bytes alone.
+const fn tail_summary_cost(key_len: usize) -> usize {
+    2 * key_len + TAIL_SUMMARY_OVERHEAD
+}
 
 /// A per-tenant live-disk-byte counter shared across a shard set, so the disk
 /// quota is global per tenant. Create with [`new_shared_disk`].
@@ -218,6 +271,341 @@ pub type SharedTenantDisk = Arc<Mutex<AHashMap<u128, u64>>>;
 #[must_use]
 pub fn new_shared_disk() -> SharedTenantDisk {
     Arc::new(Mutex::new(AHashMap::new()))
+}
+
+/// What one store-wide reclaim did.
+///
+/// Every count is logical: padded record bytes, as the records themselves
+/// give them. None of it is a change in the blocks the filesystem has
+/// allocated. A segment reserves its whole rotation cap when it is created,
+/// so what the filesystem gets back is the cap of each segment that was
+/// unlinked, less the cap of the segments the relocation had to create -
+/// which is a different number from `reclaimed_bytes`, derivable from
+/// `completed_segments` and the segment cap, and deliberately not restated
+/// here as a second contract.
+///
+/// `reclaimed_bytes` is exactly `source_bytes - destination_bytes`, summed
+/// over the segments that completed: what a segment held and was not written
+/// out again. A tombstone carried forward is written again, so it counts as
+/// destination and not as given back.
+///
+/// `scanned_bytes` is the whole read cost, including the segments that were
+/// read and left where they were, so the ratio worth watching is
+/// `scanned / reclaimed`: how much had to be read per byte given back.
+/// `destination / reclaimed` is how much had to be written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReclaimStats {
+    /// Source segments read, rewritten and unlinked in full. A segment that
+    /// could not be finished is not counted.
+    pub completed_segments: usize,
+    /// Every byte the pass read, including the segments it read and then left
+    /// alone. Reading a segment to find out whether its tombstones are still
+    /// needed is work, and the first pass after an open does exactly that to
+    /// every segment holding one; a cost report that dropped those reads
+    /// would hide the restart cost it exists to show.
+    pub scanned_bytes: u64,
+    /// Of that, what the segments that COMPLETED held, as they were before
+    /// the work.
+    pub source_bytes: u64,
+    /// Padded bytes actually appended while relocating, including the
+    /// tombstones that had to be carried forward.
+    pub destination_bytes: u64,
+    /// Dead bytes given back: what the segments held, less what their live
+    /// records cost to write again.
+    pub reclaimed_bytes: u64,
+}
+
+/// Ceiling on the key bytes one reclaim will hold to tell a needed tombstone
+/// from a leftover.
+///
+/// Past it the pass stops dropping tombstones and keeps them all, which is
+/// the safe direction: a store with more deleted keys than this gives some
+/// bytes back later instead of asking for unbounded memory in the middle of
+/// an erasure.
+const MAX_TOMBSTONE_LEDGER_BYTES: usize = 16 << 20;
+
+/// What one entry in that ledger costs beyond its key: the `Vec`'s own three
+/// words plus the table's slot and control byte. Counted so the ceiling above
+/// bounds the memory and not just the key material - keys are often short, and
+/// a bound that ignored the table would be out by several times.
+const LEDGER_ENTRY_OVERHEAD: usize = 40;
+
+/// What one reclaim carries from segment to segment: what it has decided, what
+/// it has done, and whether the `skeg_reclaim_*` counters are about it.
+struct ReclaimTally {
+    /// For each key whose tombstones this reclaim has seen: the one to keep,
+    /// as `(timestamp, segment, offset)`.
+    ///
+    /// The timestamp first, not the position: recovery keeps the record with
+    /// the highest timestamp for each key, while a compaction moves a record
+    /// to a newer position and leaves its timestamp alone. So the tombstone
+    /// that keeps a key buried is the one with the highest timestamp, wherever
+    /// it now sits.
+    ///
+    /// Where two carry the same timestamp they are copies of one record - two
+    /// compactions of the same source, each having relocated it - and keeping
+    /// either is the same thing. The segment and offset then decide, so that
+    /// every reader of this ledger picks the same copy and the extra ones go.
+    ///
+    /// It lives for one reclaim and no longer: a ledger that outlived it
+    /// would, at the next compaction, discard the very copy this one kept, and
+    /// the key would come back from the dead.
+    newest_tombstone: AHashMap<Vec<u8>, (u64, u16, u64)>,
+    /// Segments holding a tombstone that a higher-timestamped one supersedes:
+    /// there are bytes in them to give back that no count of their own would
+    /// reveal.
+    superseded_in: AHashSet<u16>,
+    /// What that set costs, against [`MAX_TOMBSTONE_LEDGER_BYTES`]: the key
+    /// bytes plus what the table spends holding each one.
+    ledger_bytes: usize,
+    stats: ReclaimStats,
+    /// The four `skeg_reclaim_*` counters describe `SKEG.RECLAIM`. The
+    /// periodic compactor calls the same code and has its own counters, so it
+    /// records into `stats` and ticks nothing.
+    counted: bool,
+}
+
+impl ReclaimTally {
+    /// For a `SKEG.RECLAIM` pass: its work is what the reclaim counters
+    /// report.
+    fn reclaim() -> Self {
+        Self {
+            newest_tombstone: AHashMap::new(),
+            superseded_in: AHashSet::new(),
+            ledger_bytes: 0,
+            stats: ReclaimStats::default(),
+            counted: true,
+        }
+    }
+
+    /// For one compaction outside a reclaim pass.
+    fn compaction() -> Self {
+        Self {
+            counted: false,
+            ..Self::reclaim()
+        }
+    }
+
+    /// Record a tombstone for `key`, timestamped `ts`, living in segment
+    /// `seg`.
+    ///
+    /// Called for every tombstone of a still-deleted key before anything is
+    /// written, so that by the time a decision is needed the highest timestamp
+    /// for each key is known. A key the ledger cannot admit is not recorded at
+    /// all, and [`Self::is_kept_tombstone`] then keeps every tombstone of it:
+    /// forgetting that a newer one exists costs space, never a resurrection.
+    fn note_tombstone(&mut self, key: &[u8], ts: u64, seg: u16, off: u64) {
+        let offered = (ts, seg, off);
+        match self.newest_tombstone.get_mut(key) {
+            Some(kept) => {
+                if offered > *kept {
+                    // What was recorded is buried by this one, or is the same
+                    // record copied twice and this is the copy to keep.
+                    self.superseded_in.insert(kept.1);
+                    *kept = offered;
+                } else if offered < *kept {
+                    self.superseded_in.insert(seg);
+                }
+            }
+            None => {
+                // The ceiling counts the entry being admitted, not just what
+                // is already there: a key can be far larger than the room left.
+                let cost = key.len() + LEDGER_ENTRY_OVERHEAD;
+                if self.ledger_bytes + cost <= MAX_TOMBSTONE_LEDGER_BYTES {
+                    self.newest_tombstone.insert(key.to_vec(), offered);
+                    self.ledger_bytes += cost;
+                }
+            }
+        }
+    }
+
+    /// Is this the tombstone of `key` to carry forward?
+    ///
+    /// True for exactly the one recorded for the key, and true for a key the
+    /// ledger never admitted.
+    fn is_kept_tombstone(&self, key: &[u8], ts: u64, seg: u16, off: u64) -> bool {
+        self.newest_tombstone
+            .get(key)
+            .is_none_or(|&kept| kept == (ts, seg, off))
+    }
+
+    /// Segments the survey found holding a superseded tombstone.
+    fn superseded_segments(&self) -> &AHashSet<u16> {
+        &self.superseded_in
+    }
+
+    /// A segment was read, whatever came of it.
+    fn read(&mut self, bytes: u64) {
+        self.stats.scanned_bytes = self.stats.scanned_bytes.saturating_add(bytes);
+        if self.counted {
+            skeg_telemetry::add_counter(skeg_telemetry::Counter::ReclaimScannedBytes, bytes);
+        }
+    }
+
+    /// A segment's survivors were written out and made durable.
+    fn wrote(&mut self, bytes: u64) {
+        self.stats.destination_bytes = self.stats.destination_bytes.saturating_add(bytes);
+        if self.counted {
+            skeg_telemetry::add_counter(skeg_telemetry::Counter::ReclaimDestinationBytes, bytes);
+        }
+    }
+
+    /// A source segment is gone: only now is its work finished, and only now
+    /// are its bytes given back.
+    fn completed(&mut self, source: u64, destination: u64) {
+        let dead = source.saturating_sub(destination);
+        self.stats.completed_segments += 1;
+        self.stats.source_bytes = self.stats.source_bytes.saturating_add(source);
+        self.stats.reclaimed_bytes = self.stats.reclaimed_bytes.saturating_add(dead);
+        if self.counted {
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::ReclaimSegments);
+            skeg_telemetry::add_counter(skeg_telemetry::Counter::ReclaimReclaimedBytes, dead);
+        }
+    }
+}
+
+/// What compacting one segment did. The bytes it read and wrote go into the
+/// caller's [`ReclaimTally`] as they happen, so they survive a failure; what
+/// is left here is what the two callers outside a reclaim ask about.
+#[derive(Debug, Clone, Copy, Default)]
+struct CompactionWork {
+    /// The source was rewritten and unlinked. False when there was nothing
+    /// to recover from it and it was left where it was - which is not the
+    /// same as having relocated no records, since a segment whose every
+    /// record is dead is unlinked without relocating anything.
+    reclaimed_source: bool,
+    moved_records: usize,
+}
+
+/// Is `key`'s live copy the record at exactly this segment and offset?
+///
+/// One answer for the two callers that need it, so a survey and a compaction
+/// can never disagree about whether the same record is still live.
+fn index_points_at(index: &Index, key: &[u8], seg_id: u16, offset: u64) -> bool {
+    index
+        .get(key)
+        .is_some_and(|e| e.segment_id == seg_id && u64::from(e.offset) == offset)
+}
+
+/// What the log written after a snapshot says, collected without changing
+/// anything.
+///
+/// Collected first and applied second, and only if all of it fit in
+/// [`MAX_TRACKED_TAIL_BYTES`]: the timestamp order of the tail is a recovery
+/// invariant, so a recovery that cannot hold the summary has to read the whole
+/// log instead of applying part of the tail in the order the bytes happen to
+/// lie in.
+struct TailSummary {
+    /// The winning record for each key the tail touched, by timestamp.
+    winners: AHashMap<Vec<u8>, (u64, RecordKind, IndexEntry)>,
+    /// The highest timestamp seen, whether or not its record won.
+    max_ts: u64,
+    /// `(segment, bytes it holds, of which tombstones, read from its first
+    /// byte)`, to publish once the summary is known to be usable.
+    counts: Vec<(u16, u64, u64, bool)>,
+    /// End of the last valid record in the store's last segment, when the scan
+    /// reached it.
+    active_used: Option<u64>,
+}
+
+/// Read the log after `snap` and summarise it, changing nothing.
+///
+/// `None` when the summary would cost more than [`MAX_TRACKED_TAIL_BYTES`]: the
+/// caller then reads the whole log, which needs no summary because it decides
+/// every key from every record it sees.
+fn summarise_snapshot_tail(
+    dir: &Path,
+    snap: &snapshot::Snapshot,
+    read_segments: &[ReadSegment],
+    last_id: Option<u16>,
+) -> std::io::Result<Option<TailSummary>> {
+    let mut winners: AHashMap<Vec<u8>, (u64, RecordKind, IndexEntry)> = AHashMap::new();
+    let mut summary_bytes = 0usize;
+    let mut over_budget = false;
+    let mut max_ts = snap.max_ts;
+    let mut counts = Vec::with_capacity(read_segments.len());
+    let mut active_used = None;
+
+    for seg in read_segments {
+        if seg.id < snap.hwm {
+            // The snapshot covers it, so recovery does not read it and nothing
+            // about what it holds is known: `verified` stays false and the
+            // first reclaim reads it.
+            continue;
+        }
+        let id = seg.id;
+        // Resume at the snapshot's offset, except when the file is shorter than
+        // it claims: a stale or crafted snapshot would otherwise skip real
+        // records. Then the whole segment is read, which also counts every byte
+        // in it rather than only the tail's.
+        let file_len = segment_path(dir, id).metadata().map_or(0, |m| m.len());
+        let resumable = id == snap.hwm && snap.hwm_offset <= file_len;
+        let start = if resumable { snap.hwm_offset } else { 0 };
+        let mut used = 0u64;
+        let mut tombs = 0u64;
+        let mut gate = BatchGate::default();
+        let last_valid = scan_file_from(&seg.file, start, |offset, rec| {
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogRecoveryRecords);
+            max_ts = max_ts.max(rec.ts);
+            let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
+            used = used.saturating_add(padded);
+            if rec.kind == RecordKind::Tombstone {
+                tombs = tombs.saturating_add(padded);
+            }
+            gate.feed(offset, rec, |off, r| {
+                if over_budget {
+                    return;
+                }
+                // The snapshot is an instant: it holds the winning state of
+                // every record stamped before `max_ts`. A record in the tail
+                // older than that is the relocated copy of something already
+                // accounted for, and applying it would undo the snapshot's own
+                // answer - burying a value the snapshot holds, or resurrecting
+                // a key the snapshot has deleted.
+                if r.ts < snap.max_ts {
+                    return;
+                }
+                // Among what came after, the highest timestamp wins, whatever
+                // order the records lie in: two concurrent writes take their
+                // timestamps in one order and reserve their bytes in another.
+                let entry = IndexEntry {
+                    fingerprint: fingerprint(&r.key),
+                    segment_id: id,
+                    _pad: 0,
+                    offset: off as u32,
+                    size: padded_record_size(r.key.len(), r.value.len()) as u32,
+                };
+                match winners.get_mut(&r.key) {
+                    Some(won) => {
+                        if r.ts > won.0 {
+                            *won = (r.ts, r.kind, entry);
+                        }
+                    }
+                    None => {
+                        summary_bytes += tail_summary_cost(r.key.len());
+                        if summary_bytes > MAX_TRACKED_TAIL_BYTES {
+                            over_budget = true;
+                            return;
+                        }
+                        winners.insert(r.key, (r.ts, r.kind, entry));
+                    }
+                }
+            });
+        })?;
+        if over_budget {
+            return Ok(None);
+        }
+        counts.push((id, used, tombs, !resumable));
+        if Some(id) == last_id {
+            active_used = Some(last_valid);
+        }
+    }
+    Ok(Some(TailSummary {
+        winners,
+        max_ts,
+        counts,
+        active_used,
+    }))
 }
 
 /// Value-log handle. Cheap to clone; clones share the same storage.
@@ -377,6 +765,11 @@ impl VLog {
                     id,
                     file: Arc::new(pf),
                     live: Cell::new(0),
+                    used: Cell::new(0),
+                    tombs: Cell::new(0),
+                    // Set by whichever recovery path reads this segment; left
+                    // false for the ones a snapshot lets recovery skip.
+                    verified: Cell::new(false),
                 })
             })
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -407,78 +800,50 @@ impl VLog {
         // What a caller's stamped cache may reuse. Populated only on the
         // snapshot path: without a snapshot there is no stamp to match.
         let mut recovered: Option<RecoveredFrom> = None;
-        if let Some(snap) = snap {
-            // Seed the index from the snapshot, then rescan only the segments
-            // written since (id >= hwm), applying records last-wins.
-            max_ts = snap.max_ts;
-            let (snap_hwm, snap_hwm_offset) = (snap.hwm, snap.hwm_offset);
-            let mut tail_keys = AHashSet::new();
-            let mut tail_bytes = 0usize;
-            let mut tail_overflowed = false;
+        // The snapshot path, but only if the whole tail can be summarised
+        // first: applying part of a tail is applying it in the order the bytes
+        // lie in, and that order is not the one recovery decides by.
+        let mut applied_snapshot = false;
+        if let Some(snap) = snap
+            && let Some(tail) = summarise_snapshot_tail(dir, &snap, &read_segments, last_id)?
+        {
+            max_ts = tail.max_ts;
+            let stamp = (u64::from(snap.hwm), snap.hwm_offset);
             for (key, entry) in snap.entries {
                 index.set(key, entry);
             }
-            for seg in &read_segments {
-                if seg.id < snap.hwm {
-                    continue;
-                }
-                let id = seg.id;
-                // Resume inside the hwm segment instead of restarting it. An
-                // offset past the file (a stale or crafted snapshot) would skip
-                // real records and silently drop keys, so it is clamped to the
-                // file length: worse case we rescan, never under-scan.
-                let start = if id == snap.hwm {
-                    snap.hwm_offset
-                        .min(segment_path(dir, id).metadata().map_or(0, |m| m.len()))
+            // The tail's winners, over the seeded index: a tombstone that
+            // won removes a key the snapshot holds.
+            let mut tail_keys = AHashSet::with_capacity(tail.winners.len());
+            for (key, (_ts, kind, entry)) in tail.winners {
+                if kind == RecordKind::Tombstone {
+                    index.remove(&key);
                 } else {
-                    0
-                };
-                let mut gate = BatchGate::default();
-                let last_valid = scan_file_from(&seg.file, start, |offset, rec| {
-                    skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogRecoveryRecords);
-                    max_ts = max_ts.max(rec.ts);
-                    gate.feed(offset, rec, |off, r| {
-                        if !tail_overflowed {
-                            tail_bytes += r.key.len();
-                            if tail_bytes > MAX_TRACKED_TAIL_BYTES {
-                                tail_overflowed = true;
-                                tail_keys = AHashSet::new();
-                            } else {
-                                tail_keys.insert(r.key.clone());
-                            }
-                        }
-                        if r.kind == RecordKind::Tombstone {
-                            index.remove(&r.key);
-                        } else {
-                            let entry = IndexEntry {
-                                fingerprint: fingerprint(&r.key),
-                                segment_id: id,
-                                _pad: 0,
-                                offset: off as u32,
-                                size: padded_record_size(r.key.len(), r.value.len()) as u32,
-                            };
-                            index.set(r.key, entry);
-                        }
-                    });
-                })?;
-                if Some(id) == last_id {
-                    if !read_only {
-                        seg.file.truncate_sync(last_valid)?;
-                        // Re-arm full capacity (and the fdatasync fast path) on
-                        // the segment that resumes as active.
-                        seg.file.preallocate_sync(max_seg_size)?;
-                        skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogPreallocations);
-                    }
-                    active_used = Some(last_valid);
+                    index.set(key.clone(), entry);
+                }
+                tail_keys.insert(key);
+            }
+            for (id, used, tombs, read_in_full) in tail.counts {
+                if let Some(seg) = read_segments.iter().find(|s| s.id == id) {
+                    seg.used.set(used);
+                    seg.tombs.set(tombs);
+                    seg.verified.set(read_in_full);
                 }
             }
-            if !tail_overflowed {
-                recovered = Some(RecoveredFrom {
-                    stamp: (u64::from(snap_hwm), snap_hwm_offset),
-                    tail_keys,
-                });
+            if let Some(len) = tail.active_used {
+                if !read_only && let Some(seg) = read_segments.last() {
+                    seg.file.truncate_sync(len)?;
+                    // Re-arm full capacity (and the fdatasync fast path) on
+                    // the segment that resumes as active.
+                    seg.file.preallocate_sync(max_seg_size)?;
+                    skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogPreallocations);
+                }
+                active_used = Some(len);
             }
-        } else {
+            recovered = Some(RecoveredFrom { stamp, tail_keys });
+            applied_snapshot = true;
+        }
+        if !applied_snapshot {
             // Full scan: keep the highest-timestamp record per key.
             let mut winners: AHashMap<Vec<u8>, (u64, RecordKind, IndexEntry)> = AHashMap::new();
             for seg in &read_segments {
@@ -487,6 +852,15 @@ impl VLog {
                 let last_valid = scan_file(&seg.file, |offset, rec| {
                     if rec.ts > max_ts {
                         max_ts = rec.ts;
+                    }
+                    // The segment's logical length and its tombstone bytes,
+                    // counted on every path that reads it: a segment whose
+                    // mirror stayed at zero would never be a candidate
+                    // again, and its dead bytes would never come back.
+                    let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
+                    seg.used.set(seg.used.get().saturating_add(padded));
+                    if rec.kind == RecordKind::Tombstone {
+                        seg.tombs.set(seg.tombs.get().saturating_add(padded));
                     }
                     gate.feed(offset, rec, |off, r| {
                         let newer = winners.get(&r.key).is_none_or(|&(wts, _, _)| r.ts > wts);
@@ -502,6 +876,9 @@ impl VLog {
                         }
                     });
                 })?;
+                // Read from the first byte to the last, so what it holds is
+                // established and a reclaim need not read it again to find out.
+                seg.verified.set(true);
                 if Some(id) == last_id {
                     if !read_only {
                         seg.file.truncate_sync(last_valid)?;
@@ -542,6 +919,10 @@ impl VLog {
                 id: 0,
                 file: pf.clone(),
                 live: Cell::new(0),
+                used: Cell::new(0),
+                tombs: Cell::new(0),
+                // Created here and empty: nothing in it is unknown.
+                verified: Cell::new(true),
             });
             (0u16, 0u64, pf)
         };
@@ -565,6 +946,7 @@ impl VLog {
                     size: active_size,
                     committer,
                 }),
+                publication: tokio::sync::RwLock::new(()),
                 rotate_lock: tokio::sync::Mutex::new(()),
                 append_lock: tokio::sync::Mutex::new(()),
                 clock: Cell::new(max_ts + 1),
@@ -761,6 +1143,11 @@ impl VLog {
         tenant: u128,
         disk_limit: Option<u64>,
     ) -> Result<()> {
+        // Held until this function returns, so the timestamp it takes and the
+        // index entry it publishes are one instant as far as a snapshot is
+        // concerned. See `VLogInner::publication`.
+        let _publication = self.inner.publication.read().await;
+
         // Prior on-disk charge for this key, and the prospective new one. Both
         // known without writing.
         let prev = { self.inner.index.borrow().get(key).copied() };
@@ -941,6 +1328,9 @@ impl VLog {
         if pairs.is_empty() {
             return Ok(());
         }
+        // See `VLogInner::publication`: the batch's timestamps and the entries
+        // it publishes are one instant to a snapshot.
+        let _publication = self.inner.publication.read().await;
 
         // Build the contiguous blob: BatchBegin(N) then one Scalar per pair,
         // each with its own increasing timestamp so a repeated key resolves
@@ -955,6 +1345,10 @@ impl VLog {
             RecordKind::BatchBegin,
             self.next_ts(),
         );
+        // The header is a record of the segment like any other: a recovery
+        // scan sees it, so the running length has to count it too or the
+        // mirror would disagree with itself across a restart.
+        let header_padded = u32::try_from(header.len()).expect("padded record fits u32");
         let mut blob = header;
         let mut member_rel: Vec<(u32, u32)> = Vec::with_capacity(pairs.len()); // (rel_offset, padded)
         for (key, value) in pairs {
@@ -1054,6 +1448,9 @@ impl VLog {
             "padded write size must match the blob_len maybe_rotate checked against"
         );
 
+        // The batch header, before its members: it is in the segment, so it
+        // is in the segment's length.
+        self.inc_used(seg_id, header_padded, false);
         // Now durable: apply each member to the index + live-byte bookkeeping.
         // Same steps as `set_scoped`, minus the per-key durability wait
         // (already paid once) and minus the disk accounting, which the
@@ -1066,6 +1463,10 @@ impl VLog {
                 self.dec_live(prev.segment_id, prev.size);
             }
             self.inc_live(seg_id, *padded);
+            // `set_many` writes its batch itself rather than through
+            // `append_raw`, so it keeps the logical length itself too. Its
+            // members are never tombstones.
+            self.inc_used(seg_id, *padded, false);
             index.set(
                 key.to_vec(),
                 IndexEntry {
@@ -1114,6 +1515,10 @@ impl VLog {
     ///
     /// Returns an error on IO failure.
     pub async fn del(&self, key: &[u8], durability: Durability) -> Result<bool> {
+        // See `VLogInner::publication`: the tombstone's timestamp and the
+        // removal from the index are one instant to a snapshot.
+        let _publication = self.inner.publication.read().await;
+
         let prev = { self.inner.index.borrow().get(key).copied() };
         let Some(prev) = prev else {
             return Ok(false);
@@ -1189,6 +1594,11 @@ impl VLog {
         // so before the first roll it saves nothing: the active segment is
         // rescanned in full however recent the snapshot is. `size` is how much
         // of it these entries already cover, and is where recovery resumes.
+        // One instant: no write is between reserving its bytes and publishing
+        // its index entry while this is held, so the mark below covers exactly
+        // the records these entries describe, and every timestamp already
+        // handed out is in them. See `VLogInner::publication`.
+        let capture = self.inner.publication.write().await;
         let (hwm, hwm_offset) = {
             let a = self.inner.active.borrow();
             (a.id, a.size)
@@ -1203,6 +1613,9 @@ impl VLog {
                 .collect()
         };
         let dir = self.inner.dir.clone();
+        // Writing the file is not part of the instant: what the file says is
+        // already decided, so writes can resume while it lands on disk.
+        drop(capture);
         tokio::task::spawn_blocking(move || {
             snapshot::write(&dir, hwm, hwm_offset, max_ts, &entries)
         })
@@ -1278,6 +1691,32 @@ impl VLog {
         }
     }
 
+    /// The segments a reclaim would consider, in the order it would reach
+    /// them, with their open files: what a test needs to name one of them for
+    /// a failpoint keyed by file, without restating the order itself.
+    ///
+    /// These are the candidates, before the reclaim's own survey narrows them
+    /// to the ones actually worth rewriting.
+    ///
+    /// Only compiled for tests. The key a reclaim failpoint takes is the
+    /// address of the file the reclaim is about to unlink, which nothing
+    /// outside this module can otherwise reach. A test reading this before a
+    /// pass sees the plan as it stands then: the pass seals the active segment
+    /// first, which can add one target ahead of these.
+    #[cfg(any(test, feature = "failpoints"))]
+    #[must_use]
+    pub fn reclaim_plan(&self) -> Vec<(u16, Arc<PlatformFile>)> {
+        let segs = self.inner.read_segments.borrow();
+        self.reclaim_targets()
+            .into_iter()
+            .filter_map(|id| {
+                segs.iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (id, s.file.clone()))
+            })
+            .collect()
+    }
+
     /// Number of segment files currently open.
     #[must_use]
     pub fn segment_count(&self) -> usize {
@@ -1343,6 +1782,21 @@ impl VLog {
         )
     }
 
+    /// The hot-key cache's queue state, for the tests that churn it:
+    /// `(tokens, bytes, stale bytes, stale ceiling)`.
+    #[cfg(test)]
+    fn cache_queue_state(&self) -> (usize, usize, usize, usize) {
+        self.inner.cache.borrow().queue_state()
+    }
+
+    /// Replace the hot-key cache with a small one, so a test reaches the
+    /// ceiling on stale queue storage in seconds rather than in half a million
+    /// writes. Drops whatever was cached, which a test does not mind.
+    #[cfg(test)]
+    fn shrink_cache_for_test(&self, budget_bytes: usize) {
+        *self.inner.cache.borrow_mut() = S3Fifo::new(budget_bytes);
+    }
+
     /// Total `pread` calls across all segments; a cache-effectiveness stat.
     /// The recovery scan uses synchronous reads and is not counted.
     #[must_use]
@@ -1359,36 +1813,50 @@ impl VLog {
 
     /// Pick a non-active segment whose live-bytes ratio is below `threshold`.
     ///
-    /// `total` below reads `s.file.size()`, the segment's on-disk length. A
-    /// sealed segment that was preallocated to `max_seg_size` while it was
-    /// still active (see `maybe_rotate`) keeps reporting `max_seg_size` here
-    /// forever - rotation never truncates it back down (that would race an
-    /// in-flight write still landing through the old committer). This makes
-    /// `total` an over-estimate for a segment that rotated out before
-    /// filling up, which under-estimates its live ratio and biases toward
-    /// compacting it *sooner* than strictly necessary - never later, so
-    /// never a correctness issue, only a small efficiency one that a
-    /// completed compaction (which deletes the source file outright)
-    /// resolves anyway.
-    #[must_use]
+    /// Measured against the segment's LOGICAL length - the bytes appended to
+    /// it - and not against its file length, which after preallocation is the
+    /// rotation cap and stays there. Dividing by the cap made a nearly empty
+    /// segment look mostly dead however live it was, so a segment holding
+    /// nothing but live records was picked, found to have nothing to recover,
+    /// left alone, and picked again on the next tick, for ever - with the
+    /// segments behind it never reached.
+    ///
+    /// Tombstones count as unrecoverable here: while the key stays deleted a
+    /// compaction has to carry the tombstone forward, so it cannot give those
+    /// bytes back either.
+    ///
+    /// A segment this process has not read has no ratio to measure. One of
+    /// them is offered when nothing else qualifies: compacting it reads it,
+    /// which is what establishes the numbers, so a store that came up from a
+    /// snapshot learns what its old segments hold over a few ticks instead of
+    /// staying blind to them until an erasure.
     pub fn pick_compaction_candidate(&self, threshold: f64) -> Option<u16> {
         let active_id = self.inner.active.borrow().id;
         let segs = self.inner.read_segments.borrow();
+        let mut unread = None;
         for s in segs.iter() {
             if s.id == active_id {
                 continue;
             }
-            let total = s.file.size().unwrap_or(0);
-            if total == 0 {
+            if !s.verified.get() {
+                unread = unread.or(Some(s.id));
                 continue;
             }
+            let used = s.used.get();
+            if used == 0 {
+                continue;
+            }
+            let unrecoverable = s.live.get().saturating_add(s.tombs.get());
+            if unrecoverable >= used {
+                continue; // nothing in it can be given back
+            }
             #[allow(clippy::cast_precision_loss)]
-            let ratio = s.live.get() as f64 / total as f64;
+            let ratio = unrecoverable as f64 / used as f64;
             if ratio < threshold {
                 return Some(s.id);
             }
         }
-        None
+        unread
     }
 
     /// Compact one segment if any is below the live-ratio threshold.
@@ -1401,8 +1869,15 @@ impl VLog {
     pub async fn maybe_compact(&self) -> Result<Option<u16>> {
         match self.pick_compaction_candidate(COMPACTION_LIVE_RATIO) {
             Some(id) => {
-                self.compact_segment(id).await?;
-                Ok(Some(id))
+                // `Some` means a segment is gone. A segment that turned out
+                // to have nothing to recover was read and left alone, and
+                // reporting that as a compaction would count a run that did
+                // not happen.
+                // Its own tally: one segment, and not a reclaim, so the
+                // reclaim counters are not about it.
+                let mut tally = ReclaimTally::compaction();
+                let work = self.compact_segment_counted(id, &mut tally).await?;
+                Ok(work.reclaimed_source.then_some(id))
             }
             None => Ok(None),
         }
@@ -1419,6 +1894,14 @@ impl VLog {
     /// erasure-with-guarantee (GDPR): after it returns, no tombstoned value
     /// remains on disk.
     ///
+    /// It reads more than it gives back, for two reasons worth knowing before
+    /// calling it on a schedule. Every segment holding a tombstone is read:
+    /// only the newest tombstone of a key keeps anything buried, and which of
+    /// two is the newest is a fact about two segments. And every segment a
+    /// recovery snapshot let the open skip is read the first time, because
+    /// what those hold was never established. Both readings are reported in
+    /// [`ReclaimStats::scanned_bytes`].
+    ///
     /// Store-wide, not scoped: a segment interleaves every tenant's records in
     /// write order, so "reclaim only tenant T" is not expressible at this
     /// layer. Reclaiming other tenants' already-dead bytes too is harmless.
@@ -1429,34 +1912,145 @@ impl VLog {
     ///
     /// Returns an error on IO failure.
     pub async fn reclaim_all_dead(&self) -> Result<u64> {
+        Ok(self.reclaim_all_dead_stats().await?.reclaimed_bytes)
+    }
+
+    /// [`reclaim_all_dead`](Self::reclaim_all_dead), with a receipt for the
+    /// physical work it did rather than only the bytes it gave back.
+    ///
+    /// The freed bytes are not the cost. The work is proportional to the
+    /// segments that had to be read and rewritten, which is why the receipt
+    /// names all three: see [`ReclaimStats`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IO failure. A failure part way through is an
+    /// error and not a receipt: the segments finished before it stay
+    /// finished, because they really were, but no caller is handed an `Ok`
+    /// describing a reclaim that did not complete.
+    pub async fn reclaim_all_dead_stats(&self) -> Result<ReclaimStats> {
         // Seal the active segment so its own dead bytes become compactable
         // (the active segment is never a compaction candidate). A huge
         // `incoming` forces the rotation unless the active is empty, in which
         // case it holds nothing to reclaim anyway.
         self.maybe_rotate(self.inner.max_seg_size).await?;
 
-        // Snapshot the targets up front - sealed segments with any dead byte -
-        // so freshly written relocation segments are never re-picked and the
-        // loop cannot diverge.
-        let targets: Vec<(u16, u64)> = {
-            let active_id = self.inner.active.borrow().id;
-            let segs = self.inner.read_segments.borrow();
-            segs.iter()
-                .filter(|s| s.id != active_id)
-                .filter_map(|s| {
-                    let total = s.file.size().unwrap_or(0);
-                    let dead = total.saturating_sub(s.live.get());
-                    (total > 0 && dead > 0).then_some((s.id, dead))
-                })
-                .collect()
-        };
+        // The targets are fixed up front, so segments written by this pass's
+        // own relocations are never picked and the loop cannot diverge.
+        let targets = self.reclaim_targets();
+        let mut tally = ReclaimTally::reclaim();
 
-        let mut freed = 0u64;
-        for (id, dead) in targets {
-            self.compact_segment(id).await?;
-            freed += dead;
+        // First pass over them: read, and decide nothing yet.
+        //
+        // Which of two tombstones for one key keeps it buried is the one with
+        // the higher timestamp, and that is a fact about two segments: a
+        // decision taken while rewriting would have already carried the older
+        // one forward by the time it met the newer, and keeping both would
+        // never converge. So every target is read first, every tombstone
+        // noted, and only then is anything written. What this establishes also
+        // corrects each segment's own counts, which is why the list below is
+        // exact where the one above could only be a guess.
+        let mut rewrite = Vec::with_capacity(targets.len());
+        for &id in &targets {
+            // Only where a tombstone may be. A segment this process has read,
+            // and read no tombstone in, has nothing to compare against
+            // anything else: its own counts already say whether it holds dead
+            // bytes, and reading it twice would buy nothing.
+            if self.may_hold_a_tombstone(id) {
+                if self.survey_segment(id, &mut tally)? {
+                    rewrite.push(id);
+                }
+            } else {
+                rewrite.push(id);
+            }
         }
-        Ok(freed)
+        // A segment whose own contents looked settled but which holds a
+        // tombstone a higher-timestamped one supersedes has bytes to give back
+        // after all.
+        for &id in &targets {
+            if !rewrite.contains(&id) && tally.superseded_segments().contains(&id) {
+                rewrite.push(id);
+            }
+        }
+        rewrite.sort_unstable_by(|a, b| b.cmp(a));
+
+        for id in rewrite {
+            // Each segment records its own work as it goes, so an error here
+            // leaves the reads and writes that really happened counted, and
+            // returns no receipt for them.
+            self.compact_segment_counted(id, &mut tally).await?;
+        }
+        Ok(tally.stats)
+    }
+
+    /// Could this segment hold a tombstone?
+    ///
+    /// True when it does, and true when this process has not read it and so
+    /// cannot say. False only for a segment whose records this process has
+    /// counted and found none among them.
+    fn may_hold_a_tombstone(&self, seg_id: u16) -> bool {
+        self.inner
+            .read_segments
+            .borrow()
+            .iter()
+            .find(|s| s.id == seg_id)
+            .is_none_or(|s| !s.verified.get() || s.tombs.get() > 0)
+    }
+
+    /// Read one segment to learn what it holds, writing nothing.
+    ///
+    /// Establishes the segment's own counts from the records that are really
+    /// there, notes every tombstone of a still-deleted key in `tally`, and
+    /// answers whether anything in it can be given back on what this segment
+    /// alone shows: a record that is no longer the live copy of its key, or a
+    /// tombstone whose key has come back. Whether one of its tombstones is
+    /// superseded by a higher-timestamped one elsewhere is not knowable here,
+    /// and the caller asks `tally` about that once every segment is surveyed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IO failure.
+    fn survey_segment(&self, seg_id: u16, tally: &mut ReclaimTally) -> Result<bool> {
+        let file = {
+            let segs = self.inner.read_segments.borrow();
+            segs.iter().find(|s| s.id == seg_id).map(|s| s.file.clone())
+        };
+        let Some(file) = file else {
+            return Ok(false); // already gone
+        };
+        let mut used = 0u64;
+        let mut tombs = 0u64;
+        let mut recoverable = false;
+        {
+            let index = self.inner.index.borrow();
+            scan_file(&file, |off, rec| {
+                let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
+                used = used.saturating_add(padded);
+                if rec.kind == RecordKind::Tombstone {
+                    tombs = tombs.saturating_add(padded);
+                    match index.get(&rec.key) {
+                        // The key came back: this tombstone buries nothing.
+                        Some(_) => recoverable = true,
+                        None => tally.note_tombstone(&rec.key, rec.ts, seg_id, off),
+                    }
+                } else if !index_points_at(&index, &rec.key, seg_id, off) {
+                    recoverable = true;
+                }
+            })?;
+        }
+        if let Some(seg) = self
+            .inner
+            .read_segments
+            .borrow()
+            .iter()
+            .find(|s| s.id == seg_id)
+        {
+            seg.used.set(used);
+            seg.tombs.set(tombs);
+            seg.verified.set(true);
+        }
+        tally.read(used);
+        Ok(recoverable)
     }
 
     /// Compact `seg_id`: relocate its still-live records into the active
@@ -1475,24 +2069,163 @@ impl VLog {
     ///
     /// Returns an error on IO failure.
     pub async fn compact_segment(&self, seg_id: u16) -> Result<usize> {
+        let mut tally = ReclaimTally::compaction();
+        Ok(self
+            .compact_segment_counted(seg_id, &mut tally)
+            .await?
+            .moved_records)
+    }
+
+    /// [`compact_segment`](Self::compact_segment), with the bytes it wrote as
+    /// well as the records it moved.
+    /// The sealed segments a reclaim would read, in the order it reads them,
+    /// decided from what each one holds and what is known to be unrecoverable
+    /// in it: live records, and tombstones the index still needs.
+    ///
+    /// No file is read to decide, and a segment with nothing recoverable is
+    /// not read at all. That is what makes a reclaim cost the segments that
+    /// hold dead records rather than every segment in the store.
+    fn reclaim_targets(&self) -> Vec<u16> {
+        let active_id = self.inner.active.borrow().id;
+        let segs = self.inner.read_segments.borrow();
+        let mut ids: Vec<u16> = segs
+            .iter()
+            .filter(|s| s.id != active_id)
+            .filter(|s| {
+                // Not read yet, so its numbers mean nothing and the only way
+                // to know what it holds is to read it.
+                if !s.verified.get() {
+                    return true;
+                }
+                let used = s.used.get();
+                if used == 0 {
+                    return false;
+                }
+                if s.live.get().saturating_add(s.tombs.get()) < used {
+                    return true;
+                }
+                // It holds a tombstone. Whether that tombstone is the newest
+                // one for its key, or a leftover a newer one has already
+                // buried, is a fact about two segments, and no number kept on
+                // this one can answer it: the pass reads them and compares.
+                s.tombs.get() > 0
+            })
+            .map(|s| s.id)
+            .collect();
+        // Newest first, stated rather than inherited from whatever order the
+        // inventory happens to be in. Nothing depends on it any more - which
+        // tombstone of a key to keep is settled by timestamp, before any of
+        // this is rewritten - but a fixed order makes a pass that stops part
+        // way leave a predictable store behind.
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        ids
+    }
+
+    /// `tally` is what the caller is keeping across segments: the tombstones
+    /// already kept, the receipt so far, and whether the reclaim counters are
+    /// about this work. It is recorded into as the work happens, not at the
+    /// end, so a failure part way leaves what was really done counted.
+    async fn compact_segment_counted(
+        &self,
+        seg_id: u16,
+        tally: &mut ReclaimTally,
+    ) -> Result<CompactionWork> {
         if self.inner.active.borrow().id == seg_id {
-            return Ok(0); // never compact the segment being appended to
+            return Ok(CompactionWork::default()); // never compact the segment being appended to
         }
         let file = {
             let segs = self.inner.read_segments.borrow();
             segs.iter().find(|s| s.id == seg_id).map(|s| s.file.clone())
         };
         let Some(file) = file else {
-            return Ok(0); // already gone
+            return Ok(CompactionWork::default()); // already gone
         };
         // Telemetry: track that this compaction is in flight from now
         // until any return path. The RAII guard handles the `--` side
         // for all early returns and the normal end.
         let _gauge = InFlightCompaction::start();
 
-        // Scan the source segment fully (synchronous reads).
+        // Scan the source segment fully (synchronous reads). The padded
+        // sizes are summed here: this is what the segment holds, and what
+        // this compaction therefore had to read. The file's own length is
+        // the preallocated cap and says nothing about its contents.
         let mut records: Vec<(u64, Record)> = Vec::new();
-        scan_file(&file, |off, rec| records.push((off, rec)))?;
+        let mut source_bytes = 0u64;
+        let mut tombstone_bytes = 0u64;
+        scan_file(&file, |off, rec| {
+            let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
+            source_bytes = source_bytes.saturating_add(padded);
+            if rec.kind == RecordKind::Tombstone {
+                tombstone_bytes = tombstone_bytes.saturating_add(padded);
+            }
+            records.push((off, rec));
+        })?;
+        // What the segment holds, now established by reading it rather than
+        // carried over from anywhere. A segment that came up unverified stops
+        // being a candidate on every pass from here on, and one whose numbers
+        // had drifted gets them back.
+        if let Some(seg) = self
+            .inner
+            .read_segments
+            .borrow()
+            .iter()
+            .find(|s| s.id == seg_id)
+        {
+            seg.used.set(source_bytes);
+            seg.tombs.set(tombstone_bytes);
+            seg.verified.set(true);
+        }
+        tally.read(source_bytes);
+
+        // Nothing to recover, nothing to do. A segment whose every record is
+        // still the live copy of its key would be read, written out again
+        // byte for byte and unlinked, to give back nothing: the same bytes in
+        // a different file. Deciding it here, before any write, is what makes
+        // a reclaim cost the segments that hold dead records rather than
+        // every segment in the store. Classifying costs no IO - the scan is
+        // already done and the index is in memory.
+        // Which tombstones this segment has to carry forward, by offset.
+        //
+        // A tombstone is needed only while its key stays deleted, and then only
+        // the one with the highest timestamp for that key: recovery keeps the
+        // highest-timestamped record of a key, so that one buries every older
+        // record of it and the ones before it bury nothing.
+        //
+        // The timestamps are noted first and the decision taken after, because
+        // a segment can hold several tombstones of one key and the highest is
+        // not the last one read. In a full reclaim the survey has already noted
+        // every tombstone in the store, so this adds nothing and the answer is
+        // store-wide; on its own, this segment is all a lone compaction knows,
+        // and keeping the highest within it is still safe.
+        let carry: AHashSet<u64> = {
+            let index = self.inner.index.borrow();
+            for (off, rec) in records.iter() {
+                if rec.kind == RecordKind::Tombstone && index.get(&rec.key).is_none() {
+                    tally.note_tombstone(&rec.key, rec.ts, seg_id, *off);
+                }
+            }
+            records
+                .iter()
+                .filter(|(off, rec)| {
+                    rec.kind == RecordKind::Tombstone
+                        && index.get(&rec.key).is_none()
+                        && tally.is_kept_tombstone(&rec.key, rec.ts, seg_id, *off)
+                })
+                .map(|(off, _)| *off)
+                .collect()
+        };
+
+        let nothing_recoverable = records.iter().all(|(off, rec)| {
+            if rec.kind == RecordKind::Tombstone {
+                // Carried forward byte for byte, so it gives nothing back.
+                carry.contains(off)
+            } else {
+                self.index_points_at(&rec.key, seg_id, *off)
+            }
+        });
+        if nothing_recoverable {
+            return Ok(CompactionWork::default());
+        }
 
         let mut moved = 0usize;
         // Track padded bytes relocated during this compaction run so we can
@@ -1509,14 +2242,15 @@ impl VLog {
         // and each record touches only its own key's index entry, so distinct
         // records never collide. Bound so a single compaction cannot swamp the
         // committer past what ordinary write traffic drives.
+        let carry = &carry;
         let outcomes: Vec<RelocOutcome> = stream::iter(records)
             .map(|(offset, rec)| async move {
                 if rec.kind == RecordKind::Tombstone {
-                    // Carry the tombstone forward only while the key stays
-                    // deleted. A concurrent re-SET (higher timestamp) wins on
-                    // recovery, so a stale carried tombstone cannot resurrect.
-                    if self.inner.index.borrow().get(&rec.key).is_none() {
-                        let (nseg, _, _) = self
+                    // Decided before any write, above: one answer, read
+                    // both by the classification and by the relocation here,
+                    // so the two can never disagree about a record.
+                    if carry.contains(&offset) {
+                        let (nseg, _, npad) = self
                             .append_raw(
                                 &rec.key,
                                 b"",
@@ -1528,7 +2262,11 @@ impl VLog {
                         let dest_file = self.segment_file(nseg).ok_or(Error::InvalidRecord {
                             msg: "relocation target segment vanished mid-write",
                         })?;
-                        return Ok(Some((nseg, dest_file, 0u32, false)));
+                        // Its real padded size: a carried tombstone is a
+                        // record written to the destination, and a receipt
+                        // that called it zero would understate what the
+                        // reclaim wrote.
+                        return Ok(Some((nseg, dest_file, npad, false)));
                     }
                     return Ok(None);
                 }
@@ -1616,34 +2354,59 @@ impl VLog {
         // Telemetry: amount of live data the compaction moved across to
         // new segments. Ticked once per successful run.
         skeg_telemetry::add_counter(skeg_telemetry::Counter::CompactionBytesTotal, moved_bytes);
+        // Written and durable. Recorded here rather than after the unlink: if
+        // the unlink fails, these bytes were still written, and a cost report
+        // that omitted them would understate the work by a whole segment.
+        tally.wrote(moved_bytes);
 
-        self.inner
-            .read_segments
-            .borrow_mut()
-            .retain(|s| s.id != seg_id);
-        // Tolerate an already-removed file: `compact_segment` now has two
-        // callers on the same store (the background maintenance loop and
-        // `reclaim_all_dead`). They interleave at the `await`s above, so both
-        // can pass the `find` guard on the same seg_id with a cloned file
-        // handle, relocate its records (harmless - the recheck-CAS dedups), and
-        // then both reach here. The second unlink would be `ENOENT`; that is the
-        // work already done, not an error.
-        match std::fs::remove_file(segment_path(&self.inner.dir, seg_id)) {
+        // Unlinked BEFORE it leaves the inventory. An unlink that fails for
+        // any reason other than "already gone" leaves the segment exactly as
+        // it was - on disk, in the inventory, and so tried again by a later
+        // pass - whereas taking it out first would hide a file that is still
+        // there from every pass after this one, which would then report
+        // success over data nothing had removed. A reader that still finds
+        // it in the inventory in between is fine: an open descriptor
+        // outlives the unlink.
+        //
+        // An already-removed file is tolerated: `compact_segment` has two
+        // callers on one store (the maintenance loop and `reclaim_all_dead`)
+        // and they interleave at the awaits above, so both can relocate the
+        // same segment's records - harmless, the recheck-CAS dedups - and
+        // both reach here. The second unlink is `ENOENT`: work already done,
+        // not a failure.
+        //
+        // A test makes this unlink fail, which is the failure the order
+        // exists for.
+        let unlinked = if crate::failpoint::reclaim_hit(
+            crate::failpoint::ReclaimFailpoint::SourceUnlink,
+            crate::failpoint::file_key(&file),
+        ) {
+            Err(std::io::Error::other("reclaim failpoint: unlink refused"))
+        } else {
+            std::fs::remove_file(segment_path(&self.inner.dir, seg_id))
+        };
+        match unlinked {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        self.inner
+            .read_segments
+            .borrow_mut()
+            .retain(|s| s.id != seg_id);
         // Any existing snapshot may reference the now-removed segment.
         let _ = snapshot::remove(&self.inner.dir);
-        Ok(moved)
+        // The source is gone, so now the segment is finished and its dead
+        // bytes are given back.
+        tally.completed(source_bytes, moved_bytes);
+        Ok(CompactionWork {
+            reclaimed_source: true,
+            moved_records: moved,
+        })
     }
 
     fn index_points_at(&self, key: &[u8], seg_id: u16, offset: u64) -> bool {
-        self.inner
-            .index
-            .borrow()
-            .get(key)
-            .is_some_and(|e| e.segment_id == seg_id && u64::from(e.offset) == offset)
+        index_points_at(&self.inner.index.borrow(), key, seg_id, offset)
     }
 
     // ── Internals ─────────────────────────────────────────────────────────────
@@ -1691,6 +2454,10 @@ impl VLog {
             (a.committer.clone(), a.id)
         };
         let (offset, padded) = committer.append(encoded, durability).await?;
+        // Every append goes through here, so this is where a segment's
+        // logical length is kept: one place, and a new caller cannot forget
+        // it.
+        self.inc_used(seg_id, padded, kind == RecordKind::Tombstone);
         Ok((seg_id, offset as u32, padded))
     }
 
@@ -1709,6 +2476,25 @@ impl VLog {
             .iter()
             .find(|s| s.id == seg_id)
             .map(|s| s.file.clone())
+    }
+
+    /// Record `bytes` appended to `seg_id`, and whether they are a
+    /// tombstone's. Called wherever a record is appended, beside
+    /// [`inc_live`](Self::inc_live) - which counts only the ones the index
+    /// points at.
+    fn inc_used(&self, seg_id: u16, bytes: u32, tombstone: bool) {
+        if let Some(s) = self
+            .inner
+            .read_segments
+            .borrow()
+            .iter()
+            .find(|s| s.id == seg_id)
+        {
+            s.used.set(s.used.get().saturating_add(u64::from(bytes)));
+            if tombstone {
+                s.tombs.set(s.tombs.get().saturating_add(u64::from(bytes)));
+            }
+        }
     }
 
     fn inc_live(&self, seg_id: u16, bytes: u32) {
@@ -1795,6 +2581,11 @@ impl VLog {
             id: new_id,
             file: pf,
             live: Cell::new(0),
+            used: Cell::new(0),
+            tombs: Cell::new(0),
+            // Empty, and everything appended to it from here on is counted as
+            // it is written.
+            verified: Cell::new(true),
         });
         // VlogSegmentsLive + VlogTotalBytes are refreshed from the
         // server's STATS handler, which has cheap access to both via
@@ -2062,6 +2853,322 @@ mod tests {
             v.get(b"k7").await.unwrap().as_deref(),
             Some(b"v2".as_slice()),
             "an overwrite after the snapshot must win over the snapshot entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_tail_does_not_lose_a_set_followed_by_an_older_relocated_tombstone() {
+        let dir = TempDir::new().unwrap();
+        {
+            let v = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+            v.set(b"subject", b"old", Durability::Kernel).await.unwrap();
+            assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+            v.flush().await.unwrap();
+            let tombstones = tombstones_for(&v, b"subject");
+            assert_eq!(tombstones.len(), 1, "the fixture needs one old tombstone");
+            let old_tombstone_ts = tombstones[0];
+
+            v.write_snapshot().await.unwrap();
+            assert_eq!(v.get(b"subject").await.unwrap(), None);
+
+            v.set(b"subject", b"new-value", Durability::Kernel)
+                .await
+                .unwrap();
+            v.append_raw(
+                b"subject",
+                b"",
+                RecordKind::Tombstone,
+                old_tombstone_ts,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            v.flush().await.unwrap();
+            assert_eq!(
+                v.get(b"subject").await.unwrap().as_deref(),
+                Some(b"new-value".as_slice()),
+                "relocating an old tombstone does not change the live index"
+            );
+        }
+
+        let recovered = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+        assert!(
+            recovered.recovered_from().is_some(),
+            "the fixture must exercise snapshot-tail recovery"
+        );
+        assert_eq!(
+            recovered.get(b"subject").await.unwrap().as_deref(),
+            Some(b"new-value".as_slice()),
+            "timestamp order must beat physical relocation order in the snapshot tail"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_tail_does_not_let_an_old_relocation_override_a_snapshotted_set() {
+        let dir = TempDir::new().unwrap();
+        {
+            let v = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+            v.set(b"subject", b"old", Durability::Kernel).await.unwrap();
+            assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+            v.flush().await.unwrap();
+            let tombstones = tombstones_for(&v, b"subject");
+            assert_eq!(tombstones.len(), 1, "the fixture needs one old tombstone");
+            let old_tombstone_ts = tombstones[0];
+
+            v.set(b"subject", b"new-value", Durability::Kernel)
+                .await
+                .unwrap();
+            v.write_snapshot().await.unwrap();
+            assert_eq!(
+                v.get(b"subject").await.unwrap().as_deref(),
+                Some(b"new-value".as_slice()),
+                "the snapshot must contain the replacement value"
+            );
+
+            v.append_raw(
+                b"subject",
+                b"",
+                RecordKind::Tombstone,
+                old_tombstone_ts,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            v.flush().await.unwrap();
+            assert_eq!(
+                v.get(b"subject").await.unwrap().as_deref(),
+                Some(b"new-value".as_slice()),
+                "finishing an old relocation does not change the live index"
+            );
+        }
+
+        let recovered = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+        assert!(
+            recovered.recovered_from().is_some(),
+            "the fixture must exercise snapshot-tail recovery"
+        );
+        assert_eq!(
+            recovered.get(b"subject").await.unwrap().as_deref(),
+            Some(b"new-value".as_slice()),
+            "an older tail relocation must not override a value already in the snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_tail_does_not_resurrect_a_deleted_snapshotted_key() {
+        let dir = TempDir::new().unwrap();
+        {
+            let v = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+            v.set(b"subject", b"old-value", Durability::Kernel)
+                .await
+                .unwrap();
+            v.flush().await.unwrap();
+            let scalars = timestamps_for(&v, b"subject", RecordKind::Scalar);
+            assert_eq!(scalars.len(), 1, "the fixture needs one old value");
+            let old_value_ts = scalars[0];
+
+            assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+            v.write_snapshot().await.unwrap();
+            assert_eq!(v.get(b"subject").await.unwrap(), None);
+
+            v.append_raw(
+                b"subject",
+                b"old-value",
+                RecordKind::Scalar,
+                old_value_ts,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            v.flush().await.unwrap();
+            assert_eq!(
+                v.get(b"subject").await.unwrap(),
+                None,
+                "finishing an old relocation does not change the live index"
+            );
+        }
+
+        let recovered = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+        assert!(
+            recovered.recovered_from().is_some(),
+            "the fixture must exercise snapshot-tail recovery"
+        );
+        assert_eq!(
+            recovered.get(b"subject").await.unwrap(),
+            None,
+            "an older tail relocation must not resurrect a key deleted in the snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_tail_is_applied_by_timestamp_when_the_positions_disagree() {
+        // Two writes take their timestamps in one critical section and reserve
+        // their bytes in another, with an await between, so the record with the
+        // higher timestamp can sit at the lower offset. Replaying the tail by
+        // position would then let the older write win.
+        let dir = TempDir::new().unwrap();
+        {
+            let v = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+            v.set(b"subject", b"before", Durability::Kernel)
+                .await
+                .unwrap();
+            v.write_snapshot().await.unwrap();
+
+            // Both after the snapshot, so both are the tail's own business;
+            // the higher timestamp is written first, at the lower offset.
+            let base = v.inner.clock.get();
+            v.append_raw(
+                b"subject",
+                b"winner",
+                RecordKind::Scalar,
+                base + 5,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            v.append_raw(
+                b"subject",
+                b"loser",
+                RecordKind::Scalar,
+                base + 1,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            v.flush().await.unwrap();
+        }
+
+        let recovered = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+        assert!(
+            recovered.recovered_from().is_some(),
+            "the fixture must exercise snapshot-tail recovery"
+        );
+        assert_eq!(
+            recovered.get(b"subject").await.unwrap().as_deref(),
+            Some(b"winner".as_slice()),
+            "the tail is applied by timestamp, not by the order the bytes landed in"
+        );
+    }
+
+    #[test]
+    fn the_tail_summary_ceiling_counts_entries_and_not_only_key_bytes() {
+        // One huge key is the obvious way over the ceiling; a few million tiny
+        // ones are the quiet way, and a limit expressed in key bytes alone
+        // would not see them. Both copies of the key are charged, because both
+        // structures hold one.
+        assert_eq!(
+            tail_summary_cost(0),
+            TAIL_SUMMARY_OVERHEAD,
+            "an empty key still costs an entry"
+        );
+        assert_eq!(
+            tail_summary_cost(10) - tail_summary_cost(0),
+            20,
+            "a key's bytes are held twice, so they are charged twice"
+        );
+        let tiny_keys_that_fit = MAX_TRACKED_TAIL_BYTES / tail_summary_cost(8);
+        assert!(
+            tiny_keys_that_fit < 500_000,
+            "eight-byte keys must run out of ceiling within a bounded count, \
+             got {tiny_keys_that_fit}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_untrackable_snapshot_tail_falls_back_without_losing_timestamp_order() {
+        // Timestamp ordering is a recovery invariant, not merely metadata for
+        // reusing a derived cache. Crossing the tail-key tracking ceiling may
+        // disable `RecoveredFrom`, but it must not make physical record order
+        // authoritative again.
+        let dir = TempDir::new().unwrap();
+        let max_segment = (MAX_TRACKED_TAIL_BYTES as u64) + (16 << 20);
+        {
+            let v = VLog::open_with_max_segment(dir.path(), max_segment)
+                .await
+                .unwrap();
+            v.set(b"subject", b"before", Durability::Kernel)
+                .await
+                .unwrap();
+            v.write_snapshot().await.unwrap();
+
+            let base = v.inner.clock.get();
+            v.append_raw(
+                b"subject",
+                b"winner",
+                RecordKind::Scalar,
+                base + 2,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+
+            // One unrelated key is enough to cross the bounded tail-key
+            // budget. Its contents are deliberately repetitive so the test
+            // allocates only the storage needed to exercise the real limit.
+            let untrackable = vec![b'x'; MAX_TRACKED_TAIL_BYTES + 1];
+            v.append_raw(
+                &untrackable,
+                b"",
+                RecordKind::Scalar,
+                base + 3,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            v.append_raw(
+                b"subject",
+                b"loser",
+                RecordKind::Scalar,
+                base + 1,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            v.flush().await.unwrap();
+        }
+
+        let recovered = VLog::open_with_max_segment(dir.path(), max_segment)
+            .await
+            .unwrap();
+        assert!(
+            recovered.recovered_from().is_none(),
+            "the tail is over the bound, so derived cache reuse must be disabled"
+        );
+        assert_eq!(
+            recovered.get(b"subject").await.unwrap().as_deref(),
+            Some(b"winner".as_slice()),
+            "exceeding the tracking bound must fall back safely, not replay by position"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_does_not_cover_a_concurrent_set_before_it_reaches_the_index() {
+        let dir = TempDir::new().unwrap();
+        {
+            let v = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+            let (set, snapshot) = tokio::join!(
+                v.set(b"subject", b"new-value", Durability::Kernel),
+                v.write_snapshot(),
+            );
+            set.unwrap();
+            snapshot.unwrap();
+            v.flush().await.unwrap();
+            assert_eq!(
+                v.get(b"subject").await.unwrap().as_deref(),
+                Some(b"new-value".as_slice()),
+                "the acknowledged set must be visible before the simulated crash"
+            );
+        }
+
+        let recovered = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+        assert!(
+            recovered.recovered_from().is_some(),
+            "the fixture must exercise snapshot recovery"
+        );
+        assert_eq!(
+            recovered.get(b"subject").await.unwrap().as_deref(),
+            Some(b"new-value".as_slice()),
+            "a snapshot must not skip a concurrent write absent from its index entries"
         );
     }
 
@@ -2890,6 +3997,1164 @@ mod tests {
         assert_eq!(v.len(), 1, "only the survivor");
     }
 
+    /// Segment ids currently open, for a test that has to name one.
+    fn segment_ids(v: &VLog) -> Vec<u16> {
+        let mut ids: Vec<u16> = v
+            .inner
+            .read_segments
+            .borrow()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The open file of segment `id`, so a test can arm a failpoint keyed on
+    /// it.
+    fn segment_file_of(v: &VLog, id: u16) -> Arc<PlatformFile> {
+        v.inner
+            .read_segments
+            .borrow()
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.file.clone())
+            .expect("segment is open")
+    }
+
+    /// The sealed segments holding something a reclaim can give back: a
+    /// record that is no longer the live copy of its key, or a tombstone
+    /// whose key has come back to life. A tombstone still needed is carried
+    /// forward byte for byte, so it is not something to give back.
+    fn segments_a_reclaim_rewrites(v: &VLog) -> Vec<u16> {
+        let active = v.inner.active.borrow().id;
+        let sealed: Vec<u16> = {
+            let segs = v.inner.read_segments.borrow();
+            let mut ids: Vec<u16> = segs
+                .iter()
+                .filter(|s| s.id != active && s.used.get() > 0)
+                .map(|s| s.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        sealed
+            .into_iter()
+            .filter(|&id| {
+                let file = segment_file_of(v, id);
+                let mut recoverable = false;
+                scan_file(&file, |off, rec| {
+                    let gives_back = if rec.kind == RecordKind::Tombstone {
+                        v.inner.index.borrow().get(&rec.key).is_some()
+                    } else {
+                        !v.index_points_at(&rec.key, id, off)
+                    };
+                    recoverable |= gives_back;
+                })
+                .expect("scan");
+                recoverable
+            })
+            .collect()
+    }
+
+    /// A store of two-record segments: each one holds a key that stays live
+    /// and a key that does not, so a reclaim of it has both something to
+    /// give back and something to write out again. Returns the store and the
+    /// segments the reclaim will rewrite.
+    async fn segments_with_live_and_dead(dir: &std::path::Path) -> (VLog, Vec<u16>) {
+        // Two records per segment: a record of this size pads to 128 bytes.
+        let v = VLog::open_with_max_segment(dir, 256).await.unwrap();
+        let value = b"a-value-of-known-length";
+        for i in 0..4u32 {
+            v.set(format!("keep{i}").as_bytes(), value, Durability::Kernel)
+                .await
+                .unwrap();
+            v.set(format!("drop{i}").as_bytes(), value, Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        // Overwrite the `drop` keys: their first copies are dead bytes
+        // sitting beside live ones.
+        for i in 0..4u32 {
+            v.set(
+                format!("drop{i}").as_bytes(),
+                b"a-longer-replacement-value",
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+        }
+        v.flush().await.unwrap();
+        let targets = segments_a_reclaim_rewrites(&v);
+        (v, targets)
+    }
+
+    #[tokio::test]
+    async fn reclaim_reports_the_physical_work_it_did() {
+        // The bytes freed are not the cost: the work is reading segments that
+        // hold a dead record and writing their live records out again. The
+        // receipt names what was read, what was written, and what came back.
+        let dir = TempDir::new().unwrap();
+        let (v, targets) = segments_with_live_and_dead(dir.path()).await;
+        assert!(!targets.is_empty(), "something is reclaimable");
+
+        let stats = v.reclaim_all_dead_stats().await.unwrap();
+
+        assert_eq!(stats.completed_segments, targets.len());
+        // The bytes read are the records the segments held, not the length of
+        // their files: a segment is preallocated to the rotation cap, so the
+        // cap is what its length reports whatever it holds.
+        assert!(
+            stats.source_bytes > 0 && stats.source_bytes < 4096,
+            "read what the segments held, not their preallocated length: {stats:?}"
+        );
+        // Live records were written out again, dead ones were not: freed is
+        // exactly the difference, which is what makes a carried tombstone
+        // count as written rather than as given back.
+        assert!(stats.destination_bytes > 0, "{stats:?}");
+        assert_eq!(
+            stats.reclaimed_bytes,
+            stats.source_bytes - stats.destination_bytes,
+            "{stats:?}"
+        );
+
+        // Nothing is left to reclaim, and a second pass says so: the same
+        // bytes are never handed back twice.
+        let again = v.reclaim_all_dead_stats().await.unwrap();
+        assert_eq!(again, ReclaimStats::default(), "{again:?}");
+
+        // The sources are gone and every survivor is byte-identical.
+        let after = segment_ids(&v);
+        for id in &targets {
+            assert!(!after.contains(id), "source {id} survived: {after:?}");
+        }
+        for i in 0..4u32 {
+            assert_eq!(
+                v.get(format!("keep{i}").as_bytes())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(&b"a-value-of-known-length"[..])
+            );
+            assert_eq!(
+                v.get(format!("drop{i}").as_bytes())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(&b"a-longer-replacement-value"[..])
+            );
+        }
+    }
+
+    /// How a store recovered, for the fixtures below.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Recovery {
+        /// No restart at all.
+        Live,
+        /// Reopened with no snapshot, so recovery reads every segment.
+        FullScan,
+        /// Reopened from a snapshot, so recovery reads only the tail.
+        FromSnapshot,
+    }
+
+    /// Build the two-record fixture in `dir`, bring it up the given way, and
+    /// return what a reclaim of it reports.
+    async fn receipt_after(dir: &std::path::Path, how: Recovery) -> ReclaimStats {
+        let (v, targets) = segments_with_live_and_dead(dir).await;
+        assert!(!targets.is_empty(), "the fixture has dead bytes");
+        if how == Recovery::FromSnapshot {
+            v.write_snapshot().await.unwrap();
+        }
+        let v = match how {
+            Recovery::Live => v,
+            _ => {
+                drop(v);
+                VLog::open_with_max_segment(dir, 256).await.unwrap()
+            }
+        };
+        // That the snapshot file decodes is not the same as the store having
+        // used it: a snapshot refused at the door would turn this case into
+        // the full-scan one and the test would prove nothing.
+        assert_eq!(
+            v.recovered_from().is_some(),
+            how == Recovery::FromSnapshot,
+            "the fixture must recover the way the case says it does"
+        );
+        v.reclaim_all_dead_stats().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_restart_does_not_lose_what_a_segment_holds() {
+        // A segment's file is preallocated to the rotation cap, so what it
+        // holds is not on disk anywhere except in its records. A store that
+        // came up without counting them sees every segment as empty, and an
+        // empty segment is never worth reclaiming: the dead bytes written
+        // before the restart would stay on disk for ever, and an erasure
+        // would report success having freed nothing.
+        let live = TempDir::new().unwrap();
+        let scanned = TempDir::new().unwrap();
+        let snapshotted = TempDir::new().unwrap();
+
+        let before = receipt_after(live.path(), Recovery::Live).await;
+        let after_scan = receipt_after(scanned.path(), Recovery::FullScan).await;
+        let after_snapshot = receipt_after(snapshotted.path(), Recovery::FromSnapshot).await;
+
+        // What was given back is the same however the store came up. What was
+        // READ is not: a snapshot lets recovery skip segments, and the first
+        // reclaim is where that reading gets done.
+        let given_back = |r: ReclaimStats| {
+            (
+                r.completed_segments,
+                r.source_bytes,
+                r.destination_bytes,
+                r.reclaimed_bytes,
+            )
+        };
+        assert!(before.reclaimed_bytes > 0, "{before:?}");
+        assert_eq!(
+            given_back(after_scan),
+            given_back(before),
+            "a full-scan recovery must reclaim exactly what the store would have \
+             reclaimed without the restart"
+        );
+        assert_eq!(
+            given_back(after_snapshot),
+            given_back(before),
+            "a store that came up from a snapshot must reclaim the same bytes: \
+             the segments it skipped at recovery are read here instead"
+        );
+        assert_eq!(
+            after_scan.scanned_bytes, before.scanned_bytes,
+            "a full scan at recovery leaves the reclaim nothing extra to read"
+        );
+        assert!(
+            after_snapshot.scanned_bytes > before.scanned_bytes,
+            "the snapshot deferred those reads to here, and they are reported: \
+             {after_snapshot:?} against {before:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_compactor_reaches_the_segments_a_snapshot_let_recovery_skip() {
+        // Recovery from a snapshot reads none of the segments below the mark,
+        // so nothing is known about what they hold. If "not known" meant "not
+        // a candidate", the periodic compactor would never look at an old
+        // segment again after a restart, and the store would only ever heal on
+        // an explicit erasure.
+        let dir = TempDir::new().unwrap();
+        let (v, targets) = segments_with_live_and_dead(dir.path()).await;
+        assert!(!targets.is_empty(), "the fixture has dead bytes");
+        v.write_snapshot().await.unwrap();
+        drop(v);
+
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        assert!(v.recovered_from().is_some(), "the snapshot was used");
+        assert!(
+            v.pick_compaction_candidate(COMPACTION_LIVE_RATIO).is_some(),
+            "an unread segment is offered when no ratio can be measured"
+        );
+
+        // A tick at a time, as the background loop runs it: within a few, the
+        // segments that held dead bytes are gone.
+        let mut compacted = 0usize;
+        for _ in 0..targets.len() * 2 + 4 {
+            if v.maybe_compact().await.unwrap().is_some() {
+                compacted += 1;
+            }
+        }
+        assert!(compacted > 0, "the compactor found work without a reclaim");
+        let left = segment_ids(&v);
+        for id in &targets {
+            assert!(
+                !left.contains(id),
+                "segment {id} held dead bytes and was never reached: {left:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ledger_keeps_the_highest_timestamp_whatever_order_it_hears_them() {
+        // Recovery keeps the highest-timestamped record of a key, and a
+        // compaction moves a record without changing its timestamp, so the
+        // order the pass meets two tombstones in says nothing about which one
+        // buries the values between them.
+        let mut tally = ReclaimTally::reclaim();
+        tally.note_tombstone(b"subject", 40, 3, 128);
+        tally.note_tombstone(b"subject", 10, 7, 0);
+        assert!(
+            tally.is_kept_tombstone(b"subject", 40, 3, 128),
+            "the highest is kept"
+        );
+        assert!(
+            !tally.is_kept_tombstone(b"subject", 10, 7, 0),
+            "the lower one buries nothing the higher one does not"
+        );
+        assert!(
+            tally.superseded_segments().contains(&7),
+            "the segment holding the lower one has bytes to give back"
+        );
+
+        // Same two, heard the other way round: the answer cannot depend on the
+        // order, because the order is physical and the question is not.
+        let mut tally = ReclaimTally::reclaim();
+        tally.note_tombstone(b"subject", 10, 7, 0);
+        tally.note_tombstone(b"subject", 40, 3, 128);
+        assert!(tally.is_kept_tombstone(b"subject", 40, 3, 128));
+        assert!(!tally.is_kept_tombstone(b"subject", 10, 7, 0));
+        assert!(tally.superseded_segments().contains(&7));
+
+        // The same record, copied by two compactions that raced: a relocation
+        // preserves the timestamp, so the copies are interchangeable and
+        // exactly one of them has to go.
+        let mut tally = ReclaimTally::reclaim();
+        tally.note_tombstone(b"subject", 40, 3, 0);
+        tally.note_tombstone(b"subject", 40, 9, 0);
+        assert!(tally.is_kept_tombstone(b"subject", 40, 9, 0));
+        assert!(
+            !tally.is_kept_tombstone(b"subject", 40, 3, 0),
+            "equal timestamps mean one copy too many, not two needed records"
+        );
+        assert!(tally.superseded_segments().contains(&3));
+    }
+
+    #[test]
+    fn the_tombstone_ledger_never_crosses_its_declared_ceiling() {
+        // The admission check has to include the entry being considered. A
+        // check of the current total alone admits one final key whose bytes
+        // cross the ceiling; on the wire a key may be much larger than the
+        // remaining allowance.
+        let mut tally = ReclaimTally::reclaim();
+        let key = vec![b'k'; 1024];
+        tally.ledger_bytes = MAX_TOMBSTONE_LEDGER_BYTES - LEDGER_ENTRY_OVERHEAD - key.len() + 1;
+        let entries_before = tally.newest_tombstone.len();
+
+        tally.note_tombstone(&key, 9, 0, 0);
+        assert!(
+            tally.ledger_bytes <= MAX_TOMBSTONE_LEDGER_BYTES,
+            "the declared 16 MiB ceiling was crossed: {}",
+            tally.ledger_bytes
+        );
+        assert_eq!(
+            tally.newest_tombstone.len(),
+            entries_before,
+            "a key that does not fit must not be retained in the ledger"
+        );
+        assert!(
+            tally.is_kept_tombstone(&key, 9, 0, 0),
+            "an entry that does not fit is kept, not deduplicated"
+        );
+        assert!(
+            tally.is_kept_tombstone(&key, 1, 5, 64),
+            "an unrecorded key must stay in the safe keep direction, whatever \
+             the timestamp offered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_write_is_counted_like_the_writes_it_replaces() {
+        // A batch writes one header and then its members. The header is not
+        // the live copy of anything: a compaction rewrites the members one by
+        // one and drops it, so those bytes are reclaimable. Counting only the
+        // members makes a segment whose members all stay live look like it
+        // holds exactly what is live, and a segment like that is never read
+        // again. The receipt has to be the same across a restart too, which
+        // is where a count that lives only in memory shows up.
+        let dir = TempDir::new().unwrap();
+        let reopened = TempDir::new().unwrap();
+
+        // A batch has to fit in one segment: the cap holds a header and two
+        // records, so each batch gets a segment of its own.
+        const CAP: u64 = 512;
+        async fn batch_receipt(dir: &std::path::Path, restart: bool) -> ReclaimStats {
+            let v = VLog::open_with_max_segment(dir, CAP).await.unwrap();
+            let value = b"a-value-of-known-length";
+            for chunk in 0..4u32 {
+                let keys: Vec<String> = (0..2).map(|i| format!("b{chunk}-{i}")).collect();
+                let pairs: Vec<(&[u8], &[u8])> = keys
+                    .iter()
+                    .map(|k| (k.as_bytes(), value.as_slice()))
+                    .collect();
+                v.set_many(&pairs, Durability::Kernel).await.unwrap();
+            }
+            // Every member stays live on purpose: the only thing a reclaim
+            // can give back here is the batch headers.
+            v.flush().await.unwrap();
+            if !restart {
+                return v.reclaim_all_dead_stats().await.unwrap();
+            }
+            v.write_snapshot().await.unwrap();
+            drop(v);
+            let v = VLog::open_with_max_segment(dir, CAP).await.unwrap();
+            assert!(
+                v.recovered_from().is_some(),
+                "the case is about recovering FROM the snapshot"
+            );
+            v.reclaim_all_dead_stats().await.unwrap()
+        }
+
+        let before = batch_receipt(dir.path(), false).await;
+        let after = batch_receipt(reopened.path(), true).await;
+        assert!(
+            before.reclaimed_bytes > 0,
+            "a batch header is reclaimable once its members are rewritten: {before:?}"
+        );
+        // What was given back, not what was read: coming up from a snapshot
+        // means reading the segments the open skipped, which is a cost, not a
+        // different answer.
+        assert_eq!(
+            (
+                after.completed_segments,
+                after.source_bytes,
+                after.destination_bytes,
+                after.reclaimed_bytes
+            ),
+            (
+                before.completed_segments,
+                before.source_bytes,
+                before.destination_bytes,
+                before.reclaimed_bytes
+            ),
+            "a batch's header is part of what its segment holds, before and \
+             after a restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_does_not_hide_a_tombstone_nobody_needs_any_more() {
+        // Write, delete, write again, close before any reclaim. The tombstone
+        // in the middle is garbage, and nothing on disk says so: the index
+        // holds the key, not the history. A store that trusted its counts
+        // alone after an open would keep that segment for ever.
+        let dir = TempDir::new().unwrap();
+        let value = b"a-value-of-known-length";
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        for i in 0..4u32 {
+            v.set(format!("k{i}").as_bytes(), value, Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        for i in 0..4u32 {
+            v.del(format!("k{i}").as_bytes(), Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        for i in 0..4u32 {
+            v.set(format!("k{i}").as_bytes(), value, Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        drop(v);
+
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        // Named, not counted: the overwritten values alone would make "some
+        // bytes came back" true while the obsolete tombstones stayed. The
+        // list comes from reading the files and consulting the index, not
+        // from the counts under test.
+        let sealed = segments_a_reclaim_rewrites(&v);
+        assert!(!sealed.is_empty(), "there is something sealed to reclaim");
+
+        let after = v.reclaim_all_dead_stats().await.unwrap();
+        assert!(
+            after.reclaimed_bytes > 0,
+            "the first reclaim after an open has to find the obsolete \
+             tombstones: {after:?}"
+        );
+        let left = segment_ids(&v);
+        for id in &sealed {
+            assert!(
+                !left.contains(id),
+                "segment {id} survived with nothing anyone needs in it: {left:?}"
+            );
+        }
+        // And nothing comes back twice: the pass after it gives back nothing.
+        let settled = v.reclaim_all_dead_stats().await.unwrap();
+        assert_eq!(settled.reclaimed_bytes, 0, "{settled:?}");
+        assert_eq!(settled.completed_segments, 0, "{settled:?}");
+        for i in 0..4u32 {
+            assert_eq!(
+                v.get(format!("k{i}").as_bytes()).await.unwrap().as_deref(),
+                Some(&value[..]),
+                "a reclaim must not resurrect or lose a key"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tombstone_stops_being_kept_once_a_batch_brings_its_key_back() {
+        // `set_many` writes its batch itself instead of going through the
+        // single-write path, so it has to notice a key with no entry itself
+        // too. A batch that misses it leaves the tombstones of every key it
+        // revived on disk for ever.
+        tombstones_come_back_when_the_key_does(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_tombstone_stops_being_kept_once_its_key_comes_back() {
+        tombstones_come_back_when_the_key_does(false).await;
+    }
+
+    #[tokio::test]
+    async fn reclaim_does_not_carry_two_tombstones_for_the_same_deleted_key() {
+        // Only the newest tombstone is needed to keep the preceding values
+        // deleted during recovery.  Carrying every historical tombstone for
+        // an absent key leaves known-dead records behind after a command whose
+        // contract is to reclaim every dead byte.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 512).await.unwrap();
+        v.set(b"subject", b"first", Durability::Kernel)
+            .await
+            .unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        v.set(b"subject", b"second", Durability::Kernel)
+            .await
+            .unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        v.flush().await.unwrap();
+
+        let stats = v.reclaim_all_dead_stats().await.unwrap();
+        assert!(stats.reclaimed_bytes > 0, "fixture must reclaim: {stats:?}");
+
+        let mut tombstones = 0usize;
+        for id in segment_ids(&v) {
+            let file = segment_file_of(&v, id);
+            scan_file(&file, |_off, rec| {
+                if rec.kind == RecordKind::Tombstone && rec.key == b"subject" {
+                    tombstones += 1;
+                }
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            tombstones, 1,
+            "reclaim retained an obsolete tombstone for the same deleted key"
+        );
+    }
+
+    #[tokio::test]
+    async fn reclaim_deduplicates_equal_timestamp_tombstones_from_a_compaction_race() {
+        // Two compactions may race on one source. Both are allowed to finish:
+        // the second unlink sees ENOENT, while each relocation has already
+        // copied the same tombstone, with the same preserved timestamp, into a
+        // different destination. Equality therefore means duplicate, not two
+        // independently necessary tombstones.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        let value = b"a-value-of-known-length";
+        v.set(b"subject", value, Durability::Kernel).await.unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        v.set(b"filler", value, Durability::Kernel).await.unwrap();
+        v.flush().await.unwrap();
+
+        let active = v.inner.active.borrow().id;
+        let source = segment_ids(&v)
+            .into_iter()
+            .find(|&id| id != active && !tombstones_for_segment(&v, id, b"subject").is_empty())
+            .expect("sealed tombstone source");
+        let (left, right) = tokio::join!(v.compact_segment(source), v.compact_segment(source));
+        left.unwrap();
+        right.unwrap();
+
+        let raced = tombstones_for(&v, b"subject");
+        assert_eq!(
+            raced.len(),
+            2,
+            "both racing compactions copied the tombstone"
+        );
+        assert_eq!(
+            raced[0], raced[1],
+            "a relocation preserves the source timestamp"
+        );
+
+        v.reclaim_all_dead_stats().await.unwrap();
+        assert_eq!(
+            tombstones_for(&v, b"subject").len(),
+            1,
+            "equal timestamps are duplicate physical copies, so a reclaim must converge"
+        );
+        drop(v);
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        assert_eq!(v.get(b"subject").await.unwrap(), None);
+    }
+
+    /// The timestamps of the tombstones for `key` still on disk, over every
+    /// open segment, in scan order.
+    fn tombstones_for(v: &VLog, key: &[u8]) -> Vec<u64> {
+        timestamps_for(v, key, RecordKind::Tombstone)
+    }
+
+    fn timestamps_for(v: &VLog, key: &[u8], kind: RecordKind) -> Vec<u64> {
+        let mut found = Vec::new();
+        for id in segment_ids(v) {
+            let file = segment_file_of(v, id);
+            scan_file(&file, |_off, rec| {
+                if rec.kind == kind && rec.key == key {
+                    found.push(rec.ts);
+                }
+            })
+            .expect("scan");
+        }
+        found
+    }
+
+    fn tombstones_for_segment(v: &VLog, id: u16, key: &[u8]) -> Vec<u64> {
+        let mut found = Vec::new();
+        let file = segment_file_of(v, id);
+        scan_file(&file, |_off, rec| {
+            if rec.kind == RecordKind::Tombstone && rec.key == key {
+                found.push(rec.ts);
+            }
+        })
+        .expect("scan");
+        found
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_tombstone_survives_inside_one_segment() {
+        // Both tombstones for the key in the same segment. The newest is the
+        // one to keep even here, where nothing had to be compared across
+        // segments: keeping the older one would leave the store describing
+        // the deletion with a timestamp it has already moved past.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+        let value = b"a-value-of-known-length";
+        v.set(b"subject", value, Durability::Kernel).await.unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        v.set(b"subject", value, Durability::Kernel).await.unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        v.flush().await.unwrap();
+        assert_eq!(
+            segment_ids(&v),
+            vec![0],
+            "the fixture needs everything in one segment"
+        );
+        let both = tombstones_for(&v, b"subject");
+        assert_eq!(both.len(), 2, "both tombstones are in it");
+        let newest = *both.iter().max().expect("two tombstones");
+
+        v.reclaim_all_dead_stats().await.unwrap();
+        assert_eq!(
+            tombstones_for(&v, b"subject"),
+            vec![newest],
+            "the older tombstone buries nothing and must not be the survivor"
+        );
+        drop(v);
+        let v = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+        assert_eq!(
+            v.get(b"subject").await.unwrap(),
+            None,
+            "dropping a tombstone must never bring a key back"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_tombstone_survives_across_segments() {
+        // Two tombstones for one key, in two different segments. Which of
+        // them is redundant cannot be seen from either segment alone, so the
+        // pass walks its targets newest first and keeps the first tombstone it
+        // meets for a key. What must not change is the answer: the key stays
+        // deleted, including after a restart that replays what is left.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        let value = b"a-value-of-known-length";
+        v.set(b"subject", value, Durability::Kernel).await.unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        // Filler, enough to roll the segment so the second tombstone cannot
+        // land beside the first.
+        for i in 0..4u32 {
+            v.set(format!("filler{i}").as_bytes(), value, Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        v.set(b"subject", value, Durability::Kernel).await.unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        v.flush().await.unwrap();
+        let both = tombstones_for(&v, b"subject");
+        assert_eq!(both.len(), 2, "the fixture needs both tombstones on disk");
+        let newest = *both.iter().max().expect("two tombstones");
+        let spread: Vec<u16> = segment_ids(&v)
+            .into_iter()
+            .filter(|&id| {
+                let file = segment_file_of(&v, id);
+                let mut found = false;
+                scan_file(&file, |_off, rec| {
+                    found |= rec.kind == RecordKind::Tombstone && rec.key == b"subject";
+                })
+                .expect("scan");
+                found
+            })
+            .collect();
+        assert_eq!(
+            spread.len(),
+            2,
+            "the two tombstones must be in two segments"
+        );
+
+        v.reclaim_all_dead_stats().await.unwrap();
+        assert_eq!(
+            tombstones_for(&v, b"subject"),
+            vec![newest],
+            "the one kept is the newest: the older one buries nothing, and \
+             keeping the older one instead would leave the store describing \
+             the deletion with a stale timestamp"
+        );
+        assert_eq!(v.get(b"subject").await.unwrap(), None);
+
+        // The one that was kept is the one that does the burying: a restart
+        // replays what is on disk, and the key must still be gone.
+        drop(v);
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        assert_eq!(
+            v.get(b"subject").await.unwrap(),
+            None,
+            "dropping a tombstone must never bring a key back"
+        );
+        for i in 0..4u32 {
+            assert_eq!(
+                v.get(format!("filler{i}").as_bytes())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(&value[..])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn separate_compactions_do_not_settle_duplicate_tombstones() {
+        // `compact_segment` and the periodic compactor each own a fresh
+        // one-segment ledger.  Compacting two source segments separately must
+        // not relocate and settle both tombstones so that the later full
+        // reclaim no longer considers either segment a target.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        let value = b"a-value-of-known-length";
+        v.set(b"subject", value, Durability::Kernel).await.unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        v.set(b"subject", value, Durability::Kernel).await.unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        // Rotate both tombstone-bearing segments out of the active position.
+        v.set(b"filler", value, Durability::Kernel).await.unwrap();
+        v.flush().await.unwrap();
+
+        let active = v.inner.active.borrow().id;
+        let tomb_segments: Vec<u16> = segment_ids(&v)
+            .into_iter()
+            .filter(|&id| {
+                let file = segment_file_of(&v, id);
+                let mut found = false;
+                scan_file(&file, |_off, rec| {
+                    found |= rec.kind == RecordKind::Tombstone && rec.key == b"subject";
+                })
+                .expect("scan");
+                found
+            })
+            .collect();
+        assert_eq!(tomb_segments.len(), 2, "fixture has two tombstones");
+        assert!(
+            tomb_segments.iter().all(|&id| id != active),
+            "both source segments must be compactable"
+        );
+
+        for id in tomb_segments {
+            v.compact_segment(id).await.unwrap();
+        }
+        assert_eq!(
+            tombstones_for(&v, b"subject").len(),
+            2,
+            "the separate compactions each carried their local tombstone"
+        );
+
+        v.reclaim_all_dead_stats().await.unwrap();
+        assert_eq!(
+            tombstones_for(&v, b"subject").len(),
+            1,
+            "a full reclaim left two already-settled tombstones behind"
+        );
+        drop(v);
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        assert_eq!(v.get(b"subject").await.unwrap(), None);
+        assert_eq!(v.get(b"filler").await.unwrap().as_deref(), Some(&value[..]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_reclaim_cannot_resurrect_a_value_between_two_tombstones() {
+        // Recovery chooses by timestamp because compaction preserves a
+        // record's timestamp while moving it into a physically newer segment.
+        // Relocate the newer tombstone first and the older one second: segment
+        // id and offset now say the opposite of logical recency. Then stop the
+        // full reclaim when it reaches the value between those tombstones. If
+        // it trusted physical order, it already discarded the newer tombstone
+        // and the still-present value wins on reopen.
+        use crate::failpoint::{
+            ReclaimFailpoint, arm_reclaim_at, disarm_reclaim_at, file_key, fired_reclaim_at,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        let value = b"a-value-of-known-length";
+        v.set(b"subject", value, Durability::Kernel).await.unwrap();
+        v.set(b"pad-0", value, Durability::Kernel).await.unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        v.set(b"pad-1", value, Durability::Kernel).await.unwrap();
+        v.set(b"subject", value, Durability::Kernel).await.unwrap();
+        v.set(b"pad-2", value, Durability::Kernel).await.unwrap();
+        assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
+        v.set(b"pad-3", value, Durability::Kernel).await.unwrap();
+        // Make the companion record in each tombstone segment stale so an
+        // individual compaction actually relocates the tombstone instead of
+        // correctly leaving an all-unrecoverable segment alone.
+        v.set(b"pad-1", b"replacement", Durability::Kernel)
+            .await
+            .unwrap();
+        v.set(b"pad-3", b"replacement", Durability::Kernel)
+            .await
+            .unwrap();
+        v.set(b"tail", value, Durability::Kernel).await.unwrap();
+        v.flush().await.unwrap();
+
+        let mut tomb_segments: Vec<(u64, u16)> = segment_ids(&v)
+            .into_iter()
+            .filter_map(|id| {
+                let file = segment_file_of(&v, id);
+                let mut timestamp = None;
+                scan_file(&file, |_off, rec| {
+                    if rec.kind == RecordKind::Tombstone && rec.key == b"subject" {
+                        timestamp = Some(rec.ts);
+                    }
+                })
+                .expect("scan");
+                timestamp.map(|ts| (ts, id))
+            })
+            .collect();
+        assert_eq!(tomb_segments.len(), 2, "fixture has two tombstones");
+        let oldest_tombstone = tomb_segments.iter().map(|(ts, _)| *ts).min().unwrap();
+        let newest_tombstone = tomb_segments.iter().map(|(ts, _)| *ts).max().unwrap();
+        let intervening_value_segment = segment_ids(&v)
+            .into_iter()
+            .find(|&id| {
+                let file = segment_file_of(&v, id);
+                let mut found = false;
+                scan_file(&file, |_off, rec| {
+                    found |= rec.kind == RecordKind::Scalar
+                        && rec.key == b"subject"
+                        && rec.ts > oldest_tombstone
+                        && rec.ts < newest_tombstone;
+                })
+                .expect("scan");
+                found
+            })
+            .expect("the value between the deletes has its own source segment");
+
+        // Newest logical record first, oldest last: the last relocation is at
+        // the newest physical position.
+        tomb_segments.sort_unstable_by_key(|&(ts, _)| std::cmp::Reverse(ts));
+        for (_, id) in tomb_segments {
+            v.compact_segment(id).await.unwrap();
+        }
+        assert_eq!(
+            tombstones_for(&v, b"subject").len(),
+            2,
+            "the separate compactions each carried their local tombstone"
+        );
+        let stopped_file = segment_file_of(&v, intervening_value_segment);
+        let key = file_key(&stopped_file);
+        arm_reclaim_at(ReclaimFailpoint::SourceUnlink, key);
+        let failed = v.reclaim_all_dead_stats().await;
+        disarm_reclaim_at(ReclaimFailpoint::SourceUnlink, key);
+        assert!(failed.is_err(), "the failpoint must stop the reclaim");
+        assert!(fired_reclaim_at(ReclaimFailpoint::SourceUnlink, key));
+        let surviving_tombstones = tombstones_for(&v, b"subject");
+        drop(v);
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        assert_eq!(
+            v.get(b"subject").await.unwrap(),
+            None,
+            "keeping the older tombstone resurrected the intervening value"
+        );
+        assert_eq!(
+            surviving_tombstones,
+            vec![newest_tombstone],
+            "even a failed pass must not replace timestamp order with physical order"
+        );
+    }
+
+    async fn tombstones_come_back_when_the_key_does(as_batch: bool) {
+        // Room for a header and two records when the comeback is a batch,
+        // two records when it is not: a batch has to fit in one segment.
+        let cap = if as_batch { 512 } else { 256 };
+        // A tombstone is unrecoverable while the key stays deleted, and a
+        // segment holding nothing else is therefore not worth reading. The
+        // moment the key is written again that tombstone is garbage, and
+        // nothing points at it: the index drops a deleted key, so its
+        // location is unreachable. A store that only trusted its per-segment
+        // counts would never look at that segment again.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), cap).await.unwrap();
+        let value = b"a-value-of-known-length";
+        for i in 0..4u32 {
+            v.set(format!("k{i}").as_bytes(), value, Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        for i in 0..4u32 {
+            v.del(format!("k{i}").as_bytes(), Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        // Everything reclaimable is given back; what is left is tombstones
+        // the index still needs.
+        v.reclaim_all_dead_stats().await.unwrap();
+        let settled = v.reclaim_all_dead_stats().await.unwrap();
+        assert_eq!(settled.reclaimed_bytes, 0, "{settled:?}");
+        assert_eq!(settled.completed_segments, 0, "{settled:?}");
+        assert!(
+            settled.scanned_bytes > 0,
+            "a segment holding a tombstone is read to find out whether it is \
+             still the newest one for its key: {settled:?}"
+        );
+        // Exactly the segments that hold nothing but those tombstones: every
+        // sealed one, because everything else has been given back already.
+        let active = v.inner.active.borrow().id;
+        let holding_tombstones: Vec<u16> = segment_ids(&v)
+            .into_iter()
+            .filter(|&id| id != active)
+            .collect();
+        assert!(!holding_tombstones.is_empty(), "the tombstones are on disk");
+
+        // The keys come back. Their tombstones are now garbage.
+        if as_batch {
+            // Two at a time: a batch has to fit in one segment, and these
+            // segments hold two records.
+            for pair in 0..2u32 {
+                let keys: Vec<String> = (0..2u32).map(|i| format!("k{}", pair * 2 + i)).collect();
+                let pairs: Vec<(&[u8], &[u8])> =
+                    keys.iter().map(|k| (k.as_bytes(), &value[..])).collect();
+                v.set_many(&pairs, Durability::Kernel).await.unwrap();
+            }
+        } else {
+            for i in 0..4u32 {
+                v.set(format!("k{i}").as_bytes(), value, Durability::Kernel)
+                    .await
+                    .unwrap();
+            }
+        }
+        v.flush().await.unwrap();
+        assert!(
+            !v.reclaim_targets().is_empty(),
+            "the segments holding the now-obsolete tombstones are candidates again"
+        );
+        let after = v.reclaim_all_dead_stats().await.unwrap();
+        assert!(
+            after.reclaimed_bytes > 0,
+            "the obsolete tombstones must come back: {after:?}"
+        );
+        // Named, not just counted: a batch's own header is reclaimable too,
+        // so "some bytes came back" would pass without the tombstones ever
+        // being read.
+        let left = segment_ids(&v);
+        for id in &holding_tombstones {
+            assert!(
+                !left.contains(id),
+                "segment {id} still holds tombstones nobody needs: {left:?}"
+            );
+        }
+        // And once given back, nothing comes back a second time.
+        let settled = v.reclaim_all_dead_stats().await.unwrap();
+        assert_eq!(settled.reclaimed_bytes, 0, "{settled:?}");
+        assert_eq!(settled.completed_segments, 0, "{settled:?}");
+        for i in 0..4u32 {
+            assert_eq!(
+                v.get(format!("k{i}").as_bytes()).await.unwrap().as_deref(),
+                Some(&value[..]),
+                "a reclaim must not resurrect or lose a key"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_compactor_gets_past_a_segment_with_nothing_to_recover() {
+        // A segment that rotated out half empty reports the rotation cap as
+        // its file length for ever. Judging it by that length made a segment
+        // holding nothing but live records look mostly dead, so the compactor
+        // picked it, found nothing to recover, left it, and picked it again on
+        // the next tick - never reaching the segments behind it. Judged by
+        // what it holds, it is skipped and the reclaimable one is reached.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+        // One all-live segment, sealed early by a big incoming record rather
+        // than by filling up: exactly the half-empty case.
+        v.set(b"alive", b"a-value-of-known-length", Durability::Kernel)
+            .await
+            .unwrap();
+        v.maybe_rotate(4096).await.unwrap();
+        let half_empty = segment_ids(&v)[0];
+        // Then a segment that is mostly dead: three records overwritten
+        // later, one that stays, so its live ratio is under the threshold.
+        for i in 0..3u32 {
+            v.set(
+                format!("dead{i}").as_bytes(),
+                b"a-value-of-known-length",
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+        }
+        v.set(b"stays", b"a-value-of-known-length", Durability::Kernel)
+            .await
+            .unwrap();
+        v.maybe_rotate(4096).await.unwrap();
+        for i in 0..3u32 {
+            v.set(
+                format!("dead{i}").as_bytes(),
+                b"a-longer-replacement-value",
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+        }
+        v.flush().await.unwrap();
+        let reclaimable = *segment_ids(&v)
+            .iter()
+            .find(|&&id| id != half_empty && id != v.inner.active.borrow().id)
+            .expect("a second sealed segment");
+
+        // Bounded: the reclaimable segment must be reached in as many ticks
+        // as there are segments, not eventually and not never.
+        let mut compacted = Vec::new();
+        for _ in 0..segment_ids(&v).len() {
+            match v.maybe_compact().await.unwrap() {
+                Some(id) => compacted.push(id),
+                None => break,
+            }
+        }
+        assert!(
+            compacted.contains(&reclaimable),
+            "the reclaimable segment was reached: {compacted:?}"
+        );
+        assert!(
+            !compacted.contains(&half_empty),
+            "the segment with nothing to recover was not reported as compacted: {compacted:?}"
+        );
+        assert!(
+            segment_ids(&v).contains(&half_empty),
+            "and it is still there, holding its live record"
+        );
+        assert_eq!(
+            v.get(b"alive").await.unwrap().as_deref(),
+            Some(&b"a-value-of-known-length"[..])
+        );
+        for i in 0..3u32 {
+            assert_eq!(
+                v.get(format!("dead{i}").as_bytes())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(&b"a-longer-replacement-value"[..])
+            );
+        }
+        assert_eq!(
+            v.get(b"stays").await.unwrap().as_deref(),
+            Some(&b"a-value-of-known-length"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deleted_key_is_given_back_once_and_not_again() {
+        // A tombstone has to be carried forward while the key stays deleted,
+        // so it is written again, not given back. Counting it as freed would
+        // hand the same bytes back on every pass and on every restart.
+        //
+        // The receipt is what is asserted here, not the telemetry: the
+        // counters are process-global, so a delta is only trustworthy in the
+        // binary that reclaims alone.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        for i in 0..4u32 {
+            v.set(
+                format!("k{i}").as_bytes(),
+                b"a-value-of-known-length",
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0..4u32 {
+            v.del(format!("k{i}").as_bytes(), Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+
+        let first = v.reclaim_all_dead_stats().await.unwrap();
+        assert!(first.reclaimed_bytes > 0, "{first:?}");
+
+        let second = v.reclaim_all_dead_stats().await.unwrap();
+        assert_eq!(second.reclaimed_bytes, 0, "{second:?}");
+        assert_eq!(second.completed_segments, 0, "{second:?}");
+
+        // Nor across a restart: the tombstones are still needed, and still
+        // not something to give back. Reading them to find that out is work,
+        // and is reported as work.
+        drop(v);
+        let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+        let reopened = v.reclaim_all_dead_stats().await.unwrap();
+        assert_eq!(reopened.reclaimed_bytes, 0, "{reopened:?}");
+        assert_eq!(reopened.completed_segments, 0, "{reopened:?}");
+        assert!(
+            reopened.scanned_bytes > 0,
+            "the verification read is work and is reported: {reopened:?}"
+        );
+        for i in 0..4u32 {
+            assert_eq!(v.get(format!("k{i}").as_bytes()).await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reclaim_that_fails_part_way_reports_no_success() {
+        // A receipt is for work that finished. When one segment cannot be
+        // finished the call is an error, not an `Ok` describing the segments
+        // before it - and those stay finished, because they really were.
+        use crate::failpoint::{
+            ReclaimFailpoint, arm_reclaim_at, disarm_reclaim_at, fired_reclaim_at,
+        };
+        let dir = TempDir::new().unwrap();
+        let (v, targets) = segments_with_live_and_dead(dir.path()).await;
+        assert!(targets.len() >= 2, "{targets:?}");
+        // The order comes from the store, not from an assumption about it: the
+        // first segment the pass reaches finishes, and the next one is stopped.
+        let plan = v.reclaim_plan();
+        let (first, stopped) = (plan[0].0, plan[1].0);
+        let key = crate::failpoint::file_key(&plan[1].1);
+        arm_reclaim_at(ReclaimFailpoint::SourceUnlink, key);
+
+        let failed = v.reclaim_all_dead_stats().await;
+        // Disarmed before the assertions: the key is an `Arc` address, and
+        // leaving it armed would stop a reclaim in another test once the
+        // allocator reuses it.
+        disarm_reclaim_at(ReclaimFailpoint::SourceUnlink, key);
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(fired_reclaim_at(ReclaimFailpoint::SourceUnlink, key));
+        // The segment that finished is gone from disk and from the
+        // inventory; the one whose unlink failed is still in both, so a
+        // later pass tries it again rather than passing over a file that is
+        // still there.
+        assert!(
+            !segment_path(dir.path(), first).exists(),
+            "the segment that finished stays finished"
+        );
+        assert!(
+            segment_path(dir.path(), stopped).exists() && segment_ids(&v).contains(&stopped),
+            "the segment whose unlink failed is still on disk and still known, \
+             so a later pass tries it again"
+        );
+        // What the counters were credited with is asserted in
+        // `tests/reclaim_counters.rs`, which has a process to itself: they
+        // are process-global, and every other test in this binary moves
+        // them.
+    }
+
     #[tokio::test]
     async fn reclaim_all_dead_spans_many_segments() {
         let dir = TempDir::new().unwrap();
@@ -3181,6 +5446,107 @@ mod tests {
     ///
     /// Skipping the insert is not enough on its own: a key already in the cache
     /// would keep its old value and be served stale. The entry has to go.
+    #[tokio::test]
+    async fn set_many_cache_invalidation_does_not_accumulate_fifo_keys() {
+        // `set_many` invalidates each key it overwrites, and a read caches it
+        // again. Nothing here pushes the cache near its budget, so no eviction
+        // ever runs: if invalidation left its token behind, the queues would
+        // grow for as long as the store is written to.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open(dir.path()).await.unwrap();
+        // A small cache, so the ceiling on stale queue storage is a kilobyte
+        // and these rounds cross it many times over. With the shipped budget
+        // the same proof would need half a million writes.
+        v.shrink_cache_for_test(64 * 1024);
+        // One key that stays cached throughout. Without it the cache empties on
+        // every invalidation, and an empty cache drops its queues whole - which
+        // would leave the bound this test is about untested.
+        v.set(b"resident", b"stays", Durability::Relaxed)
+            .await
+            .unwrap();
+        assert!(v.get(b"resident").await.unwrap().is_some());
+        for round in 0..2_000u32 {
+            let value = round.to_le_bytes();
+            v.set_many(&[(b"subject", &value[..])], Durability::Relaxed)
+                .await
+                .unwrap();
+            assert_eq!(
+                v.get(b"subject").await.unwrap().as_deref(),
+                Some(&value[..]),
+                "round {round} must read back what it wrote"
+            );
+            if round % 100 == 0 {
+                assert!(
+                    v.get(b"resident").await.unwrap().is_some(),
+                    "the resident key must stay cached, or the queues empty"
+                );
+                let (tokens, bytes, stale, ceiling) = v.cache_queue_state();
+                assert!(
+                    stale <= ceiling,
+                    "round {round}: stale {stale} over the ceiling {ceiling}"
+                );
+                assert!(
+                    bytes <= ceiling + 4096,
+                    "round {round}: the queues hold {bytes} bytes in {tokens} tokens"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_and_reinsert_cache_churn_stays_bounded() {
+        // set, get, del, over and over on one key. The delete path invalidates
+        // the cache entry too, so this is the same churn from the other side -
+        // and the tenant counters must come back to zero when the last delete
+        // leaves nothing cached.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open(dir.path()).await.unwrap();
+        // Small, and with a resident key, for the same two reasons as the test
+        // above.
+        v.shrink_cache_for_test(64 * 1024);
+        v.set(b"resident", b"stays", Durability::Relaxed)
+            .await
+            .unwrap();
+        assert!(v.get(b"resident").await.unwrap().is_some());
+        // Both keys are short, so both are charged to the unscoped tenant: what
+        // the churn must not change is this figure.
+        let charged_for_the_resident = v.tenant_cache_bytes(tenant_from_key(b"resident"));
+        assert!(charged_for_the_resident > 0);
+        for round in 0..2_000u32 {
+            let value = round.to_le_bytes();
+            v.set(b"subject", &value, Durability::Relaxed)
+                .await
+                .unwrap();
+            assert_eq!(
+                v.get(b"subject").await.unwrap().as_deref(),
+                Some(&value[..])
+            );
+            assert!(v.del(b"subject", Durability::Relaxed).await.unwrap());
+            if round % 100 == 0 {
+                assert!(
+                    v.get(b"resident").await.unwrap().is_some(),
+                    "the resident key must stay cached, or the queues empty"
+                );
+                let (_, bytes, stale, ceiling) = v.cache_queue_state();
+                assert!(
+                    stale <= ceiling,
+                    "round {round}: stale {stale} over the ceiling {ceiling}"
+                );
+                assert!(
+                    bytes <= ceiling + 4096,
+                    "round {round}: the queues hold {bytes} bytes"
+                );
+            }
+        }
+        assert_eq!(v.get(b"subject").await.unwrap(), None);
+        assert_eq!(
+            v.tenant_cache_bytes(tenant_from_key(b"resident")),
+            charged_for_the_resident,
+            "two thousand rounds of set/get/del must leave the charge exactly \
+             where it started: the resident entry and nothing else"
+        );
+    }
+
     #[tokio::test]
     async fn a_batch_write_evicts_its_keys_from_the_cache_instead_of_filling_it() {
         let dir = TempDir::new().unwrap();

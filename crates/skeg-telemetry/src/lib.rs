@@ -522,10 +522,25 @@ pub enum Counter {
     /// the VSEARCH deadline. Non-zero means a worker is stuck or a channel is
     /// not draining; the search did not return partial hits.
     VsearchDeadlineExpired = 66,
+    /// Bytes of source segments a store-wide reclaim read and rewrote in
+    /// full. The work an erasure costs, as opposed to what it gives back:
+    /// against `skeg_reclaim_reclaimed_bytes_total` it is the scan
+    /// amplification, how much had to be read per byte freed.
+    ReclaimScannedBytes = 67,
+    /// Bytes a reclaim appended while relocating survivors, including the
+    /// tombstones it had to carry forward. Against the reclaimed bytes it is
+    /// the write amplification.
+    ReclaimDestinationBytes = 68,
+    /// Dead bytes a reclaim gave back, the number `SKEG.RECLAIM` answers
+    /// with, summed over every pass this process ran.
+    ReclaimReclaimedBytes = 69,
+    /// Source segments a reclaim read, rewrote and unlinked in full. A
+    /// segment it could not finish is not counted here.
+    ReclaimSegments = 70,
 }
 
 impl Counter {
-    pub const COUNT: usize = 67;
+    pub const COUNT: usize = 71;
     pub const ALL: [Counter; Self::COUNT] = [
         Counter::CacheHits,
         Counter::CacheMisses,
@@ -594,6 +609,10 @@ impl Counter {
         Counter::ShutdownFailures,
         Counter::ShutdownConnectionTimeouts,
         Counter::VsearchDeadlineExpired,
+        Counter::ReclaimScannedBytes,
+        Counter::ReclaimDestinationBytes,
+        Counter::ReclaimReclaimedBytes,
+        Counter::ReclaimSegments,
     ];
 
     #[inline]
@@ -666,6 +685,10 @@ impl Counter {
             Counter::ShutdownFailures => "skeg_shutdown_failures_total",
             Counter::ShutdownConnectionTimeouts => "skeg_shutdown_connection_timeouts_total",
             Counter::VsearchDeadlineExpired => "skeg_vsearch_deadline_expired_total",
+            Counter::ReclaimScannedBytes => "skeg_reclaim_scanned_bytes_total",
+            Counter::ReclaimDestinationBytes => "skeg_reclaim_destination_bytes_total",
+            Counter::ReclaimReclaimedBytes => "skeg_reclaim_reclaimed_bytes_total",
+            Counter::ReclaimSegments => "skeg_reclaim_segments_total",
         }
     }
 }
