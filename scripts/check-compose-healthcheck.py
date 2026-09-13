@@ -212,8 +212,11 @@ def main():
     problems = []
     if ready["health"] != "healthy":
         problems.append(f"ready case: health is {ready['health']!r}, want 'healthy'")
-    if ready["compose_up_exit"] != 0:
-        problems.append("ready case: compose up did not converge")
+    # `compose up --wait` exits non-zero as soon as a service exits, and the
+    # dependent here is one probe that finishes: the code is 1 in BOTH cases,
+    # so it discriminates nothing and is recorded rather than judged. What the
+    # contract needs is below: healthy first, then the dependent runs and
+    # reaches the server.
     if not ready["dependent_started"]:
         problems.append("ready case: the dependent service never started")
     if ready.get("dependent_exit") != 0:
