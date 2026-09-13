@@ -26,11 +26,18 @@ use skeg_server::memory::{Headroom, MemoryGovernor, MemorySource};
 
 /// `Counter::IngressReplyOverBudget` is a process-wide static, and this
 /// binary runs its `#[tokio::test]` functions concurrently by default (one
-/// process, many threads) - so three tests below that each assert a DELTA
-/// on it would otherwise measure each other's ticks instead of their own.
+/// process, many threads) - so tests that each assert a DELTA on it would
+/// otherwise measure each other's ticks instead of their own.
 /// The same pattern as `vmset_fanout.rs`'s `ONE_AT_A_TIME`: take turns
 /// rather than assert on a counter nothing else is touching, which nothing
 /// here can promise on its own.
+///
+/// Every test that can MOVE the counter takes a turn too, not only the ones
+/// that read it. A reply that commits over its reservation ticks it, so the
+/// tests that push bursts of oversized replies against a small class can move
+/// it even though they never look at it - and a reader serialised only against
+/// other readers still measures their ticks. Under the whole suite's load that
+/// is not theoretical: it is how this file first went red.
 static REPLY_OVER_BUDGET_COUNTER_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug)]
@@ -1159,6 +1166,9 @@ async fn a_vset_payload_over_the_cap_is_refused_by_name() {
 /// "not found" and a pre-dispatch admission refusal answers something else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_max_vsearch_withpayload_reply_too_large_is_refused_before_the_shard_call() {
+    // This one never reads the counter, but its replies can move it: see
+    // `REPLY_OVER_BUDGET_COUNTER_TESTS`.
+    let _turn = REPLY_OVER_BUDGET_COUNTER_TESTS.lock().await;
     // k=4096 WITHPAYLOAD needs roughly 4096 * 1 MiB - far past any
     // per-connection allowance a small class can grant.
     let ingress = budget(8 * CHUNK_BYTES, Duration::from_millis(50));
@@ -1201,6 +1211,9 @@ async fn a_max_vsearch_withpayload_reply_too_large_is_refused_before_the_shard_c
 /// class together), not reproducing one benchmark's exact numbers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipelined_vsearch_withpayload_reads_are_reserved_not_left_uncharged() {
+    // This one never reads the counter, but its replies can move it: see
+    // `REPLY_OVER_BUDGET_COUNTER_TESTS`.
+    let _turn = REPLY_OVER_BUDGET_COUNTER_TESTS.lock().await;
     const DIM: usize = 8;
     const K: usize = 1;
     const BURST: usize = 20;
@@ -1403,6 +1416,9 @@ fn vgraph_cmd(name: &str, count: usize) -> Vec<u8> {
 /// failure rather than a test that quietly proves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipelined_vgraph_count_2048_reads_are_reserved_not_left_uncharged() {
+    // This one never reads the counter, but its replies can move it: see
+    // `REPLY_OVER_BUDGET_COUNTER_TESTS`.
+    let _turn = REPLY_OVER_BUDGET_COUNTER_TESTS.lock().await;
     const DIM: usize = 8;
     const COUNT: usize = 2048;
     const BURST: usize = 8;
