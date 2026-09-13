@@ -3731,11 +3731,7 @@ pub(in crate::shard) mod tests {
     }
 
     /// [`write_legacy_registry`] for a name of the caller's choosing.
-    pub(in crate::shard) fn write_legacy_registry_named(
-        shard_dir: &std::path::Path,
-        name: &str,
-        dim: u32,
-    ) {
+    pub(crate) fn write_legacy_registry_named(shard_dir: &std::path::Path, name: &str, dim: u32) {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"SVI2");
         bytes.extend_from_slice(&1u32.to_le_bytes());

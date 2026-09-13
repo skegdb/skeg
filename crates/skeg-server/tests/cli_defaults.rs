@@ -508,7 +508,7 @@ fn start_resp3_at(dir: &std::path::Path, extra: &[&str]) -> (Guard, u16) {
             .next()
             .expect("stdout closed before the server listened")
             .expect("read");
-        if let Some(rest) = line.split("skeg listening on 127.0.0.1:").nth(1) {
+        if let Some(rest) = line.split("listening on 127.0.0.1:").nth(1) {
             break rest
                 .split(|c: char| !c.is_ascii_digit())
                 .next()
@@ -642,5 +642,281 @@ fn a_frame_the_decoder_cannot_read_is_a_protocol_error_on_a_server_with_no_tenan
         reply.lines().count(),
         1,
         "one line, then the close: {reply:?}"
+    );
+}
+
+/// Start the server and return the startup summary it printed: the lines up to
+/// and including the `next:` one. The environment is the caller's, with
+/// `RUST_LOG` removed unless they set it: the summary is a product surface, so
+/// the tests read it off a process configured the way an operator's would be.
+fn summary_at(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (Guard, Vec<String>) {
+    let mut cmd = Command::new(BIN);
+    cmd.args(["--addr", "127.0.0.1:0", "--data-dir"])
+        .arg(dir)
+        .args(args)
+        .env_remove("RUST_LOG")
+        .env_remove("SKEG_ADDR")
+        .env_remove("SKEG_RESP3_ADDR")
+        .env_remove("SKEG_MODE")
+        .env_remove("SKEG_TIER")
+        .env("SKEG_SHARDS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().expect("spawn the server");
+    let mut guard = Guard { child, _data: None };
+    let stdout = guard.child.stdout.take().expect("piped stdout");
+    // Read on another thread: a server that prints no summary at all stays
+    // alive and silent, and a blocking read here would hang the test instead
+    // of failing it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            match line {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut summary = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = rx
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("no startup summary in 20s; read so far: {summary:?}"));
+        let done = line.starts_with("next:");
+        summary.push(line);
+        if done {
+            break;
+        }
+    }
+    (guard, summary)
+}
+
+/// [`summary_at`] over a directory this call owns.
+fn summary(args: &[&str], env: &[(&str, &str)]) -> (Guard, Vec<String>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut guard, lines) = summary_at(dir.path(), args, env);
+    guard._data = Some(dir);
+    (guard, lines)
+}
+
+/// The port out of a summary's first line.
+fn port_of(summary: &[String]) -> u16 {
+    summary[0]
+        .split("listening on 127.0.0.1:")
+        .nth(1)
+        .expect("the first line names the bound address")
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .expect("port")
+}
+
+/// Like `run_env`, with a deadline. A server that IGNORES the variable under
+/// test does not exit at all, and `Command::output` would hang the test
+/// instead of failing it.
+fn run_env_bounded(args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
+        .arg("--data-dir")
+        .arg(dir.path())
+        .env("RUST_LOG", "info")
+        .env_remove("SKEG_ADDR")
+        .env_remove("SKEG_RESP3_ADDR")
+        .env_remove("SKEG_PROTOCOL")
+        .env_remove("SKEG_MODE")
+        .env_remove("SKEG_TIER")
+        .env_remove("SKEG_L_BUILD")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn the server");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{args:?} {env:?}: the process was still running after 20s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut text = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut text);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut text);
+    }
+    (status.success(), text)
+}
+
+#[test]
+fn the_startup_summary_is_printed_with_no_rust_log_set() {
+    // Measured before this existed: with RUST_LOG unset the process printed
+    // nothing at all, because the subscriber is EnvFilter::from_default_env()
+    // and an empty filter passes only ERROR. An operator who runs the binary
+    // by hand is the reader these lines are for, and they have no RUST_LOG.
+    let (_guard, lines) = summary(&[], &[]);
+    assert_eq!(lines.len(), 3, "three lines, no more: {lines:?}");
+    let port = port_of(&lines);
+    assert!(
+        lines[0].contains(concat!("skeg ", env!("CARGO_PKG_VERSION")))
+            && lines[0].contains("resp3"),
+        "the first line names the version, the address and the wire: {:?}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("0 indexes") && lines[1].contains("tq2"),
+        "the second line names the store: what is in it and the tier a create \
+         defaults to: {:?}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("redis-cli") && lines[2].contains(&port.to_string()),
+        "the third line is a command that runs against THIS server: {:?}",
+        lines[2]
+    );
+}
+
+#[test]
+fn the_startup_summary_counts_the_indexes_the_store_holds() {
+    // "0 indexes" printed over a store with indexes in it would be worse than
+    // printing nothing: the number is there to tell an empty data directory
+    // (wrong path, empty volume) from a populated one.
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let (mut guard, lines) = summary_at(dir.path(), &[], &[]);
+        let port = port_of(&lines);
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        // `disk`: the registry tracks the on-disk vindexes, so a flat index is
+        // a resident object that no restart can find - and the count is about
+        // what the data directory holds.
+        let created = resp(
+            &mut stream,
+            &["SKEG.VINDEX.CREATE", "docs", "4", "tq2", "disk"],
+        );
+        assert!(created.starts_with("+OK"), "{created}");
+        // Killed, not asked to stop: a create answered OK has published its
+        // catalogue entry, so the next open must find the index whatever
+        // happened to the process.
+        let _ = guard.child.kill();
+        let _ = guard.child.wait();
+    }
+    let (_guard, lines) = summary_at(dir.path(), &[], &[]);
+    assert!(
+        lines[1].contains("1 index") && !lines[1].contains("1 indexes"),
+        "one index is one index: {:?}",
+        lines[1]
+    );
+}
+
+#[test]
+fn the_next_line_names_a_client_that_speaks_the_wire_in_use() {
+    // redis-cli cannot speak the native wire, and a suggestion that fails is
+    // worse than no suggestion.
+    let (_guard, lines) = summary(&["--protocol", "native"], &[]);
+    assert!(
+        lines[0].contains("native"),
+        "the wire is named: {:?}",
+        lines[0]
+    );
+    assert!(
+        !lines[2].contains("redis-cli"),
+        "redis-cli does not speak the native wire: {:?}",
+        lines[2]
+    );
+    assert!(
+        lines[2].contains("getting-started"),
+        "what is left is where the native clients are documented: {:?}",
+        lines[2]
+    );
+}
+
+#[test]
+fn the_mode_comes_from_the_environment_and_a_flag_still_wins() {
+    // The container case: a compose file sets SKEG_MODE=serve and passes no
+    // flags at all.
+    // Not `serve_log_env`: that helper passes `--mode serve` itself, so the
+    // variable would never decide anything.
+    let (ok, log) = run_env_bounded(&["--addr", "127.0.0.1:0"], &[("SKEG_MODE", "serve")]);
+    assert!(
+        !ok,
+        "serve over an empty directory must refuse the unknown layout: {log}"
+    );
+    assert!(
+        log.contains("serve mode"),
+        "SKEG_MODE=serve must select serve mode with no flag: {log}"
+    );
+    let (_guard, lines) = summary(&["--mode", "rw"], &[("SKEG_MODE", "serve")]);
+    assert!(
+        !lines[0].contains("serve"),
+        "--mode rw must win over SKEG_MODE=serve: {lines:?}"
+    );
+}
+
+#[test]
+fn a_bad_mode_in_the_environment_is_refused_by_name() {
+    // Not through `refused`: that helper passes `--mode serve`, and a flag
+    // wins over the variable, so the variable would never be read.
+    let (ok, log) = run_env_bounded(&["--addr", "127.0.0.1:0"], &[("SKEG_MODE", "bogus")]);
+    assert!(
+        !ok,
+        "a bad SKEG_MODE with no flag must exit non-zero: {log}"
+    );
+    assert!(
+        log.contains("SKEG_MODE") && log.contains("bogus"),
+        "the refusal must name the variable and its value: {log}"
+    );
+    assert!(
+        !log.contains("serve mode") && !log.contains("listening on"),
+        "and must come before the store is opened: {log}"
+    );
+}
+
+#[test]
+fn the_tier_comes_from_the_environment_and_a_flag_still_wins() {
+    let (ok, log) = run_env_bounded(
+        &["--mode", "serve", "--addr", "127.0.0.1:0"],
+        &[("SKEG_TIER", "int8")],
+    );
+    assert!(!ok, "serve over an empty directory refuses: {log}");
+    assert!(
+        log.contains("tier Int8"),
+        "SKEG_TIER=int8 must select int8 with no --tier: {log}"
+    );
+    let log = serve_log_env(&["--tier", "tq2"], &[("SKEG_TIER", "bogus")]);
+    assert!(
+        log.contains("tier TurboQuant { bits: 2 }"),
+        "--tier tq2 must win over SKEG_TIER=bogus: {log}"
+    );
+}
+
+#[test]
+fn a_bad_tier_in_the_environment_names_the_variable_not_the_flag() {
+    // The parser is shared with --tier, whose messages name the flag. An
+    // operator who set an environment variable must not be sent looking for a
+    // flag they never typed.
+    let (ok, log) = run_env_bounded(&["--addr", "127.0.0.1:0"], &[("SKEG_TIER", "int7")]);
+    assert!(
+        !ok,
+        "a bad SKEG_TIER with no flag is a startup error: {log}"
+    );
+    assert!(
+        log.contains("SKEG_TIER") && log.contains("int7") && !log.contains("--tier"),
+        "the refusal must name the variable and not the flag: {log}"
     );
 }

@@ -64,10 +64,11 @@ OPTIONS:
                              (SKEG_RESP3_ADDR is still read under resp3).
     --data-dir <PATH>      Data directory. Default ./data. Env: SKEG_DATA_DIR.
     --mode <MODE>          'rw' (default) or 'serve' (read-only, mmap tier).
+                             Env: SKEG_MODE.
     --tier <KIND>          Quantizer tier (read-write and serve):
                              tq2 (default) | int8 | pq | pq:M:K |
                              turboquant-1 | turboquant-2 | turboquant-4
-                             (aliases: tq1, tq2, tq4)
+                             (aliases: tq1, tq2, tq4). Env: SKEG_TIER.
     --speed                Opt-in early-termination in greedy walk
                              (-0.3 to -0.7% recall@10, +40-60% QPS).
                              Also: SKEG_SPEED=1.
@@ -304,11 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => server,
     };
-    tracing::info!(
-        "skeg listening on {} ({})",
-        server.local_addr()?,
-        cfg.protocol
-    );
+    print_startup_summary(&server, &cfg).await;
     let run_result = match cfg.protocol {
         Protocol::Resp3 => server.run_resp3_until(skeg_server::shutdown_signal()).await,
         Protocol::Native => server.run_until(skeg_server::shutdown_signal()).await,
@@ -328,6 +325,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// An unknown value is an error: it used to fall back to int8 with a
 /// warning, which is a tier the operator did not ask for.
+///
+/// `Err` is the reason alone, without a source: the same values arrive from
+/// `--tier` and from `SKEG_TIER`, and the caller names the one the operator
+/// actually used.
 fn parse_tier(arg: Option<&str>) -> Result<QuantKind, String> {
     Ok(match arg {
         None => skeg_server::DEFAULT_RW_TIER,
@@ -339,17 +340,18 @@ fn parse_tier(arg: Option<&str>) -> Result<QuantKind, String> {
             let k = parts.next().and_then(|x| x.parse().ok());
             match (m, k, parts.next()) {
                 (Some(m), Some(k), None) => QuantKind::Pq { m, k },
-                _ => return Err(format!("--tier {s}: expected pq:M:K with two integers")),
+                _ => return Err("expected pq:M:K with two integers".to_owned()),
             }
         }
         Some("turboquant-1") | Some("tq1") => QuantKind::TurboQuant { bits: 1 },
         Some("turboquant-2") | Some("tq2") => QuantKind::TurboQuant { bits: 2 },
         Some("turboquant-4") | Some("tq4") => QuantKind::TurboQuant { bits: 4 },
-        Some(other) => {
-            return Err(format!(
-                "--tier {other}: expected tq2, int8, pq, pq:M:K, turboquant-1, turboquant-2 or \
-                 turboquant-4"
-            ));
+        Some(_) => {
+            return Err(
+                "expected tq2, int8, pq, pq:M:K, turboquant-1, turboquant-2 or \
+                        turboquant-4"
+                    .to_owned(),
+            );
         }
     })
 }
@@ -357,6 +359,65 @@ fn parse_tier(arg: Option<&str>) -> Result<QuantKind, String> {
 /// A boolean environment variable: absent or empty is `false`; anything
 /// else must be one of the spellings below, or it is a configuration error
 /// rather than a silent `false`.
+/// Three lines on stdout, for the operator who started the process: what is
+/// running and where, what it found in the data directory, and one command to
+/// type next.
+///
+/// On stdout and not through `tracing`: the subscriber is
+/// `EnvFilter::from_default_env()`, so with `RUST_LOG` unset - which is how a
+/// binary run by hand is configured - an `info!` line is filtered out and the
+/// process says nothing at all. These three lines are a product surface, not
+/// diagnostics.
+async fn print_startup_summary(server: &Server, cfg: &Config) {
+    let addr = match server.local_addr() {
+        Ok(a) => a.to_string(),
+        // Never seen in practice; printing the requested address is better
+        // than printing nothing, and the wire and store lines still hold.
+        Err(_) => cfg.addr.clone(),
+    };
+    let mode = if cfg.serve { ", serve: read-only" } else { "" };
+    println!(
+        "skeg {} listening on {addr} ({}{mode})",
+        env!("CARGO_PKG_VERSION"),
+        cfg.protocol
+    );
+    // What is in the store, not what could be: an empty count is the signal
+    // that the data directory is not the one the operator meant.
+    let store = match server.shards().vindex_list().await {
+        Ok(rows) if rows.len() == 1 => "1 index".to_owned(),
+        Ok(rows) => format!("{} indexes", rows.len()),
+        Err(why) => format!("indexes unreadable ({why})"),
+    };
+    let tier = cfg
+        .tier
+        .wire_name()
+        .map_or_else(|| format!("{:?}", cfg.tier), std::borrow::ToOwned::to_owned);
+    println!("data-dir {}: {store}, default tier {tier}", cfg.data_dir);
+    match cfg.protocol {
+        // The port alone: redis-cli defaults to 127.0.0.1, which is a
+        // destination even when the server bound 0.0.0.0.
+        Protocol::Resp3 => println!(
+            "next: redis-cli -3 -p {} SKEG.VINDEX.LIST",
+            addr.rsplit(':').next().unwrap_or("6379")
+        ),
+        // redis-cli cannot speak this wire, and a command that fails is
+        // worse than none: the clients that can are documented.
+        Protocol::Native => {
+            println!("next: native clients are listed in docs/getting-started.md");
+        }
+    }
+}
+
+/// Parse a `--mode` / `SKEG_MODE` value into "is this a serve process".
+/// `Err` is the reason alone; the caller names the flag or the variable.
+fn parse_mode(value: &str) -> Result<bool, String> {
+    match value {
+        "rw" => Ok(false),
+        "serve" => Ok(true),
+        _ => Err("expected rw or serve".to_owned()),
+    }
+}
+
 fn env_bool(name: &str) -> Result<bool, String> {
     match std::env::var(name).as_deref() {
         Err(_) | Ok("") | Ok("0") | Ok("false") | Ok("off") | Ok("no") => Ok(false),
@@ -504,15 +565,17 @@ impl Cli {
                         "--addr" => cli.addr = Some(value.to_owned()),
                         "--data-dir" => cli.data_dir = Some(value.to_owned()),
                         "--mode" => {
-                            cli.serve = Some(match value {
-                                "rw" => false,
-                                "serve" => true,
-                                other => {
-                                    return Err(format!("--mode {other}: expected rw or serve"));
-                                }
-                            })
+                            cli.serve = Some(
+                                parse_mode(value)
+                                    .map_err(|why| format!("--mode {value}: {why}"))?,
+                            );
                         }
-                        "--tier" => cli.tier = Some(parse_tier(Some(value))?),
+                        "--tier" => {
+                            cli.tier = Some(
+                                parse_tier(Some(value))
+                                    .map_err(|why| format!("--tier {value}: {why}"))?,
+                            );
+                        }
                         "--workers" => {
                             cli.workers = Some(
                                 value
@@ -605,12 +668,21 @@ impl Config {
                 .data_dir
                 .or_else(|| std::env::var("SKEG_DATA_DIR").ok())
                 .unwrap_or_else(|| "./data".to_owned()),
-            serve: cli.serve.unwrap_or(false),
+            serve: match cli.serve {
+                Some(v) => v,
+                None => match std::env::var("SKEG_MODE") {
+                    Ok(v) => parse_mode(&v).map_err(|why| format!("SKEG_MODE={v}: {why}"))?,
+                    Err(_) => false,
+                },
+            },
             // The documented default, the same one `--tier` with no value
             // would pick: the field must not start from a different tier.
             tier: match cli.tier {
                 Some(t) => t,
-                None => parse_tier(None)?,
+                None => match std::env::var("SKEG_TIER") {
+                    Ok(v) => parse_tier(Some(&v)).map_err(|why| format!("SKEG_TIER={v}: {why}"))?,
+                    Err(_) => parse_tier(None)?,
+                },
             },
             speed: flag_or_env_bool(cli.speed, "SKEG_SPEED")?,
             workers: match cli.workers {

@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 
 use skeg_proto::{ErrCode, Flags, FrameParser, Op, decode_err_response};
 use skeg_server::Server;
+use skeg_server::failpoint::{IngressFailpoint, arm_ingress_at, disarm_ingress_at};
 use skeg_server::ingress::IngressBudget;
 use skeg_server::memory::{Headroom, MemoryGovernor, MemorySource};
 use skeg_telemetry::{Counter, counter_value};
@@ -701,7 +702,51 @@ async fn a_value_rewritten_under_a_read_is_still_answered() {
         }
     });
 
+    // First, the retry path by construction. Landing a write inside the window
+    // between one read's measurement and its fetch is not something a test can
+    // schedule, and a run that fails to land one proves nothing - which is
+    // exactly what happened to this test in a serial qualification. So the
+    // staleness is injected on a key NOTHING is writing: the retry runs, and
+    // what it must do - answer the value anyway - is asserted here rather than
+    // hoped for below.
+    const PROBES: usize = 8;
+    let probe_value = vec![b'p'; 4096];
+    let mut prober = TcpStream::connect(addr).await.expect("connect");
+    prober
+        .write_all(&resp_array(&[b"SET", b"stale-probe", &probe_value]))
+        .await
+        .expect("set probe");
+    let setup = read_reply(&mut prober, Duration::from_secs(30)).await;
+    assert_eq!(setup.first(), Some(&b'+'), "probe setup must succeed");
+
     let remeasured_before = counter_value(Counter::KvReadRemeasured);
+    arm_ingress_at(IngressFailpoint::StaleReadMeasurement, "stale-probe");
+    for i in 0..PROBES {
+        prober
+            .write_all(&resp_array(&[b"GET", b"stale-probe"]))
+            .await
+            .expect("get probe");
+        let reply = read_reply(&mut prober, Duration::from_secs(30)).await;
+        assert_ne!(
+            reply.first(),
+            Some(&b'-'),
+            "probe {i}: a measurement that went stale must be re-measured and \
+             answered, not refused: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+        assert!(
+            reply.len() > probe_value.len(),
+            "probe {i}: the answer must carry the value"
+        );
+    }
+    disarm_ingress_at(IngressFailpoint::StaleReadMeasurement, "stale-probe");
+    assert_eq!(
+        counter_value(Counter::KvReadRemeasured) - remeasured_before,
+        PROBES as u64,
+        "each probe read must have re-measured exactly once"
+    );
+    drop(prober);
+
     let mut reader = TcpStream::connect(addr).await.expect("connect");
     let mut spurious: Vec<String> = Vec::new();
     for i in 0..READS {
@@ -725,13 +770,10 @@ async fn a_value_rewritten_under_a_read_is_still_answered() {
     let _ = flipper.await;
     let _ = cycler.await;
 
-    // The race has to have HAPPENED, or this test proves nothing: a run in
-    // which no measurement ever went stale would pass with the retry removed.
-    assert!(
-        counter_value(Counter::KvReadRemeasured) > remeasured_before,
-        "no read ever found its measurement stale, so the retry path was \
-         never exercised and zero spurious errors means nothing"
-    );
+    // What this second half proves does not depend on winning a race: reads
+    // that fit their class are not refused while somebody else writes. Whether
+    // a measurement went stale here is up to the scheduler, and it no longer
+    // has to - the probe above has already exercised the retry.
 
     let n = spurious.len();
     assert_eq!(

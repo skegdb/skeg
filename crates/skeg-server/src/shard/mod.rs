@@ -95,6 +95,11 @@ use registry::{VINDEX_REGISTRY, VINDEX_REGISTRY_V2_MAGIC, write_registry};
 mod reshard;
 mod tenant;
 mod vector;
+/// The fixture that writes a pre-generation `SVI2` registry, for the crate's
+/// other tests: the alternative is a second copy of that byte layout in every
+/// module that needs one.
+#[cfg(test)]
+pub(crate) use vector::tests::write_legacy_registry_named;
 pub use vector::{ProbeCost, SearchExplain};
 mod vindex;
 mod worker;

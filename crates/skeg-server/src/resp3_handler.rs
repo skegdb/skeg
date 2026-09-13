@@ -3113,6 +3113,18 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
         (key("bytes_disk"), row.bytes_disk.map_or(Frame::Null, int)),
         (key("bytes_ram"), int(row.bytes_ram)),
         (key("created_at"), optional_ms(row.created_ms)),
+        // The index's identity, to compare and not to read: one index keeps
+        // it for its whole life, and a drop and re-create under the same
+        // configuration gets another. `null` for a store written before
+        // identities existed, which records none and cannot be given one.
+        (
+            key("incarnation"),
+            if crate::shard::IndexGeneration::new(row.generation).is_legacy() {
+                Frame::Null
+            } else {
+                Frame::Bulk(Bytes::from(format!("{:032x}", row.generation)))
+            },
+        ),
         (key("base_written_at"), optional_ms(row.base_written_ms)),
         // The engine's own answer, any shard: delta, a flush in flight,
         // runs, tombstones. Restating it here from the counts missed the
@@ -3698,6 +3710,23 @@ pub(crate) async fn fetch_within_budget(
                 BoundedGet::Oversize { record_bytes } => {
                     moved = Some((sizes.get(i).copied().unwrap_or(0), record_bytes));
                     break;
+                }
+            }
+        }
+        // Staleness on demand, for the test that must prove the retry answers.
+        // Behind the feature AND built only there: the production path must not
+        // spend a byte or a branch on it.
+        #[cfg(any(test, feature = "failpoints"))]
+        {
+            if attempt == 0 && moved.is_none() {
+                let armed = keys.iter().position(|key| {
+                    crate::fp_ingress!(
+                        crate::failpoint::IngressFailpoint::StaleReadMeasurement,
+                        &String::from_utf8_lossy(key)
+                    )
+                });
+                if let Some(i) = armed {
+                    moved = Some((sizes.get(i).copied().unwrap_or(0), u32::MAX));
                 }
             }
         }
@@ -5102,6 +5131,11 @@ mod tests {
         assert_eq!(info["base_written_at"], Frame::Null);
         assert_eq!(int(&info["count"]), 5);
         assert_eq!(int(&info["rows_considered"]), 5);
+        assert!(
+            matches!(info["incarnation"], Frame::Bulk(_)),
+            "identity is the index's, not the graph's: {:?}",
+            info["incarnation"]
+        );
     }
 
     #[tokio::test]
@@ -5137,6 +5171,174 @@ mod tests {
             "INFO reopens an evicted index"
         );
         assert_eq!(after["created_at"], evicted["created_at"]);
+    }
+
+    /// The incarnation as INFO renders it, or `None` when the field is null.
+    fn incarnation_of(frame: &Frame) -> Option<String> {
+        match &info_map(frame)["incarnation"] {
+            Frame::Null => None,
+            Frame::Bulk(bytes) => Some(String::from_utf8(bytes.to_vec()).expect("hex is UTF-8")),
+            other => panic!("incarnation must be a bulk string or null, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn vindex_info_incarnation_is_one_token_the_index_keeps_for_its_whole_life() {
+        // The token answers "is this the same index I saw before". Everything
+        // that happens TO an index - rows folded, files rewritten, the process
+        // restarted, the index evicted and reopened - leaves it the same index,
+        // so all of it must leave the token alone. `created_at` cannot carry
+        // this: it is milliseconds, and two creations can share one.
+        let dir = TempDir::new().unwrap();
+        let tenant = TenantId::ZERO;
+        let minted = {
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            docs_with_rows(&shards, 20, "disk").await;
+            let minted = incarnation_of(&skeg_vindex_info(b"docs", &shards, tenant).await)
+                .expect("a created index names its incarnation");
+            assert_eq!(minted.len(), 32, "32 hex digits: {minted}");
+            assert!(
+                minted
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "lowercase hex only: {minted}"
+            );
+
+            assert!(
+                shards.vindex_flush_scoped("docs").await.unwrap(),
+                "the twenty rows were flushed into a run"
+            );
+            assert_eq!(
+                incarnation_of(&skeg_vindex_info(b"docs", &shards, tenant).await),
+                Some(minted.clone()),
+                "a flush moves rows, not identity"
+            );
+
+            let folded = skeg_vindex_consolidate(&args(&["docs"]), &shards, tenant).await;
+            assert!(
+                matches!(folded, Frame::Simple(ref s) if s == "OK"),
+                "{folded:?}"
+            );
+            assert_eq!(
+                incarnation_of(&skeg_vindex_info(b"docs", &shards, tenant).await),
+                Some(minted.clone()),
+                "a consolidate rewrites the base, not identity"
+            );
+
+            // The closest an internal operation comes to re-creating the
+            // index: every shard's copy is rewritten and rows cross between
+            // them. The blob keys carry the incarnation, so one that moved
+            // here would leave the rows unreachable under the new one.
+            let moved = shards
+                .reshard("docs", 0.25, 10, 0)
+                .await
+                .expect("the rows route");
+            assert!(moved > 0, "a reshard that moved nothing proves nothing");
+            assert_eq!(
+                incarnation_of(&skeg_vindex_info(b"docs", &shards, tenant).await),
+                Some(minted.clone()),
+                "a reshard moves rows, not identity"
+            );
+            minted
+        };
+
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        assert_eq!(
+            incarnation_of(&skeg_vindex_info(b"docs", &shards, tenant).await),
+            Some(minted.clone()),
+            "the incarnation is persisted, not held in memory"
+        );
+        assert!(
+            shards.control_handle().evict(0, "docs").await.unwrap(),
+            "the index was resident"
+        );
+        assert_eq!(
+            incarnation_of(&skeg_vindex_info(b"docs", &shards, tenant).await),
+            Some(minted),
+            "an evicted index reopens as itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn vindex_info_incarnation_differs_after_a_recreate_with_the_same_configuration() {
+        // The case the token exists for: same name, same dim, same kind, same
+        // backend - and a different index, whose rows are gone. A client
+        // holding anything derived from the old one has to be able to see that
+        // from the answer, and `created_at` in milliseconds cannot promise it.
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        docs_with_rows(&shards, 5, "disk").await;
+        let first = incarnation_of(&skeg_vindex_info(b"docs", &shards, tenant).await).unwrap();
+
+        let dropped = skeg_vindex_drop(&args(&["docs"]), &shards, tenant).await;
+        assert!(
+            matches!(dropped, Frame::Simple(ref s) if s == "OK"),
+            "{dropped:?}"
+        );
+        docs_with_rows(&shards, 5, "disk").await;
+        let second = incarnation_of(&skeg_vindex_info(b"docs", &shards, tenant).await).unwrap();
+
+        assert_ne!(
+            first, second,
+            "a dropped and recreated index is not the one that was dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn vindex_info_incarnation_is_one_value_for_the_whole_index() {
+        // Every shard holds the index under one incarnation, and INFO speaks
+        // for the index and not for a shard. The merge already refuses copies
+        // that disagree - `vindex_info_merge_refuses_a_divergent_configuration`
+        // pins that - so what is left to say here is that the answer for a
+        // multi-shard index is a single token, not a shard's own.
+        let dir = TempDir::new().unwrap();
+        let tenant = TenantId::ZERO;
+        let shards = ShardSet::open(dir.path(), 4).unwrap();
+        docs_with_rows(&shards, 40, "disk").await;
+        let token = incarnation_of(&skeg_vindex_info(b"docs", &shards, tenant).await)
+            .expect("a created index names its incarnation");
+        let row = shards
+            .vindex_info_scoped("docs")
+            .await
+            .unwrap()
+            .expect("the index is there");
+        assert_eq!(
+            token,
+            format!("{:032x}", row.generation),
+            "the token is the generation every shard agreed on"
+        );
+    }
+
+    #[tokio::test]
+    async fn vindex_info_incarnation_is_null_for_an_index_from_before_generations() {
+        // A registry written before generations existed records none, and one
+        // cannot be invented: an index whose blobs are keyed the old way is not
+        // a new incarnation of anything. `null` says "this index cannot tell
+        // you", which a client can act on; a fabricated token could not.
+        let dir = TempDir::new().unwrap();
+        let tenant = TenantId::ZERO;
+        {
+            let shards = ShardSet::open(dir.path(), 1).unwrap();
+            docs_with_rows(&shards, 20, "disk").await;
+            let folded = skeg_vindex_consolidate(&args(&["docs"]), &shards, tenant).await;
+            assert!(
+                matches!(folded, Frame::Simple(ref s) if s == "OK"),
+                "{folded:?}"
+            );
+        }
+        crate::shard::write_legacy_registry_named(&dir.path().join("shard-0"), "docs", 4);
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        let info = skeg_vindex_info(b"docs", &shards, tenant).await;
+        assert_eq!(
+            incarnation_of(&info),
+            None,
+            "an index from before generations names no incarnation"
+        );
+        assert_eq!(
+            info_map(&info)["created_at"],
+            Frame::Null,
+            "and dates nothing either"
+        );
     }
 
     #[tokio::test]
@@ -5527,6 +5729,13 @@ mod tests {
             "the nested map degrades to a nested array: {:?}",
             at("payload_fields")
         );
+        let Frame::Bulk(token) = at("incarnation") else {
+            panic!(
+                "the incarnation is a bulk string on RESP2: {:?}",
+                at("incarnation")
+            );
+        };
+        assert_eq!(token.len(), 32, "and keeps its 32 hex digits");
         assert!(
             matches!(at("sample_coverage"), Frame::Bulk(_)),
             "a double degrades to a bulk"

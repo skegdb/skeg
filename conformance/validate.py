@@ -16,6 +16,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -189,7 +190,7 @@ def check(reply: Reply, want: dict) -> str | None:
             if reason:
                 return f"item[{i}]: {reason}"
         return None
-    if "map_has" in want or "map_field" in want:
+    if "map_has" in want or "map_field" in want or "map_field_matches" in want:
         if reply.kind != "map":
             return f"want map, got {reply}"
         fields = {
@@ -208,6 +209,15 @@ def check(reply: Reply, want: dict) -> str | None:
             got = got.decode() if isinstance(got, bytes) else got
             if got != v:
                 return f"map[{k}] = {got!r}, want {v!r}"
+        # For a value whose content is per-store - an identity, a timestamp -
+        # the shape is the contract and the value cannot be written down.
+        for k, pattern in want.get("map_field_matches", {}).items():
+            if k not in fields:
+                return f"map lacks {k!r}"
+            got = fields[k].value
+            got = got.decode() if isinstance(got, bytes) else str(got)
+            if not re.fullmatch(pattern, got):
+                return f"map[{k}] = {got!r} does not match {pattern!r}"
         return None
     return f"case has no known matcher: {want!r}"
 

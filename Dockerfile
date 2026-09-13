@@ -59,4 +59,16 @@ ENV SKEG_ADDR=0.0.0.0:6379 \
     SKEG_DATA_DIR=/var/lib/skeg \
     RUST_LOG=info
 
+# A connection accepted is a store recovered: both bind paths open and recover
+# every shard BEFORE the listener binds, so this answers "ready", not just
+# "the process exists". The port comes from SKEG_ADDR, so an instance moved to
+# another port does not go unhealthy against a number written here. The image
+# has no redis-cli, curl or nc; bash's /dev/tcp needs none of them, and a
+# connect is wire-agnostic - it holds for --protocol native too.
+#
+# start-period covers recovery of a large store: until it ends a failing check
+# does not count against retries.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=120s --retries=3 \
+    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/${SKEG_ADDR##*:}'
+
 ENTRYPOINT ["/usr/local/bin/skeg"]

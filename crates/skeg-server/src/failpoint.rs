@@ -374,6 +374,19 @@ pub enum IngressFailpoint {
     /// `pipelined_vgraph_count_2048_reads_are_reserved_not_left_uncharged`
     /// fail once under a parallel build and pass six times in isolation.
     HoldPipelineDrain,
+    /// The point in a KV read where the size measured before the fetch is found
+    /// to be stale. Armed for a key, the FIRST attempt at reading that key
+    /// treats it as having moved, so the re-measure-and-retry path runs.
+    ///
+    /// It exists because that staleness is a window between two steps of one
+    /// read, and a test can only hope to land a write inside it: under less
+    /// scheduling pressure the hope fails, and
+    /// `a_value_rewritten_under_a_read_is_still_answered` went red in a serial
+    /// qualification having proved nothing - which is what its own assertion
+    /// said would happen. Arm it on a key nothing else is writing: on a churned
+    /// key it would spend the single retry the path allows, and a genuine race
+    /// in the second window would then be refused.
+    StaleReadMeasurement,
 }
 
 impl IngressFailpoint {
@@ -385,6 +398,7 @@ impl IngressFailpoint {
             IngressFailpoint::GrowRefusedMidFrame => 1 << 0,
             IngressFailpoint::ReleaseDeferredOnClose => 1 << 1,
             IngressFailpoint::HoldPipelineDrain => 1 << 2,
+            IngressFailpoint::StaleReadMeasurement => 1 << 3,
         }
     }
 }
