@@ -66,10 +66,12 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(conn.reply(), b"OK")
 
     def test_kernel_counters_require_real_limit_and_no_oom(self):
-        text = "memory.max:\n268435456\nmemory.peak:\n123456\nmemory.events:\nlow 0\nmax 0\noom 0\noom_kill 0\n"
+        text = ("memory.current:\n65536\nmemory.max:\n268435456\nmemory.peak:\n123456\n"
+                "memory.events:\nlow 0\nmax 0\noom 0\noom_kill 0\n")
         self.assertEqual(counters.validate(text, 256)["memory_peak_bytes"], 123456)
         for bad in [text.replace("oom_kill 0", "oom_kill 1"), text.replace("oom 0", "oom 1"),
-                    text.replace("268435456", "536870912"), text.replace("memory.peak:", "missing:")]:
+                    text.replace("268435456", "536870912"), text.replace("memory.peak:", "missing:"),
+                    text.replace("memory.current:", "missing:")]:
             with self.subTest(text=bad), self.assertRaises(AssertionError):
                 counters.validate(bad, 256)
 

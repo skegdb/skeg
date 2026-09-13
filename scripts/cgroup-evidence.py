@@ -5,6 +5,12 @@ import re
 def validate(text, limit_mib):
     maximum = re.search(r"^memory.max:\n(\d+)\s*$", text, re.MULTILINE)
     peak = re.search(r"^memory.peak:\n(\d+)\s*$", text, re.MULTILINE)
+    # What the cgroup held when the gate finished, beside the high-water mark:
+    # a peak says what the run cost at its worst, current says what it was
+    # still holding, and a gate that reports only the first cannot tell a run
+    # that gave its memory back from one that did not.
+    current = re.search(r"^memory.current:\n(\d+)\s*$", text, re.MULTILINE)
+    assert current, "missing kernel memory.current"
     assert maximum and peak, "missing kernel memory limit/peak"
     assert int(maximum[1]) == limit_mib * 1024 * 1024, "wrong kernel cgroup limit"
     assert 0 < int(peak[1]) <= int(maximum[1]), "invalid cgroup peak"
@@ -14,4 +20,6 @@ def validate(text, limit_mib):
     # The test child could be OOM-killed while PID 1 (the shell) survives.
     assert events.get("oom") == 0 and events.get("oom_kill") == 0, "cgroup OOM event"
     assert events.get("oom_group_kill", 0) == 0, "cgroup group OOM event"
-    return dict(memory_max_bytes=int(maximum[1]), memory_peak_bytes=int(peak[1]), memory_events=events)
+    assert int(current[1]) <= int(maximum[1]), "invalid cgroup current"
+    return dict(memory_max_bytes=int(maximum[1]), memory_peak_bytes=int(peak[1]),
+                memory_current_bytes=int(current[1]), memory_events=events)

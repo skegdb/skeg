@@ -973,12 +973,13 @@ mod tests {
 
     #[test]
     fn test_cache_entry_stays_compact() {
-        // The tenant tag is a u64, not u128, so the entry stays 8-aligned. A
-        // u128 would force 16-byte struct alignment and roughly double the
-        // entry, hurting eviction-walk locality (see the cache accounting bench).
+        // The tenant is a four-byte handle into `TenantBytes`, not the whole
+        // id: a `u128` field would force 16-byte struct alignment and roughly
+        // double the entry, hurting eviction-walk locality (see the cache
+        // accounting bench). The generation shares the same padding.
         assert!(
             std::mem::size_of::<CacheEntry<u64>>() <= 32,
-            "CacheEntry grew to {} bytes; keep the tenant tag 8-aligned",
+            "CacheEntry grew to {} bytes; keep what it carries per tenant small",
             std::mem::size_of::<CacheEntry<u64>>()
         );
     }

@@ -1,6 +1,7 @@
 """Evidence certifies a commit: the runner must know which one, and must refuse
 to produce evidence from a checkout that is not that commit."""
 import importlib.util
+import itertools
 from pathlib import Path
 import subprocess
 import sys
@@ -198,6 +199,145 @@ class ProvenanceAfterRunTests(RepoCase):
         self.assertEqual(code, 0)
         self.assertFalse(evidence["source_changed_during_run"])
         self.assertEqual(evidence["source_sha"], evidence["source_sha_after"])
+
+
+class SamplerTests(unittest.TestCase):
+    """The FD peak is the measurement this gate exists to take. One process that
+    cannot be inspected must not end the taking; nothing inspected at all must
+    not pass for a measurement."""
+
+    def test_an_inspection_that_times_out_answers_cannot_be_inspected(self):
+        # `lsof` on a loaded macOS host can take seconds. The answer for that
+        # process is "unknown", the same as for one that has exited - not an
+        # exception that ends the sampling of every other process.
+        timeout = subprocess.TimeoutExpired(cmd=["lsof"], timeout=3)
+        with (
+            patch.object(runner.sys, "platform", "darwin"),
+            patch.object(runner.subprocess, "run", side_effect=timeout),
+        ):
+            self.assertIsNone(runner.open_fds(4242))
+
+    def test_a_pid_that_cannot_be_inspected_is_skipped_not_fatal(self):
+        sampler = runner.Sampler(parent_pid=1, interval=0)
+        # Cycled, not a finite iterator: the sweep runs until the test stops it,
+        # and a fixture that runs out of answers raises inside the sampler -
+        # which is a failure of the fixture masquerading as one of the code.
+        answers = itertools.cycle([None, 41, None, 97])
+        with (
+            patch.object(runner, "open_fds", side_effect=lambda _pid: next(answers)),
+            patch.object(runner.Sampler, "descendants", return_value=[11, 12]),
+        ):
+            sampler.start()
+            while sampler.samples < 2 and sampler.is_alive():
+                pass
+            sampler.stopped.set()
+            sampler.join(timeout=5)
+
+        self.assertEqual(sampler.peak_fd, 97, "the sweeps that worked must count")
+        self.assertEqual(sampler.errors, [], "a pid that would not answer is not a fault")
+        self.assertGreaterEqual(sampler.skipped, 2, "and must be reported as skipped")
+
+    def test_a_fault_listing_the_processes_still_stops_the_sampler(self):
+        # The other half: if the sweep cannot even learn which processes to look
+        # at, it is blind and says so rather than reporting a peak of nothing.
+        sampler = runner.Sampler(parent_pid=1, interval=0)
+        with patch.object(
+            runner.Sampler, "descendants", side_effect=OSError("ps unavailable")
+        ):
+            sampler.start()
+            sampler.join(timeout=5)
+
+        self.assertFalse(sampler.is_alive())
+        self.assertTrue(sampler.errors, "a blind sampler must report why")
+
+    def test_nothing_inspected_at_all_is_not_a_measurement(self):
+        sampler = runner.Sampler(parent_pid=1, interval=0)
+        with (
+            patch.object(runner, "open_fds", return_value=None),
+            patch.object(runner.Sampler, "descendants", return_value=[11]),
+        ):
+            sampler.start()
+            while sampler.samples < 1 and sampler.is_alive():
+                pass
+            sampler.stopped.set()
+            sampler.join(timeout=5)
+
+        # The gate's own rule: no peak, no evidence.
+        self.assertEqual(sampler.peak_fd, 0)
+
+    def test_an_unexpected_inspection_failure_cannot_die_unreported(self):
+        sampler = runner.Sampler(parent_pid=1, interval=0)
+        escaped = []
+
+        def capture_thread_failure(args):
+            escaped.append(args.exc_value)
+
+        with (
+            patch.object(
+                runner,
+                "open_fds",
+                side_effect=[41, RuntimeError("inspection exploded")],
+            ),
+            patch.object(runner.Sampler, "descendants", return_value=[11]),
+            patch.object(runner.threading, "excepthook", side_effect=capture_thread_failure),
+        ):
+            sampler.start()
+            sampler.join(timeout=5)
+
+        self.assertFalse(sampler.is_alive())
+        self.assertEqual(
+            sampler.errors,
+            ["inspection exploded"],
+            "an unexpected sampler failure must make the evidence fail",
+        )
+        self.assertEqual(escaped, [], "the sampler failure must not escape its accounting")
+
+
+class EvidenceRetentionTests(RepoCase):
+    def test_a_nonempty_output_directory_is_refused_before_the_suite_runs(self):
+        out = self.repo / "evidence" / "attempt"
+        out.mkdir(parents=True)
+        retained = out / "suite-1-threads.json"
+        retained.write_text('{"status":"failed","marker":"keep me"}\n')
+        sys.argv = ["x", "--serial", "--output", str(out), "--deadline", "60"]
+        suite_ran = False
+
+        def fake_suite(command, environment, log, diagnostic, deadline):
+            nonlocal suite_ran
+            suite_ran = True
+            log.write_text("test result: ok. 1 passed; 0 failed; 0 ignored\n")
+            return {
+                "exit_code": 0,
+                "timed_out": False,
+                "fd_peak_observed": 10,
+                "fd_peak_pid": 1,
+                "fd_samples": 1,
+                "sampler_errors": [],
+                "sampler_stopped": True,
+                "surviving_processes": {},
+                "remaining_processes": {},
+            }
+
+        with (
+            patch.object(runner.resource, "getrlimit", return_value=(1 << 20, 1 << 20)),
+            patch.object(runner, "foreign_test_binaries", return_value=[]),
+            patch.object(runner, "run_bounded", fake_suite),
+            patch.object(
+                runner.tempfile,
+                "mkdtemp",
+                side_effect=lambda prefix: str(self.repo / "suite-tmp"),
+            ),
+        ):
+            (self.repo / "suite-tmp").mkdir()
+            code = runner.main()
+
+        self.assertEqual(code, 2, "existing evidence must require a fresh output path")
+        self.assertFalse(suite_ran, "the refusal must happen before cargo test starts")
+        self.assertEqual(
+            retained.read_text(),
+            '{"status":"failed","marker":"keep me"}\n',
+            "a retry must not overwrite the retained attempt",
+        )
 
 
 if __name__ == "__main__":

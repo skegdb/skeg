@@ -31,7 +31,17 @@ changed meanwhile fails the run.
 Evidence certifies a commit. Provenance - the SHA and whether the checkout
 differs from it - is read before anything is written, and a dirty checkout is
 refused unless --allow-dirty says the run is not meant as evidence. The
-runner's own earlier output under --output is not counted as dirt.
+runner's own earlier output under --output is not counted as dirt. An output
+directory that already holds something is refused: a failed attempt is evidence
+too, so a repeat takes a fresh one.
+
+The descriptor peak is sampled while the suite runs. A process that has exited,
+or that does not answer in time - `lsof` on a loaded host takes seconds - is
+counted as skipped and the sweep goes on. Anything else that goes wrong in the
+sampler stops it and is recorded: a sampler that died without saying so would
+leave a peak, an empty error list and a stopped thread, which reads exactly like
+a complete measurement. No peak at all is not a measurement either. A transient
+must not lose the run, and blindness must not pass for evidence.
 
 Beyond the budget it collects what a hang or a leak would need: peak
 descriptors per process, surviving process-group members, and leftover
@@ -83,15 +93,23 @@ def choose_threads(requested, serial, soft, cpus):
 
 
 def open_fds(pid):
-    """Open descriptors held by `pid`, or None if it cannot be inspected."""
+    """Open descriptors held by `pid`, or None if it cannot be inspected.
+
+    "Cannot be inspected" covers a process that has exited and one that does not
+    answer in time: on macOS `lsof` on a loaded host can take seconds, and a
+    sweep that cannot read one process still reads the others.
+    """
     proc_fd = Path(f"/proc/{pid}/fd")
     if sys.platform == "linux":
         try:
             return len(list(proc_fd.iterdir()))
         except OSError:
             return None
-    listed = subprocess.run(["lsof", "-nP", "-p", str(pid), "-Ff"],
-                            capture_output=True, text=True, timeout=3)
+    try:
+        listed = subprocess.run(["lsof", "-nP", "-p", str(pid), "-Ff"],
+                                capture_output=True, text=True, timeout=3)
+    except subprocess.TimeoutExpired:
+        return None
     if listed.returncode != 0:
         return None
     # lsof also reports cwd, txt and mapped files, which are not descriptors.
@@ -156,7 +174,8 @@ def run_bounded(command, environment, log, diagnostic, deadline):
         return {"exit_code": child.returncode, "timed_out": timed_out,
                 "surviving_processes": survivors, "remaining_processes": remaining,
                 "fd_peak_observed": sampler.peak_fd, "fd_peak_pid": sampler.peak_pid,
-                "fd_samples": sampler.samples, "sampler_errors": sampler.errors,
+                "fd_samples": sampler.samples, "fd_skipped": sampler.skipped,
+                "sampler_errors": sampler.errors,
                 "sampler_stopped": not sampler.is_alive()}
 
 
@@ -170,6 +189,7 @@ class Sampler(threading.Thread):
         self.peak_fd = 0
         self.peak_pid = None
         self.samples = 0
+        self.skipped = 0
         self.errors = []
         self.stopped = threading.Event()
 
@@ -183,10 +203,21 @@ class Sampler(threading.Thread):
                     if self.stopped.is_set():
                         break
                     count = open_fds(pid)
-                    if count is not None and count > self.peak_fd:
+                    if count is None:
+                        # Exited, or would not answer in time. One process the
+                        # sweep could not read is not a reason to stop taking
+                        # the measurement the whole gate turns on - but it is
+                        # counted, so a run that read nothing is visible.
+                        self.skipped += 1
+                        continue
+                    if count > self.peak_fd:
                         self.peak_fd, self.peak_pid = count, pid
                 self.samples += 1
-            except (OSError, subprocess.SubprocessError) as exc:
+            except Exception as exc:
+                # Anything at all, not only the failures this loop expects: a
+                # sampler that dies without saying so leaves a peak, no errors
+                # and a stopped thread - which reads exactly like a complete
+                # measurement, and would pass a run that was measuring nothing.
                 self.errors.append(str(exc))
                 return
 
@@ -323,6 +354,13 @@ def main():
         return 2
 
     out = Path(args.output)
+    # A run writes into an empty directory or none at all. A failed attempt is
+    # evidence too - it says what happened - so a repeat gets its own suffix
+    # rather than writing over what the last one recorded.
+    if out.exists() and any(out.iterdir()):
+        print(f"error: {out} is not empty; a retry writes over retained evidence. "
+              "Use a fresh --output, and keep the attempt that failed", file=sys.stderr)
+        return 2
     out.mkdir(parents=True, exist_ok=True)
     tmpdir = tempfile.mkdtemp(prefix="skeg-suite-")
     # A target directory of its own. Test binaries bake env!("CARGO_MANIFEST_DIR")

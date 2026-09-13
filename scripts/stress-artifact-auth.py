@@ -120,7 +120,7 @@ def main():
                 assert state["HostConfig"]["MemorySwap"] == args.memory * 1024 * 1024
                 assert not state["State"]["OOMKilled"]
                 kernel = smoke.run("docker", "exec", server.container, "sh", "-c",
-                                   'for f in memory.max memory.peak memory.events; do '
+                                   'for f in memory.current memory.max memory.peak memory.events; do '
                                    'echo "$f:"; cat "/sys/fs/cgroup/$f"; done')
                 proof.update(counters.validate(kernel, args.memory))
                 server.stop()
