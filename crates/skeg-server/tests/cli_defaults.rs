@@ -920,3 +920,53 @@ fn a_bad_tier_in_the_environment_names_the_variable_not_the_flag() {
         "the refusal must name the variable and not the flag: {log}"
     );
 }
+
+#[test]
+fn a_closed_stdout_does_not_stop_the_server() {
+    // `skeg | head -3`, or any log reader that exits, closes the pipe. The
+    // three startup lines go to stdout with `println!`, which PANICS on a
+    // broken pipe - measured before this test existed: the process died with
+    // "failed printing to stdout: Broken pipe" before serving anything. A
+    // greeting is not a reason to refuse to serve.
+    let port = {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        held.local_addr().unwrap().port()
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let child = Command::new(BIN)
+        .args(["--addr", &format!("127.0.0.1:{port}"), "--data-dir"])
+        .arg(dir.path())
+        .env_remove("RUST_LOG")
+        .env("SKEG_SHARDS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the server");
+    let mut guard = Guard {
+        child,
+        _data: Some(dir),
+    };
+    // Dropping the read end is what breaks the pipe.
+    drop(guard.child.stdout.take().expect("piped stdout"));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = None;
+    let reply = loop {
+        assert!(
+            Instant::now() < deadline,
+            "the server never answered with its stdout closed; last error: {last:?}"
+        );
+        assert!(
+            guard.child.try_wait().expect("wait").is_none(),
+            "the server exited instead of serving with a closed stdout"
+        );
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(mut stream) => break resp(&mut stream, &["PING"]),
+            Err(e) => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    assert!(reply.starts_with("+PONG"), "{reply:?}");
+}

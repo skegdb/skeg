@@ -12,6 +12,7 @@
 
 use skeg_server::Server;
 use skeg_vector::QuantKind;
+use std::io::Write;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -368,6 +369,10 @@ fn parse_tier(arg: Option<&str>) -> Result<QuantKind, String> {
 /// binary run by hand is configured - an `info!` line is filtered out and the
 /// process says nothing at all. These three lines are a product surface, not
 /// diagnostics.
+///
+/// A write that fails is dropped, never propagated: `println!` panics on a
+/// broken pipe, and a greeting is not a reason to refuse to serve. `skeg |
+/// head -3` and a log reader that exits both close the pipe.
 async fn print_startup_summary(server: &Server, cfg: &Config) {
     let addr = match server.local_addr() {
         Ok(a) => a.to_string(),
@@ -376,11 +381,15 @@ async fn print_startup_summary(server: &Server, cfg: &Config) {
         Err(_) => cfg.addr.clone(),
     };
     let mode = if cfg.serve { ", serve: read-only" } else { "" };
-    println!(
+    let mut out = std::io::stdout().lock();
+    let mut say = |line: &str| {
+        let _ = writeln!(out, "{line}");
+    };
+    say(&format!(
         "skeg {} listening on {addr} ({}{mode})",
         env!("CARGO_PKG_VERSION"),
         cfg.protocol
-    );
+    ));
     // What is in the store, not what could be: an empty count is the signal
     // that the data directory is not the one the operator meant.
     let store = match server.shards().vindex_list().await {
@@ -392,19 +401,20 @@ async fn print_startup_summary(server: &Server, cfg: &Config) {
         .tier
         .wire_name()
         .map_or_else(|| format!("{:?}", cfg.tier), std::borrow::ToOwned::to_owned);
-    println!("data-dir {}: {store}, default tier {tier}", cfg.data_dir);
+    say(&format!(
+        "data-dir {}: {store}, default tier {tier}",
+        cfg.data_dir
+    ));
     match cfg.protocol {
         // The port alone: redis-cli defaults to 127.0.0.1, which is a
         // destination even when the server bound 0.0.0.0.
-        Protocol::Resp3 => println!(
+        Protocol::Resp3 => say(&format!(
             "next: redis-cli -3 -p {} SKEG.VINDEX.LIST",
             addr.rsplit(':').next().unwrap_or("6379")
-        ),
+        )),
         // redis-cli cannot speak this wire, and a command that fails is
         // worse than none: the clients that can are documented.
-        Protocol::Native => {
-            println!("next: native clients are listed in docs/getting-started.md");
-        }
+        Protocol::Native => say("next: native clients are listed in docs/getting-started.md"),
     }
 }
 
