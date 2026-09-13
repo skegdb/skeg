@@ -560,10 +560,28 @@ fn slowloris_one_thousand_idle_connections_hold_only_the_floor() {
     let addr = wait_for_listening(stdout, stderr, &mut guard.0);
     let mut idle = Vec::with_capacity(IDLE);
     for i in 0..IDLE {
-        match std::net::TcpStream::connect(addr) {
-            Ok(s) => idle.push(s),
-            Err(e) => panic!("connection {i} refused: {e}"),
-        }
+        // A refusal here can come from the host rather than from the server:
+        // the listen queue is capped at kern.ipc.somaxconn (128 on the macOS
+        // runner, measured with a listener that never accepts), and while the
+        // accept loop is starved of CPU - which the whole-crate suite does,
+        // twenty-odd test binaries at once - the queue fills and the next
+        // connect is refused. The claim under test is about a thousand
+        // ESTABLISHED idle connections, so a queue that is briefly full is
+        // waited out, not read as an admission decision.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let stream = loop {
+            match std::net::TcpStream::connect(addr) {
+                Ok(s) => break s,
+                Err(e) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    if std::time::Instant::now() >= deadline {
+                        panic!("connection {i} never established: {e}");
+                    }
+                }
+                Err(e) => panic!("connection {i} never established: {e}"),
+            }
+        };
+        idle.push(stream);
     }
 
     let held = read_ingress_held(addr);
