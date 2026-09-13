@@ -1073,3 +1073,44 @@ fn a_wildcard_or_ipv6_bind_is_recorded_as_a_destination() {
         assert!(resp(&mut stream, &["PING"]).starts_with("+PONG"), "{bind}");
     }
 }
+
+#[cfg(feature = "tenant-auth")]
+#[test]
+fn the_next_command_logs_in_on_the_connection_it_then_uses() {
+    // Under --tenant-strict every frame but the login is refused, so a command
+    // that only names host and port answers NOAUTH. An instruction to log in
+    // "afterwards" is worse than useless: it would authenticate a connection
+    // the command does not use, and pasted into a shell it is not even valid
+    // syntax. What the line must carry is a login on the same connection, and
+    // no password.
+    use skeg_tenant::auth::{Argon2Params, hash_password_with};
+    use skeg_tenant::{AuthStore, TenantId};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth_path = dir.path().join("auth.kdb");
+    let mut store = AuthStore::open(&auth_path).expect("open the auth store");
+    let hash = hash_password_with(b"pw", Argon2Params::default()).expect("hash");
+    store.upsert("u", TenantId::from_name("acme"), hash);
+    store.save().expect("save the auth store");
+
+    let (_guard, lines) = summary_at(
+        dir.path(),
+        &[
+            "--tenant-auth",
+            auth_path.to_str().expect("utf-8 path"),
+            "--tenant-strict",
+        ],
+        &[],
+    );
+    let next = &lines[2];
+    assert!(
+        next.contains("--user") && next.contains("--askpass"),
+        "the command must log in on the connection it uses: {next}"
+    );
+    assert!(
+        !next.contains("pw") && !next.contains("HELLO"),
+        "no secret, and no instruction for a second connection: {next}"
+    );
+    let port = port_of(&lines);
+    assert!(next.contains(&port.to_string()), "{next}");
+}

@@ -3,11 +3,18 @@
 `depends_on: condition: service_healthy`.
 
 Two cases, because one alone proves nothing:
-  ready    - the server comes up, the image reports healthy, and a dependent
-             service starts, runs its probe and EXITS successfully.
-  unready  - the same image and the same check against a server that moved its
-             listener: the checks are observed failing, health never reaches
-             healthy, and the dependent is never started.
+  ready    - the server comes up on a port `SKEG_ADDR` does not name (`--addr`
+             wins), the image reports healthy anyway because the check reads the
+             endpoint the listener recorded, and a dependent service starts,
+             runs its probe and EXITS successfully.
+  unready  - the same image and the same check with no listener at all: the
+             checks are observed failing, health never reaches healthy, and the
+             dependent is never started.
+
+The negative case is forced by removing the server, not by making the check
+disagree with the server: a check pointed at the wrong endpoint used to be the
+bug, and a fix for it would have turned that control green for the right
+reason and left the gate with no control at all.
 
 The negative case is evidence only if its container existed and its checks were
 seen to fail: an absent container and an absent check answer nothing. A
@@ -18,8 +25,10 @@ No image is built: a gate certifies the artifact it is given. What it insists
 on is that the artifact it certifies is the one it ran - the tag is resolved to
 an image ID, the cases run that ID, and every container is checked to be it -
 and that the source did not move under the run. With `--require-source-binding`
-the image must also carry `org.skegdb.source.sha` equal to this checkout, which
-is what binds a receipt to a source tree rather than to a name.
+the image must also carry `org.skegdb.source.sha` equal to this checkout: that
+label is what the build DECLARED, not proof that this source produced the
+executable, so the executable's digest is recorded beside it for a rebuild to
+be compared against.
 """
 import argparse
 import json
@@ -74,7 +83,7 @@ COMPOSE = """services:
       RUST_LOG: info
   dependent:
     image: {image}
-    entrypoint: ["/bin/bash", "-c", "exec 3<>/dev/tcp/skeg/{probe_port}"]
+    entrypoint: ["/bin/bash", "-c", "exec 3<>/dev/tcp/skeg/{knock_port}"]
     depends_on:
       skeg:
         condition: service_healthy
@@ -99,10 +108,23 @@ def image_of(container, timeout=60):
     ).stdout.strip()
 
 
-def health_of(project, service="skeg"):
-    """The container's health as Docker reports it, or None when it has none."""
+def health_of(compose, project, service="skeg"):
+    """The container's health as Docker reports it, or None when it has none.
+
+    The compose file is named here as in every other command, so the answer
+    does not depend on the working directory a caller happens to have.
+    """
     ids = run(
-        "docker", "compose", "-p", project, "ps", "-q", service, timeout=60
+        "docker",
+        "compose",
+        "-f",
+        str(compose),
+        "-p",
+        project,
+        "ps",
+        "-q",
+        service,
+        timeout=60,
     ).stdout.split()
     if not ids:
         return None
@@ -110,7 +132,13 @@ def health_of(project, service="skeg"):
 
 
 def containers_of(compose, project, service, timeout=60):
-    """The ids of a service's containers, the stopped ones included."""
+    """The ids of a service's containers, the stopped ones included.
+
+    A query that FAILED raises: a daemon that cannot be asked has not told us
+    the container is absent, and reading its error as an empty list turns a
+    broken observation into "the dependent never started" - which is exactly
+    what the negative case is supposed to prove.
+    """
     return run(
         "docker",
         "compose",
@@ -121,40 +149,125 @@ def containers_of(compose, project, service, timeout=60):
         "ps",
         "-aq",
         service,
-        check=False,
         timeout=timeout,
     ).stdout.split()
 
 
-def case(image, project, work, probe_port, listen_flag, wait_seconds):
+def executable_digest(image, timeout=120):
+    """`(digest, why)` for the server executable inside `image`.
+
+    A digest is 64 hex digits from a container that exited 0; anything less is
+    `None` with the reason, because an empty field would certify nothing while
+    looking like evidence.
+    """
+    probe = run(
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "sha256sum",
+        image,
+        "/usr/local/bin/skeg",
+        check=False,
+        timeout=timeout,
+    )
+    if probe.returncode != 0:
+        return None, f"sha256sum exited {probe.returncode}: {probe.stderr.strip()[-200:]}"
+    first = probe.stdout.split()[:1]
+    if not first or not re.fullmatch(r"[0-9a-f]{64}", first[0]):
+        return None, f"unexpected sha256sum output {probe.stdout.strip()[:120]!r}"
+    return first[0], None
+
+
+def up_while_watching(argv, compose, project, budget, tail_seconds):
+    """Run `compose up` while sampling the server's health once a second.
+
+    Returns what `up` returned and every health status seen, the ones during
+    compose's own wait included, plus `tail_seconds` of samples after it gives
+    up. `up` is spawned rather than waited on so the sampling covers the window
+    from the moment the containers exist.
+    """
+    seen = set()
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + budget
+    try:
+        while proc.poll() is None and time.monotonic() < deadline:
+            seen.add(health_of(compose, project))
+            time.sleep(1)
+        if proc.poll() is None:
+            proc.kill()
+        out, err = proc.communicate(timeout=60)
+    except BaseException:
+        proc.kill()
+        proc.communicate(timeout=60)
+        raise
+    tail = time.monotonic() + tail_seconds
+    while time.monotonic() < tail:
+        seen.add(health_of(compose, project))
+        time.sleep(1)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err), seen
+
+
+def case(
+    image,
+    project,
+    work,
+    probe_port,
+    listen_flag,
+    wait_seconds,
+    *,
+    idle=False,
+    watch_seconds=20,
+    into=None,
+):
     """One compose project up to its observations, then torn down.
 
-    `probe_port` is the port in `SKEG_ADDR`, where the dependent knocks.
-    `listen_flag` moves the server's own listener away from it - a flag beats
-    the variable - which is how a server the check cannot reach is built out of
-    a healthy image.
+    `probe_port` is the port in `SKEG_ADDR`. `listen_flag`, when given, is where
+    the server is told to listen instead - a flag beats the variable - and the
+    dependent then knocks there: a check that still reports healthy is reading
+    the endpoint the listener recorded rather than the one the environment
+    names. `idle` replaces the server with a process that holds the container
+    open and listens on nothing, which is the forced negative control.
 
     Teardown runs whether or not the observations succeeded, and a teardown that
     fails is recorded as a problem rather than dropped: a receipt from a run
-    whose containers may survive is not a clean one.
+    whose containers may survive is not a clean one. `into`, when given, is the
+    dict this fills, so a caller still holds the partial observations - the
+    teardown's outcome above all - if this raises.
     """
     compose = work / f"{project}.yml"
-    command = (
-        f'    command: ["--addr", "0.0.0.0:{listen_flag}"]\n' if listen_flag else ""
-    )
+    if idle:
+        # Same image, same health check, nothing listening: the container stays
+        # up so the check runs and is seen to fail.
+        command = '    entrypoint: ["/bin/bash", "-c", "sleep 600"]\n'
+    elif listen_flag:
+        command = f'    command: ["--addr", "0.0.0.0:{listen_flag}"]\n'
+    else:
+        command = ""
     compose.write_text(
-        COMPOSE.format(image=image, probe_port=probe_port, command=command)
+        COMPOSE.format(
+            image=image,
+            probe_port=probe_port,
+            knock_port=listen_flag or probe_port,
+            command=command,
+        )
     )
-    receipt = {
-        "project": project,
-        "image_requested": image,
-        "probe_port": probe_port,
-        "listen_flag": listen_flag,
-        "problems": [],
-    }
+    receipt = into if into is not None else {}
+    receipt.update(
+        {
+            "project": project,
+            "image_requested": image,
+            "probe_port": probe_port,
+            "listen_flag": listen_flag,
+            "idle_server": idle,
+            "problems": receipt.get("problems", []),
+        }
+    )
     started = time.monotonic()
     try:
-        up = run(
+        argv = [
             "docker",
             "compose",
             "-f",
@@ -165,16 +278,30 @@ def case(image, project, work, probe_port, listen_flag, wait_seconds):
             "--detach",
             "--wait",
             f"--wait-timeout={wait_seconds}",
-            check=False,
-            timeout=wait_seconds + 120,
-        )
+        ]
+        if idle:
+            # "Never healthy" is a claim about the whole window, so the watch
+            # starts with the containers rather than after compose gives up:
+            # `up --wait` blocks for the whole timeout, and a sample taken only
+            # afterwards could not see a status that came and went.
+            up, seen = up_while_watching(
+                argv, compose, project, wait_seconds + watch_seconds, watch_seconds
+            )
+            receipt["observed_health"] = sorted(x for x in seen if x is not None)
+            receipt["observed_health_seconds"] = round(time.monotonic() - started, 1)
+        else:
+            up = run(*argv, check=False, timeout=wait_seconds + 120)
         # `compose up --wait` exits non-zero as soon as a service exits, and the
         # dependent here is one probe that finishes: the code is 1 in BOTH
         # cases, so it discriminates nothing and is recorded, not judged.
         receipt["compose_up_exit"] = up.returncode
         receipt["up_stderr_tail"] = up.stderr.strip().splitlines()[-4:]
         receipt["elapsed_seconds"] = round(time.monotonic() - started, 1)
-        receipt["health"] = health_of(project)
+        receipt["health"] = health_of(compose, project)
+        if idle:
+            observed = set(receipt.get("observed_health") or [])
+            observed.add(receipt["health"])
+            receipt["observed_health"] = sorted(x for x in observed if x is not None)
 
         server = containers_of(compose, project, "skeg")
         if server:
@@ -235,25 +362,37 @@ def case(image, project, work, probe_port, listen_flag, wait_seconds):
         )
         (work / f"{project}.log").write_text(logs.stdout + logs.stderr)
     finally:
-        down = run(
-            "docker",
-            "compose",
-            "-f",
-            str(compose),
-            "-p",
-            project,
-            "down",
-            "--volumes",
-            "--timeout",
-            "30",
-            check=False,
-            timeout=180,
-        )
-        receipt["cleanup_exit"] = down.returncode
-        if down.returncode != 0:
-            receipt["cleanup_error"] = down.stderr.strip()[-400:]
+        # The teardown reports its own failure and never raises: an exception
+        # from here would replace whatever ended the run, and that first error
+        # is the one worth reading.
+        try:
+            down = run(
+                "docker",
+                "compose",
+                "-f",
+                str(compose),
+                "-p",
+                project,
+                "down",
+                "--volumes",
+                "--timeout",
+                "30",
+                check=False,
+                timeout=180,
+            )
+            receipt["cleanup_exit"] = down.returncode
+            if down.returncode != 0:
+                receipt["cleanup_error"] = down.stderr.strip()[-400:]
+                receipt["problems"].append(
+                    f"{project}: teardown failed ({down.returncode}); containers may "
+                    "survive"
+                )
+        except Exception as why:  # noqa: BLE001 - reported, never raised
+            receipt["cleanup_exit"] = None
+            receipt["cleanup_error"] = f"{type(why).__name__}: {why}"
             receipt["problems"].append(
-                f"{project}: teardown failed ({down.returncode}); containers may survive"
+                f"{project}: teardown could not run ({type(why).__name__}); containers "
+                "may survive"
             )
     return receipt
 
@@ -297,6 +436,21 @@ def judge(ready, unready):
             f"unready case: health is {unready.get('health')!r} and no failing check "
             "was observed, which does not show the probe failing"
         )
+    # A check that succeeded even once contradicts the case: the history is
+    # collected to be read, and Docker keeps only the last few entries, so
+    # health is sampled through the window as well.
+    passing = unready.get("passing_checks") or sum(
+        1 for entry in unready.get("health_log") or [] if entry.get("exit_code") == 0
+    )
+    if passing:
+        problems.append(
+            f"unready case: {passing} health check(s) succeeded, so the server was "
+            "reachable at least once"
+        )
+    if "healthy" in (unready.get("observed_health") or []):
+        problems.append(
+            "unready case: health was observed reaching 'healthy' during the window"
+        )
     if unready.get("dependent_started"):
         problems.append("unready case: the dependent started before health")
     return problems
@@ -311,6 +465,12 @@ def main():
         type=int,
         default=45,
         help="how long the unready case waits before its checks are read",
+    )
+    ap.add_argument(
+        "--unready-watch",
+        type=int,
+        default=20,
+        help="how long health is sampled in the negative case after compose gives up",
     )
     ap.add_argument(
         "--allow-dirty",
@@ -334,32 +494,27 @@ def main():
         raise SystemExit(f"{out} is not empty: evidence is never overwritten")
 
     before = provenance()
-    # Resolved once: a tag can be moved onto another image between this
-    # inspection and the run, so what the cases run is the ID.
-    resolved = run(
-        "docker", "image", "inspect", "--format", "{{.Id}}", args.image, timeout=60
-    ).stdout.strip()
-    label = run(
-        "docker",
-        "image",
-        "inspect",
-        "--format",
-        f'{{{{index .Config.Labels "{SOURCE_LABEL}"}}}}',
-        args.image,
-        check=False,
-        timeout=60,
-    ).stdout.strip()
-    bound = bool(re.fullmatch(r"[0-9a-f]{40}", label)) and label == before["source_sha"]
-    evidence = {
-        "image": args.image,
-        "image_id": resolved,
-        "image_source_label": label,
-        "image_source_binding": "proven" if bound else "unproven",
-        "source_binding_required": args.require_source_binding,
-        **before,
-    }
+    evidence = {"image": args.image, "declaration_required": args.require_source_binding}
+    evidence.update(before)
 
-    def finish(problems, code):
+    def finish(problems, code=None):
+        """The one exit: final provenance, then the receipt, then the verdict.
+
+        Everything the run learned goes out through here - a refusal before any
+        container, a collection that failed, a pair of cases, a Docker call that
+        raised - because a gate that fails without a receipt is a directory that
+        looks like it was never run.
+        """
+        after = provenance()
+        evidence["source_sha_after"] = after["source_sha"]
+        evidence["source_dirty_after"] = after["source_dirty"]
+        evidence["source_changed_during_run"] = after != before
+        if after != before:
+            problems = [
+                *problems,
+                f"the source changed during the run ({before} -> {after}): this "
+                "receipt names no commit",
+            ]
         evidence["problems"] = problems
         if out is not None:
             out.mkdir(parents=True, exist_ok=True)
@@ -371,75 +526,133 @@ def main():
             print(f"FAIL {problem}")
         if not problems:
             print("ok: healthy gates the dependent, unhealthy holds it back")
-        return code
+        if code is not None:
+            return code
+        return 1 if problems else 0
 
-    # Refused before a single container starts: a receipt from a tree that
-    # matches no commit certifies nothing, whatever the containers then do.
+    # First, and before anything is started: a receipt from a tree that matches
+    # no commit certifies nothing, whatever a container would then do.
     if before["source_dirty"] and not args.allow_dirty:
         return finish(
             ["the source tree is dirty: nothing here can certify a commit"], 2
-        )
-    if args.require_source_binding and not bound:
-        return finish(
-            [
-                f"the image does not carry {SOURCE_LABEL}={before['source_sha']}: its "
-                f"label reads {label!r}, so it is not provably built from this source"
-            ],
-            2,
         )
 
     # Unique per run and owned by it: two gates sharing project names tear down
     # each other's containers and volumes.
     tag = f"{os.getpid()}{secrets.token_hex(3)}"
+    partial = {"ready": {}, "unready": {}}
+    problems = []
+    try:
+        # Resolved once: a tag can be moved onto another image between this
+        # inspection and the run, so what the cases run is the ID.
+        resolved = run(
+            "docker", "image", "inspect", "--format", "{{.Id}}", args.image, timeout=60
+        ).stdout.strip()
+        evidence["image_id"] = resolved
+        # Read off the resolved ID, never the tag: between the two reads a tag
+        # can be moved, which would attach one image's declaration to another's
+        # run. And a label is what the build DECLARED, not proof that this
+        # source produced that executable: the executable's digest is recorded
+        # next to it so a rebuild can be compared against what ran.
+        label = run(
+            "docker",
+            "image",
+            "inspect",
+            "--format",
+            f'{{{{index .Config.Labels "{SOURCE_LABEL}"}}}}',
+            resolved,
+            check=False,
+            timeout=60,
+        ).stdout.strip()
+        bound = (
+            bool(re.fullmatch(r"[0-9a-f]{40}", label))
+            and label == before["source_sha"]
+        )
+        evidence["image_source_declaration"] = label
+        evidence["image_source_declaration_matches_checkout"] = bound
+        if args.require_source_binding and not bound:
+            return finish(
+                [
+                    f"the image does not declare {SOURCE_LABEL}="
+                    f"{before['source_sha']}: its label reads {label!r}, so this "
+                    "receipt cannot name a source at all"
+                ],
+                2,
+            )
+        digest, why = executable_digest(resolved)
+        evidence["executable_sha256"] = digest
+        if why:
+            evidence["executable_sha256_error"] = why
+        # The digest is the one number a later rebuild can be compared against,
+        # so no digest is no receipt - whatever the run was asked to certify.
+        if digest is None:
+            problems.append(f"the image's executable could not be hashed: {why}")
+
+        ready, unready = run_cases(resolved, tag, args, out, into=partial)
+        evidence["ready"], evidence["unready"] = ready, unready
+        problems += judge(ready, unready)
+        for receipt, role in ((ready, "ready"), (unready, "unready")):
+            for field in ("server_image", "dependent_image"):
+                ran = receipt.get(field)
+                if ran and ran != resolved:
+                    problems.append(
+                        f"{role} case: {field} is {ran}, not the resolved {resolved}"
+                    )
+    except Exception as why:  # noqa: BLE001 - any failure still owes a receipt
+        # A Docker call that times out or a daemon that goes away ends the run.
+        # What the cases had already observed - the teardown's outcome above all
+        # - is kept: it says whether containers were left behind.
+        evidence["error"] = f"{type(why).__name__}: {why}"
+        evidence.setdefault("ready", partial["ready"])
+        evidence.setdefault("unready", partial["unready"])
+        problems.append(f"the run did not complete: {type(why).__name__}: {why}")
+    return finish(problems)
+
+
+def run_cases(resolved, tag, args, out, into=None):
+    """The two compose cases, and the logs they leave in the evidence.
+
+    `into`, when given, holds each case's receipt as it is filled, so a caller
+    still has the partial observations if a case raises.
+
+    With an output directory the cases write their compose file and their log
+    straight into it: copying afterwards lost the first case's log whenever the
+    second one raised, and the files are evidence in their own right.
+    """
+    into = into if into is not None else {}
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+        return in_cases(resolved, tag, args, out, into)
     with tempfile.TemporaryDirectory(prefix="skeg-compose-gate-") as tmp:
-        work = Path(tmp)
-        ready = case(
-            resolved,
-            f"skegready{tag}",
-            work,
-            probe_port=6379,
-            listen_flag=None,
-            wait_seconds=180,
-        )
-        # Same image, same check: the server is told to listen on 6399 while the
-        # check probes the 6379 in SKEG_ADDR, which nothing answers.
-        unready = case(
-            resolved,
-            f"skegunready{tag}",
-            work,
-            probe_port=6379,
-            listen_flag=6399,
-            wait_seconds=args.unready_wait,
-        )
-        evidence["ready"] = ready
-        evidence["unready"] = unready
-        if out is not None:
-            out.mkdir(parents=True, exist_ok=True)
-            for name in (f"skegready{tag}.log", f"skegunready{tag}.log"):
-                if (work / name).exists():
-                    shutil.copy(work / name, out / name)
+        return in_cases(resolved, tag, args, Path(tmp), into)
 
-    problems = judge(ready, unready)
-    for receipt, role in ((ready, "ready"), (unready, "unready")):
-        for field in ("server_image", "dependent_image"):
-            ran = receipt.get(field)
-            if ran and ran != resolved:
-                problems.append(
-                    f"{role} case: {field} is {ran}, not the resolved {resolved}"
-                )
 
-    # Read again at the end and kept either way: a source that moved under the
-    # run leaves the pair unattributable.
-    after = provenance()
-    evidence["source_sha_after"] = after["source_sha"]
-    evidence["source_dirty_after"] = after["source_dirty"]
-    evidence["source_changed_during_run"] = after != before
-    if after != before:
-        problems.append(
-            f"the source changed during the run ({before} -> {after}): this receipt "
-            "names no commit"
-        )
-    return finish(problems, 1 if problems else 0)
+def in_cases(resolved, tag, args, work, into):
+    """[`run_cases`] once the directory the cases write into is decided."""
+    # The listener is moved off SKEG_ADDR's port on purpose: healthy here
+    # means the check followed the endpoint the server recorded.
+    ready = case(
+        resolved,
+        f"skegready{tag}",
+        work,
+        probe_port=6379,
+        listen_flag=6399,
+        wait_seconds=180,
+        into=into.setdefault("ready", {}),
+    )
+    # Nothing listening, so the check has nothing to reach.
+    unready = case(
+        resolved,
+        f"skegunready{tag}",
+        work,
+        probe_port=6379,
+        listen_flag=None,
+        wait_seconds=args.unready_wait,
+        idle=True,
+        watch_seconds=args.unready_watch,
+        into=into.setdefault("unready", {}),
+    )
+    return ready, unready
 
 
 if __name__ == "__main__":

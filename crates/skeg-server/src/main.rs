@@ -440,14 +440,19 @@ async fn print_startup_summary(server: &Server, cfg: &Config) {
         // asked for: a wildcard bind has no destination of its own, and
         // `--addr` may have moved the port the environment named.
         (Protocol::Resp3, Some((host, port))) => {
-            let mut line = format!("next: redis-cli -3 -h {host} -p {port} SKEG.VINDEX.LIST");
             // Under strict tenant auth every frame but the login is refused,
-            // so the bare command would answer NOAUTH. The credential is the
-            // operator's and is never echoed here.
-            if cfg.tenant_strict {
-                line.push_str(" (after HELLO 3 AUTH <tenant> <password>)");
-            }
-            line
+            // so the command has to log in ON the connection it then uses:
+            // redis-cli sends `HELLO 3 AUTH` when it is given credentials, and
+            // `--askpass` prompts for the password instead of taking it from
+            // the command line, so nothing here or in a shell history carries
+            // a secret. A separate instruction would have authenticated a
+            // connection the next command does not use.
+            let login = if cfg.tenant_strict {
+                "--user <tenant> --askpass "
+            } else {
+                ""
+            };
+            format!("next: redis-cli -3 {login}-h {host} -p {port} SKEG.VINDEX.LIST")
         }
         // redis-cli cannot speak the native wire, and a command that fails is
         // worse than none: the clients that can are documented.
@@ -483,14 +488,31 @@ fn parse_mode(value: &str) -> Result<bool, String> {
     }
 }
 
+/// A string environment variable: absent is `None`, and present-but-not-UTF-8
+/// is a configuration error.
+///
+/// `std::env::var` returns `Err` for both, so every caller that treated `Err`
+/// as "unset" ran its default over a value the operator did set: on Unix
+/// `SKEG_MODE=serve\xff` started a read-write process, and `SKEG_TIER=int8\xff`
+/// started tq2. A value that cannot be read is not a default.
+fn env_str(name: &str) -> Result<Option<String>, String> {
+    match std::env::var_os(name) {
+        None => Ok(None),
+        Some(raw) => raw
+            .into_string()
+            .map(Some)
+            .map_err(|bad| format!("{name}={}: not valid UTF-8", bad.to_string_lossy())),
+    }
+}
+
 /// A boolean environment variable: absent or empty is `false`; anything
 /// else must be one of the spellings below, or it is a configuration error
 /// rather than a silent `false`.
 fn env_bool(name: &str) -> Result<bool, String> {
-    match std::env::var(name).as_deref() {
-        Err(_) | Ok("") | Ok("0") | Ok("false") | Ok("off") | Ok("no") => Ok(false),
-        Ok("1") | Ok("true") | Ok("on") | Ok("yes") => Ok(true),
-        Ok(other) => Err(format!(
+    match env_str(name)?.as_deref() {
+        None | Some("") | Some("0") | Some("false") | Some("off") | Some("no") => Ok(false),
+        Some("1") | Some("true") | Some("on") | Some("yes") => Ok(true),
+        Some(other) => Err(format!(
             "{name}={other}: expected 1/true/on/yes or 0/false/off/no"
         )),
     }
@@ -498,9 +520,9 @@ fn env_bool(name: &str) -> Result<bool, String> {
 
 /// A parsed environment variable: absent is `None`; present must parse.
 fn env_parsed<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
-    match std::env::var(name) {
-        Err(_) => Ok(None),
-        Ok(v) => v
+    match env_str(name)? {
+        None => Ok(None),
+        Some(v) => v
             .parse()
             .map(Some)
             .map_err(|_| format!("{name}={v}: not a valid value")),
@@ -711,45 +733,62 @@ impl Config {
 
         let protocol = match cli.protocol {
             Some(p) => p,
-            None => match std::env::var("SKEG_PROTOCOL") {
-                Ok(v) => v.parse()?,
-                Err(_) => Protocol::Resp3,
+            None => match env_str("SKEG_PROTOCOL")? {
+                Some(v) => v.parse()?,
+                None => Protocol::Resp3,
             },
         };
-        // The default address depends on the protocol.
-        let default_addr = match protocol {
-            Protocol::Resp3 => {
-                std::env::var("SKEG_RESP3_ADDR").unwrap_or_else(|_| "127.0.0.1:6379".to_owned())
-            }
-            Protocol::Native => "127.0.0.1:7379".to_owned(),
+        // Resolved in precedence order and never ahead of it: a value only a
+        // lower precedence would use is not read at all, so a variable the
+        // command line replaces cannot refuse the start. `SKEG_RESP3_ADDR` is
+        // the last resort under RESP3 and is not consulted under native.
+        let addr = match cli.addr {
+            Some(addr) => addr,
+            None => match env_str("SKEG_ADDR")? {
+                Some(addr) => addr,
+                None => match protocol {
+                    Protocol::Resp3 => {
+                        env_str("SKEG_RESP3_ADDR")?.unwrap_or_else(|| "127.0.0.1:6379".to_owned())
+                    }
+                    Protocol::Native => "127.0.0.1:7379".to_owned(),
+                },
+            },
+        };
+        let data_dir = match cli.data_dir {
+            Some(dir) => dir,
+            None => env_str("SKEG_DATA_DIR")?.unwrap_or_else(|| "./data".to_owned()),
+        };
+        let tenant_auth = match cli.tenant_auth {
+            Some(path) => Some(path),
+            None => env_str("SKEG_TENANT_AUTH")?,
+        };
+        let admin_tenant = match cli.admin_tenant {
+            Some(name) => Some(name),
+            None => env_str("SKEG_ADMIN_TENANT")?,
         };
         let flag_or_env_bool = |flag: bool, name: &str| -> Result<bool, String> {
             if flag { Ok(true) } else { env_bool(name) }
         };
         let cfg = Config {
             protocol,
-            addr: cli
-                .addr
-                .or_else(|| std::env::var("SKEG_ADDR").ok())
-                .unwrap_or(default_addr),
-            data_dir: cli
-                .data_dir
-                .or_else(|| std::env::var("SKEG_DATA_DIR").ok())
-                .unwrap_or_else(|| "./data".to_owned()),
+            addr,
+            data_dir,
             serve: match cli.serve {
                 Some(v) => v,
-                None => match std::env::var("SKEG_MODE") {
-                    Ok(v) => parse_mode(&v).map_err(|why| format!("SKEG_MODE={v}: {why}"))?,
-                    Err(_) => false,
+                None => match env_str("SKEG_MODE")? {
+                    Some(v) => parse_mode(&v).map_err(|why| format!("SKEG_MODE={v}: {why}"))?,
+                    None => false,
                 },
             },
             // The documented default, the same one `--tier` with no value
             // would pick: the field must not start from a different tier.
             tier: match cli.tier {
                 Some(t) => t,
-                None => match std::env::var("SKEG_TIER") {
-                    Ok(v) => parse_tier(Some(&v)).map_err(|why| format!("SKEG_TIER={v}: {why}"))?,
-                    Err(_) => parse_tier(None)?,
+                None => match env_str("SKEG_TIER")? {
+                    Some(v) => {
+                        parse_tier(Some(&v)).map_err(|why| format!("SKEG_TIER={v}: {why}"))?
+                    }
+                    None => parse_tier(None)?,
                 },
             },
             speed: flag_or_env_bool(cli.speed, "SKEG_SPEED")?,
@@ -767,13 +806,9 @@ impl Config {
                 cli.allow_unauthenticated_network,
                 "SKEG_ALLOW_UNAUTHENTICATED_NETWORK",
             )?,
-            tenant_auth: cli
-                .tenant_auth
-                .or_else(|| std::env::var("SKEG_TENANT_AUTH").ok()),
+            tenant_auth,
             tenant_strict: flag_or_env_bool(cli.tenant_strict, "SKEG_TENANT_STRICT")?,
-            admin_tenant: cli
-                .admin_tenant
-                .or_else(|| std::env::var("SKEG_ADMIN_TENANT").ok()),
+            admin_tenant,
             shards: match env_parsed::<usize>("SKEG_SHARDS")? {
                 Some(0) => return Err("SKEG_SHARDS=0: at least one shard".to_owned()),
                 other => other,
@@ -784,7 +819,7 @@ impl Config {
         // a graph. Validate it at startup too: an enormous value sizes one
         // candidate list per in-flight build point and must not reach an
         // allocator hours after an otherwise successful start.
-        if let Ok(raw) = std::env::var("SKEG_L_BUILD") {
+        if let Some(raw) = env_str("SKEG_L_BUILD")? {
             let value = raw
                 .parse::<usize>()
                 .map_err(|_| format!("SKEG_L_BUILD={raw}: not a count"))?;

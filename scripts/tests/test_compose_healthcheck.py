@@ -45,8 +45,14 @@ class ComposeEvidenceTests(unittest.TestCase):
                 patch.object(gate, "provenance", side_effect=provenance),
                 patch.object(gate, "case", side_effect=case),
                 patch.object(gate.shutil, "which", return_value="/test/docker"),
-                patch.object(gate, "run", return_value=subprocess.CompletedProcess(
-                    [], 0, immutable + "\n", "")),
+                # A stand-in for docker answers each command in its own shape:
+                # `sha256sum` returns a digest, not an image id.
+                patch.object(gate, "run", side_effect=lambda *args, **kwargs:
+                    subprocess.CompletedProcess(
+                        args, 0,
+                        ("d" * 64 + "  /usr/local/bin/skeg\n")
+                        if args[:2] == ("docker", "run") else immutable + "\n",
+                        "")),
                 patch("sys.argv", ["gate", "--image", "skeg:mutable",
                                    "--output", str(output)]),
                 contextlib.redirect_stdout(io.StringIO()),

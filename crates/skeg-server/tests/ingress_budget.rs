@@ -559,26 +559,40 @@ fn slowloris_one_thousand_idle_connections_hold_only_the_floor() {
 
     let addr = wait_for_listening(stdout, stderr, &mut guard.0);
     let mut idle = Vec::with_capacity(IDLE);
+    // A refusal here can come from the host rather than from the server: the
+    // listen queue is capped at kern.ipc.somaxconn (128 on the macOS runner,
+    // measured with a listener that never accepts), and while the accept loop
+    // is starved of CPU - which the whole-crate suite does, twenty-odd test
+    // binaries at once - the queue fills and the next connect is refused. The
+    // claim under test is about a thousand ESTABLISHED idle connections, so a
+    // queue that is briefly full is waited out.
+    //
+    // One deadline for the whole loop, not per connection, and a timeout on
+    // each attempt: `connect` blocks, so a per-connection budget multiplied by
+    // a thousand is no budget at all. Only the errors a full queue produces
+    // are retried; anything else is the failure the test is there to see.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     for i in 0..IDLE {
-        // A refusal here can come from the host rather than from the server:
-        // the listen queue is capped at kern.ipc.somaxconn (128 on the macOS
-        // runner, measured with a listener that never accepts), and while the
-        // accept loop is starved of CPU - which the whole-crate suite does,
-        // twenty-odd test binaries at once - the queue fills and the next
-        // connect is refused. The claim under test is about a thousand
-        // ESTABLISHED idle connections, so a queue that is briefly full is
-        // waited out, not read as an admission decision.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let stream = loop {
-            match std::net::TcpStream::connect(addr) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !left.is_zero(),
+                "only {i} of {IDLE} connections established within the budget"
+            );
+            let attempt = left.min(std::time::Duration::from_secs(2));
+            match std::net::TcpStream::connect_timeout(&addr, attempt) {
                 Ok(s) => break s,
-                Err(e) if std::time::Instant::now() < deadline => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
                     std::thread::sleep(std::time::Duration::from_millis(20));
-                    if std::time::Instant::now() >= deadline {
-                        panic!("connection {i} never established: {e}");
-                    }
                 }
-                Err(e) => panic!("connection {i} never established: {e}"),
+                Err(e) => panic!("connection {i} failed: {e} ({:?})", e.kind()),
             }
         };
         idle.push(stream);
