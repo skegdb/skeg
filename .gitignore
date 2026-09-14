@@ -85,3 +85,8 @@ bench-results/
 
 # Qualification output: local, uploaded by CI as an artifact, never committed.
 evidence/
+
+# Local pipeline runner state and its run receipts: a tool's working
+# directory, not this repository's content.
+.seatrial/
+skeg.toml
