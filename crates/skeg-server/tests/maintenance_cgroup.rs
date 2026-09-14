@@ -501,7 +501,7 @@ async fn recovery_fallback_stays_within_the_cgroup_budget() {
     // The snapshot's own cardinality, declared: the index recovery sizes from
     // it is the first of the two tables this case exists to hold at once.
     let snapshot_keys = setting("SKEG_CGROUP_SNAPSHOT_KEYS", 200_000);
-    let value_len = setting("SKEG_CGROUP_TAIL_VALUE_BYTES", 8);
+    let value_len = setting("SKEG_CGROUP_TAIL_VALUE_BYTES", 16);
     let batch = setting("SKEG_CGROUP_TAIL_BATCH", 4096);
     // One segment for the lot: the tail's length is the point, and rotation
     // would only add files.
@@ -510,16 +510,21 @@ async fn recovery_fallback_stays_within_the_cgroup_budget() {
     // Values that name what wrote them, so a winner can be checked instead of
     // counted. Generated, never held: a second map of expectations would be the
     // very allocation this case is measuring.
-    let snapshot_value = |i: usize| {
-        let mut value = vec![b's'; value_len];
+    // The id goes in the first eight bytes and the writer's mark AFTER it: with
+    // an eight-byte value the id overwrote the mark, so the snapshot's value and
+    // the tail's were the same bytes and a recovery that kept the OLD one passed.
+    assert!(
+        value_len >= 9,
+        "a value must have room for the id and the mark that tells the writers \
+         apart: {value_len} bytes"
+    );
+    let marked = |i: usize, mark: u8| {
+        let mut value = vec![mark; value_len];
         value[..8].copy_from_slice(&(i as u64).to_le_bytes());
         value
     };
-    let tail_value = |i: usize| {
-        let mut value = vec![b't'; value_len];
-        value[..8].copy_from_slice(&(i as u64).to_le_bytes());
-        value
-    };
+    let snapshot_value = |i: usize| marked(i, b's');
+    let tail_value = |i: usize| marked(i, b't');
     let snapshot_key = |i: usize| {
         let mut key = vec![b'S'; key_len];
         key[..8].copy_from_slice(&(i as u64).to_le_bytes());
@@ -652,26 +657,57 @@ async fn recovery_fallback_stays_within_the_cgroup_budget() {
     // Winners, by value: every third snapshot key must read as the tail wrote
     // it, every seventh of the rest must be gone, the others must be as the
     // snapshot had them.
-    let checks = setting("SKEG_CGROUP_WINNER_CHECKS", 4096);
-    let stride = (snapshot_keys / checks).max(1);
-    for i in (0..snapshot_keys).step_by(stride) {
-        let got = reopened.get(&snapshot_key(i)).await.expect("read");
-        if overwritten(i) {
-            assert_eq!(
-                got.as_deref(),
-                Some(tail_value(i).as_slice()),
-                "snapshot key {i} must read as the tail overwrote it"
-            );
-        } else if deleted(i) {
-            assert_eq!(got, None, "snapshot key {i} was deleted by the tail");
-        } else {
-            assert_eq!(
-                got.as_deref(),
-                Some(snapshot_value(i).as_slice()),
-                "snapshot key {i} must survive untouched"
-            );
+    // The three classes are sampled separately and counted. One stride over all
+    // the keys landed only on multiples of three - every sample an overwrite,
+    // no deletion and no untouched key checked at all.
+    assert_ne!(
+        snapshot_value(0),
+        tail_value(0),
+        "the two writers must be distinguishable, or an overwrite proves nothing"
+    );
+    let checks = setting("SKEG_CGROUP_WINNER_CHECKS", 1024);
+    let mut checked = [0usize; 3];
+    for class in 0..3usize {
+        let mut taken = 0;
+        for i in 0..snapshot_keys {
+            let is_class = match class {
+                0 => overwritten(i),
+                1 => deleted(i),
+                _ => !overwritten(i) && !deleted(i),
+            };
+            if !is_class {
+                continue;
+            }
+            taken += 1;
+            // Spread over the range instead of the first N: a class checked
+            // only at its start says nothing about the rest of the log.
+            if taken % ((snapshot_keys / (checks * 3)).max(1)) != 0 {
+                continue;
+            }
+            let got = reopened.get(&snapshot_key(i)).await.expect("read");
+            match class {
+                0 => assert_eq!(
+                    got.as_deref(),
+                    Some(tail_value(i).as_slice()),
+                    "snapshot key {i} must read as the tail overwrote it"
+                ),
+                1 => assert_eq!(got, None, "snapshot key {i} was deleted by the tail"),
+                _ => assert_eq!(
+                    got.as_deref(),
+                    Some(snapshot_value(i).as_slice()),
+                    "snapshot key {i} must survive untouched"
+                ),
+            }
+            checked[class] += 1;
         }
     }
+    assert!(
+        checked.iter().all(|count| *count > 0),
+        "every class must be checked: overwritten={}, deleted={}, untouched={}",
+        checked[0],
+        checked[1],
+        checked[2]
+    );
     for i in (0..tail_keys).step_by((tail_keys / checks).max(1)) {
         assert_eq!(
             reopened.get(&tail_key(i)).await.expect("read").as_deref(),
@@ -690,8 +726,12 @@ async fn recovery_fallback_stays_within_the_cgroup_budget() {
         "recovery fallback: snapshot_keys={snapshot_keys} tail_keys={tail_keys} \
          key_bytes={key_len} overwritten={} deleted={deletions} \
          modelled_summary_bytes={} tail_ceiling={MAX_TRACKED_TAIL_BYTES} \
+         checked_overwritten={} checked_deleted={} checked_untouched={} \
          cgroup_peak_bytes={peak} limit_mib={declared_limit}",
         (0..snapshot_keys).filter(|i| overwritten(*i)).count(),
-        tail_keys * modelled_per_key
+        tail_keys * modelled_per_key,
+        checked[0],
+        checked[1],
+        checked[2]
     );
 }

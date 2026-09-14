@@ -38,3 +38,66 @@ pub enum Error {
     #[error("tenant disk quota exceeded")]
     DiskQuota,
 }
+
+/// A counting allocator, for the tests that have to know what a structure
+/// really asked the allocator for rather than what a formula says it did.
+///
+/// Per thread, because the test binary runs tests in parallel and a process
+/// counter would be everyone's. The thread-local is const-initialised so the
+/// counter itself never allocates on first touch, which would recurse.
+/// The crate denies `unsafe_code`; a global allocator cannot be written without
+/// it. This module exists only under `cfg(test)`, never ships, and its methods
+/// forward to `System` unchanged.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) mod counting_allocator {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+    }
+
+    pub struct Counting;
+
+    // SAFETY: every method forwards to `System` unchanged and only adds
+    // bookkeeping in a `Cell` that allocates nothing, so the allocator's
+    // contract is `System`'s.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let pointer = unsafe { System.alloc(layout) };
+            if !pointer.is_null() {
+                add(layout.size() as isize);
+            }
+            pointer
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            add(-(layout.size() as isize));
+            unsafe { System.dealloc(pointer, layout) };
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let moved = unsafe { System.realloc(pointer, layout, new_size) };
+            if !moved.is_null() {
+                add(new_size as isize - layout.size() as isize);
+            }
+            moved
+        }
+    }
+
+    fn add(delta: isize) {
+        // A thread that has already destroyed its locals is past counting.
+        let _ = LIVE.try_with(|live| live.set(live.get() + delta));
+    }
+
+    /// Bytes this thread has allocated and not freed, as the allocator saw it.
+    #[must_use]
+    pub fn live_bytes() -> isize {
+        LIVE.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static COUNTING: counting_allocator::Counting = counting_allocator::Counting;

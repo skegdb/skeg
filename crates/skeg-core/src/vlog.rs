@@ -347,6 +347,32 @@ const LEDGER_SLOT_BYTES: usize = std::mem::size_of::<(Vec<u8>, (u64, u16, u64))>
 /// What one segment id costs in the superseded set, per allocated slot.
 const LEDGER_SET_SLOT_BYTES: usize = std::mem::size_of::<u16>() + 1;
 
+/// What a table costs beside its slots: the extra control group hashbrown keeps
+/// past the last one, plus alignment slack. Measured against the allocator, the
+/// model was short by exactly this much per table.
+const LEDGER_TABLE_TRAILER_BYTES: usize = 16;
+
+/// What one table of `slots` slots costs, trailer included.
+fn table_bytes(slots: usize, slot_bytes: usize) -> usize {
+    if slots == 0 {
+        return 0;
+    }
+    slots * slot_bytes + LEDGER_TABLE_TRAILER_BYTES
+}
+
+/// How many slots a table has ALLOCATED to hold `capacity` elements.
+fn allocated_slots(capacity: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    // Ceiling of capacity * 8 / 7, then the power of two the table rounds to.
+    capacity
+        .saturating_mul(8)
+        .div_ceil(7)
+        .next_power_of_two()
+        .max(8)
+}
+
 /// Room kept aside for the superseded-segment set, whatever the keys do.
 ///
 /// That set grows AFTER a key is admitted - a tombstone is found to be buried
@@ -355,8 +381,9 @@ const LEDGER_SET_SLOT_BYTES: usize = std::mem::size_of::<u16>() + 1;
 /// exactly what a run with duplicate tombstones did: 21 bytes over. Its worst
 /// case is knowable instead of guessable: a segment id is a `u16`, so the set
 /// can never hold more than 65,536 of them, and a table for that many
-/// allocates 131,072 slots.
-const LEDGER_SET_RESERVE_BYTES: usize = (1 << 17) * LEDGER_SET_SLOT_BYTES;
+/// allocates 131,072 slots - the load factor's share included.
+const LEDGER_SET_RESERVE_BYTES: usize =
+    (1 << 17) * LEDGER_SET_SLOT_BYTES + LEDGER_TABLE_TRAILER_BYTES;
 
 /// What one reclaim carries from segment to segment: what it has decided, what
 /// it has done, and whether the `skeg_reclaim_*` counters are about it.
@@ -473,8 +500,14 @@ impl ReclaimTally {
     /// this - it is what the structures asked for, not resident set size.
     fn ledger_bytes(&self) -> usize {
         self.ledger_key_bytes
-            + self.newest_tombstone.capacity() * LEDGER_SLOT_BYTES
-            + self.superseded_in.capacity() * LEDGER_SET_SLOT_BYTES
+            + table_bytes(
+                allocated_slots(self.newest_tombstone.capacity()),
+                LEDGER_SLOT_BYTES,
+            )
+            + table_bytes(
+                allocated_slots(self.superseded_in.capacity()),
+                LEDGER_SET_SLOT_BYTES,
+            )
     }
 
     /// [`Self::ledger_bytes`] as it would be after admitting a key of
@@ -487,12 +520,15 @@ impl ReclaimTally {
     /// admission, on a path with no room left to check.
     fn projected_bytes(&self, key_len: usize) -> usize {
         let capacity = self.newest_tombstone.capacity();
-        let table = if self.newest_tombstone.len() + 1 > capacity {
-            capacity.saturating_mul(2).max(8)
+        let slots = if self.newest_tombstone.len() + 1 > capacity {
+            allocated_slots(capacity).saturating_mul(2).max(8)
         } else {
-            capacity
+            allocated_slots(capacity)
         };
-        self.ledger_key_bytes + key_len + table * LEDGER_SLOT_BYTES + LEDGER_SET_RESERVE_BYTES
+        self.ledger_key_bytes
+            + key_len
+            + table_bytes(slots, LEDGER_SLOT_BYTES)
+            + LEDGER_SET_RESERVE_BYTES
     }
 
     /// The receipt, with what the ledger owns folded in.
@@ -4433,6 +4469,58 @@ mod tests {
         );
     }
 
+    /// What the ledger really asks the allocator for, measured rather than
+    /// modelled.
+    ///
+    /// The admission check works from the tables' capacity and a slot cost. A
+    /// test that re-derived the same numbers would only restate the formula, so
+    /// this one counts what the allocator handed out while the ledger filled -
+    /// key buffers, table growth and the copies a rehash makes on the way - and
+    /// holds THAT against the declared ceiling.
+    fn assert_allocator_agrees_with_the_ceiling(key_len: usize) {
+        // The fixture's own buffers are allocated before the window opens: an
+        // empty tally and one key buffer are the test's, not the ledger's.
+        let mut tally = ReclaimTally::reclaim();
+        let mut key = vec![b'k'; key_len];
+        let before = crate::counting_allocator::live_bytes();
+        for i in 0..MAX_TOMBSTONE_LEDGER_BYTES {
+            key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            tally.note_tombstone(&key, i as u64, 1, 0);
+            if tally.ledger_capped {
+                break;
+            }
+        }
+        assert!(
+            tally.ledger_capped,
+            "the fixture must reach admission refusal"
+        );
+        let owned = crate::counting_allocator::live_bytes() - before;
+        let owned = usize::try_from(owned).expect("the ledger cannot own negative bytes");
+        assert!(
+            owned <= MAX_TOMBSTONE_LEDGER_BYTES,
+            "the allocator handed the ledger {owned} bytes for keys of {key_len}, \
+             over the declared {MAX_TOMBSTONE_LEDGER_BYTES}; it reported {}",
+            tally.ledger_bytes()
+        );
+        // And the receipt must not flatter the ledger either: what it reports
+        // has to cover what the allocator actually gave out.
+        assert!(
+            tally.ledger_bytes() >= owned,
+            "the receipt reports {} bytes while the allocator gave out {owned}",
+            tally.ledger_bytes()
+        );
+    }
+
+    #[test]
+    fn the_allocator_agrees_with_the_ledger_ceiling_for_long_keys() {
+        assert_allocator_agrees_with_the_ceiling(1024);
+    }
+
+    #[test]
+    fn the_allocator_agrees_with_the_ledger_ceiling_for_short_keys() {
+        assert_allocator_agrees_with_the_ceiling(16);
+    }
+
     #[test]
     fn a_reclaim_reports_what_its_ledger_cost_and_whether_it_filled_up() {
         // The ceiling is declared in a constant; what a pass actually spent is
@@ -4444,8 +4532,13 @@ mod tests {
         tally.note_tombstone(b"first", 1, 0, 0);
         tally.note_tombstone(b"second", 2, 0, 8);
         let stats = tally.stats();
-        let table = tally.newest_tombstone.capacity() * LEDGER_SLOT_BYTES
-            + tally.superseded_in.capacity() * LEDGER_SET_SLOT_BYTES;
+        let table = table_bytes(
+            allocated_slots(tally.newest_tombstone.capacity()),
+            LEDGER_SLOT_BYTES,
+        ) + table_bytes(
+            allocated_slots(tally.superseded_in.capacity()),
+            LEDGER_SET_SLOT_BYTES,
+        );
         assert_eq!(
             stats.ledger_bytes,
             table + b"first".len() + b"second".len(),
