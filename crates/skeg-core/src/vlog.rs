@@ -280,11 +280,25 @@ impl RecordMetaCache {
         }
     }
 
+    /// Which cell a position lands in.
+    ///
+    /// Mixed, not taken modulo: a record's offset is a multiple of 128 and its
+    /// segment id lives in the high bits, so `position % slots` reached one
+    /// cell in 128 and ignored the segment entirely - 65,536 slots holding 512
+    /// positions, all of them colliding with the same offsets of every other
+    /// segment. Multiplying by an odd constant and taking the high bits lets
+    /// every bit of the position decide. The stored position is still compared
+    /// in full, so a collision stays a miss and never an identity.
+    fn slot_of(&self, position: u64) -> usize {
+        let mixed = position.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((mixed >> 32) as usize) % self.slots.len()
+    }
+
     fn get(&self, position: u64) -> Option<(u64, RecordKind)> {
         if self.slots.is_empty() {
             return None;
         }
-        let slot = &self.slots[(position as usize) % self.slots.len()];
+        let slot = &self.slots[self.slot_of(position)];
         (slot.0 == position).then_some((slot.1, slot.2))
     }
 
@@ -292,7 +306,7 @@ impl RecordMetaCache {
         if self.slots.is_empty() {
             return;
         }
-        let index = (position as usize) % self.slots.len();
+        let index = self.slot_of(position);
         self.slots[index] = (position, ts, kind);
     }
 }
@@ -3577,6 +3591,41 @@ mod tests {
              recovering nine over the same four: that scales with the history \
              ({short} against {long})"
         );
+    }
+
+    #[test]
+    fn the_metadata_cache_spreads_aligned_positions_across_its_cells() {
+        // Real positions are not arbitrary numbers: every offset is a multiple
+        // of 128 and the segment id sits in the high bits. Taken modulo, those
+        // positions reached one cell in 128 and every segment landed on the
+        // same ones. This is that shape, and what it must now do with it.
+        let slots = 1 << 12;
+        let mut cache = RecordMetaCache::with_slots(slots);
+        let positions: Vec<u64> = (0..4u16)
+            .flat_map(|segment| (0..1024u32).map(move |i| record_position(segment, i * 128)))
+            .collect();
+        let used: std::collections::HashSet<usize> =
+            positions.iter().map(|p| cache.slot_of(*p)).collect();
+        assert!(
+            used.len() > slots / 2,
+            "4,096 aligned positions over four segments reached only {} of \
+             {slots} cells",
+            used.len()
+        );
+
+        // And the cell is still only a hint: what answers is the full position.
+        cache.remember(positions[0], 7, RecordKind::Scalar);
+        assert_eq!(cache.get(positions[0]), Some((7, RecordKind::Scalar)));
+        let colliding = positions
+            .iter()
+            .find(|p| **p != positions[0] && cache.slot_of(**p) == cache.slot_of(positions[0]));
+        if let Some(other) = colliding {
+            assert_eq!(
+                cache.get(*other),
+                None,
+                "a position sharing a cell must be a miss, never an identity"
+            );
+        }
     }
 
     #[tokio::test]
