@@ -667,7 +667,7 @@ async fn recovery_fallback_stays_within_the_cgroup_budget() {
     );
     let checks = setting("SKEG_CGROUP_WINNER_CHECKS", 1024);
     let mut checked = [0usize; 3];
-    for class in 0..3usize {
+    for (class, checked) in checked.iter_mut().enumerate() {
         let mut taken = 0;
         for i in 0..snapshot_keys {
             let is_class = match class {
@@ -698,7 +698,7 @@ async fn recovery_fallback_stays_within_the_cgroup_budget() {
                     "snapshot key {i} must survive untouched"
                 ),
             }
-            checked[class] += 1;
+            *checked += 1;
         }
     }
     assert!(
