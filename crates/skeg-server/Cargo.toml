@@ -77,6 +77,10 @@ tracing-otlp = [
 [dev-dependencies]
 tokio = { workspace = true }
 tempfile = { workspace = true }
+# The cgroup gates delete hundreds of thousands of keys; one round trip at a
+# time spends their minutes on the write path instead of the pass under test,
+# and `buffer_unordered` keeps a bounded number in flight.
+futures-util = { workspace = true }
 libc = "0.2"
 # The slowloris gate opens a thousand sockets of its own, so the TEST process
 # needs the descriptor headroom too - the default soft limit is 256 on macOS.

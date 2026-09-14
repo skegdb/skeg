@@ -110,6 +110,12 @@ if baked:
 CASES = (
     ("ingest_and_fold_stay_alive_under_the_cgroup_budget", ""),
     ("cache_remove_churn_stays_alive_under_the_cgroup_budget", "cache-churn-"),
+    ("reclaim_ledger_stays_bounded_under_the_cgroup_budget", "reclaim-ledger-"),
+    (
+        "reclaim_ledger_with_short_keys_stays_bounded_under_the_cgroup_budget",
+        "reclaim-ledger-short-",
+    ),
+    ("recovery_fallback_stays_within_the_cgroup_budget", "recovery-fallback-"),
 )
 
 
@@ -132,10 +138,14 @@ def run(test, prefix, limit):
                    "--env", "TMPDIR=/data", "--env", f"SKEG_CGROUP_LIMIT_MIB={limit}",
                    "ubuntu:24.04", "sh", "-c",
                    f'/gate --ignored --exact {test} --nocapture; '
-                   'code=$?; for f in memory.current memory.max memory.peak memory.events; do '
+                   'code=$?; for f in memory.current memory.max memory.peak memory.events '
+                   'memory.stat; do '
                    'echo "$f:"; cat "/sys/fs/cgroup/$f"; done; exit "$code"']
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+            # The ledger and recovery cases build fixtures of hundreds of
+            # thousands of keys before the pass they measure even starts, and
+            # the VM this runs in has four cores.
+            result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
             (output / f"{prefix}{limit}.log").write_text(result.stdout + result.stderr)
             state = json.loads(subprocess.run(["docker", "inspect", name], check=True,
                                              capture_output=True, text=True).stdout)[0]

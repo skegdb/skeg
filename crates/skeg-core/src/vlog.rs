@@ -245,7 +245,7 @@ pub struct RecoveredFrom {
 /// an unbounded allocation at the worst possible moment. Bounded in bytes and
 /// not in keys because key length is not fixed: a million keys is a small
 /// summary or a huge one depending on what is in them.
-const MAX_TRACKED_TAIL_BYTES: usize = 64 << 20;
+pub const MAX_TRACKED_TAIL_BYTES: usize = 64 << 20;
 
 /// What summarising one key of the tail costs beyond the key's own bytes: the
 /// `Vec` and the winning record in the table (~56 bytes plus the table's
@@ -313,6 +313,17 @@ pub struct ReclaimStats {
     /// Dead bytes given back: what the segments held, less what their live
     /// records cost to write again.
     pub reclaimed_bytes: u64,
+    /// What the pass's tombstone ledger OWNED, against the declared
+    /// [`MAX_TOMBSTONE_LEDGER_BYTES`]: its key buffers plus a slot for every
+    /// slot its tables allocated. Allocator metadata and the transient copy a
+    /// rehash makes are not in it, so it is the structures' own size and not
+    /// the process's resident set.
+    pub ledger_bytes: usize,
+    /// True when the ledger refused a key for want of room. It matters
+    /// because of what follows: every tombstone of a key the ledger could not
+    /// record is carried forward, so a capped pass gives back less space than
+    /// the same pass with room would have.
+    pub ledger_capped: bool,
 }
 
 /// Ceiling on the key bytes one reclaim will hold to tell a needed tombstone
@@ -322,13 +333,30 @@ pub struct ReclaimStats {
 /// the safe direction: a store with more deleted keys than this gives some
 /// bytes back later instead of asking for unbounded memory in the middle of
 /// an erasure.
-const MAX_TOMBSTONE_LEDGER_BYTES: usize = 16 << 20;
+pub const MAX_TOMBSTONE_LEDGER_BYTES: usize = 16 << 20;
+/// What one entry of the tombstone ledger costs in the hash table, per slot the
+/// table has ALLOCATED rather than per key it holds.
+///
+/// The pair is `(Vec<u8>, (u64, u16, u64))` - 48 bytes on a 64-bit target -
+/// and the table keeps one control byte per slot beside it. Charging per live
+/// key instead of per allocated slot was the bug this replaces: a table sized
+/// for 300k short keys allocates 458k slots, so a ledger "of 16 MiB" owned
+/// 26 MiB.
+const LEDGER_SLOT_BYTES: usize = std::mem::size_of::<(Vec<u8>, (u64, u16, u64))>() + 1;
 
-/// What one entry in that ledger costs beyond its key: the `Vec`'s own three
-/// words plus the table's slot and control byte. Counted so the ceiling above
-/// bounds the memory and not just the key material - keys are often short, and
-/// a bound that ignored the table would be out by several times.
-const LEDGER_ENTRY_OVERHEAD: usize = 40;
+/// What one segment id costs in the superseded set, per allocated slot.
+const LEDGER_SET_SLOT_BYTES: usize = std::mem::size_of::<u16>() + 1;
+
+/// Room kept aside for the superseded-segment set, whatever the keys do.
+///
+/// That set grows AFTER a key is admitted - a tombstone is found to be buried
+/// by another, and its segment is noted - so charging its current size at
+/// admission leaves it free to grow past the ceiling afterwards, which is
+/// exactly what a run with duplicate tombstones did: 21 bytes over. Its worst
+/// case is knowable instead of guessable: a segment id is a `u16`, so the set
+/// can never hold more than 65,536 of them, and a table for that many
+/// allocates 131,072 slots.
+const LEDGER_SET_RESERVE_BYTES: usize = (1 << 17) * LEDGER_SET_SLOT_BYTES;
 
 /// What one reclaim carries from segment to segment: what it has decided, what
 /// it has done, and whether the `skeg_reclaim_*` counters are about it.
@@ -355,9 +383,11 @@ struct ReclaimTally {
     /// there are bytes in them to give back that no count of their own would
     /// reveal.
     superseded_in: AHashSet<u16>,
-    /// What that set costs, against [`MAX_TOMBSTONE_LEDGER_BYTES`]: the key
-    /// bytes plus what the table spends holding each one.
-    ledger_bytes: usize,
+    /// The key buffers the ledger owns, summed. The tables' own bytes are not
+    /// here: they come from the tables' real capacity, read when needed.
+    ledger_key_bytes: usize,
+    /// Whether a key was ever refused for want of room in that budget.
+    ledger_capped: bool,
     stats: ReclaimStats,
     /// The four `skeg_reclaim_*` counters describe `SKEG.RECLAIM`. The
     /// periodic compactor calls the same code and has its own counters, so it
@@ -372,7 +402,8 @@ impl ReclaimTally {
         Self {
             newest_tombstone: AHashMap::new(),
             superseded_in: AHashSet::new(),
-            ledger_bytes: 0,
+            ledger_key_bytes: 0,
+            ledger_capped: false,
             stats: ReclaimStats::default(),
             counted: true,
         }
@@ -408,12 +439,18 @@ impl ReclaimTally {
                 }
             }
             None => {
-                // The ceiling counts the entry being admitted, not just what
-                // is already there: a key can be far larger than the room left.
-                let cost = key.len() + LEDGER_ENTRY_OVERHEAD;
-                if self.ledger_bytes + cost <= MAX_TOMBSTONE_LEDGER_BYTES {
+                // Room is decided before the allocation, against what the
+                // structures would then OWN - the incoming key plus every slot
+                // the tables would have allocated, the growth this insert
+                // would trigger included. A check against live keys admitted
+                // one final key whose bytes crossed the ceiling; a check that
+                // ignored capacity let a table of 300k short keys allocate
+                // 26 MiB under a 16 MiB ceiling.
+                if self.projected_bytes(key.len()) <= MAX_TOMBSTONE_LEDGER_BYTES {
                     self.newest_tombstone.insert(key.to_vec(), offered);
-                    self.ledger_bytes += cost;
+                    self.ledger_key_bytes += key.len();
+                } else {
+                    self.ledger_capped = true;
                 }
             }
         }
@@ -427,6 +464,44 @@ impl ReclaimTally {
         self.newest_tombstone
             .get(key)
             .is_none_or(|&kept| kept == (ts, seg, off))
+    }
+
+    /// What the ledger's structures own right now: the key buffers, plus a slot
+    /// for every slot the two tables have allocated.
+    ///
+    /// Allocator metadata and the transient copy a rehash makes are outside
+    /// this - it is what the structures asked for, not resident set size.
+    fn ledger_bytes(&self) -> usize {
+        self.ledger_key_bytes
+            + self.newest_tombstone.capacity() * LEDGER_SLOT_BYTES
+            + self.superseded_in.capacity() * LEDGER_SET_SLOT_BYTES
+    }
+
+    /// [`Self::ledger_bytes`] as it would be after admitting a key of
+    /// `key_len`, including the table growth that admission may cause.
+    ///
+    /// A table at capacity roughly doubles when it takes one more entry, so
+    /// the doubling is charged BEFORE the insert: discovering it afterwards
+    /// would mean the ceiling was already crossed. The superseded set is
+    /// charged at its worst case for the same reason - it grows after
+    /// admission, on a path with no room left to check.
+    fn projected_bytes(&self, key_len: usize) -> usize {
+        let capacity = self.newest_tombstone.capacity();
+        let table = if self.newest_tombstone.len() + 1 > capacity {
+            capacity.saturating_mul(2).max(8)
+        } else {
+            capacity
+        };
+        self.ledger_key_bytes + key_len + table * LEDGER_SLOT_BYTES + LEDGER_SET_RESERVE_BYTES
+    }
+
+    /// The receipt, with what the ledger owns folded in.
+    fn stats(&self) -> ReclaimStats {
+        ReclaimStats {
+            ledger_bytes: self.ledger_bytes(),
+            ledger_capped: self.ledger_capped,
+            ..self.stats
+        }
     }
 
     /// Segments the survey found holding a superseded tombstone.
@@ -1980,7 +2055,7 @@ impl VLog {
             // returns no receipt for them.
             self.compact_segment_counted(id, &mut tally).await?;
         }
-        Ok(tally.stats)
+        Ok(tally.stats())
     }
 
     /// Could this segment hold a tombstone?
@@ -4318,6 +4393,92 @@ mod tests {
     }
 
     #[test]
+    fn ledger_memory_bound_covers_owned_storage_for_long_keys() {
+        assert_ledger_storage_bound(1024);
+    }
+
+    #[test]
+    fn ledger_memory_bound_covers_owned_storage_for_short_keys() {
+        assert_ledger_storage_bound(16);
+    }
+
+    fn assert_ledger_storage_bound(key_len: usize) {
+        let mut tally = ReclaimTally::reclaim();
+        let mut key = vec![b'k'; key_len];
+        for i in 0..MAX_TOMBSTONE_LEDGER_BYTES {
+            key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            tally.note_tombstone(&key, i as u64, 1, 0);
+            if tally.stats().ledger_capped {
+                break;
+            }
+        }
+        let stats = tally.stats();
+        assert!(
+            stats.ledger_capped,
+            "the fixture must reach admission refusal"
+        );
+        // Capacity excludes some bucket slack and control bytes; key capacity
+        // excludes allocator metadata. This is a lower bound, not an RSS estimate.
+        let table_floor =
+            tally.newest_tombstone.capacity() * std::mem::size_of::<(Vec<u8>, (u64, u16, u64))>();
+        let keys_floor: usize = tally.newest_tombstone.keys().map(Vec::capacity).sum();
+        let owned_floor = table_floor + keys_floor;
+        assert!(
+            owned_floor <= MAX_TOMBSTONE_LEDGER_BYTES,
+            "owned storage already exceeds the ceiling: key_len={key_len}, entries={}, \
+             capacity={}, reported={}, owned_floor={owned_floor}, ceiling={MAX_TOMBSTONE_LEDGER_BYTES}",
+            tally.newest_tombstone.len(),
+            tally.newest_tombstone.capacity(),
+            stats.ledger_bytes,
+        );
+    }
+
+    #[test]
+    fn a_reclaim_reports_what_its_ledger_cost_and_whether_it_filled_up() {
+        // The ceiling is declared in a constant; what a pass actually spent is
+        // a measurement, and a pass that stopped admitting keys gives back
+        // LESS space than one that did not - duplicate tombstones of a key it
+        // could not record are all carried forward. Both belong on the
+        // receipt: the second is the reason the first matters.
+        let mut tally = ReclaimTally::reclaim();
+        tally.note_tombstone(b"first", 1, 0, 0);
+        tally.note_tombstone(b"second", 2, 0, 8);
+        let stats = tally.stats();
+        let table = tally.newest_tombstone.capacity() * LEDGER_SLOT_BYTES
+            + tally.superseded_in.capacity() * LEDGER_SET_SLOT_BYTES;
+        assert_eq!(
+            stats.ledger_bytes,
+            table + b"first".len() + b"second".len(),
+            "the receipt must carry the key buffers AND the slots the tables \
+             allocated for them"
+        );
+        assert!(!stats.ledger_capped, "nothing was refused: {stats:?}");
+
+        // Filled to the ceiling by its keys, not by a field written from the
+        // outside: the accounting has no field to write any more.
+        let key = vec![b'k'; 4096];
+        let mut filler = vec![b'f'; 4096];
+        for i in 0..MAX_TOMBSTONE_LEDGER_BYTES / 4096 {
+            filler[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            tally.note_tombstone(&filler, 4, 2, i as u64);
+            if tally.stats().ledger_capped {
+                break;
+            }
+        }
+        tally.note_tombstone(&key, 3, 1, 0);
+        let stats = tally.stats();
+        assert!(
+            stats.ledger_capped,
+            "a key the ledger could not admit must be visible on the receipt"
+        );
+        assert!(
+            stats.ledger_bytes <= MAX_TOMBSTONE_LEDGER_BYTES,
+            "{} over the ceiling",
+            stats.ledger_bytes
+        );
+    }
+
+    #[test]
     fn the_tombstone_ledger_never_crosses_its_declared_ceiling() {
         // The admission check has to include the entry being considered. A
         // check of the current total alone admits one final key whose bytes
@@ -4325,14 +4486,21 @@ mod tests {
         // remaining allowance.
         let mut tally = ReclaimTally::reclaim();
         let key = vec![b'k'; 1024];
-        tally.ledger_bytes = MAX_TOMBSTONE_LEDGER_BYTES - LEDGER_ENTRY_OVERHEAD - key.len() + 1;
+        let mut filler = vec![b'f'; 1024];
+        for i in 0..MAX_TOMBSTONE_LEDGER_BYTES {
+            filler[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            tally.note_tombstone(&filler, 1, 0, i as u64);
+            if tally.stats().ledger_capped {
+                break;
+            }
+        }
         let entries_before = tally.newest_tombstone.len();
 
         tally.note_tombstone(&key, 9, 0, 0);
         assert!(
-            tally.ledger_bytes <= MAX_TOMBSTONE_LEDGER_BYTES,
+            tally.ledger_bytes() <= MAX_TOMBSTONE_LEDGER_BYTES,
             "the declared 16 MiB ceiling was crossed: {}",
-            tally.ledger_bytes
+            tally.ledger_bytes()
         );
         assert_eq!(
             tally.newest_tombstone.len(),

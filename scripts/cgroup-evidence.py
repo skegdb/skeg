@@ -21,5 +21,16 @@ def validate(text, limit_mib):
     assert events.get("oom") == 0 and events.get("oom_kill") == 0, "cgroup OOM event"
     assert events.get("oom_group_kill", 0) == 0, "cgroup group OOM event"
     assert int(current[1]) <= int(maximum[1]), "invalid cgroup current"
-    return dict(memory_max_bytes=int(maximum[1]), memory_peak_bytes=int(peak[1]),
-                memory_current_bytes=int(current[1]), memory_events=events)
+    # `max` counts how many times the group ran into its limit. It is recorded
+    # and not asserted: writing hundreds of megabytes of log charges page cache
+    # to the same group, and the kernel dropping that cache at the limit is it
+    # working. What a case OWNS is judged where the cost can be attributed -
+    # per phase, inside the test, against `memory.stat`'s anon.
+    receipt = dict(memory_max_bytes=int(maximum[1]), memory_peak_bytes=int(peak[1]),
+                   memory_current_bytes=int(current[1]), memory_events=events)
+    if "memory.stat:\n" in text:
+        stat = dict((key, int(value)) for key, value in re.findall(
+            r"^(\w+) (\d+)$", text.split("memory.stat:\n", 1)[1], re.MULTILINE))
+        receipt["memory_stat_anon_bytes"] = stat.get("anon")
+        receipt["memory_stat_file_bytes"] = stat.get("file")
+    return receipt
