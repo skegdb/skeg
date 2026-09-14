@@ -893,12 +893,20 @@ impl VLog {
                 .all(|(_, e)| seg_ids.binary_search(&e.segment_id).is_ok())
         });
 
-        // Sized up front from the snapshot when there is one. Grown by
-        // doubling the table keeps the slack of the next power of two forever,
-        // which on a real store measured 149 bytes per key against 86.
-        let mut index = match &snap {
-            Some(s) => Index::with_capacity(s.entries.len()),
-            None => Index::new(),
+        // Whether the snapshot is usable is decided BEFORE the index exists.
+        // Sizing the index from a snapshot that is then abandoned leaves a
+        // table for every key it held standing beside the full scan's own, and
+        // the fallback is the path with the least room to spare.
+        let summary = match &snap {
+            Some(s) => summarise_snapshot_tail(dir, s, &read_segments, last_id)?,
+            None => None,
+        };
+        // Sized up front from the snapshot when it is the one being applied.
+        // Grown by doubling the table keeps the slack of the next power of two
+        // forever, which on a real store measured 149 bytes per key against 86.
+        let mut index = match (&snap, &summary) {
+            (Some(s), Some(_)) => Index::with_capacity(s.entries.len()),
+            _ => Index::new(),
         };
         let mut max_ts = 0u64;
         // The active/last segment's true used-byte length, captured from the
@@ -915,9 +923,11 @@ impl VLog {
         // first: applying part of a tail is applying it in the order the bytes
         // lie in, and that order is not the one recovery decides by.
         let mut applied_snapshot = false;
-        if let Some(snap) = snap
-            && let Some(tail) = summarise_snapshot_tail(dir, &snap, &read_segments, last_id)?
-        {
+        // The pair is the scrutinee so that a refusal releases both here: on
+        // edition 2024 the temporary is dropped at the end of this statement,
+        // so the snapshot's entries and the summary that refused them are gone
+        // before the scan below allocates anything of its own.
+        if let (Some(snap), Some(tail)) = (snap, summary) {
             max_ts = tail.max_ts;
             let stamp = (u64::from(snap.hwm), snap.hwm_offset);
             for (key, entry) in snap.entries {
@@ -3183,6 +3193,283 @@ mod tests {
             "eight-byte keys must run out of ceiling within a bounded count, \
              got {tiny_keys_that_fit}"
         );
+    }
+
+    /// A store whose snapshot tail cannot be summarised, built small enough to
+    /// be a unit test: one key far larger than the tracking ceiling crosses it
+    /// on its own, so the fixture costs one allocation and not half a million
+    /// records.
+    async fn store_that_falls_back(dir: &std::path::Path, write: impl AsyncFnOnce(&VLog)) -> VLog {
+        let max_segment = (MAX_TRACKED_TAIL_BYTES as u64) + (64 << 20);
+        {
+            let v = VLog::open_with_max_segment(dir, max_segment).await.unwrap();
+            write(&v).await;
+            v.flush().await.unwrap();
+        }
+        VLog::open_with_max_segment(dir, max_segment).await.unwrap()
+    }
+
+    /// Push the tail past the ceiling with one key nothing else reads.
+    async fn make_the_tail_untrackable(v: &VLog) {
+        let untrackable = vec![b'x'; MAX_TRACKED_TAIL_BYTES + 1];
+        v.set(&untrackable, b"1", Durability::Kernel).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_path_and_the_fallback_recover_the_same_state() {
+        // The fallback is a second implementation of the same decision. Two
+        // stores written identically - one whose tail can be summarised, one
+        // whose tail cannot - must answer the same for every key, or the
+        // cheaper path is not the same recovery.
+        let write = async |v: &VLog| {
+            for i in 0..64u64 {
+                let key = format!("k{i}");
+                v.set(key.as_bytes(), b"first", Durability::Kernel)
+                    .await
+                    .unwrap();
+            }
+            v.write_snapshot().await.unwrap();
+            for i in 0..64u64 {
+                let key = format!("k{i}");
+                if i % 3 == 0 {
+                    v.set(key.as_bytes(), b"second", Durability::Kernel)
+                        .await
+                        .unwrap();
+                } else if i % 7 == 0 {
+                    v.del(key.as_bytes(), Durability::Kernel).await.unwrap();
+                }
+            }
+        };
+
+        let summarised = TempDir::new().unwrap();
+        let summarised = store_that_falls_back(summarised.path(), write).await;
+        assert!(
+            summarised.recovered_from().is_some(),
+            "control: this tail is summarisable"
+        );
+
+        let fell_back_dir = TempDir::new().unwrap();
+        let fell_back = store_that_falls_back(fell_back_dir.path(), async |v: &VLog| {
+            write(v).await;
+            make_the_tail_untrackable(v).await;
+        })
+        .await;
+        assert!(
+            fell_back.recovered_from().is_none(),
+            "the fixture must take the fallback"
+        );
+
+        for i in 0..64u64 {
+            let key = format!("k{i}");
+            let want: Option<&[u8]> = if i % 3 == 0 {
+                Some(b"second")
+            } else if i % 7 == 0 {
+                None
+            } else {
+                Some(b"first")
+            };
+            assert_eq!(
+                summarised.get(key.as_bytes()).await.unwrap().as_deref(),
+                want,
+                "snapshot path, key {i}"
+            );
+            assert_eq!(
+                fell_back.get(key.as_bytes()).await.unwrap().as_deref(),
+                want,
+                "fallback, key {i}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fallback_holds_keys_not_records() {
+        // What recovery keeps has to follow the DISTINCT keys, not the history.
+        // Measured differentially: two stores with the same four keys, one
+        // rewritten three times and one thirty thousand times, each opened
+        // inside its own allocator window. Everything fixed - the log's own
+        // structures, and the giant key this fixture uses to force the fallback
+        // - appears in both windows and cancels; what is left is the history.
+        let recovery_bytes = async |rounds: u64| -> usize {
+            let dir = TempDir::new().unwrap();
+            let max_segment = (MAX_TRACKED_TAIL_BYTES as u64) + (64 << 20);
+            {
+                let v = VLog::open_with_max_segment(dir.path(), max_segment)
+                    .await
+                    .unwrap();
+                v.set(b"a", b"0", Durability::Kernel).await.unwrap();
+                v.write_snapshot().await.unwrap();
+                for round in 0..rounds {
+                    for key in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
+                        v.set(key, round.to_le_bytes().as_slice(), Durability::Kernel)
+                            .await
+                            .unwrap();
+                    }
+                }
+                make_the_tail_untrackable(&v).await;
+                v.flush().await.unwrap();
+            }
+            let before = crate::counting_allocator::live_bytes();
+            let v = VLog::open_with_max_segment(dir.path(), max_segment)
+                .await
+                .unwrap();
+            let owned = crate::counting_allocator::live_bytes() - before;
+            assert!(v.recovered_from().is_none(), "the fixture must fall back");
+            assert_eq!(v.len(), 4, "three rewritten keys plus the untrackable one");
+            for key in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
+                assert_eq!(
+                    v.get(key).await.unwrap().as_deref(),
+                    Some((rounds - 1).to_le_bytes().as_slice()),
+                    "the last round must win"
+                );
+            }
+            usize::try_from(owned).unwrap_or(usize::MAX)
+        };
+
+        let short = recovery_bytes(3).await;
+        let long = recovery_bytes(10_000).await;
+        let extra = long.saturating_sub(short);
+        assert!(
+            extra < (1 << 20),
+            "recovering 30,000 records over four keys kept {extra} bytes more \
+             than recovering nine over the same four: that scales with the \
+             history ({short} against {long})"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fallback_keeps_every_winner_and_every_deletion() {
+        // Many distinct winners beside many deletions: a fallback that dropped
+        // tombstones would resurrect keys, and one that dropped winners would
+        // answer with a stale version.
+        let dir = TempDir::new().unwrap();
+        let keys = 2_000u64;
+        let v = store_that_falls_back(dir.path(), async |v: &VLog| {
+            for i in 0..keys {
+                v.set(format!("k{i}").as_bytes(), b"first", Durability::Kernel)
+                    .await
+                    .unwrap();
+            }
+            v.write_snapshot().await.unwrap();
+            for i in 0..keys {
+                if i % 2 == 0 {
+                    v.set(format!("k{i}").as_bytes(), b"second", Durability::Kernel)
+                        .await
+                        .unwrap();
+                } else {
+                    assert!(
+                        v.del(format!("k{i}").as_bytes(), Durability::Kernel)
+                            .await
+                            .unwrap()
+                    );
+                }
+            }
+            make_the_tail_untrackable(v).await;
+        })
+        .await;
+        assert!(v.recovered_from().is_none(), "the fixture must fall back");
+        for i in 0..keys {
+            let got = v.get(format!("k{i}").as_bytes()).await.unwrap();
+            if i % 2 == 0 {
+                assert_eq!(got.as_deref(), Some(b"second".as_slice()), "key {i}");
+            } else {
+                assert_eq!(got, None, "key {i} was deleted");
+            }
+        }
+        assert_eq!(
+            v.len(),
+            usize::try_from(keys / 2).unwrap() + 1,
+            "half the keys plus the untrackable one"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fallback_prefers_timestamps_over_position_and_drops_a_torn_batch() {
+        use crate::record::encode_record;
+        use crate::segment::segment_path;
+
+        // Three things the fallback must keep doing at once: prefer the higher
+        // timestamp wherever the bytes lie, treat a relocated copy (same
+        // record, later position) as the same record, and drop an incomplete
+        // batch whole.
+        let dir = TempDir::new().unwrap();
+        let max_segment = (MAX_TRACKED_TAIL_BYTES as u64) + (64 << 20);
+        {
+            let v = VLog::open_with_max_segment(dir.path(), max_segment)
+                .await
+                .unwrap();
+            v.set(b"subject", b"before", Durability::Kernel)
+                .await
+                .unwrap();
+            v.write_snapshot().await.unwrap();
+            let base = v.inner.clock.get();
+            // The winner is written FIRST and the loser after it: position says
+            // one thing, the timestamps say another.
+            v.append_raw(
+                b"subject",
+                b"winner",
+                RecordKind::Scalar,
+                base + 2,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            v.append_raw(
+                b"subject",
+                b"loser",
+                RecordKind::Scalar,
+                base + 1,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            // The same record again, relocated: same key, same timestamp.
+            v.append_raw(
+                b"subject",
+                b"winner",
+                RecordKind::Scalar,
+                base + 2,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            make_the_tail_untrackable(&v).await;
+            v.flush().await.unwrap();
+        }
+        // A batch header promising three members, with two on disk.
+        {
+            let mut blob = encode_record(b"", &3u32.to_le_bytes(), RecordKind::BatchBegin, 1 << 40);
+            blob.extend_from_slice(&encode_record(
+                b"torn-x",
+                b"1",
+                RecordKind::Scalar,
+                (1 << 40) + 1,
+            ));
+            blob.extend_from_slice(&encode_record(
+                b"torn-y",
+                b"2",
+                RecordKind::Scalar,
+                (1 << 40) + 2,
+            ));
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(segment_path(dir.path(), 0))
+                .unwrap();
+            file.write_all(&blob).unwrap();
+            file.sync_all().unwrap();
+        }
+
+        let v = VLog::open_with_max_segment(dir.path(), max_segment)
+            .await
+            .unwrap();
+        assert!(v.recovered_from().is_none(), "the fixture must fall back");
+        assert_eq!(
+            v.get(b"subject").await.unwrap().as_deref(),
+            Some(b"winner".as_slice()),
+            "the highest timestamp wins, wherever its bytes lie"
+        );
+        assert_eq!(v.get(b"torn-x").await.unwrap(), None, "torn batch member");
+        assert_eq!(v.get(b"torn-y").await.unwrap(), None, "torn batch member");
     }
 
     #[tokio::test]
