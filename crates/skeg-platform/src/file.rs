@@ -41,9 +41,16 @@ pub const BUFFER_ALIGNMENT: usize = 4_096;
 ///
 /// Wraps `Arc<File>` so the handle can be cloned cheaply and passed into
 /// `spawn_blocking` closures without lifetime constraints.
+/// Hands out [`PlatformFile::id`]s. Never reused, unlike an address.
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone)]
 pub struct PlatformFile {
     inner: Arc<File>,
+    /// A number no other open file in this process shares, for as long as this
+    /// one lives AND after it dies: a test keyed on the handle's address saw
+    /// another file's writes once the allocator reused that address.
+    id: u64,
     /// Number of `sync_durable` calls - useful for testing batch behaviour.
     sync_count: Arc<AtomicU64>,
     /// Number of `pread` calls - useful for testing cache behaviour.
@@ -55,6 +62,16 @@ pub struct PlatformFile {
 }
 
 impl PlatformFile {
+    /// This handle's process-unique id.
+    ///
+    /// Two `PlatformFile`s never share one, and a closed file's id is never
+    /// handed out again - which an address is, as soon as the allocator reuses
+    /// it. Test machinery that keys on a file uses this.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Create a new file (fails if it already exists) and apply `F_NOCACHE`.
     ///
     /// # Errors
@@ -74,6 +91,7 @@ impl PlatformFile {
         let file = opts.open(path)?;
         let pf = Self {
             inner: Arc::new(file),
+            id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
             sync_count: Arc::new(AtomicU64::new(0)),
             read_count: Arc::new(AtomicU64::new(0)),
             size_fixed: Arc::new(AtomicBool::new(false)),
@@ -102,6 +120,7 @@ impl PlatformFile {
         let file = opts.open(path)?;
         let pf = Self {
             inner: Arc::new(file),
+            id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
             sync_count: Arc::new(AtomicU64::new(0)),
             read_count: Arc::new(AtomicU64::new(0)),
             size_fixed: Arc::new(AtomicBool::new(false)),
@@ -131,6 +150,7 @@ impl PlatformFile {
         let file = opts.open(path)?;
         let pf = Self {
             inner: Arc::new(file),
+            id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
             sync_count: Arc::new(AtomicU64::new(0)),
             read_count: Arc::new(AtomicU64::new(0)),
             size_fixed: Arc::new(AtomicBool::new(false)),

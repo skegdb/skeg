@@ -113,7 +113,11 @@ impl CommitFailpoint {
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn file_key(file: &PlatformFile) -> u64 {
-    std::ptr::from_ref(file) as u64
+    // The file's own id, not the handle's address: an address is reused as
+    // soon as a handle is dropped, and a whole parallel suite then ran against
+    // one test's armed point - "already armed for this file" on a file that
+    // test had never seen.
+    file.id()
 }
 
 /// Serialises the tests that assert on the process-wide flush-failure counter.
