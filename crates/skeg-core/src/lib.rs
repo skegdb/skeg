@@ -121,6 +121,37 @@ pub(crate) mod counting_allocator {
     pub fn peak_bytes() -> isize {
         PEAK.with(Cell::get)
     }
+
+    #[test]
+    fn allocator_peak_remembers_storage_freed_before_the_result() {
+        let before = live_bytes();
+        reset_peak();
+        let scratch = std::hint::black_box(vec![0u8; 128 * 1024]);
+        drop(scratch);
+        let result = std::hint::black_box(vec![0u8; 16 * 1024]);
+        let peak = peak_bytes();
+        let after = live_bytes();
+        assert_eq!(peak - before, 128 * 1024);
+        assert_eq!(after - before, 16 * 1024);
+        // Resetting the window must discard the previous high-water mark.
+        reset_peak();
+        assert_eq!(peak_bytes(), after);
+        drop(result);
+    }
+
+    #[test]
+    fn allocator_peak_equal_to_final_does_not_mean_no_temporary_storage() {
+        let before = live_bytes();
+        reset_peak();
+        let scratch = std::hint::black_box(vec![0u8; 16 * 1024]);
+        assert_eq!(live_bytes() - before, 16 * 1024);
+        drop(scratch);
+        assert_eq!(live_bytes(), before);
+        let result = std::hint::black_box(vec![0u8; 128 * 1024]);
+        assert_eq!(peak_bytes(), live_bytes());
+        assert_eq!(live_bytes() - before, 128 * 1024);
+        drop(result);
+    }
 }
 
 #[cfg(test)]

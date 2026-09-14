@@ -216,6 +216,8 @@ struct VLogInner {
     /// must not trust. `None` means recovery did not use a snapshot (or the
     /// tail was too long to track), so no such cache is usable.
     recovered: Option<RecoveredFrom>,
+    /// What the open that produced this state cost, for a gate to report.
+    recovery_cost: RecoveryCost,
     /// Exclusive advisory lock on the store directory, held for the lifetime of
     /// the open store so a second process cannot open it concurrently and race
     /// appends into the same segments. Released when the last `VLog` clone drops
@@ -306,9 +308,30 @@ struct RecoveryWinners {
     winners: AHashMap<Vec<u8>, IndexEntry>,
     meta: RecordMetaCache,
     /// What the comparisons cost, for the caller to report: records re-read,
-    /// and the lookups the cache answered instead.
+    /// the bytes those reads moved, and the lookups the cache answered instead.
     reads: u64,
+    read_bytes: u64,
     hits: u64,
+}
+
+/// What a recovery cost beyond the state it produced.
+///
+/// A gain in memory paid for with reads is not a gain until both are on the
+/// table, so the numbers leave recovery together: the comparisons that had to
+/// re-read a record, the bytes they moved, the comparisons the cache answered
+/// instead, and how long the open took.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecoveryCost {
+    /// Records re-read to compare two versions of one key.
+    pub rereads: u64,
+    /// Bytes those re-reads moved.
+    pub reread_bytes: u64,
+    /// Comparisons the metadata cache answered without a read.
+    pub cache_hits: u64,
+    /// Wall time of the open that produced this.
+    pub elapsed: std::time::Duration,
+    /// True when the snapshot was abandoned and the whole log was read.
+    pub full_scan: bool,
 }
 
 impl RecoveryWinners {
@@ -317,6 +340,7 @@ impl RecoveryWinners {
             winners: AHashMap::new(),
             meta: RecordMetaCache::with_slots(meta_slots),
             reads: 0,
+            read_bytes: 0,
             hits: 0,
         }
     }
@@ -355,6 +379,7 @@ impl RecoveryWinners {
         }
         let record = decode_record(&buf)?;
         self.reads += 1;
+        self.read_bytes += buf.len() as u64;
         self.meta.remember(position, record.ts, record.kind);
         Ok((record.ts, record.kind))
     }
@@ -1063,6 +1088,7 @@ impl VLog {
             })
             .collect::<std::io::Result<Vec<_>>>()?;
 
+        let opened_at = std::time::Instant::now();
         // Fast path: a snapshot is usable only if every segment it references
         // still exists (a compaction since the snapshot would have removed one).
         let snap = snapshot::read(dir).filter(|s| {
@@ -1097,6 +1123,7 @@ impl VLog {
         // What a caller's stamped cache may reuse. Populated only on the
         // snapshot path: without a snapshot there is no stamp to match.
         let mut recovered: Option<RecoveredFrom> = None;
+        let mut cost = RecoveryCost::default();
         // The snapshot path, but only if the whole tail can be summarised
         // first: applying part of a tail is applying it in the order the bytes
         // lie in, and that order is not the one recovery decides by.
@@ -1200,6 +1227,10 @@ impl VLog {
                 }
             }
             // The winners ARE the index: no second table, no key copied.
+            cost.rereads = winners.reads;
+            cost.reread_bytes = winners.read_bytes;
+            cost.cache_hits = winners.hits;
+            cost.full_scan = true;
             index = winners.finish();
         }
 
@@ -1259,6 +1290,10 @@ impl VLog {
                 append_lock: tokio::sync::Mutex::new(()),
                 clock: Cell::new(max_ts + 1),
                 recovered,
+                recovery_cost: RecoveryCost {
+                    elapsed: opened_at.elapsed(),
+                    ..cost
+                },
                 _lock: store_lock,
             }),
         })
@@ -1941,6 +1976,16 @@ impl VLog {
     #[must_use]
     pub fn recovered_from(&self) -> Option<&RecoveredFrom> {
         self.inner.recovered.as_ref()
+    }
+
+    /// What the open that produced this state cost: re-reads, the bytes they
+    /// moved, the comparisons the cache answered, and the time it took.
+    ///
+    /// A memory gain bought with reads is not a gain until both are reported,
+    /// which is why these leave recovery together.
+    #[must_use]
+    pub fn recovery_cost(&self) -> RecoveryCost {
+        self.inner.recovery_cost
     }
 
     /// Number of live keys in the index.
@@ -3744,6 +3789,74 @@ mod tests {
             None,
             "an older record met after the winning tombstone took the key back"
         );
+    }
+
+    // A synchronous window keeps every measured allocation on this thread.
+    // Building the winners is outside it: resizing during the scan is a
+    // separate cost from handing the completed table to the serving index.
+    fn assert_recovery_handoff_allocates_no_second_table(dead_stride: usize) {
+        const KEYS: usize = 20_000;
+        let mut builder = RecoveryWinners::new(RECOVERY_META_SLOTS);
+        for id in 0..KEYS {
+            let key = (id as u128).to_le_bytes();
+            let kind = if dead_stride != 0 && id % dead_stride == 0 {
+                RecordKind::Tombstone
+            } else {
+                RecordKind::Scalar
+            };
+            let entry = IndexEntry {
+                fingerprint: fingerprint(&key),
+                segment_id: 0,
+                _pad: 0,
+                offset: (id * 128) as u32,
+                size: 128,
+            };
+            builder.offer(&key, entry, id as u64, kind, &[]).unwrap();
+        }
+        let before = crate::counting_allocator::live_bytes();
+        crate::counting_allocator::reset_peak();
+        let index = std::hint::black_box(builder).finish();
+        let peak = crate::counting_allocator::peak_bytes();
+        let after = crate::counting_allocator::live_bytes();
+        assert_eq!(
+            peak, before,
+            "handoff allocated above its starting live set: before={before}, peak={peak}, after={after}"
+        );
+        assert!(after <= before, "handoff retained additional storage");
+        let expected = if dead_stride == 0 {
+            KEYS
+        } else {
+            KEYS - KEYS.div_ceil(dead_stride)
+        };
+        assert_eq!(index.len(), expected);
+        for id in 0..KEYS {
+            let key = (id as u128).to_le_bytes();
+            let found = index.get(&key);
+            if dead_stride != 0 && id % dead_stride == 0 {
+                assert!(found.is_none(), "deleted key {id} survived handoff");
+            } else {
+                let entry = found.expect("live winner survives handoff");
+                assert_eq!(entry.offset, (id * 128) as u32);
+                assert_eq!(entry._pad, 0, "recovery-only state escaped");
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_handoff_moves_an_all_live_table_without_a_second_allocation() {
+        assert_recovery_handoff_allocates_no_second_table(0);
+    }
+
+    #[test]
+    fn recovery_handoff_removes_tombstones_without_a_second_allocation() {
+        assert_recovery_handoff_allocates_no_second_table(2);
+    }
+
+    #[test]
+    fn recovery_handoff_of_an_all_deleted_table_allocates_nothing() {
+        // Empty logical state does not promise zero resident capacity: retain
+        // can leave the original buckets allocated. This test makes no RSS claim.
+        assert_recovery_handoff_allocates_no_second_table(1);
     }
 
     #[tokio::test]
