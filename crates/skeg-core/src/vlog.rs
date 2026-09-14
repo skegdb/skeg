@@ -93,6 +93,15 @@ type RelocOutcome = Result<Option<(u16, Arc<PlatformFile>, u32, bool)>>;
 struct BatchGate {
     expect: Option<usize>,
     pending: Vec<(u64, Record)>,
+    /// Where the batch still in flight began: the offset of its `BatchBegin`.
+    ///
+    /// Everything from there on belongs to a batch that never completed, so
+    /// that offset - and not the end of the last valid RECORD - is where the
+    /// log is safe to resume from. Resuming after the abandoned members left
+    /// them on disk in front of the next append, and the next append then
+    /// completed the batch: a second recovery published members the first one
+    /// had refused.
+    pending_start: Option<u64>,
 }
 
 impl BatchGate {
@@ -109,6 +118,9 @@ impl BatchGate {
                 .map_or(0, u32::from_le_bytes) as usize;
             self.pending.clear();
             self.expect = (n > 0).then_some(n);
+            // A header promising nothing starts no batch, so it does not move
+            // the boundary either.
+            self.pending_start = (n > 0).then_some(offset);
             return;
         }
         match self.expect {
@@ -116,12 +128,25 @@ impl BatchGate {
                 self.pending.push((offset, rec));
                 if self.pending.len() == n {
                     self.expect = None;
+                    self.pending_start = None;
                     for (o, r) in self.pending.drain(..) {
                         apply(o, r);
                     }
                 }
             }
             None => apply(offset, rec),
+        }
+    }
+
+    /// Where the log may resume, given where its last valid record ended.
+    ///
+    /// The end of the last COMPLETE batch: with members of an unfinished one
+    /// on disk, that is the header they follow, because none of those bytes
+    /// mean anything and the next append must not land behind them.
+    fn safe_end(&self, last_valid: u64) -> u64 {
+        match (self.expect, self.pending_start) {
+            (Some(_), Some(start)) => start,
+            _ => last_valid,
         }
     }
 }
@@ -925,7 +950,10 @@ fn summarise_snapshot_tail(
         }
         counts.push((id, used, tombs, !resumable));
         if Some(id) == last_id {
-            active_used = Some(last_valid);
+            // Same boundary as the full scan: a tail that ends inside an
+            // unfinished batch resumes at its header, not after the members
+            // that were never published.
+            active_used = Some(gate.safe_end(last_valid));
         }
     }
     Ok(Some(TailSummary {
@@ -1232,12 +1260,17 @@ impl VLog {
                 // established and a reclaim need not read it again to find out.
                 seg.verified.set(true);
                 if Some(id) == last_id {
+                    // The end of the last COMPLETE batch, which is where the
+                    // log is safe to resume: truncating to the last valid
+                    // RECORD left an abandoned batch's members in front of the
+                    // next append, and that append then completed the batch.
+                    let safe_end = gate.safe_end(last_valid);
                     if !read_only {
-                        seg.file.truncate_sync(last_valid)?;
+                        seg.file.truncate_sync(safe_end)?;
                         seg.file.preallocate_sync(max_seg_size)?;
                         skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogPreallocations);
                     }
-                    active_used = Some(last_valid);
+                    active_used = Some(safe_end);
                 }
             }
             // The winners ARE the index: no second table, no key copied.
@@ -1685,6 +1718,16 @@ impl VLog {
         if pairs.is_empty() {
             return Ok(());
         }
+        // Refused before anything is reserved or rotated. `append_raw` checks
+        // this at its own entry, but a batch does not go through it: it sized
+        // itself, rotated - creating a segment file on a store opened
+        // read-only, under a shared lock - and only failed at the write.
+        if self.inner.read_only {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "store opened read-only",
+            )));
+        }
         // See `VLogInner::publication`: the batch's timestamps and the entries
         // it publishes are one instant to a snapshot.
         let _publication = self.inner.publication.read().await;
@@ -1795,6 +1838,10 @@ impl VLog {
         let (start, padded_total) = match committer.append(blob, durability).await {
             Ok(v) => v,
             Err(e) => {
+                // The same reconciliation the single append does, and for the
+                // same reason: what the segment holds is what the committer
+                // reached, never the reservation minus a guess.
+                self.reconcile_active_size(seg_id);
                 self.refund_tenant_disk_deltas(&deltas);
                 return Err(Error::Io(e));
             }
@@ -1956,9 +2003,15 @@ impl VLog {
         // the records these entries describe, and every timestamp already
         // handed out is in them. See `VLogInner::publication`.
         let capture = self.inner.publication.write().await;
+        // The committer's frontier, not the reserved size: a reservation can
+        // stand for an append that failed, or for one whose caller was
+        // cancelled before it could reconcile anything, and a high-water mark
+        // past what the file holds sends recovery beyond records that are
+        // there. Behind the truth is safe - the tail scan replays what follows
+        // - ahead of it is not.
         let (hwm, hwm_offset) = {
             let a = self.inner.active.borrow();
-            (a.id, a.size)
+            (a.id, a.committer.frontier().min(a.size))
         };
         let max_ts = self.inner.clock.get();
         let entries: Vec<(Vec<u8>, IndexEntry)> = {
@@ -2234,6 +2287,7 @@ impl VLog {
     ///
     /// Returns an error on IO failure.
     pub async fn maybe_compact(&self) -> Result<Option<u16>> {
+        self.refuse_if_read_only()?;
         match self.pick_compaction_candidate(COMPACTION_LIVE_RATIO) {
             Some(id) => {
                 // `Some` means a segment is gone. A segment that turned out
@@ -2296,6 +2350,7 @@ impl VLog {
     /// finished, because they really were, but no caller is handed an `Ok`
     /// describing a reclaim that did not complete.
     pub async fn reclaim_all_dead_stats(&self) -> Result<ReclaimStats> {
+        self.refuse_if_read_only()?;
         // Seal the active segment so its own dead bytes become compactable
         // (the active segment is never a compaction candidate). A huge
         // `incoming` forces the rotation unless the active is empty, in which
@@ -2436,6 +2491,7 @@ impl VLog {
     ///
     /// Returns an error on IO failure.
     pub async fn compact_segment(&self, seg_id: u16) -> Result<usize> {
+        self.refuse_if_read_only()?;
         let mut tally = ReclaimTally::compaction();
         Ok(self
             .compact_segment_counted(seg_id, &mut tally)
@@ -2820,12 +2876,60 @@ impl VLog {
             a.size += incoming;
             (a.committer.clone(), a.id)
         };
-        let (offset, padded) = committer.append(encoded, durability).await?;
+        let appended = committer.append(encoded, durability).await;
+        let (offset, padded) = match appended {
+            Ok(written) => written,
+            Err(why) => {
+                // Reconciled from the committer, not by subtracting what was
+                // reserved. The two models reach their frontier at different
+                // moments: a per-file committer advances only when write and
+                // sync both succeeded, the shared one as soon as the write
+                // landed. Subtracting on any `Err` moved the tracked end BACK
+                // INSIDE a record whose bytes were on disk with only its sync
+                // refused, and the next snapshot marked its high-water point
+                // there - recovery then truncated writes that had been
+                // acknowledged after it.
+                self.reconcile_active_size(seg_id);
+                return Err(why.into());
+            }
+        };
         // Every append goes through here, so this is where a segment's
         // logical length is kept: one place, and a new caller cannot forget
         // it.
         self.inc_used(seg_id, padded, kind == RecordKind::Tombstone);
         Ok((seg_id, offset as u32, padded))
+    }
+
+    /// The refusal every mutator owes a store opened read-only.
+    ///
+    /// A read-only handle holds a SHARED lock: another process may be writing
+    /// this store. Maintenance that rotates, compacts or reclaims does not
+    /// merely fail late - it creates and unlinks files under that lock, which
+    /// is why the check belongs before the first effect and not at the write.
+    fn refuse_if_read_only(&self) -> Result<()> {
+        if self.inner.read_only {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "store opened read-only",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Bring the active segment's tracked size back to what the committer has
+    /// actually reached.
+    ///
+    /// Only ever lowers it to the frontier, and only for the segment the
+    /// append was for: a rotation may have moved on, and a reservation made
+    /// for a segment that is no longer active is not this one's to settle.
+    fn reconcile_active_size(&self, seg_id: u16) {
+        let mut a = self.inner.active.borrow_mut();
+        if a.id == seg_id {
+            let frontier = a.committer.frontier();
+            if frontier < a.size {
+                a.size = frontier;
+            }
+        }
     }
 
     fn next_ts(&self) -> u64 {
@@ -3090,6 +3194,10 @@ impl Drop for InFlightCompaction {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "vlog_crash_audit_tests.rs"]
+mod crash_audit_tests;
 
 #[cfg(test)]
 mod tests {

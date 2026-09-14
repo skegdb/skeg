@@ -114,6 +114,23 @@ impl GroupCommitter {
 
     /// Submit a pre-encoded record for a write at the given durability.
     ///
+    /// Where the next append will land: the offset this committer has
+    /// actually reached.
+    ///
+    /// The two models reach it at different moments - a per-file committer
+    /// advances only when the write AND its sync succeeded, the shared one
+    /// when the write landed - and that difference is exactly why a caller
+    /// must ask rather than assume. A reservation subtracted on any `Err`
+    /// pointed inside a record whose sync had failed after its bytes were on
+    /// disk, and the snapshot taken next marked a high-water point there.
+    #[must_use]
+    pub fn frontier(&self) -> u64 {
+        match &self.inner {
+            CommitterImpl::PerFile(c) => c.frontier.load(std::sync::atomic::Ordering::Acquire),
+            CommitterImpl::DeviceGlobal(e) => e.frontier(),
+        }
+    }
+
     /// Returns `(start_offset, padded_size_bytes)` once the containing
     /// batch has been flushed at (at least) the requested durability.
     ///
@@ -153,13 +170,25 @@ impl GroupCommitter {
 #[derive(Clone)]
 struct PerFileCommitter {
     tx: Arc<mpsc::UnboundedSender<Msg>>,
+    /// Where the next append will be written. Published by the task, read by
+    /// anyone who has to know what the file really holds.
+    frontier: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PerFileCommitter {
     fn start(file: Arc<PlatformFile>, initial_offset: u64) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(committer_task(file, rx, initial_offset));
-        Self { tx: Arc::new(tx) }
+        let frontier = Arc::new(std::sync::atomic::AtomicU64::new(initial_offset));
+        tokio::spawn(committer_task(
+            file,
+            rx,
+            initial_offset,
+            Arc::clone(&frontier),
+        ));
+        Self {
+            tx: Arc::new(tx),
+            frontier,
+        }
     }
 
     async fn append(&self, data: Vec<u8>, durability: Durability) -> io::Result<(u64, u32)> {
@@ -212,6 +241,7 @@ async fn committer_task(
     file: Arc<PlatformFile>,
     mut rx: mpsc::UnboundedReceiver<Msg>,
     mut w_offset: u64,
+    frontier: Arc<std::sync::atomic::AtomicU64>,
 ) {
     let mut batch: Vec<WriteReq> = Vec::new();
     let mut batch_bytes: usize = 0;
@@ -245,6 +275,7 @@ async fn committer_task(
                             &mut w_offset,
                             &mut dirty_bytes,
                             FlushKind::Barrier,
+                            &frontier,
                         )
                         .await
                         {
@@ -267,6 +298,7 @@ async fn committer_task(
                             &mut w_offset,
                             &mut dirty_bytes,
                             FlushKind::Barrier,
+                            &frontier,
                         )
                         .await;
                         batch_bytes = 0;
@@ -291,6 +323,7 @@ async fn committer_task(
                 &mut w_offset,
                 &mut dirty_bytes,
                 FlushKind::Batch,
+                &frontier,
             )
             .await
             {
@@ -319,6 +352,7 @@ async fn flush_batch(
     w_offset: &mut u64,
     dirty_bytes: &mut u64,
     kind: FlushKind,
+    frontier: &std::sync::atomic::AtomicU64,
 ) -> io::Result<()> {
     let fp_key = failpoint::file_key(file);
     if batch.is_empty() {
@@ -432,6 +466,10 @@ async fn flush_batch(
             // record this function reports as durable always has passed sync.
             if sync_result.is_ok() {
                 *w_offset = pos;
+                // Published where it changes: this is the offset the next
+                // append will use, and the only honest answer to "what does
+                // the file hold".
+                frontier.store(pos, std::sync::atomic::Ordering::Release);
                 // A sync that ran and succeeded covers everything written
                 // before it. `Relaxed` is the one arm that runs no sync, so it
                 // is also the one that leaves the count standing.
@@ -549,7 +587,12 @@ mod tests {
         initial_offset: u64,
     ) -> (mpsc::UnboundedSender<Msg>, tokio::task::JoinHandle<()>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let handle = tokio::spawn(committer_task(file, rx, initial_offset));
+        let handle = tokio::spawn(committer_task(
+            file,
+            rx,
+            initial_offset,
+            Arc::new(std::sync::atomic::AtomicU64::new(initial_offset)),
+        ));
         (tx, handle)
     }
 

@@ -65,6 +65,9 @@ enum Msg {
         file_id: FileId,
         file: Arc<PlatformFile>,
         initial_offset: u64,
+        /// Shared with the handle, so what the loop reaches can be read
+        /// without asking the loop.
+        frontier: Arc<std::sync::atomic::AtomicU64>,
         reply: oneshot::Sender<()>,
     },
     Detach {
@@ -147,6 +150,7 @@ impl SharedCommitter {
         initial_offset: u64,
     ) -> SharedCommitterEntry {
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let frontier = Arc::new(std::sync::atomic::AtomicU64::new(initial_offset));
         let (tx, rx) = oneshot::channel();
         if self
             .tx
@@ -154,6 +158,7 @@ impl SharedCommitter {
                 file_id,
                 file,
                 initial_offset,
+                frontier: Arc::clone(&frontier),
                 reply: tx,
             })
             .await
@@ -168,6 +173,7 @@ impl SharedCommitter {
             inner: Arc::new(EntryInner {
                 file_id,
                 tx: self.tx.clone(),
+                frontier,
             }),
         }
     }
@@ -187,6 +193,17 @@ pub struct SharedCommitterEntry {
 struct EntryInner {
     file_id: FileId,
     tx: mpsc::Sender<Msg>,
+    frontier: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SharedCommitterEntry {
+    /// Where this file's next append will be written.
+    #[must_use]
+    pub fn frontier(&self) -> u64 {
+        self.inner
+            .frontier
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 impl Drop for EntryInner {
@@ -250,6 +267,10 @@ impl SharedCommitterEntry {
 struct FileState {
     file: Arc<PlatformFile>,
     next_offset: u64,
+    /// `next_offset`, published for the handle to read. This committer moves
+    /// it when the WRITE lands, before the sync, so a caller that assumed a
+    /// failed append had written nothing was wrong exactly here.
+    frontier: Arc<std::sync::atomic::AtomicU64>,
     /// Bytes written to this file that no sync has covered yet.
     ///
     /// Per file, unlike the per-file committer's single counter, because this
@@ -309,10 +330,11 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
                         }
                         return;
                     }
-                    Some(Msg::Attach { file_id, file, initial_offset, reply }) => {
+                    Some(Msg::Attach { file_id, file, initial_offset, frontier, reply }) => {
                         state.insert(file_id, FileState {
                             file,
                             next_offset: initial_offset,
+                            frontier,
                             dirty_bytes: 0,
                         });
                         let _ = reply.send(());
@@ -483,6 +505,7 @@ async fn flush_batch(
         match write_result {
             Ok(()) => {
                 fs.next_offset = end;
+                fs.frontier.store(end, std::sync::atomic::Ordering::Release);
                 // On the disk, not yet proven durable. Saturating: a committer
                 // that wrapped a u64 of unsynced bytes should stop counting,
                 // not wrap to zero and claim it owes no barrier.
@@ -688,6 +711,7 @@ mod tests {
     fn attach_msg(file_id: FileId, file: Arc<PlatformFile>) -> Msg {
         let (reply, _rx) = oneshot::channel();
         Msg::Attach {
+            frontier: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             file_id,
             file,
             initial_offset: 0,
