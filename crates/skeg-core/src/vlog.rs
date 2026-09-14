@@ -3580,6 +3580,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_metadata_cache_pays_where_a_key_is_revisited_often() {
+        // Measured on the Linux gate: 601,406 keys, 85,715 re-reads, ZERO cache
+        // hits. Not a broken cache - in that store each key is written once
+        // after the snapshot and revisited once, so there is never a third
+        // visit for the cache to answer. Where a key IS revisited over and
+        // over, the cache is what keeps the comparisons off the disk, and this
+        // is the shape that shows it.
+        let dir = TempDir::new().unwrap();
+        let rounds = 2_000u64;
+        let v = store_that_falls_back(dir.path(), async |v: &VLog| {
+            v.set(b"a", b"0", Durability::Kernel).await.unwrap();
+            v.write_snapshot().await.unwrap();
+            for round in 0..rounds {
+                for key in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
+                    v.set(key, &round.to_le_bytes(), Durability::Kernel)
+                        .await
+                        .unwrap();
+                }
+            }
+            make_the_tail_untrackable(v).await;
+        })
+        .await;
+        let cost = v.recovery_cost();
+        assert!(cost.full_scan, "the fixture must fall back");
+        // Three keys, 6,000 records: every comparison after the first two per
+        // key is a revisit, and the cache answers them.
+        assert!(
+            cost.cache_hits > rounds,
+            "a key revisited {rounds} times produced only {} cache hits",
+            cost.cache_hits
+        );
+        assert!(
+            cost.rereads < rounds,
+            "with the cache answering, the comparisons should not be reading \
+             {} times",
+            cost.rereads
+        );
+    }
+
+    #[tokio::test]
     async fn the_fallback_keeps_every_winner_and_every_deletion() {
         // Many distinct winners beside many deletions: a fallback that dropped
         // tombstones would resurrect keys, and one that dropped winners would
