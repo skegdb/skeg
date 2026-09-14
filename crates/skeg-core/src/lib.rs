@@ -56,6 +56,11 @@ pub(crate) mod counting_allocator {
 
     thread_local! {
         static LIVE: Cell<isize> = const { Cell::new(0) };
+        /// The highest `LIVE` has been since the last reset. A measurement
+        /// taken after the fact sees what a window KEPT, and a window that
+        /// allocated a gigabyte and freed it before returning looks identical
+        /// to one that allocated nothing.
+        static PEAK: Cell<isize> = const { Cell::new(0) };
     }
 
     pub struct Counting;
@@ -88,13 +93,33 @@ pub(crate) mod counting_allocator {
 
     fn add(delta: isize) {
         // A thread that has already destroyed its locals is past counting.
-        let _ = LIVE.try_with(|live| live.set(live.get() + delta));
+        let _ = LIVE.try_with(|live| {
+            let now = live.get() + delta;
+            live.set(now);
+            let _ = PEAK.try_with(|peak| {
+                if now > peak.get() {
+                    peak.set(now);
+                }
+            });
+        });
     }
 
     /// Bytes this thread has allocated and not freed, as the allocator saw it.
     #[must_use]
     pub fn live_bytes() -> isize {
         LIVE.with(Cell::get)
+    }
+
+    /// Start a window: the peak follows what is live from here on.
+    pub fn reset_peak() {
+        let live = LIVE.with(Cell::get);
+        PEAK.with(|peak| peak.set(live));
+    }
+
+    /// The highest live total seen since [`reset_peak`].
+    #[must_use]
+    pub fn peak_bytes() -> isize {
+        PEAK.with(Cell::get)
     }
 }
 

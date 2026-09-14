@@ -3284,11 +3284,12 @@ mod tests {
     #[tokio::test]
     async fn the_fallback_holds_keys_not_records() {
         // What recovery keeps has to follow the DISTINCT keys, not the history.
-        // Measured differentially: two stores with the same four keys, one
-        // rewritten three times and one thirty thousand times, each opened
-        // inside its own allocator window. Everything fixed - the log's own
+        // Measured differentially, and at the PEAK of each window rather than
+        // at its end: two stores with the same four keys, one rewritten three
+        // times and one thirty thousand times. Everything fixed - the log's own
         // structures, and the giant key this fixture uses to force the fallback
-        // - appears in both windows and cancels; what is left is the history.
+        // - appears in both windows and cancels; what is left is the history,
+        // whether it is still held at the end or only during the scan.
         let recovery_bytes = async |rounds: u64| -> usize {
             let dir = TempDir::new().unwrap();
             let max_segment = (MAX_TRACKED_TAIL_BYTES as u64) + (64 << 20);
@@ -3308,11 +3309,16 @@ mod tests {
                 make_the_tail_untrackable(&v).await;
                 v.flush().await.unwrap();
             }
+            // The PEAK inside the window, not what is left after it: a scan
+            // that built a list of every record and dropped it before
+            // returning would leave the same residue as one that built
+            // nothing.
             let before = crate::counting_allocator::live_bytes();
+            crate::counting_allocator::reset_peak();
             let v = VLog::open_with_max_segment(dir.path(), max_segment)
                 .await
                 .unwrap();
-            let owned = crate::counting_allocator::live_bytes() - before;
+            let owned = crate::counting_allocator::peak_bytes() - before;
             assert!(v.recovered_from().is_none(), "the fixture must fall back");
             assert_eq!(v.len(), 4, "three rewritten keys plus the untrackable one");
             for key in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
@@ -3328,11 +3334,16 @@ mod tests {
         let short = recovery_bytes(3).await;
         let long = recovery_bytes(10_000).await;
         let extra = long.saturating_sub(short);
+        println!("fallback peak: short={short} long={long} extra={extra}");
+        // Measured at 0 on this fixture: the two peaks are the same number.
+        // The ceiling is what a per-record structure would cost - 30,000
+        // descriptors of a timestamp and a position are 720 KiB - so it is set
+        // an order of magnitude below that and still far above the noise.
         assert!(
-            extra < (1 << 20),
-            "recovering 30,000 records over four keys kept {extra} bytes more \
-             than recovering nine over the same four: that scales with the \
-             history ({short} against {long})"
+            extra < (64 << 10),
+            "recovering 30,000 records over four keys peaked {extra} bytes above \
+             recovering nine over the same four: that scales with the history \
+             ({short} against {long})"
         );
     }
 
@@ -3386,6 +3397,7 @@ mod tests {
     async fn the_fallback_prefers_timestamps_over_position_and_drops_a_torn_batch() {
         use crate::record::encode_record;
         use crate::segment::segment_path;
+        use skeg_platform::PlatformFile;
 
         // Three things the fallback must keep doing at once: prefer the higher
         // timestamp wherever the bytes lie, treat a relocated copy (same
@@ -3435,9 +3447,14 @@ mod tests {
             make_the_tail_untrackable(&v).await;
             v.flush().await.unwrap();
         }
-        // A batch header promising three members, with two on disk.
-        {
-            let mut blob = encode_record(b"", &3u32.to_le_bytes(), RecordKind::BatchBegin, 1 << 40);
+        // A batch header promising three members, with two on disk - written
+        // where the records END, not at the file's end. The segment is
+        // preallocated to its full size, so appending puts the bytes past the
+        // padding, where the scan stops before ever reaching them: their
+        // absence afterwards would prove nothing about the gate.
+        let batch = |members: u32| {
+            let mut blob =
+                encode_record(b"", &members.to_le_bytes(), RecordKind::BatchBegin, 1 << 40);
             blob.extend_from_slice(&encode_record(
                 b"torn-x",
                 b"1",
@@ -3450,14 +3467,15 @@ mod tests {
                 RecordKind::Scalar,
                 (1 << 40) + 2,
             ));
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(segment_path(dir.path(), 0))
-                .unwrap();
-            file.write_all(&blob).unwrap();
-            file.sync_all().unwrap();
-        }
+            blob
+        };
+        let write_where_the_records_end = |blob: &[u8]| {
+            let file = PlatformFile::open(&segment_path(dir.path(), 0)).unwrap();
+            let end = crate::segment::scan_file(&file, |_, _| {}).unwrap();
+            file.write_at_sync(end, blob).unwrap();
+        };
+        // Three promised, two present.
+        write_where_the_records_end(&batch(3));
 
         let v = VLog::open_with_max_segment(dir.path(), max_segment)
             .await
@@ -3470,6 +3488,26 @@ mod tests {
         );
         assert_eq!(v.get(b"torn-x").await.unwrap(), None, "torn batch member");
         assert_eq!(v.get(b"torn-y").await.unwrap(), None, "torn batch member");
+        drop(v);
+
+        // The positive control: the same two members under a header that
+        // promises exactly them are a COMPLETE batch, and recovery applies it.
+        // Without this, a scan that never reached those bytes would look
+        // exactly like a gate that refused them.
+        write_where_the_records_end(&batch(2));
+        let v = VLog::open_with_max_segment(dir.path(), max_segment)
+            .await
+            .unwrap();
+        assert_eq!(
+            v.get(b"torn-x").await.unwrap().as_deref(),
+            Some(b"1".as_slice()),
+            "a complete batch must be applied"
+        );
+        assert_eq!(
+            v.get(b"torn-y").await.unwrap().as_deref(),
+            Some(b"2".as_slice()),
+            "a complete batch must be applied"
+        );
     }
 
     #[tokio::test]
