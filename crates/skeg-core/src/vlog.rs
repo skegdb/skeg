@@ -237,6 +237,184 @@ pub struct RecoveredFrom {
     pub tail_keys: AHashSet<Vec<u8>>,
 }
 
+/// One bit of `IndexEntry`'s padding, borrowed by recovery's builder to mark a
+/// winner that is a tombstone.
+///
+/// The builder keeps tombstones in the table until the scan ends - dropping one
+/// early would let an older record met afterwards resurrect its key - and has to
+/// tell them apart at the end. Re-reading every winner to learn its kind would
+/// be one read per key; this costs nothing and is gone before the table is
+/// handed over. `_pad` is zero everywhere else and is not persisted.
+const RECOVERY_TOMBSTONE_FLAG: u16 = 1;
+
+/// How many record positions the builder remembers, to avoid re-reading the
+/// same winner over and over. Direct-mapped, so a fixed 24 bytes a slot: a
+/// megabyte and a half, whatever the store holds.
+const RECOVERY_META_SLOTS: usize = 1 << 16;
+
+/// Where a record lives, as one number: the key of the metadata cache.
+const fn record_position(segment: u16, offset: u32) -> u64 {
+    ((segment as u64) << 32) | offset as u64
+}
+
+/// A fixed-size memory of `position -> (timestamp, kind)`.
+///
+/// An accelerator and never a source: a miss is a read, a collision is a miss,
+/// and there is no branch that assumes a timestamp it did not see. Direct
+/// mapped, so it holds no key twice and cannot grow.
+struct RecordMetaCache {
+    /// `(position, ts, kind)`, with [`RecordMetaCache::EMPTY`] for a free slot.
+    slots: Vec<(u64, u64, RecordKind)>,
+}
+
+impl RecordMetaCache {
+    /// No record can live here: a position's low 32 bits are an offset into a
+    /// segment, and its high bits a segment id.
+    const EMPTY: u64 = u64::MAX;
+
+    fn with_slots(slots: usize) -> Self {
+        Self {
+            slots: vec![(Self::EMPTY, 0, RecordKind::Scalar); slots],
+        }
+    }
+
+    fn get(&self, position: u64) -> Option<(u64, RecordKind)> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let slot = &self.slots[(position as usize) % self.slots.len()];
+        (slot.0 == position).then_some((slot.1, slot.2))
+    }
+
+    fn remember(&mut self, position: u64, ts: u64, kind: RecordKind) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let index = (position as usize) % self.slots.len();
+        self.slots[index] = (position, ts, kind);
+    }
+}
+
+/// The winners of a full scan, in the table the index will own.
+///
+/// One table, not two. What the old shape kept beside each key - the timestamp
+/// and the kind - is already in the record the entry points at, so the builder
+/// re-reads that record on the only path that needs it: a key it has seen
+/// before, where the two versions have to be compared. Transferring the result
+/// is then a move, not a copy into a second table of the same size.
+struct RecoveryWinners {
+    winners: AHashMap<Vec<u8>, IndexEntry>,
+    meta: RecordMetaCache,
+    /// What the comparisons cost, for the caller to report: records re-read,
+    /// and the lookups the cache answered instead.
+    reads: u64,
+    hits: u64,
+}
+
+impl RecoveryWinners {
+    fn new(meta_slots: usize) -> Self {
+        Self {
+            winners: AHashMap::new(),
+            meta: RecordMetaCache::with_slots(meta_slots),
+            reads: 0,
+            hits: 0,
+        }
+    }
+
+    /// The timestamp of the record `entry` points at, from the cache or from
+    /// the log.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the segment is missing, the read fails, or the
+    /// record does not decode. None of those is "no record": recovery cannot
+    /// decide a winner it could not read, and says so instead of guessing.
+    fn timestamp_of(
+        &mut self,
+        entry: IndexEntry,
+        segments: &[ReadSegment],
+    ) -> Result<(u64, RecordKind)> {
+        let position = record_position(entry.segment_id, entry.offset);
+        if let Some(found) = self.meta.get(position) {
+            self.hits += 1;
+            return Ok(found);
+        }
+        let file = segments
+            .iter()
+            .find(|s| s.id == entry.segment_id)
+            .map(|s| &s.file)
+            .ok_or(Error::InvalidRecord {
+                msg: "recovery lost the segment a winner lives in",
+            })?;
+        let mut buf = vec![0u8; entry.size as usize];
+        let read = file.pread_sync(u64::from(entry.offset), &mut buf)?;
+        if read != buf.len() {
+            return Err(Error::InvalidRecord {
+                msg: "short read of a record recovery had already accepted",
+            });
+        }
+        let record = decode_record(&buf)?;
+        self.reads += 1;
+        self.meta.remember(position, record.ts, record.kind);
+        Ok((record.ts, record.kind))
+    }
+
+    /// Offer one record. The higher timestamp wins; on equal timestamps the
+    /// one already held stays, which is the rule the two-table version had.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a failure to re-read the record currently winning the key.
+    fn offer(
+        &mut self,
+        key: &[u8],
+        entry: IndexEntry,
+        ts: u64,
+        kind: RecordKind,
+        segments: &[ReadSegment],
+    ) -> Result<()> {
+        let marked = IndexEntry {
+            _pad: if kind == RecordKind::Tombstone {
+                RECOVERY_TOMBSTONE_FLAG
+            } else {
+                0
+            },
+            ..entry
+        };
+        match self.winners.get(key) {
+            None => {
+                self.meta
+                    .remember(record_position(entry.segment_id, entry.offset), ts, kind);
+                self.winners.insert(key.to_vec(), marked);
+            }
+            Some(&held) => {
+                let (held_ts, _) = self.timestamp_of(held, segments)?;
+                if ts > held_ts {
+                    self.meta
+                        .remember(record_position(entry.segment_id, entry.offset), ts, kind);
+                    // The key is already there: overwrite the entry and keep
+                    // the key bytes that are already in the table.
+                    if let Some(slot) = self.winners.get_mut(key) {
+                        *slot = marked;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The index these winners make: tombstones dropped, the borrowed bit
+    /// cleared, the table moved rather than copied.
+    fn finish(mut self) -> Index {
+        self.winners
+            .retain(|_, entry| entry._pad & RECOVERY_TOMBSTONE_FLAG == 0);
+        for entry in self.winners.values_mut() {
+            entry._pad = 0;
+        }
+        Index::from_map(self.winners)
+    }
+}
+
 /// Ceiling on the memory one recovery will spend summarising the log after a
 /// snapshot. Past it the snapshot is abandoned and the whole log is read.
 ///
@@ -965,8 +1143,12 @@ impl VLog {
             applied_snapshot = true;
         }
         if !applied_snapshot {
-            // Full scan: keep the highest-timestamp record per key.
-            let mut winners: AHashMap<Vec<u8>, (u64, RecordKind, IndexEntry)> = AHashMap::new();
+            // Full scan: keep the highest-timestamp record per key, in the
+            // table the index itself will own.
+            let mut winners = RecoveryWinners::new(RECOVERY_META_SLOTS);
+            // A scan callback cannot return a failure, so the first one is
+            // kept here and returned once the segment is done.
+            let mut failure: Option<Error> = None;
             for seg in &read_segments {
                 let id = seg.id;
                 let mut gate = BatchGate::default();
@@ -984,19 +1166,27 @@ impl VLog {
                         seg.tombs.set(seg.tombs.get().saturating_add(padded));
                     }
                     gate.feed(offset, rec, |off, r| {
-                        let newer = winners.get(&r.key).is_none_or(|&(wts, _, _)| r.ts > wts);
-                        if newer {
-                            let entry = IndexEntry {
-                                fingerprint: fingerprint(&r.key),
-                                segment_id: id,
-                                _pad: 0,
-                                offset: off as u32,
-                                size: padded_record_size(r.key.len(), r.value.len()) as u32,
-                            };
-                            winners.insert(r.key, (r.ts, r.kind, entry));
+                        if failure.is_some() {
+                            return;
+                        }
+                        let entry = IndexEntry {
+                            fingerprint: fingerprint(&r.key),
+                            segment_id: id,
+                            _pad: 0,
+                            offset: off as u32,
+                            size: padded_record_size(r.key.len(), r.value.len()) as u32,
+                        };
+                        if let Err(why) = winners.offer(&r.key, entry, r.ts, r.kind, &read_segments)
+                        {
+                            failure = Some(why);
                         }
                     });
                 })?;
+                // A comparison that could not read the record it needed ends
+                // the open: recovery does not decide a winner it cannot see.
+                if let Some(why) = failure.take() {
+                    return Err(why);
+                }
                 // Read from the first byte to the last, so what it holds is
                 // established and a reclaim need not read it again to find out.
                 seg.verified.set(true);
@@ -1009,11 +1199,8 @@ impl VLog {
                     active_used = Some(last_valid);
                 }
             }
-            for (key, (_ts, kind, entry)) in winners {
-                if kind != RecordKind::Tombstone {
-                    index.set(key, entry);
-                }
-            }
+            // The winners ARE the index: no second table, no key copied.
+            index = winners.finish();
         }
 
         // Seed the per-segment live-bytes counters from the final index.
@@ -3508,6 +3695,198 @@ mod tests {
             Some(b"2".as_slice()),
             "a complete batch must be applied"
         );
+    }
+
+    #[tokio::test]
+    async fn a_winning_tombstone_survives_an_older_value_met_later() {
+        // The reason tombstones stay in the builder's table until the scan
+        // ends. A delete wins the key, and an older value for that key lies
+        // AFTER it in the log: dropping the tombstone when it is met would let
+        // that record take the key back.
+        let dir = TempDir::new().unwrap();
+        let max_segment = (MAX_TRACKED_TAIL_BYTES as u64) + (64 << 20);
+        {
+            let v = VLog::open_with_max_segment(dir.path(), max_segment)
+                .await
+                .unwrap();
+            v.set(b"grave", b"old", Durability::Kernel).await.unwrap();
+            v.write_snapshot().await.unwrap();
+            let base = v.inner.clock.get();
+            // The delete is the newest record by timestamp...
+            v.append_raw(
+                b"grave",
+                b"",
+                RecordKind::Tombstone,
+                base + 9,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            // ...and an older value for the same key comes after it on disk.
+            v.append_raw(
+                b"grave",
+                b"older",
+                RecordKind::Scalar,
+                base + 2,
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+            make_the_tail_untrackable(&v).await;
+            v.flush().await.unwrap();
+        }
+        let v = VLog::open_with_max_segment(dir.path(), max_segment)
+            .await
+            .unwrap();
+        assert!(v.recovered_from().is_none(), "the fixture must fall back");
+        assert_eq!(
+            v.get(b"grave").await.unwrap(),
+            None,
+            "an older record met after the winning tombstone took the key back"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_metadata_cache_changes_nothing_but_the_reads() {
+        // The cache is an accelerator: disabled, tiny enough that every
+        // position collides, or large enough to hold them all, the winners are
+        // the same. Driven directly, because what varies is a size the public
+        // path does not take.
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open(dir.path()).await.unwrap();
+        for round in 0..8u64 {
+            for key in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
+                v.set(key, &round.to_le_bytes(), Durability::Kernel)
+                    .await
+                    .unwrap();
+            }
+        }
+        v.flush().await.unwrap();
+        let borrowed = v.inner.read_segments.borrow();
+        let segments: &[ReadSegment] = &borrowed;
+
+        let mut answers = Vec::new();
+        for slots in [0usize, 1, 4, 1 << 12] {
+            let mut winners = RecoveryWinners::new(slots);
+            for seg in segments {
+                let id = seg.id;
+                crate::segment::scan_file(&seg.file, |offset, rec| {
+                    let entry = IndexEntry {
+                        fingerprint: fingerprint(&rec.key),
+                        segment_id: id,
+                        _pad: 0,
+                        offset: offset as u32,
+                        size: padded_record_size(rec.key.len(), rec.value.len()) as u32,
+                    };
+                    winners
+                        .offer(&rec.key, entry, rec.ts, rec.kind, segments)
+                        .expect("every record is readable");
+                })
+                .unwrap();
+            }
+            let (reads, hits) = (winners.reads, winners.hits);
+            let index = winners.finish();
+            let mut keys: Vec<(Vec<u8>, IndexEntry)> = index
+                .iter()
+                .map(|(key, entry)| (key.to_vec(), *entry))
+                .collect();
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            answers.push((slots, reads, hits, keys));
+        }
+        let (_, _, _, expected) = &answers[0];
+        for (slots, reads, hits, got) in &answers {
+            assert_eq!(got, expected, "cache of {slots} slots changed the winners");
+            assert_eq!(got.len(), 3, "three keys survive");
+            if *slots == 0 {
+                assert_eq!(*hits, 0, "a disabled cache cannot answer anything");
+                assert!(
+                    *reads > 0,
+                    "without a cache every comparison has to read the record"
+                );
+            }
+        }
+        // And it has to earn its name: the cache that holds every position
+        // answers the comparisons the disabled one had to read for.
+        assert!(
+            answers[3].1 < answers[0].1,
+            "a cache that saves no read is not an accelerator: {} reads against {}",
+            answers[3].1,
+            answers[0].1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_winner_that_cannot_be_reread_fails_the_open() {
+        // The re-read is how two versions are compared. If it cannot be done,
+        // recovery does not know which record wins - and an open that guessed
+        // would publish the wrong one. It must fail instead, and never turn the
+        // failure into "no record".
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open(dir.path()).await.unwrap();
+        v.set(b"k", b"1", Durability::Kernel).await.unwrap();
+        v.flush().await.unwrap();
+        let borrowed = v.inner.read_segments.borrow();
+        let segments: &[ReadSegment] = &borrowed;
+        let mut winners = RecoveryWinners::new(0);
+        let entry = IndexEntry {
+            fingerprint: fingerprint(b"k"),
+            segment_id: 0,
+            _pad: 0,
+            offset: 0,
+            size: 128,
+        };
+        winners
+            .offer(b"k", entry, 10, RecordKind::Scalar, segments)
+            .unwrap();
+        // A second version of the same key, whose comparison needs the first
+        // one back - from a segment that is not there.
+        let elsewhere = IndexEntry {
+            segment_id: 4242,
+            ..entry
+        };
+        let mut winners_missing = RecoveryWinners::new(0);
+        winners_missing
+            .offer(b"k", elsewhere, 10, RecordKind::Scalar, segments)
+            .unwrap();
+        let outcome = winners_missing.offer(b"k", entry, 11, RecordKind::Scalar, segments);
+        assert!(
+            matches!(outcome, Err(Error::InvalidRecord { .. })),
+            "a missing segment must be an error, not an absent record: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_key_deleted_recovers_as_empty_through_the_fallback() {
+        // Many keys, all deleted: the table holds a tombstone for each until
+        // the end, and the index that comes out of it holds none of them.
+        let dir = TempDir::new().unwrap();
+        let keys = 5_000u64;
+        let v = store_that_falls_back(dir.path(), async |v: &VLog| {
+            for i in 0..keys {
+                v.set(format!("k{i}").as_bytes(), b"v", Durability::Kernel)
+                    .await
+                    .unwrap();
+            }
+            v.write_snapshot().await.unwrap();
+            for i in 0..keys {
+                assert!(
+                    v.del(format!("k{i}").as_bytes(), Durability::Kernel)
+                        .await
+                        .unwrap()
+                );
+            }
+            make_the_tail_untrackable(v).await;
+        })
+        .await;
+        assert!(v.recovered_from().is_none(), "the fixture must fall back");
+        assert_eq!(v.len(), 1, "only the untrackable key is left");
+        for i in (0..keys).step_by(97) {
+            assert_eq!(
+                v.get(format!("k{i}").as_bytes()).await.unwrap(),
+                None,
+                "key {i} must stay deleted"
+            );
+        }
     }
 
     #[tokio::test]
