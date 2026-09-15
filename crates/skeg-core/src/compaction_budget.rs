@@ -29,24 +29,14 @@ pub(crate) const COMPACTION_WINDOW_BYTES: u64 = 4 << 20;
 /// Memory every compaction in this process holds in flight, together.
 pub(crate) const COMPACTION_BUDGET_BYTES: u64 = 16 << 20;
 
-/// What the committer is still holding when a window's credit comes back.
+/// The ceiling compaction holds this process to.
 ///
-/// The credit is returned when the compaction's own copies are dropped, which
-/// is after every append of the window has been answered. The committer
-/// answers from inside its flush, and releases the batch it concatenated when
-/// that flush returns - a moment later. Those bytes belong to the committer,
-/// not to the compaction, and they are bounded by the window that produced
-/// them, so the ceiling this module holds the process to is the budget plus
-/// one window. Naming it is the point: a bound nobody wrote down is a bound
-/// nobody notices being crossed.
-#[cfg(test)]
-pub(crate) const COMPACTION_COMMITTER_LAG_BYTES: u64 = COMPACTION_WINDOW_BYTES;
-
-/// The ceiling compaction holds this process to: what it lends, plus what the
-/// committer has not released yet of the last window it was handed.
+/// Every buffer a compaction holds is charged here, including the copies it
+/// hands to the committer: the credit travels with them and comes back when
+/// they are dropped, so there is no tail of bytes outside the budget.
 #[cfg(test)]
 pub(crate) const fn ceiling_bytes() -> u64 {
-    COMPACTION_BUDGET_BYTES + COMPACTION_COMMITTER_LAG_BYTES
+    COMPACTION_BUDGET_BYTES
 }
 
 /// Credit is lent in kibibytes: a semaphore counts permits, and one permit per
@@ -104,37 +94,60 @@ impl Drop for Credit {
     }
 }
 
-/// Borrow credit for `bytes` of payload in flight, waiting until there is
-/// room.
+/// Borrow credit for `bytes` of memory against the shared budget, waiting
+/// until there is room.
 ///
-/// A request wider than one window is a record that cannot be split, and it
-/// takes the oversized lease instead of the budget: one such record moves at a
-/// time, in the single buffer it was read into. Waiting is what makes a full
-/// budget push back on the producer instead of letting it read ahead.
+/// One call, one wait. A caller that already holds credit must not come back
+/// for more: four compactions each holding a window and each asking for the
+/// copies they are about to make would hold the whole budget and wait for each
+/// other for ever. Ask once for everything the step needs, then share what you
+/// took - `Arc<Credit>` is how a window's credit follows the copies made from
+/// it into the committer.
 ///
 /// # Errors
 ///
-/// Refuses - before anything is allocated - a request larger than any record
+/// Refuses - before anything is allocated - a request larger than the budget
+/// itself: a step that cannot fit can never be admitted, and waiting for room
+/// that will never exist is a hang, not backpressure. A record too wide for a
+/// window goes through [`take_oversized`] instead.
+pub(crate) async fn take(bytes: u64) -> crate::Result<Credit> {
+    if bytes > COMPACTION_BUDGET_BYTES {
+        return Err(crate::Error::InvalidRecord {
+            msg: "compaction asked the budget for more than it holds",
+        });
+    }
+    admit(budget(), permits_for(bytes), bytes).await
+}
+
+/// Borrow the oversized lease for a record that cannot fit a window.
+///
+/// Not charged against the budget: a record this size would exhaust it by
+/// itself, and a caller already holding a window would then be waiting for
+/// credit only it could release. The lease bounds it instead - one at a time -
+/// and the ceiling the process is held to is the budget plus this record.
+///
+/// # Errors
+///
+/// Refuses, before anything is allocated, a request larger than any record
 /// this engine could have written, which is a segment's worth of bytes. That
 /// is the corrupt-length case `scan_file` stops at, restated where the
 /// allocation would happen.
-pub(crate) async fn take(bytes: u64) -> crate::Result<Credit> {
-    if bytes > MAX_SEGMENT_SIZE {
+pub(crate) async fn take_oversized(bytes: u64) -> crate::Result<Credit> {
+    if bytes > MAX_SEGMENT_SIZE * 2 {
         return Err(crate::Error::InvalidRecord {
             msg: "compaction asked for more memory than a segment can hold",
         });
     }
-    let (pool, wanted) = if bytes > COMPACTION_WINDOW_BYTES {
-        // Not charged against the budget: a record this size would exhaust it
-        // by itself, and a caller already holding a window would then be
-        // waiting for credit only it could release. The lease bounds it
-        // instead - one at a time, stated in the ceiling.
-        (oversized_lease(), 1)
-    } else {
-        (budget(), permits_for(bytes))
-    };
+    admit(oversized_lease(), 1, bytes).await
+}
+
+async fn admit(
+    pool: &'static Arc<Semaphore>,
+    permits: u32,
+    #[cfg_attr(not(test), allow(unused_variables))] bytes: u64,
+) -> crate::Result<Credit> {
     let permit = Arc::clone(pool)
-        .acquire_many_owned(wanted)
+        .acquire_many_owned(permits)
         .await
         .map_err(|_| crate::Error::InvalidRecord {
             msg: "compaction credit closed",
@@ -191,8 +204,8 @@ mod tests {
 
     #[tokio::test]
     async fn one_oversized_record_moves_at_a_time() {
-        let big = take(COMPACTION_WINDOW_BYTES + 1).await.unwrap();
-        let mut second = Box::pin(take(COMPACTION_WINDOW_BYTES + 1));
+        let big = take_oversized(COMPACTION_WINDOW_BYTES + 1).await.unwrap();
+        let mut second = Box::pin(take_oversized(COMPACTION_WINDOW_BYTES + 1));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(
             std::future::Future::poll(second.as_mut(), &mut cx).is_pending(),
@@ -210,8 +223,36 @@ mod tests {
 
     #[tokio::test]
     async fn more_than_a_segment_is_refused_before_anything_is_allocated() {
-        let refused = take(MAX_SEGMENT_SIZE + 1).await;
+        let refused = take_oversized(MAX_SEGMENT_SIZE * 2 + 1).await;
         assert!(refused.is_err(), "no record can be that large");
         assert_eq!(outstanding_bytes(), 0, "a refusal lends nothing");
+    }
+
+    /// A window is charged to the budget whatever its size: routing it to the
+    /// lease by its size alone let an ordinary window in beside a full budget,
+    /// and put ordinary relocations behind one another for no reason.
+    #[tokio::test]
+    async fn a_window_wider_than_one_window_is_still_budget_credit() {
+        let mut held = Vec::new();
+        let windows = COMPACTION_BUDGET_BYTES / (COMPACTION_WINDOW_BYTES * 2);
+        for _ in 0..windows {
+            held.push(take(COMPACTION_WINDOW_BYTES * 2).await.unwrap());
+        }
+        assert_eq!(outstanding_bytes(), COMPACTION_BUDGET_BYTES);
+        let mut queued = Box::pin(take(COMPACTION_WINDOW_BYTES * 2));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::future::Future::poll(queued.as_mut(), &mut cx).is_pending(),
+            "a full budget must hold back a window, whatever the window costs"
+        );
+        drop(held);
+        queued.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_step_that_cannot_fit_is_refused_rather_than_parked_for_ever() {
+        let refused = take(COMPACTION_BUDGET_BYTES + 1).await;
+        assert!(refused.is_err(), "the budget can never hold that");
+        assert_eq!(outstanding_bytes(), 0);
     }
 }

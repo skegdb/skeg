@@ -508,7 +508,12 @@ async fn flush_batch(
         };
 
         let start = fs.next_offset;
-        let mut combined = Vec::new();
+        // Each entry's buffer is MOVED into `chunks`, not copied into one
+        // combined buffer: a vectored write goes straight from each buffer's
+        // own memory. Concatenating meant a second copy of everything in the
+        // batch - for a compaction relocating a record of a few megabytes,
+        // that copy was the same few megabytes again, held by nobody's budget.
+        let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(items.len());
         let mut acks: Vec<AckSlot> = Vec::new();
         let mut pos = start;
         for (data, reply) in items {
@@ -516,7 +521,7 @@ async fn flush_batch(
             let sz = data.len() as u32;
             acks.push((pos, sz, reply));
             pos += data.len() as u64;
-            combined.extend_from_slice(&data);
+            chunks.push(data);
         }
         let end = pos;
         let file = fs.file.clone();
@@ -526,7 +531,7 @@ async fn flush_batch(
         ) {
             Err(failpoint::injected("shared batch write"))
         } else {
-            file.write_at(start, combined).await
+            file.write_vectored_at(start, chunks).await
         };
         match write_result {
             Ok(()) => {

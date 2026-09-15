@@ -112,10 +112,38 @@ pub(crate) fn record_size_at(buf: &[u8]) -> Option<usize> {
     (padded as u64 <= MAX_SEGMENT_SIZE).then_some(padded)
 }
 
+/// Key length of the record whose header starts at `buf`, if the header is
+/// there and the record is plausible.
+///
+/// The key is the one part of a relocated record that has to be copied out of
+/// it: the index is keyed by those bytes and finds a slot by comparing them.
+/// Knowing the length before reading the record is what lets the copy be
+/// charged before it exists.
+pub(crate) fn key_size_at(buf: &[u8]) -> Option<usize> {
+    record_size_at(buf)?;
+    Some(u32::from_le_bytes(buf[12..16].try_into().expect("4 bytes")) as usize)
+}
+
 /// Walk the records held in `buf`, which are the bytes of the segment at
 /// `base`. Returns the offset after the last record it handed over: bytes left
 /// behind are a record the buffer cut in half, which the next buffer carries
 /// whole.
+/// Bytes of whole records this buffer holds.
+///
+/// Not the buffer's length: a segment is preallocated to its rotation cap, so
+/// a read at its tail comes back padded with zeros that are not records, and a
+/// receipt that counted them would report reading a segment nobody wrote.
+pub(crate) fn records_len(buf: &[u8]) -> u64 {
+    let mut at = 0usize;
+    while let Some(padded) = record_size_at(&buf[at..]) {
+        if at + padded > buf.len() || decode_record_ref(&buf[at..at + padded]).is_err() {
+            break;
+        }
+        at += padded;
+    }
+    at as u64
+}
+
 pub(crate) fn for_each_record_in(
     buf: &[u8],
     base: u64,

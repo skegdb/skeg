@@ -65,6 +65,24 @@ impl Index {
         self.map.insert(key, entry);
     }
 
+    /// Point an existing key at a new entry, without a second copy of the key.
+    ///
+    /// Relocation moves a record that is already in the index: the key bytes
+    /// are here, and they are also in the record being moved. Copying them out
+    /// of the record to call [`set`](Self::set) puts a third copy in memory for
+    /// the length of the call - which for a key of a few megabytes is a few
+    /// megabytes nobody budgeted for. Returns false if the key is not here,
+    /// which is the caller's signal that it lost a race.
+    pub fn repoint(&mut self, key: &[u8], entry: IndexEntry) -> bool {
+        match self.map.get_mut(key) {
+            Some(slot) => {
+                *slot = entry;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Look up entry for `key`.
     #[must_use]
     pub fn get(&self, key: &[u8]) -> Option<&IndexEntry> {
