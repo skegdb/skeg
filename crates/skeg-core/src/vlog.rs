@@ -2797,9 +2797,14 @@ impl VLog {
                 let at = movers[0].0;
                 let Window { bytes, credit, .. } = window;
                 let key = crate::record::decode_record_ref(&bytes)?.key.to_vec();
-                if let Some((nseg, dest_file, npad, is_data)) =
-                    self.relocate_one(seg_id, at, &key, bytes, credit).await?
-                {
+                // The committer gets a clone, this frame keeps one: the key
+                // copy outlives the write - the index is repointed after it -
+                // and credit that came back while the copy was still here
+                // would let the next oversized record in beside it.
+                let outcome = self
+                    .relocate_one(seg_id, at, &key, bytes, Arc::clone(&credit))
+                    .await?;
+                if let Some((nseg, dest_file, npad, is_data)) = outcome {
                     if !dest_files.iter().any(|&(id, _)| id == nseg) {
                         dest_files.push((nseg, dest_file));
                     }
@@ -2808,6 +2813,8 @@ impl VLog {
                         moved += 1;
                     }
                 }
+                drop(key);
+                drop(credit);
             } else {
                 if !movers.is_empty() {
                     let (batch_moved, batch_bytes) = self

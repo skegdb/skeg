@@ -677,11 +677,11 @@ fn write_at_sync(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
 /// Write every buffer in `chunks` back-to-back starting at `offset`. See
 /// [`PlatformFile::write_vectored_at`].
 fn write_vectored_at_sync(file: &File, offset: u64, chunks: &[Vec<u8>]) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        write_pwritev_linux(file, offset, chunks)
+        write_pwritev(file, offset, chunks)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let mut pos = offset;
         for chunk in chunks {
@@ -695,12 +695,24 @@ fn write_vectored_at_sync(file: &File, offset: u64, chunks: &[Vec<u8>]) -> io::R
 /// `pwritev`-based vectored write with the standard partial-write retry
 /// loop: `pwritev` on a regular file almost always writes everything in one
 /// call, but must still be retried on `EINTR` or a short write.
-#[cfg(target_os = "linux")]
-fn write_pwritev_linux(file: &File, mut offset: u64, chunks: &[Vec<u8>]) -> io::Result<()> {
+///
+/// Used on macOS as well as Linux. Writing the chunks one `pwrite` at a time
+/// there was one trip to the device per chunk - segments carry `F_NOCACHE` -
+/// which turned a batch of small records into a batch of small writes and cost
+/// the group commit its whole point.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn write_pwritev(file: &File, mut offset: u64, chunks: &[Vec<u8>]) -> io::Result<()> {
+    // One call takes at most this many buffers, whatever the caller brought.
+    const IOV_MAX: usize = 1024;
     let mut chunk_idx = 0usize;
     let mut byte_in_chunk = 0usize;
     while chunk_idx < chunks.len() {
-        let iovecs: Vec<libc::iovec> = chunks[chunk_idx..]
+        let end = chunks.len().min(chunk_idx + IOV_MAX);
+        // Empty buffers are dropped before the call, not passed to it: a page
+        // made only of them would ask `pwritev` to write nothing, and a
+        // syscall that writes zero bytes is indistinguishable from a disk that
+        // refused - so it was reported as one.
+        let iovecs: Vec<libc::iovec> = chunks[chunk_idx..end]
             .iter()
             .enumerate()
             .map(|(i, c)| {
@@ -714,7 +726,13 @@ fn write_pwritev_linux(file: &File, mut offset: u64, chunks: &[Vec<u8>]) -> io::
                     iov_len: bytes.len(),
                 }
             })
+            .filter(|iov| iov.iov_len > 0)
             .collect();
+        if iovecs.is_empty() {
+            chunk_idx = end;
+            byte_in_chunk = 0;
+            continue;
+        }
         let off = libc::off_t::try_from(offset)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pwritev offset too large"))?;
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -1235,5 +1253,39 @@ mod tests {
         // The preallocated tail is still there - length must not have
         // shrunk back down to the written range.
         assert_eq!(file.size().unwrap(), 64 * 1024);
+    }
+
+    /// A batch can carry a buffer with nothing in it - a record that encoded
+    /// to nothing, an entry already moved out. The write has to skip it, not
+    /// hand it to the kernel: a call that writes zero bytes looks exactly like
+    /// a disk that refused to write.
+    #[test]
+    fn empty_buffers_in_a_batch_are_skipped_not_reported_as_a_refusal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("vectored.bin");
+        let file = PlatformFile::create(&path).unwrap();
+
+        // Empties at the front, between, and at the end.
+        let chunks: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"alpha".to_vec(),
+            Vec::new(),
+            b"omega".to_vec(),
+            Vec::new(),
+            Vec::new(),
+        ];
+        file.write_vectored_at_sync(0, &chunks).unwrap();
+        let mut got = vec![0u8; 10];
+        assert_eq!(file.pread_sync(0, &mut got).unwrap(), 10);
+        assert_eq!(&got, b"alphaomega");
+
+        // A whole page of them, then something real: the page must not be
+        // mistaken for a refusal, and what follows must still land.
+        let mut page: Vec<Vec<u8>> = (0..1_024).map(|_| Vec::new()).collect();
+        page.push(b"after".to_vec());
+        file.write_vectored_at_sync(10, &page).unwrap();
+        let mut tail = vec![0u8; 5];
+        assert_eq!(file.pread_sync(10, &mut tail).unwrap(), 5);
+        assert_eq!(&tail, b"after");
     }
 }
