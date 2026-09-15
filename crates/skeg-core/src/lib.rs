@@ -3,6 +3,7 @@
 //! `skeg-core` - vLog, index, compaction, cache, group commit.
 
 pub mod cache;
+pub(crate) mod compaction_budget;
 pub mod failpoint;
 pub mod group_commit;
 pub mod index;
@@ -53,6 +54,7 @@ pub enum Error {
 pub(crate) mod counting_allocator {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicIsize, Ordering};
 
     thread_local! {
         static LIVE: Cell<isize> = const { Cell::new(0) };
@@ -91,7 +93,20 @@ pub(crate) mod counting_allocator {
         }
     }
 
+    /// The same two numbers for the whole process.
+    ///
+    /// Per-thread is the sharper instrument when the work stays on one thread:
+    /// it excludes every other test in a parallel run. But maintenance reads
+    /// on a blocking pool and writes through a committer thread, and a buffer
+    /// allocated here and freed there would look, to a per-thread counter,
+    /// like memory that never came back. Work that crosses threads is measured
+    /// process-wide, and the tests that do it say so by running alone.
+    static GLOBAL_LIVE: AtomicIsize = AtomicIsize::new(0);
+    static GLOBAL_PEAK: AtomicIsize = AtomicIsize::new(0);
+
     fn add(delta: isize) {
+        let now = GLOBAL_LIVE.fetch_add(delta, Ordering::Relaxed) + delta;
+        GLOBAL_PEAK.fetch_max(now, Ordering::Relaxed);
         // A thread that has already destroyed its locals is past counting.
         let _ = LIVE.try_with(|live| {
             let now = live.get() + delta;
@@ -114,6 +129,23 @@ pub(crate) mod counting_allocator {
     pub fn reset_peak() {
         let live = LIVE.with(Cell::get);
         PEAK.with(|peak| peak.set(live));
+    }
+
+    /// Bytes this PROCESS has allocated and not freed.
+    #[must_use]
+    pub fn global_live_bytes() -> isize {
+        GLOBAL_LIVE.load(Ordering::Relaxed)
+    }
+
+    /// Start a process-wide window.
+    pub fn reset_global_peak() {
+        GLOBAL_PEAK.store(GLOBAL_LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// The highest process-wide live total since [`reset_global_peak`].
+    #[must_use]
+    pub fn global_peak_bytes() -> isize {
+        GLOBAL_PEAK.load(Ordering::Relaxed)
     }
 
     /// The highest live total seen since [`reset_peak`].

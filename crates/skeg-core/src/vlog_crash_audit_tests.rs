@@ -1,6 +1,159 @@
 use super::*;
 use tempfile::TempDir;
 
+async fn cancelled_queue_respects_segment_capacity(batch: bool, finish_first: bool) {
+    use skeg_platform::durability::{self, DurabilityModel};
+    use std::future::Future;
+    let _model = crate::failpoint::DURABILITY_MODEL_LOCK.write().await;
+    durability::set_durability_model_for_tests(DurabilityModel::PerFile);
+    let _reset = RestoreDurabilityModel;
+    let dir = TempDir::new().unwrap();
+    let cap = 4096;
+    let value = [7; 1600];
+    {
+        let v = VLog::open_with_max_segment(dir.path(), cap).await.unwrap();
+        for key in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
+            let pairs: &[(&[u8], &[u8])] = &[(key, &value)];
+            let mut pending: std::pin::Pin<Box<dyn Future<Output = Result<()>> + '_>> = if batch {
+                Box::pin(v.set_many(pairs, Durability::Power))
+            } else {
+                Box::pin(v.set(key, &value, Durability::Power))
+            };
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+            if finish_first {
+                pending.await.unwrap();
+            } else {
+                // Submission already happened. Dropping the receiver must not
+                // make room reusable while the queued write can still land.
+                drop(pending);
+            }
+        }
+        v.set(b"kept", b"confirmed", Durability::Power)
+            .await
+            .unwrap();
+        v.flush().await.unwrap();
+        assert_eq!(
+            v.get(b"kept").await.unwrap().as_deref(),
+            Some(b"confirmed".as_slice())
+        );
+        for id in list_segments(dir.path()).unwrap() {
+            let file = PlatformFile::open(&segment_path(dir.path(), id)).unwrap();
+            let used = crate::segment::scan_file(&file, |_, _| {}).unwrap();
+            assert!(
+                used <= cap,
+                "queued writes survived cancellation and overfilled segment {id}: {used} > {cap}"
+            );
+        }
+    }
+    let v = VLog::open(dir.path()).await.unwrap();
+    assert_eq!(
+        v.get(b"kept").await.unwrap().as_deref(),
+        Some(b"confirmed".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn cancelled_queued_sets_keep_room_until_committer_finishes() {
+    cancelled_queue_respects_segment_capacity(false, false).await;
+}
+
+#[tokio::test]
+async fn cancelled_queued_batches_keep_room_until_committer_finishes() {
+    cancelled_queue_respects_segment_capacity(true, false).await;
+}
+
+#[tokio::test]
+async fn completed_queued_sets_respect_segment_capacity() {
+    cancelled_queue_respects_segment_capacity(false, true).await;
+}
+
+#[tokio::test]
+async fn completed_queued_batches_respect_segment_capacity() {
+    cancelled_queue_respects_segment_capacity(true, true).await;
+}
+
+async fn delayed_error_with_pending_append(batch: bool, snapshot: bool) {
+    use crate::failpoint::{self, CommitFailpoint};
+    use skeg_platform::durability::{self, DurabilityModel};
+    use std::future::Future;
+    let _model = failpoint::DURABILITY_MODEL_LOCK.write().await;
+    let _counter = failpoint::FLUSH_FAILURE_COUNTER_LOCK.lock().await;
+    durability::set_durability_model_for_tests(DurabilityModel::PerFile);
+    let _reset = RestoreDurabilityModel;
+    let dir = TempDir::new().unwrap();
+    let value = [7; 2048];
+    {
+        let v = VLog::open(dir.path()).await.unwrap();
+        v.set(b"old", b"before", Durability::Power).await.unwrap();
+        let file = v.inner.read_segments.borrow()[0].file.clone();
+        let key = failpoint::file_key(&file);
+        let point = CommitFailpoint::PerFileBatchWrite;
+        failpoint::arm_at(point, key);
+        let pairs: &[(&[u8], &[u8])] = &[(b"failed", b"no")];
+        let mut failed: std::pin::Pin<Box<dyn Future<Output = Result<()>> + '_>> = if batch {
+            Box::pin(v.set_many(pairs, Durability::Power))
+        } else {
+            Box::pin(v.set(b"failed", b"no", Durability::Power))
+        };
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(failed.as_mut().poll(&mut cx).is_pending());
+        let flush = v.flush().await;
+        let fired = failpoint::fired_at(point, key);
+        failpoint::disarm_at(point, key);
+        assert!(fired && flush.is_err());
+
+        // The error is ready, but its caller has not consumed it. Another
+        // append reserves space before that caller gets its next poll.
+        let mut next = Box::pin(v.set(b"next", &value, Durability::Power));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert!(failed.await.is_err());
+        v.flush().await.unwrap();
+        next.await.unwrap();
+        v.set(b"after", b"confirmed", Durability::Power)
+            .await
+            .unwrap();
+        assert_eq!(
+            v.get(b"next").await.unwrap().as_deref(),
+            Some(value.as_slice())
+        );
+        if snapshot {
+            v.write_snapshot().await.unwrap();
+        }
+    }
+    let v = VLog::open(dir.path()).await.unwrap();
+    assert_eq!(v.recovered_from().is_some(), snapshot);
+    let actual = v.get(b"next").await;
+    assert!(
+        matches!(&actual, Ok(Some(bytes)) if bytes.as_ref() == value),
+        "a delayed error must not move the snapshot inside an acknowledged record: {actual:?}"
+    );
+    assert_eq!(
+        v.get(b"after").await.unwrap().as_deref(),
+        Some(b"confirmed".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn delayed_set_error_must_not_erase_another_appends_reservation() {
+    delayed_error_with_pending_append(false, true).await;
+}
+
+#[tokio::test]
+async fn delayed_batch_error_must_not_erase_another_appends_reservation() {
+    delayed_error_with_pending_append(true, true).await;
+}
+
+#[tokio::test]
+async fn delayed_set_error_without_snapshot_preserves_acknowledged_data() {
+    delayed_error_with_pending_append(false, false).await;
+}
+
+#[tokio::test]
+async fn delayed_batch_error_without_snapshot_preserves_acknowledged_data() {
+    delayed_error_with_pending_append(true, false).await;
+}
+
 struct RestoreDurabilityModel;
 
 impl Drop for RestoreDurabilityModel {

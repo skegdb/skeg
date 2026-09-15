@@ -8,14 +8,22 @@
 //! directory listing, and the recovery scan.
 
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use skeg_platform::PlatformFile;
 
-use crate::record::{HEADER_SIZE, Record, decode_record, padded_record_size};
+use crate::record::{HEADER_SIZE, Record, RecordRef, decode_record_ref, padded_record_size};
 
 /// Maximum segment file size before rotation (512 MiB).
 pub const MAX_SEGMENT_SIZE: u64 = 512 * 1024 * 1024;
+
+/// How much of a segment a scan reads at a time.
+///
+/// Segments carry `F_NOCACHE` on macOS, so a read is a trip to the device
+/// whatever its size: the cost of a scan follows the number of reads, not the
+/// number of bytes. One megabyte holds thousands of records and costs one trip.
+const SCAN_CHUNK: usize = 1 << 20;
 
 /// Path of a segment file given its directory and ID.
 #[must_use]
@@ -72,14 +80,103 @@ pub fn scan_file_from(
     start: u64,
     mut f: impl FnMut(u64, Record),
 ) -> io::Result<u64> {
+    for_each_record(pf, start, |off, rec| {
+        f(off, rec.to_owned());
+        ControlFlow::Continue(())
+    })
+}
+
+/// Read records forward from `start`, handing each one to `f` without copying
+/// its key or value. `f` says whether to go on: a caller that fills a buffer
+/// stops when the buffer is full, and the returned offset is where the next
+/// call resumes.
+///
+/// # Errors
+///
+/// Returns an IO error if a read fails. A partial header, an implausible
+/// length or a CRC failure is not an error: it is the end of what this file
+/// holds, and the offset returned is where that end is.
+/// Padded size of the record whose header starts at `buf`, if the header is
+/// there and plausible.
+///
+/// The two lengths are raw `u32`s read before the CRC that would reject them,
+/// so a bit-flip can claim gigabytes: a size no segment could hold is not a
+/// size, it is the end of what this file holds.
+pub(crate) fn record_size_at(buf: &[u8]) -> Option<usize> {
+    if buf.len() < HEADER_SIZE {
+        return None;
+    }
+    let ksz = u32::from_le_bytes(buf[12..16].try_into().expect("4 bytes")) as usize;
+    let vsz = u32::from_le_bytes(buf[16..20].try_into().expect("4 bytes")) as usize;
+    let padded = padded_record_size(ksz, vsz);
+    (padded as u64 <= MAX_SEGMENT_SIZE).then_some(padded)
+}
+
+/// Walk the records held in `buf`, which are the bytes of the segment at
+/// `base`. Returns the offset after the last record it handed over: bytes left
+/// behind are a record the buffer cut in half, which the next buffer carries
+/// whole.
+pub(crate) fn for_each_record_in(
+    buf: &[u8],
+    base: u64,
+    mut f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
+) -> u64 {
+    let mut at = 0usize;
+    while let Some(padded) = record_size_at(&buf[at..]) {
+        if at + padded > buf.len() {
+            break; // cut in half by the end of the buffer
+        }
+        let Ok(rec) = decode_record_ref(&buf[at..at + padded]) else {
+            break; // CRC failure / corrupt kind -> the end of what is here
+        };
+        if f(base + at as u64, rec).is_break() {
+            break;
+        }
+        at += padded;
+    }
+    base + at as u64
+}
+
+pub(crate) fn for_each_record(
+    pf: &PlatformFile,
+    start: u64,
+    mut f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
+) -> io::Result<u64> {
     let mut offset = start;
-    let mut header = [0u8; HEADER_SIZE];
+    // Bytes of the file at `[window, window + buf.len())`, refilled forward.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut window = start;
+
+    // Read `want` bytes at `at` into `buf`, keeping `window` the offset those
+    // bytes live at. Returns how many arrived, which is short only at EOF.
+    let refill = |buf: &mut Vec<u8>, window: &mut u64, at: u64, want: usize| -> io::Result<()> {
+        buf.resize(want, 0);
+        let n = pf.pread_sync(at, buf)?;
+        buf.truncate(n);
+        *window = at;
+        Ok(())
+    };
+
+    // How many of the bytes at `offset` the window still holds.
+    fn held(offset: u64, window: u64, buf: &[u8]) -> usize {
+        let Some(ahead) = offset.checked_sub(window) else {
+            return 0;
+        };
+        usize::try_from(ahead)
+            .ok()
+            .and_then(|ahead| buf.len().checked_sub(ahead))
+            .unwrap_or(0)
+    }
 
     loop {
-        let n = pf.pread_sync(offset, &mut header)?;
-        if n < HEADER_SIZE {
-            break; // EOF or partial header
+        if held(offset, window, &buf) < HEADER_SIZE {
+            refill(&mut buf, &mut window, offset, SCAN_CHUNK)?;
+            if buf.len() < HEADER_SIZE {
+                break; // EOF or partial header
+            }
         }
+        let at = usize::try_from(offset - window).expect("offset is inside the window");
+        let header = &buf[at..at + HEADER_SIZE];
 
         let ksz = u32::from_le_bytes(header[12..16].try_into().expect("4 bytes")) as usize;
         let vsz = u32::from_le_bytes(header[16..20].try_into().expect("4 bytes")) as usize;
@@ -94,18 +191,33 @@ pub fn scan_file_from(
             break;
         }
 
-        let mut buf = vec![0u8; padded];
-        let n2 = pf.pread_sync(offset, &mut buf)?;
-        if n2 < padded {
-            break; // truncated record
+        if held(offset, window, &buf) < padded {
+            // A record wider than the chunk gets a read of its own size, so a
+            // single giant key costs one trip rather than one per chunk.
+            refill(&mut buf, &mut window, offset, padded.max(SCAN_CHUNK))?;
+            if buf.len() < padded {
+                break; // truncated record
+            }
         }
+        let at = usize::try_from(offset - window).expect("offset is inside the window");
 
-        match decode_record(&buf) {
+        match decode_record_ref(&buf[at..at + padded]) {
             Ok(rec) => {
-                f(offset, rec);
+                // A caller that stops resumes AT the record it stopped on: it
+                // said the record did not fit, not that it was handled.
+                if f(offset, rec).is_break() {
+                    break;
+                }
                 offset += u64::try_from(padded).expect("padded fits u64");
             }
-            Err(_) => break, // CRC failure / corrupt kind → recovery boundary
+            Err(_) => break, // CRC failure / corrupt kind -> recovery boundary
+        }
+
+        // A record wider than the chunk left an outsized buffer behind; the
+        // scan must not carry it for the rest of the file.
+        if buf.len() > SCAN_CHUNK && held(offset, window, &buf) < HEADER_SIZE {
+            buf = Vec::new();
+            window = offset;
         }
     }
 
@@ -137,6 +249,44 @@ mod tests {
             std::fs::File::create(segment_path(dir.path(), id)).unwrap();
         }
         assert_eq!(list_segments(dir.path()).unwrap(), vec![1, 3, 7]);
+    }
+
+    /// A scan reads the file, not the records: on macOS every segment carries
+    /// `F_NOCACHE`, so a read per record is a trip to the device per record.
+    /// Reading forward in chunks is what keeps a cold start proportional to
+    /// the bytes on disk instead of to the number of keys in them.
+    #[test]
+    fn a_scan_reads_the_file_in_chunks_not_once_per_record() {
+        let dir = TempDir::new().unwrap();
+        let path = segment_path(dir.path(), 0);
+        let records = 4_000u64;
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            for i in 0..records {
+                let rec = encode_record(
+                    format!("key{i:08}").as_bytes(),
+                    b"a-value",
+                    RecordKind::Scalar,
+                    i,
+                );
+                file.write_all(&rec).unwrap();
+            }
+        }
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        let file = PlatformFile::open(&path).unwrap();
+        let mut seen = 0u64;
+        let end = scan_file(&file, |_, _| seen += 1).unwrap();
+        assert_eq!(seen, records, "every record still arrives");
+        assert_eq!(end, bytes, "the scan still ends at the last valid record");
+
+        // One read per chunk, plus one that finds the end.
+        let allowed = bytes.div_ceil(SCAN_CHUNK as u64) + 1;
+        assert!(
+            file.sync_read_count() <= allowed,
+            "{records} records over {bytes} bytes took {} reads, more than the \
+             {allowed} a chunked scan needs",
+            file.sync_read_count()
+        );
     }
 
     #[test]

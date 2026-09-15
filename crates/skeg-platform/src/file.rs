@@ -37,36 +37,51 @@ pub const BUFFER_ALIGNMENT: usize = 16_384; // 16 KB Apple Silicon DMA
 #[cfg(not(target_os = "macos"))]
 pub const BUFFER_ALIGNMENT: usize = 4_096;
 
+/// Hands out [`PlatformFile::id`]s. Never reused, unlike an address.
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Platform-optimised file handle.
 ///
 /// Wraps `Arc<File>` so the handle can be cloned cheaply and passed into
 /// `spawn_blocking` closures without lifetime constraints.
-/// Hands out [`PlatformFile::id`]s. Never reused, unlike an address.
-static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Clone)]
 pub struct PlatformFile {
     inner: Arc<File>,
-    /// A number no other open file in this process shares, for as long as this
-    /// one lives AND after it dies: a test keyed on the handle's address saw
-    /// another file's writes once the allocator reused that address.
+    /// Identity shared by clones of this opening; a fresh opening gets a new id.
     id: u64,
     /// Number of `sync_durable` calls - useful for testing batch behaviour.
     sync_count: Arc<AtomicU64>,
     /// Number of `pread` calls - useful for testing cache behaviour.
     read_count: Arc<AtomicU64>,
+    /// Number of blocking `pread` calls, counted apart from `read_count`:
+    /// those answer a caller's key, these walk a file end to end.
+    sync_read_count: Arc<AtomicU64>,
     /// Set once [`preallocate`](Self::preallocate) has fixed this file's
     /// length. `sync_durable` reads this to pick `fdatasync` over `fsync`
     /// on Linux.
     size_fixed: Arc<AtomicBool>,
 }
 
-impl PlatformFile {
-    /// This handle's process-unique id.
+thread_local! {
+    /// Blocking reads issued on this thread.
     ///
-    /// Two `PlatformFile`s never share one, and a closed file's id is never
-    /// handed out again - which an address is, as soon as the allocator reuses
-    /// it. Test machinery that keys on a file uses this.
+    /// A blocking read on the thread that answers requests is a request that
+    /// waits for someone else's disk. Maintenance is supposed to read on a
+    /// blocking pool; this is how a test says so without a stopwatch.
+    static SYNC_READS_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Blocking reads issued so far on the calling thread.
+#[must_use]
+pub fn sync_reads_on_this_thread() -> u64 {
+    SYNC_READS_HERE.with(std::cell::Cell::get)
+}
+
+impl PlatformFile {
+    /// This opening's process-unique id, shared by its cloned handles.
+    ///
+    /// Opening the same path again assigns a new id. Test machinery uses this
+    /// identity rather than a handle address, which an allocator can reuse.
     #[must_use]
     pub fn id(&self) -> u64 {
         self.id
@@ -94,6 +109,7 @@ impl PlatformFile {
             id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
             sync_count: Arc::new(AtomicU64::new(0)),
             read_count: Arc::new(AtomicU64::new(0)),
+            sync_read_count: Arc::new(AtomicU64::new(0)),
             size_fixed: Arc::new(AtomicBool::new(false)),
         };
         pf.apply_nocache()?;
@@ -123,6 +139,7 @@ impl PlatformFile {
             id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
             sync_count: Arc::new(AtomicU64::new(0)),
             read_count: Arc::new(AtomicU64::new(0)),
+            sync_read_count: Arc::new(AtomicU64::new(0)),
             size_fixed: Arc::new(AtomicBool::new(false)),
         };
         pf.apply_nocache()?;
@@ -153,6 +170,7 @@ impl PlatformFile {
             id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
             sync_count: Arc::new(AtomicU64::new(0)),
             read_count: Arc::new(AtomicU64::new(0)),
+            sync_read_count: Arc::new(AtomicU64::new(0)),
             size_fixed: Arc::new(AtomicBool::new(false)),
         };
         pf.apply_nocache()?;
@@ -178,6 +196,13 @@ impl PlatformFile {
     #[must_use]
     pub fn read_count(&self) -> u64 {
         self.read_count.load(Ordering::Relaxed)
+    }
+
+    /// Number of blocking `pread` calls issued on this handle, as a scan of
+    /// the whole file makes.
+    #[must_use]
+    pub fn sync_read_count(&self) -> u64 {
+        self.sync_read_count.load(Ordering::Relaxed)
     }
 
     /// True once [`preallocate`](Self::preallocate) has fixed this handle's
@@ -351,6 +376,8 @@ impl PlatformFile {
     ///
     /// Returns an IO error on read failure.
     pub fn pread_sync(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.sync_read_count.fetch_add(1, Ordering::Relaxed);
+        SYNC_READS_HERE.with(|reads| reads.set(reads.get() + 1));
         pread_sync_into(&self.inner, offset, buf)
     }
 

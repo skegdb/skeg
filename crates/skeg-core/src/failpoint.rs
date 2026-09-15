@@ -77,6 +77,11 @@ pub enum ReclaimFailpoint {
     /// disk and in the inventory, so a later pass tries it again instead of
     /// reporting success over a file it never removed.
     SourceUnlink,
+    /// The durability call on one destination segment, before the source is
+    /// unlinked: the step whose failure must stop the unlink, because a
+    /// source removed while its relocations are only in the page cache is a
+    /// crash away from losing them.
+    DestinationSync,
 }
 
 impl ReclaimFailpoint {
@@ -86,6 +91,7 @@ impl ReclaimFailpoint {
     const fn bit(self) -> u64 {
         match self {
             ReclaimFailpoint::SourceUnlink => 1 << 8,
+            ReclaimFailpoint::DestinationSync => 1 << 9,
         }
     }
 }

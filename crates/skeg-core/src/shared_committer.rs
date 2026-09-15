@@ -78,6 +78,10 @@ enum Msg {
         data: Vec<u8>,
         durability: Durability,
         reply: oneshot::Sender<io::Result<(u64, u32)>>,
+        /// Kept alive until this write is done with, whatever becomes of the
+        /// caller: a cancelled future still leaves its queued bytes to be
+        /// written, and whatever it reserved for them must outlive it.
+        hold: Option<Box<dyn Send>>,
     },
     /// Flush the entire pending batch. file_id is dropped on the
     /// floor: a flush is a synchronisation point for *all* shards on
@@ -233,7 +237,12 @@ impl SharedCommitterEntry {
     /// # Errors
     /// Returns `io::Error::other` if the committer has shut down, or
     /// the underlying IO/sync error if the batch flush failed.
-    pub async fn append(&self, data: Vec<u8>, durability: Durability) -> io::Result<(u64, u32)> {
+    pub async fn append(
+        &self,
+        data: Vec<u8>,
+        durability: Durability,
+        hold: Option<Box<dyn Send>>,
+    ) -> io::Result<(u64, u32)> {
         let (tx, rx) = oneshot::channel();
         self.tx()
             .send(Msg::Append {
@@ -241,6 +250,7 @@ impl SharedCommitterEntry {
                 data,
                 durability,
                 reply: tx,
+                hold,
             })
             .await
             .map_err(|_| io::Error::other("shared committer shut down"))?;
@@ -289,6 +299,9 @@ struct BatchEntry {
     data: Vec<u8>,
     durability: Durability,
     reply: oneshot::Sender<io::Result<(u64, u32)>>,
+    /// Held until this entry's write is settled, then released before its
+    /// reply. It outlives a caller that cancels after submission.
+    hold: Option<Box<dyn Send>>,
 }
 
 async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
@@ -351,12 +364,18 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
                         // drain them and a subsequent detach attempt
                         // (or shutdown) can collect the FileState.
                     }
-                    Some(Msg::Append { file_id, data, durability, reply }) => {
+                    Some(Msg::Append { file_id, data, durability, reply, hold }) => {
                         batch_bytes += data.len();
                         if batch.is_empty() {
                             batch_deadline = Some(Instant::now() + Duration::from_micros(TIMER_MICROS));
                         }
-                        batch.push(BatchEntry { file_id, data, durability, reply });
+                        batch.push(BatchEntry {
+                            file_id,
+                            data,
+                            durability,
+                            reply,
+                            hold,
+                        });
                         if batch.len() >= MAX_BATCH_ENTRIES || batch_bytes >= MAX_BATCH_BYTES {
                             should_flush = true;
                         }
@@ -433,8 +452,14 @@ async fn flush_batch(
     // Group by file_id, preserving append order within each file.
     let mut by_file: HashMap<FileId, Vec<PendingItem>> = HashMap::new();
     let mut batch_durability = Durability::Relaxed;
+    // Holds survive grouping and all file writes. Every reply, including a
+    // failure or detach, waits until the holds are released below.
+    let mut holds: Vec<Box<dyn Send>> = Vec::new();
     for entry in batch.drain(..) {
         batch_durability = batch_durability.max(entry.durability);
+        if let Some(hold) = entry.hold {
+            holds.push(hold);
+        }
         by_file
             .entry(entry.file_id)
             .or_default()
@@ -449,6 +474,7 @@ async fn flush_batch(
     // the small batches typical at the M-series fsync floor.)
     let mut sync_target: Option<(FileId, Arc<PlatformFile>)> = None;
     let mut successful_acks: Vec<AckSlot> = Vec::new();
+    let mut failed_acks: Vec<(AppendReply, io::Error)> = Vec::new();
     // One entry per file this batch could not commit. Bounded by the number
     // of files in the batch, itself bounded by MAX_BATCH_ENTRIES.
     let mut failures: Vec<io::Error> = Vec::new();
@@ -472,7 +498,7 @@ async fn flush_batch(
             let mut orphaned: u64 = 0;
             for (_, reply) in items {
                 orphaned = orphaned.saturating_add(1);
-                let _ = reply.send(Err(io::Error::other("file detached during batch")));
+                failed_acks.push((reply, io::Error::other("file detached during batch")));
             }
             skeg_telemetry::add_counter(
                 skeg_telemetry::Counter::VlogCommitOrphanedEntries,
@@ -519,7 +545,7 @@ async fn flush_batch(
                 let kind = e.kind();
                 let msg = e.to_string();
                 for (_, _, reply) in acks {
-                    let _ = reply.send(Err(io::Error::new(kind, msg.clone())));
+                    failed_acks.push((reply, io::Error::new(kind, msg.clone())));
                 }
                 failures.push(e);
             }
@@ -562,6 +588,14 @@ async fn flush_batch(
     skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogGroupCommitBatches);
 
     let sync_err = sync_res.as_ref().err().map(|e| (e.kind(), e.to_string()));
+    // Released here, before the acks and after every frontier this batch
+    // moved: the bytes are on their files and counted. Holding them across
+    // the acks instead lets a caller start its next append while the room it
+    // already used still looks reserved, and the segment rotates early.
+    drop(holds);
+    for (reply, error) in failed_acks {
+        let _ = reply.send(Err(error));
+    }
     for (off, sz, reply) in successful_acks {
         let ack = match &sync_err {
             None => Ok((off, sz)),
@@ -731,6 +765,7 @@ mod tests {
                 data,
                 durability,
                 reply,
+                hold: None,
             },
             rx,
         )
@@ -753,6 +788,104 @@ mod tests {
 
     fn orphaned_entries() -> u64 {
         skeg_telemetry::counter_value(skeg_telemetry::Counter::VlogCommitOrphanedEntries)
+    }
+
+    /// What a caller asks to have held must still be alive when the bytes it
+    /// reserved room for reach the file, and must be gone before that caller
+    /// is answered. Grouping a batch is too early - the write is still
+    /// pending, and the room goes back while the bytes are on their way. The
+    /// return of this function is too late: the caller wakes on its ack and
+    /// finds the room its own finished write used still reserved, so its next
+    /// append crosses a cap it has not reached and rotates early.
+    ///
+    /// Neither end can be shown by wall-clock ordering - microseconds apart -
+    /// so the hold reports its own death: in `Drop` it reads the file's
+    /// length, zero until the write lands, and asks its own reply channel
+    /// whether the ack has already been delivered.
+    async fn check_hold_order(write_fails: bool, detached: bool) {
+        let _counter = crate::failpoint::FLUSH_FAILURE_COUNTER_LOCK.lock().await;
+        struct Probe {
+            path: std::path::PathBuf,
+            rx: oneshot::Receiver<io::Result<(u64, u32)>>,
+            len_at_drop: Arc<std::sync::atomic::AtomicU64>,
+            acked_at_drop: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                self.len_at_drop
+                    .store(len, std::sync::atomic::Ordering::Release);
+                self.acked_at_drop.store(
+                    self.rx.try_recv().is_ok(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("held.bin");
+        let file = Arc::new(PlatformFile::create(&path).unwrap());
+        let key = crate::failpoint::file_key(&file);
+        let point = CommitFailpoint::SharedBatchWrite;
+        if write_fails {
+            crate::failpoint::arm_at(point, key);
+        }
+        let len_at_drop = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let acked_at_drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (reply, rx) = oneshot::channel();
+        let probe = Probe {
+            path: path.clone(),
+            rx,
+            len_at_drop: Arc::clone(&len_at_drop),
+            acked_at_drop: Arc::clone(&acked_at_drop),
+        };
+
+        let (tx, _task) = queued_loop();
+        let append = Msg::Append {
+            file_id: 1,
+            data: vec![9u8; 128],
+            durability: Durability::Power,
+            reply,
+            hold: Some(Box::new(probe)),
+        };
+        let (flush, flush_rx) = flush_msg();
+        if !detached {
+            tx.send(attach_msg(1, file)).await.unwrap();
+        }
+        tx.send(append).await.unwrap();
+        tx.send(flush).await.unwrap();
+        let result = flush_rx.await.unwrap();
+        if write_fails {
+            let fired = crate::failpoint::fired_at(point, key);
+            crate::failpoint::disarm_at(point, key);
+            assert!(fired);
+        }
+        assert_eq!(result.is_err(), write_fails);
+
+        assert_eq!(
+            len_at_drop.load(std::sync::atomic::Ordering::Acquire),
+            if write_fails || detached { 0 } else { 128 },
+            "the hold was released before its bytes were on the file"
+        );
+        assert!(
+            !acked_at_drop.load(std::sync::atomic::Ordering::Acquire),
+            "the hold outlived the ack: the caller can act on room it still holds"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hold_dies_after_its_write_and_before_its_ack() {
+        check_hold_order(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_hold_dies_before_its_write_error_reply() {
+        check_hold_order(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_hold_dies_before_its_detached_file_reply() {
+        check_hold_order(false, true).await;
     }
 
     /// A barrier on a device-global committer answers for every shard on the
@@ -802,8 +935,8 @@ mod tests {
         // Both acks arrive once the containing batch has been flushed by the
         // deadline, which syncs exactly one of the two files.
         let (ra, rb) = tokio::join!(
-            ea.append(vec![1u8; 64], Durability::Kernel),
-            eb.append(vec![2u8; 64], Durability::Kernel),
+            ea.append(vec![1u8; 64], Durability::Kernel, None),
+            eb.append(vec![2u8; 64], Durability::Kernel, None),
         );
         ra.unwrap();
         rb.unwrap();
@@ -1080,7 +1213,7 @@ mod tests {
         let entry = sc.attach(file.clone(), 0).await;
 
         let (off, sz) = entry
-            .append(vec![0xABu8; 64], Durability::Kernel)
+            .append(vec![0xABu8; 64], Durability::Kernel, None)
             .await
             .unwrap();
         assert_eq!(off, 0);
@@ -1096,15 +1229,15 @@ mod tests {
         let entry = sc.attach(file.clone(), 0).await;
 
         let (o0, s0) = entry
-            .append(vec![1u8; 16], Durability::Kernel)
+            .append(vec![1u8; 16], Durability::Kernel, None)
             .await
             .unwrap();
         let (o1, s1) = entry
-            .append(vec![2u8; 32], Durability::Kernel)
+            .append(vec![2u8; 32], Durability::Kernel, None)
             .await
             .unwrap();
         let (o2, s2) = entry
-            .append(vec![3u8; 8], Durability::Kernel)
+            .append(vec![3u8; 8], Durability::Kernel, None)
             .await
             .unwrap();
         assert_eq!((o0, s0), (0, 16));
@@ -1123,11 +1256,11 @@ mod tests {
 
         let h1 = tokio::spawn({
             let e1 = e1.clone();
-            async move { e1.append(vec![0u8; 100], Durability::Power).await }
+            async move { e1.append(vec![0u8; 100], Durability::Power, None).await }
         });
         let h2 = tokio::spawn({
             let e2 = e2.clone();
-            async move { e2.append(vec![0u8; 200], Durability::Power).await }
+            async move { e2.append(vec![0u8; 200], Durability::Power, None).await }
         });
         let (r1, r2) = (h1.await.unwrap().unwrap(), h2.await.unwrap().unwrap());
         assert_eq!(r1, (0, 100));
@@ -1156,7 +1289,7 @@ mod tests {
         let entry = sc.attach(file.clone(), 0).await;
 
         entry
-            .append(vec![0u8; 64], Durability::Relaxed)
+            .append(vec![0u8; 64], Durability::Relaxed, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1205,7 +1338,7 @@ mod tests {
                 let mut acks = Vec::with_capacity(WRITES_PER_SHARD);
                 for _ in 0..WRITES_PER_SHARD {
                     let ack = entry
-                        .append(vec![marker; RECORD_BYTES], Durability::Power)
+                        .append(vec![marker; RECORD_BYTES], Durability::Power, None)
                         .await
                         .unwrap();
                     acks.push(ack);
@@ -1350,7 +1483,10 @@ mod tests {
                 handles.push(tokio::spawn(async move {
                     let mut acks = Vec::with_capacity(shard_payloads.len());
                     for payload in shard_payloads {
-                        let ack = entry.append(payload, Durability::Power).await.unwrap();
+                        let ack = entry
+                            .append(payload, Durability::Power, None)
+                            .await
+                            .unwrap();
                         acks.push(ack);
                     }
                     acks
@@ -1413,8 +1549,10 @@ mod tests {
         // window; the Power request promotes the whole batch to fsync.
         let e1 = entry.clone();
         let e2 = entry.clone();
-        let h1 = tokio::spawn(async move { e1.append(vec![0u8; 64], Durability::Relaxed).await });
-        let h2 = tokio::spawn(async move { e2.append(vec![0u8; 64], Durability::Power).await });
+        let h1 =
+            tokio::spawn(async move { e1.append(vec![0u8; 64], Durability::Relaxed, None).await });
+        let h2 =
+            tokio::spawn(async move { e2.append(vec![0u8; 64], Durability::Power, None).await });
         h1.await.unwrap().unwrap();
         h2.await.unwrap().unwrap();
         assert!(

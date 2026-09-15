@@ -82,7 +82,34 @@ pub fn encode_record(key: &[u8], value: &[u8], kind: RecordKind, ts: u64) -> Vec
     buf
 }
 
-/// Decode a record from `buf`. Verifies CRC.
+/// A decoded record whose key and value still live in the caller's buffer.
+///
+/// The validation is the same one [`decode_record`] runs - CRC, lengths, kind -
+/// and the slices are handed out only after it passes. A caller that needs the
+/// record to outlive the buffer takes the owned form; one that needs a
+/// timestamp, a kind or a comparison does not have to pay for a second copy of
+/// the value to get them.
+pub(crate) struct RecordRef<'a> {
+    pub ts: u64,
+    pub kind: RecordKind,
+    pub key: &'a [u8],
+    pub value: &'a [u8],
+}
+
+impl RecordRef<'_> {
+    /// Copy this record out of the caller's buffer.
+    #[must_use]
+    pub(crate) fn to_owned(&self) -> Record {
+        Record {
+            ts: self.ts,
+            kind: self.kind,
+            key: self.key.to_vec(),
+            value: self.value.to_vec(),
+        }
+    }
+}
+
+/// Decode a record from `buf`, borrowing its key and value. Verifies CRC.
 ///
 /// # Errors
 ///
@@ -93,7 +120,7 @@ pub fn encode_record(key: &[u8], value: &[u8], kind: RecordKind, ts: u64) -> Vec
 ///
 /// Panics if `buf.len() >= HEADER_SIZE` but slicing invariants are violated
 /// (cannot happen given the length checks above).
-pub fn decode_record(buf: &[u8]) -> Result<Record, crate::Error> {
+pub(crate) fn decode_record_ref(buf: &[u8]) -> Result<RecordRef<'_>, crate::Error> {
     if buf.len() < HEADER_SIZE {
         return Err(crate::Error::InvalidRecord {
             msg: "buffer too short for header",
@@ -123,11 +150,27 @@ pub fn decode_record(buf: &[u8]) -> Result<Record, crate::Error> {
 
     let key_start = HEADER_SIZE;
     let val_start = key_start + ksz;
-    Ok(Record {
+    Ok(RecordRef {
         ts,
         kind,
-        key: buf[key_start..key_start + ksz].to_vec(),
-        value: buf[val_start..val_start + vsz].to_vec(),
+        key: &buf[key_start..key_start + ksz],
+        value: &buf[val_start..val_start + vsz],
+    })
+}
+
+/// Decode a record from `buf`, owning its key and value. Verifies CRC.
+///
+/// # Errors
+///
+/// Returns an error if the buffer is too short, the CRC does not match,
+/// or the kind byte is unrecognized.
+pub fn decode_record(buf: &[u8]) -> Result<Record, crate::Error> {
+    let rec = decode_record_ref(buf)?;
+    Ok(Record {
+        ts: rec.ts,
+        kind: rec.kind,
+        key: rec.key.to_vec(),
+        value: rec.value.to_vec(),
     })
 }
 

@@ -23,6 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
@@ -30,6 +31,7 @@ use parking_lot::Mutex;
 use skeg_platform::PlatformFile;
 
 use crate::cache::S3Fifo;
+use crate::compaction_budget::COMPACTION_WINDOW_BYTES;
 use crate::group_commit::{Durability, GroupCommitter};
 use crate::index::{Index, IndexEntry, fingerprint};
 use crate::record::{Record, RecordKind, decode_record, encode_record, padded_record_size};
@@ -184,8 +186,46 @@ struct ReadSegment {
 /// The currently-appended segment and its committer.
 struct ActiveState {
     id: u16,
-    size: u64,
+    /// Bytes promised to appends the committer has not finished with, ON TOP
+    /// of what it has reached.
+    ///
+    /// Two numbers and not one: the committer's frontier is where the file
+    /// ends, and this is what is still owed to callers already holding room
+    /// for it. Collapsing them into a single "size" made one caller's error
+    /// erase another's reservation - the segment then looked shorter than the
+    /// record that followed, and a snapshot marked a high-water point inside
+    /// it.
+    reserved: Arc<AtomicU64>,
     committer: GroupCommitter,
+}
+
+fn occupied_bytes(reserved: &AtomicU64, read_frontier: impl FnOnce() -> u64) -> u64 {
+    // The committer publishes its frontier before releasing reservations.
+    // Acquiring the reservation count first means observing a release also
+    // orders the following frontier read after that publication. Reading in
+    // reverse order could combine an old frontier with an already released
+    // reservation, undercounting bytes. A transition may overcount, never
+    // admit a write into occupied room. Reservations are added by the single
+    // VLog owner, which cannot interleave another addition inside this call.
+    let pending = reserved.load(std::sync::atomic::Ordering::Acquire);
+    read_frontier().saturating_add(pending)
+}
+
+/// A reservation of `bytes` on the active segment, released when it drops.
+///
+/// RAII because the release must happen whatever becomes of the caller: an
+/// error, a success, or a future nobody polls again. It settles only its own
+/// bytes, never the total.
+struct Reservation {
+    counter: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::Release);
+    }
 }
 
 struct VLogInner {
@@ -416,7 +456,7 @@ impl RecoveryWinners {
                 msg: "short read of a record recovery had already accepted",
             });
         }
-        let record = decode_record(&buf)?;
+        let record = crate::record::decode_record_ref(&buf)?;
         self.reads += 1;
         self.read_bytes += buf.len() as u64;
         self.meta.remember(position, record.ts, record.kind);
@@ -828,6 +868,22 @@ struct CompactionWork {
     /// record is dead is unlinked without relocating anything.
     reclaimed_source: bool,
     moved_records: usize,
+}
+
+/// A window of a segment, and the credit that paid for it.
+///
+/// The two are one value so that they end together: the bytes are accounted
+/// for until they are dropped, wherever that happens - this runtime, a
+/// blocking task nobody is waiting for any more, or a future that was thrown
+/// away mid-read.
+struct Window {
+    bytes: Vec<u8>,
+    credit: crate::compaction_budget::Credit,
+    /// True when this window IS one record, too wide to share a window with
+    /// anything. Such a record moves as this very buffer: copying it again to
+    /// hand it to the append path would put two of it in memory, which is the
+    /// whole thing the window exists to prevent.
+    one_oversized_record: bool,
 }
 
 /// Is `key`'s live copy the record at exactly this segment and offset?
@@ -1329,7 +1385,7 @@ impl VLog {
                 tenant_disk,
                 active: RefCell::new(ActiveState {
                     id: active_id,
-                    size: active_size,
+                    reserved: Arc::new(AtomicU64::new(0)),
                     committer,
                 }),
                 publication: tokio::sync::RwLock::new(()),
@@ -1826,22 +1882,26 @@ impl VLog {
             self.refund_tenant_disk_deltas(&deltas);
             return Err(e);
         }
-        let (committer, seg_id) = {
+        let (committer, seg_id, reserved) = {
             // Reserve synchronously - see the matching comment in
             // `append_raw` for why this must happen in the same
             // (non-`await`-ing) `RefCell` borrow that reads the committer,
             // not after the write completes.
-            let mut a = self.inner.active.borrow_mut();
-            a.size += blob_len;
-            (a.committer.clone(), a.id)
+            let a = self.inner.active.borrow();
+            a.reserved
+                .fetch_add(blob_len, std::sync::atomic::Ordering::AcqRel);
+            (a.committer.clone(), a.id, Arc::clone(&a.reserved))
         };
-        let (start, padded_total) = match committer.append(blob, durability).await {
+        let reservation = Box::new(Reservation {
+            counter: reserved,
+            bytes: blob_len,
+        });
+        let (start, padded_total) = match committer
+            .append_holding(blob, durability, Some(reservation))
+            .await
+        {
             Ok(v) => v,
             Err(e) => {
-                // The same reconciliation the single append does, and for the
-                // same reason: what the segment holds is what the committer
-                // reached, never the reservation minus a guess.
-                self.reconcile_active_size(seg_id);
                 self.refund_tenant_disk_deltas(&deltas);
                 return Err(Error::Io(e));
             }
@@ -2011,7 +2071,7 @@ impl VLog {
         // - ahead of it is not.
         let (hwm, hwm_offset) = {
             let a = self.inner.active.borrow();
-            (a.id, a.committer.frontier().min(a.size))
+            (a.id, a.committer.frontier())
         };
         let max_ts = self.inner.clock.get();
         let entries: Vec<(Vec<u8>, IndexEntry)> = {
@@ -2152,7 +2212,7 @@ impl VLog {
     pub fn disk_bytes_total(&self) -> u64 {
         let segs = self.inner.read_segments.borrow();
         let active_id = self.inner.active.borrow().id;
-        let active_size = self.inner.active.borrow().size;
+        let active_size = self.inner.active.borrow().committer.frontier();
         let sealed_count = segs.iter().filter(|s| s.id != active_id).count() as u64;
         sealed_count.saturating_mul(self.inner.max_seg_size) + active_size
     }
@@ -2568,21 +2628,51 @@ impl VLog {
         // for all early returns and the normal end.
         let _gauge = InFlightCompaction::start();
 
-        // Scan the source segment fully (synchronous reads). The padded
-        // sizes are summed here: this is what the segment holds, and what
-        // this compaction therefore had to read. The file's own length is
-        // the preallocated cap and says nothing about its contents.
-        let mut records: Vec<(u64, Record)> = Vec::new();
+        // The source is walked in windows, and every window is read off this
+        // runtime. Two things follow from that: a compaction never holds more
+        // than a window of the segment, and the thread that answers GET and
+        // SET is never the thread waiting on a `pread` of somebody else's
+        // maintenance.
+        //
+        // Two walks, and the second one is conditional. The first establishes
+        // what the segment holds, notes its tombstones and finds out whether
+        // any data record is already dead. The second runs ONLY when none is:
+        // a segment whose every data record is still live can still be worth
+        // compacting, but only if one of its tombstones is no longer needed,
+        // and that answer needs every tombstone in the store before it can be
+        // trusted. When a dead data record has already been seen there is
+        // nothing to decide, and the walk is skipped.
         let mut source_bytes = 0u64;
         let mut tombstone_bytes = 0u64;
-        scan_file(&file, |off, rec| {
-            let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
-            source_bytes = source_bytes.saturating_add(padded);
-            if rec.kind == RecordKind::Tombstone {
-                tombstone_bytes = tombstone_bytes.saturating_add(padded);
+        let mut dead_data_seen = false;
+        let mut tombstones_seen = 0u64;
+        let mut offset = 0u64;
+        loop {
+            let Some(window) = self.read_window(&file, offset, tally).await? else {
+                break;
+            };
+            let next = {
+                let index = self.inner.index.borrow();
+                crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
+                    let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
+                    source_bytes = source_bytes.saturating_add(padded);
+                    if rec.kind == RecordKind::Tombstone {
+                        tombstones_seen += 1;
+                        tombstone_bytes = tombstone_bytes.saturating_add(padded);
+                        if index.get(rec.key).is_none() {
+                            tally.note_tombstone(rec.key, rec.ts, seg_id, off);
+                        }
+                    } else if !index_points_at(&index, rec.key, seg_id, off) {
+                        dead_data_seen = true;
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+            };
+            if next == offset {
+                break; // nothing whole left in this window: the file ends here
             }
-            records.push((off, rec));
-        })?;
+            offset = next;
+        }
         // What the segment holds, now established by reading it rather than
         // carried over from anywhere. A segment that came up unverified stops
         // being a candidate on every pass from here on, and one whose numbers
@@ -2598,147 +2688,114 @@ impl VLog {
             seg.tombs.set(tombstone_bytes);
             seg.verified.set(true);
         }
-        tally.read(source_bytes);
 
         // Nothing to recover, nothing to do. A segment whose every record is
-        // still the live copy of its key would be read, written out again
-        // byte for byte and unlinked, to give back nothing: the same bytes in
-        // a different file. Deciding it here, before any write, is what makes
-        // a reclaim cost the segments that hold dead records rather than
-        // every segment in the store. Classifying costs no IO - the scan is
-        // already done and the index is in memory.
-        // Which tombstones this segment has to carry forward, by offset.
+        // still the live copy of its key would be read, written out again byte
+        // for byte and unlinked, to give back nothing: the same bytes in a
+        // different file. Deciding it before any write is what makes a reclaim
+        // cost the segments that hold dead records rather than every segment
+        // in the store.
         //
-        // A tombstone is needed only while its key stays deleted, and then only
-        // the one with the highest timestamp for that key: recovery keeps the
-        // highest-timestamped record of a key, so that one buries every older
-        // record of it and the ones before it bury nothing.
-        //
-        // The timestamps are noted first and the decision taken after, because
-        // a segment can hold several tombstones of one key and the highest is
-        // not the last one read. In a full reclaim the survey has already noted
-        // every tombstone in the store, so this adds nothing and the answer is
-        // store-wide; on its own, this segment is all a lone compaction knows,
-        // and keeping the highest within it is still safe.
-        let carry: AHashSet<u64> = {
-            let index = self.inner.index.borrow();
-            for (off, rec) in records.iter() {
-                if rec.kind == RecordKind::Tombstone && index.get(&rec.key).is_none() {
-                    tally.note_tombstone(&rec.key, rec.ts, seg_id, *off);
+        // A tombstone is needed only while its key stays deleted, and then
+        // only the one with the highest timestamp for that key: recovery keeps
+        // the highest-timestamped record of a key, so that one buries every
+        // older record of it and the ones before it bury nothing. The answer
+        // comes from the tally, which by now has been told about every
+        // tombstone in this segment - and in a full reclaim, about every
+        // tombstone in the store.
+        if !dead_data_seen {
+            let mut a_tombstone_can_go = false;
+            let mut offset = 0u64;
+            while !a_tombstone_can_go && tombstones_seen > 0 {
+                let Some(window) = self.read_window(&file, offset, tally).await? else {
+                    break;
+                };
+                let next = {
+                    let index = self.inner.index.borrow();
+                    crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
+                        if rec.kind == RecordKind::Tombstone
+                            && !(index.get(rec.key).is_none()
+                                && tally.is_kept_tombstone(rec.key, rec.ts, seg_id, off))
+                        {
+                            a_tombstone_can_go = true;
+                            return std::ops::ControlFlow::Break(());
+                        }
+                        std::ops::ControlFlow::Continue(())
+                    })
+                };
+                if next == offset {
+                    break;
                 }
+                offset = next;
             }
-            records
-                .iter()
-                .filter(|(off, rec)| {
-                    rec.kind == RecordKind::Tombstone
-                        && index.get(&rec.key).is_none()
-                        && tally.is_kept_tombstone(&rec.key, rec.ts, seg_id, *off)
-                })
-                .map(|(off, _)| *off)
-                .collect()
-        };
-
-        let nothing_recoverable = records.iter().all(|(off, rec)| {
-            if rec.kind == RecordKind::Tombstone {
-                // Carried forward byte for byte, so it gives nothing back.
-                carry.contains(off)
-            } else {
-                self.index_points_at(&rec.key, seg_id, *off)
+            if !a_tombstone_can_go {
+                return Ok(CompactionWork::default());
             }
-        });
-        if nothing_recoverable {
-            return Ok(CompactionWork::default());
         }
 
         let mut moved = 0usize;
-        // Track padded bytes relocated during this compaction run so we can
-        // tick the `CompactionBytesTotal` counter once at the end. Padded
-        // sizes are what we actually wrote to the destination segment.
+        // Padded bytes relocated during this run, ticked once at the end.
         let mut moved_bytes: u64 = 0;
-
-        // Relocate concurrently. Each record awaits its own `append_raw`; doing
-        // them one at a time puts a single record in every group-commit batch
-        // and pays a flush per record (~3.6 ms each, ~90 s to relocate 25k
-        // survivors). `buffer_unordered` keeps many in flight so they share
-        // flushes. Safe: `append_raw` never holds a RefCell borrow across its
-        // await (the shard already runs concurrent set/del on this same path),
-        // and each record touches only its own key's index entry, so distinct
-        // records never collide. Bound so a single compaction cannot swamp the
-        // committer past what ordinary write traffic drives.
-        let carry = &carry;
-        let outcomes: Vec<RelocOutcome> = stream::iter(records)
-            .map(|(offset, rec)| async move {
-                if rec.kind == RecordKind::Tombstone {
-                    // Decided before any write, above: one answer, read
-                    // both by the classification and by the relocation here,
-                    // so the two can never disagree about a record.
-                    if carry.contains(&offset) {
-                        let (nseg, _, npad) = self
-                            .append_raw(
-                                &rec.key,
-                                b"",
-                                RecordKind::Tombstone,
-                                rec.ts,
-                                Durability::Relaxed,
-                            )
-                            .await?;
-                        let dest_file = self.segment_file(nseg).ok_or(Error::InvalidRecord {
-                            msg: "relocation target segment vanished mid-write",
-                        })?;
-                        // Its real padded size: a carried tombstone is a
-                        // record written to the destination, and a receipt
-                        // that called it zero would understate what the
-                        // reclaim wrote.
-                        return Ok(Some((nseg, dest_file, npad, false)));
-                    }
-                    return Ok(None);
-                }
-                // A data record is live iff the index still points at this
-                // exact location.
-                if !self.index_points_at(&rec.key, seg_id, offset) {
-                    return Ok(None);
-                }
-                let (nseg, noff, npad) = self
-                    .append_raw(&rec.key, &rec.value, rec.kind, rec.ts, Durability::Relaxed)
-                    .await?;
-                // Captured immediately after the write that produced `nseg`,
-                // not re-looked-up later by id - see the `RelocOutcome` doc
-                // comment for why that distinction matters.
-                let dest_file = self.segment_file(nseg).ok_or(Error::InvalidRecord {
-                    msg: "relocation target segment vanished mid-write",
-                })?;
-                // Recheck-CAS: a concurrent SET may have moved the key during
-                // the await above. Only adopt the relocated copy if nothing
-                // changed; otherwise it is dead bytes in the active segment,
-                // reclaimed when that segment is itself compacted.
-                if self.index_points_at(&rec.key, seg_id, offset) {
-                    let entry = IndexEntry {
-                        fingerprint: fingerprint(&rec.key),
-                        segment_id: nseg,
-                        _pad: 0,
-                        offset: noff,
-                        size: npad,
-                    };
-                    self.inner.index.borrow_mut().set(rec.key.clone(), entry);
-                    self.inc_live(nseg, npad);
-                }
-                Ok(Some((nseg, dest_file, npad, true)))
-            })
-            .buffer_unordered(RELOCATE_CONCURRENCY)
-            .collect()
-            .await;
-
         let mut dest_files: Vec<(u16, Arc<PlatformFile>)> = Vec::new();
-        for outcome in outcomes {
-            if let Some((nseg, dest_file, npad, is_data)) = outcome? {
-                if !dest_files.iter().any(|&(id, _)| id == nseg) {
-                    dest_files.push((nseg, dest_file));
+
+        // Move what has to move. A relocated record is written out exactly as
+        // it was read - same bytes, same timestamp, same CRC - so it travels
+        // as the bytes it already is: one copy, charged to the credit before
+        // it exists, and released when the committer is done with it rather
+        // than when this loop moves on.
+        let mut offset = 0u64;
+        loop {
+            let Some(window) = self.read_window(&file, offset, tally).await? else {
+                break;
+            };
+            let mut movers: Vec<(u64, std::ops::Range<usize>)> = Vec::new();
+            let next = {
+                let index = self.inner.index.borrow();
+                crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
+                    let padded = padded_record_size(rec.key.len(), rec.value.len());
+                    let moves = if rec.kind == RecordKind::Tombstone {
+                        index.get(rec.key).is_none()
+                            && tally.is_kept_tombstone(rec.key, rec.ts, seg_id, off)
+                    } else {
+                        index_points_at(&index, rec.key, seg_id, off)
+                    };
+                    if moves {
+                        let at = usize::try_from(off - offset).expect("inside the window");
+                        movers.push((off, at..at + padded));
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+            };
+            if window.one_oversized_record && movers.len() == 1 {
+                // One record, one buffer, one credit: it goes to the committer
+                // as it stands.
+                let at = movers[0].0;
+                let Window { bytes, credit, .. } = window;
+                if let Some((nseg, dest_file, npad, is_data)) =
+                    self.relocate_one(seg_id, at, bytes, credit).await?
+                {
+                    if !dest_files.iter().any(|&(id, _)| id == nseg) {
+                        dest_files.push((nseg, dest_file));
+                    }
+                    moved_bytes += u64::from(npad);
+                    if is_data {
+                        moved += 1;
+                    }
                 }
-                moved_bytes += u64::from(npad);
-                if is_data {
-                    moved += 1;
+            } else {
+                if !movers.is_empty() {
+                    let (batch_moved, batch_bytes) = self
+                        .relocate_batch(seg_id, &window, movers, &mut dest_files)
+                        .await?;
+                    moved += batch_moved;
+                    moved_bytes += batch_bytes;
                 }
+                drop(window);
             }
+            if next == offset {
+                break;
+            }
+            offset = next;
         }
 
         // Each relocation's `append_raw` used `Durability::Relaxed` (no
@@ -2771,6 +2828,14 @@ impl VLog {
         // every relocated byte is in the page cache. One `F_FULLFSYNC` per
         // destination segment makes them power-durable before the source goes.
         for (_, dest_file) in &dest_files {
+            if crate::failpoint::reclaim_hit(
+                crate::failpoint::ReclaimFailpoint::DestinationSync,
+                crate::failpoint::file_key(dest_file),
+            ) {
+                return Err(
+                    std::io::Error::other("reclaim failpoint: destination sync refused").into(),
+                );
+            }
             dest_file.sync_durable().await?;
         }
 
@@ -2828,6 +2893,159 @@ impl VLog {
         })
     }
 
+    /// Read the next window of the source, off this runtime.
+    ///
+    /// The credit is taken before the read is even queued, and travels with
+    /// the buffer: a compaction abandoned while a window is in flight leaves
+    /// the blocking task to finish, and the bytes it read are accounted for
+    /// until that task drops them. `None` means the file has nothing more to
+    /// give.
+    async fn read_window(
+        &self,
+        file: &Arc<PlatformFile>,
+        offset: u64,
+        tally: &mut ReclaimTally,
+    ) -> Result<Option<Window>> {
+        let mut want = COMPACTION_WINDOW_BYTES;
+        let mut oversized = false;
+        loop {
+            let credit = crate::compaction_budget::take(want).await?;
+            let file = Arc::clone(file);
+            let size = usize::try_from(want).unwrap_or(usize::MAX);
+            let read = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; size];
+                let read = file.pread_sync(offset, &mut buf);
+                read.map(|n| {
+                    buf.truncate(n);
+                    Window {
+                        bytes: buf,
+                        credit,
+                        one_oversized_record: oversized,
+                    }
+                })
+            })
+            .await
+            .map_err(|why| Error::Io(std::io::Error::other(why)))??;
+            tally.read(read.bytes.len() as u64);
+            if read.bytes.is_empty() {
+                return Ok(None);
+            }
+            // A record wider than the window has to be read whole or not at
+            // all: it is charged for what it is, and it travels alone.
+            match crate::segment::record_size_at(&read.bytes) {
+                Some(padded) if padded as u64 > want => {
+                    want = padded as u64;
+                    oversized = true;
+                    continue;
+                }
+                _ => return Ok(Some(read)),
+            }
+        }
+    }
+
+    /// Relocate the records this window says have to move, and report what
+    /// moved.
+    ///
+    /// Every relocation is driven to completion before this returns, on the
+    /// error path too: a caller that walked away from work it had started
+    /// would leave writes landing into a segment it is about to unlink.
+    async fn relocate_batch(
+        &self,
+        seg_id: u16,
+        window: &Window,
+        movers: Vec<(u64, std::ops::Range<usize>)>,
+        dest_files: &mut Vec<(u16, Arc<PlatformFile>)>,
+    ) -> Result<(usize, u64)> {
+        let outcomes: Vec<RelocOutcome> = stream::iter(movers)
+            .map(|(offset, range)| async move {
+                // Charged before the copy exists, and the credit goes into the
+                // request: the bytes stop being anyone's when the committer
+                // drops them, which is neither when this future ends nor when
+                // its caller does.
+                let credit = crate::compaction_budget::take(range.len() as u64).await?;
+                self.relocate_one(seg_id, offset, window.bytes[range].to_vec(), credit)
+                    .await
+            })
+            .buffer_unordered(RELOCATE_CONCURRENCY)
+            .collect()
+            .await;
+
+        let mut moved = 0usize;
+        let mut moved_bytes = 0u64;
+        let mut failure = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(Some((nseg, dest_file, npad, is_data))) => {
+                    if !dest_files.iter().any(|&(id, _)| id == nseg) {
+                        dest_files.push((nseg, dest_file));
+                    }
+                    moved_bytes += u64::from(npad);
+                    if is_data {
+                        moved += 1;
+                    }
+                }
+                Ok(None) => {}
+                Err(why) => failure = failure.or(Some(why)),
+            }
+        }
+        match failure {
+            Some(why) => Err(why),
+            None => Ok((moved, moved_bytes)),
+        }
+    }
+
+    /// Move one record into the active segment, as the bytes it already is.
+    ///
+    /// Returns what it wrote, or `None` when the record turned out not to
+    /// need moving after all - a concurrent SET can overtake a data record
+    /// between the window being read and this running.
+    async fn relocate_one(
+        &self,
+        seg_id: u16,
+        offset: u64,
+        encoded: Vec<u8>,
+        credit: crate::compaction_budget::Credit,
+    ) -> Result<Option<(u16, Arc<PlatformFile>, u32, bool)>> {
+        let (key, kind) = {
+            let rec = crate::record::decode_record_ref(&encoded)?;
+            (rec.key.to_vec(), rec.kind)
+        };
+        if kind != RecordKind::Tombstone && !self.index_points_at(&key, seg_id, offset) {
+            return Ok(None);
+        }
+        let (nseg, noff, npad) = self
+            .append_encoded(encoded, kind, Durability::Relaxed, Some(Box::new(credit)))
+            .await?;
+        // Captured immediately after the write that produced `nseg`, not
+        // re-looked-up later by id - see the `RelocOutcome` doc comment for
+        // why that distinction matters.
+        let dest_file = self.segment_file(nseg).ok_or(Error::InvalidRecord {
+            msg: "relocation target segment vanished mid-write",
+        })?;
+        if kind == RecordKind::Tombstone {
+            // Its real padded size: a carried tombstone is a record written to
+            // the destination, and a receipt that called it zero would
+            // understate what the reclaim wrote.
+            return Ok(Some((nseg, dest_file, npad, false)));
+        }
+        // Recheck-CAS: a concurrent SET may have moved the key during the
+        // await above. Only adopt the relocated copy if nothing changed;
+        // otherwise it is dead bytes in the active segment, reclaimed when
+        // that segment is itself compacted.
+        if self.index_points_at(&key, seg_id, offset) {
+            let entry = IndexEntry {
+                fingerprint: fingerprint(&key),
+                segment_id: nseg,
+                _pad: 0,
+                offset: noff,
+                size: npad,
+            };
+            self.inner.index.borrow_mut().set(key, entry);
+            self.inc_live(nseg, npad);
+        }
+        Ok(Some((nseg, dest_file, npad, true)))
+    }
+
     fn index_points_at(&self, key: &[u8], seg_id: u16, offset: u64) -> bool {
         index_points_at(&self.inner.index.borrow(), key, seg_id, offset)
     }
@@ -2844,27 +3062,45 @@ impl VLog {
         ts: u64,
         durability: Durability,
     ) -> Result<(u16, u32, u32)> {
+        let encoded = encode_record(key, value, kind, ts);
+        debug_assert_eq!(
+            encoded.len(),
+            padded_record_size(key.len(), value.len()),
+            "encoded size must match the padded estimate maybe_rotate checks against"
+        );
+        self.append_encoded(encoded, kind, durability, None).await
+    }
+
+    /// Append a record that is already encoded, carrying `held` with it.
+    ///
+    /// Relocation reads records that are already in their final form: the
+    /// bytes on disk are what a re-encode would produce, ts and CRC included.
+    /// Handing those bytes straight through is one copy instead of three, and
+    /// `held` - whatever the caller must keep alive until those bytes are the
+    /// committer's problem and then nobody's - travels with the request rather
+    /// than with the caller, who may be gone.
+    async fn append_encoded(
+        &self,
+        encoded: Vec<u8>,
+        kind: RecordKind,
+        durability: Durability,
+        held: Option<Box<dyn Send>>,
+    ) -> Result<(u16, u32, u32)> {
         if self.inner.read_only {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "store opened read-only",
             )));
         }
-        let incoming = padded_record_size(key.len(), value.len()) as u64;
+        let incoming = encoded.len() as u64;
         self.maybe_rotate(incoming).await?;
-        let encoded = encode_record(key, value, kind, ts);
-        debug_assert_eq!(
-            encoded.len() as u64,
-            incoming,
-            "encoded size must match the padded estimate maybe_rotate checked against"
-        );
-        let (committer, seg_id) = {
+        let (committer, seg_id, reserved) = {
             // Reserve `incoming` bytes of the active segment's tracked size
             // *synchronously*, in the same `RefCell` borrow that reads the
             // committer - not after the write completes. `VLog` is `Rc`-backed
             // (single-threaded; see the struct def), so this borrow_mut is
-            // atomic with respect to every other in-flight `append_raw`: none
-            // of them can observe a `maybe_rotate`-sized "does it fit" gap
+            // atomic with respect to every other in-flight append: none of
+            // them can observe a `maybe_rotate`-sized "does it fit" gap
             // against a size this call already reserved but hasn't finished
             // writing. Without this, two concurrent callers can each read the
             // same pre-reservation size, each pass their own `maybe_rotate`
@@ -2872,24 +3108,29 @@ impl VLog {
             // silently outgrowing the segment's preallocated capacity (see
             // `PlatformFile::preallocate`'s documented invariant that a
             // size-fixed handle is never written past its fixed length).
-            let mut a = self.inner.active.borrow_mut();
-            a.size += incoming;
-            (a.committer.clone(), a.id)
+            let a = self.inner.active.borrow();
+            a.reserved
+                .fetch_add(incoming, std::sync::atomic::Ordering::AcqRel);
+            (a.committer.clone(), a.id, Arc::clone(&a.reserved))
         };
-        let appended = committer.append(encoded, durability).await;
+        // Handed to the committer, not held here: a cancelled caller takes its
+        // own guards with it, and the request it already queued is written all
+        // the same - so room released on cancellation was room the next append
+        // was then admitted into, and the segment outgrew its cap. The same
+        // reasoning is why `held` goes here and not into the caller's frame.
+        let carried: Box<dyn Send> = Box::new((
+            Reservation {
+                counter: reserved,
+                bytes: incoming,
+            },
+            held,
+        ));
+        let appended = committer
+            .append_holding(encoded, durability, Some(carried))
+            .await;
         let (offset, padded) = match appended {
             Ok(written) => written,
             Err(why) => {
-                // Reconciled from the committer, not by subtracting what was
-                // reserved. The two models reach their frontier at different
-                // moments: a per-file committer advances only when write and
-                // sync both succeeded, the shared one as soon as the write
-                // landed. Subtracting on any `Err` moved the tracked end BACK
-                // INSIDE a record whose bytes were on disk with only its sync
-                // refused, and the next snapshot marked its high-water point
-                // there - recovery then truncated writes that had been
-                // acknowledged after it.
-                self.reconcile_active_size(seg_id);
                 return Err(why.into());
             }
         };
@@ -2914,22 +3155,6 @@ impl VLog {
             )));
         }
         Ok(())
-    }
-
-    /// Bring the active segment's tracked size back to what the committer has
-    /// actually reached.
-    ///
-    /// Only ever lowers it to the frontier, and only for the segment the
-    /// append was for: a rotation may have moved on, and a reservation made
-    /// for a segment that is no longer active is not this one's to settle.
-    fn reconcile_active_size(&self, seg_id: u16) {
-        let mut a = self.inner.active.borrow_mut();
-        if a.id == seg_id {
-            let frontier = a.committer.frontier();
-            if frontier < a.size {
-                a.size = frontier;
-            }
-        }
     }
 
     fn next_ts(&self) -> u64 {
@@ -3005,7 +3230,8 @@ impl VLog {
     async fn maybe_rotate(&self, incoming: u64) -> Result<()> {
         let needs = {
             let a = self.inner.active.borrow();
-            a.size + incoming > self.inner.max_seg_size
+            occupied_bytes(&a.reserved, || a.committer.frontier()) + incoming
+                > self.inner.max_seg_size
         };
         if !needs {
             return Ok(());
@@ -3019,7 +3245,8 @@ impl VLog {
         let _rotating = self.inner.rotate_lock.lock().await;
         let needs = {
             let a = self.inner.active.borrow();
-            a.size + incoming > self.inner.max_seg_size
+            occupied_bytes(&a.reserved, || a.committer.frontier()) + incoming
+                > self.inner.max_seg_size
         };
         if !needs {
             return Ok(());
@@ -3029,10 +3256,27 @@ impl VLog {
         let new_id = old_id.checked_add(1).ok_or(Error::InvalidRecord {
             msg: "segment id overflow",
         })?;
-        let pf = Arc::new(PlatformFile::create(&segment_path(
-            &self.inner.dir,
-            new_id,
-        ))?);
+        let path = segment_path(&self.inner.dir, new_id);
+        let pf = match PlatformFile::create(&path) {
+            Ok(file) => Arc::new(file),
+            // A rotation that was cancelled between creating this file and
+            // publishing it leaves the file behind: the id was chosen under
+            // this same lock, so the only writer that could have made it is
+            // that abandoned rotation. Adopt it - but only if it holds no
+            // record, because anything else means this id is a segment that
+            // was never retired, and reusing it would overwrite data.
+            Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists => {
+                let existing = PlatformFile::open(&path)?;
+                let used = scan_file(&existing, |_, _| {})?;
+                if used != 0 {
+                    return Err(Error::InvalidRecord {
+                        msg: "rotation target already holds records",
+                    });
+                }
+                Arc::new(existing)
+            }
+            Err(why) => return Err(why.into()),
+        };
         // Fix the new segment's length at the rotation cap up front: later
         // appends into it never change its length, so the Power tier can
         // downgrade to fdatasync on Linux (see `PlatformFile::preallocate`).
@@ -3064,7 +3308,7 @@ impl VLog {
         // gauge writes here.
         *self.inner.active.borrow_mut() = ActiveState {
             id: new_id,
-            size: 0,
+            reserved: Arc::new(AtomicU64::new(0)),
             committer,
         };
         Ok(())
@@ -3553,6 +3797,11 @@ mod tests {
     /// be a unit test: one key far larger than the tracking ceiling crosses it
     /// on its own, so the fixture costs one allocation and not half a million
     /// records.
+    /// A store built by `write`, flushed, dropped and reopened.
+    ///
+    /// The flush is what makes the fixture's bytes durable, so the writes
+    /// themselves are free to be `Relaxed`: the file this reopens is the same
+    /// either way, and a sync per record costs minutes on fixtures this size.
     async fn store_that_falls_back(dir: &std::path::Path, write: impl AsyncFnOnce(&VLog)) -> VLog {
         let max_segment = (MAX_TRACKED_TAIL_BYTES as u64) + (64 << 20);
         {
@@ -3655,7 +3904,7 @@ mod tests {
                 v.write_snapshot().await.unwrap();
                 for round in 0..rounds {
                     for key in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
-                        v.set(key, round.to_le_bytes().as_slice(), Durability::Kernel)
+                        v.set(key, round.to_le_bytes().as_slice(), Durability::Relaxed)
                             .await
                             .unwrap();
                     }
@@ -3736,6 +3985,510 @@ mod tests {
         }
     }
 
+    /// Recovery re-reads a record to compare its timestamp, and the compare
+    /// needs eight bytes and a kind - not another copy of the value.
+    ///
+    /// Measured on the re-read itself: in a whole recovery the metadata cache
+    /// answers most comparisons, so the copy would hide behind the cache and
+    /// behind the scan's own buffers.
+    /// A compaction holds a window, not a segment.
+    ///
+    /// The old shape read every record of the source into a list before
+    /// writing any of them, so the memory it needed followed the bytes it was
+    /// about to throw away: sixteen dead values of 256 KiB cost five megabytes
+    /// to discard. What it has to hold is the live data currently in flight.
+    #[tokio::test]
+    #[ignore = "reads the process-wide compaction budget; run serially"]
+    async fn a_compaction_holds_a_window_and_not_the_segment() {
+        let dir = TempDir::new().unwrap();
+        let value = vec![3u8; 256 << 10];
+        // A sealed source four times the window: 96 values of 256 KiB rotate
+        // at 16 MiB, so the segment compacted here is 16 MiB of dead bytes.
+        let v = VLog::open_with_max_segment(dir.path(), 16 << 20)
+            .await
+            .unwrap();
+        for i in 0..96u32 {
+            v.set(format!("k{i}").as_bytes(), &value, Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        // Half of them overwritten: the segment compacted here holds 8 MiB
+        // of dead bytes and 8 MiB of live records that have to be carried
+        // out of it, twice the window.
+        for i in (1..96u32).step_by(2) {
+            v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        let target = list_segments(dir.path()).unwrap()[0];
+
+        let before = crate::counting_allocator::global_live_bytes();
+        crate::counting_allocator::reset_global_peak();
+        v.compact_segment(target).await.unwrap();
+        let peak = crate::counting_allocator::global_peak_bytes() - before;
+
+        println!("compaction peak: {peak} over a {} byte segment", 16 << 20);
+        let ceiling = isize::try_from(crate::compaction_budget::ceiling_bytes()).unwrap();
+        assert!(
+            peak < ceiling,
+            "compacting a {} byte segment peaked {peak}, above the {ceiling} \
+             the whole process is allowed",
+            16 << 20
+        );
+        assert_eq!(
+            crate::compaction_budget::outstanding_bytes(),
+            0,
+            "the window's credit came back"
+        );
+    }
+
+    /// Maintenance reads on a blocking pool, never on the thread that answers
+    /// requests. Counted rather than timed: a stopwatch would only say that
+    /// this run happened to be quick.
+    #[tokio::test]
+    #[ignore = "reads the process-wide compaction budget; run serially"]
+    async fn a_compaction_issues_no_blocking_read_on_the_shard_thread() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 4 << 20)
+            .await
+            .unwrap();
+        for i in 0..64u32 {
+            v.set(
+                format!("k{i}").as_bytes(),
+                &[2u8; 128 << 10],
+                Durability::Relaxed,
+            )
+            .await
+            .unwrap();
+        }
+        for i in (1..64u32).step_by(2) {
+            v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        let target = list_segments(dir.path()).unwrap()[0];
+
+        let before = skeg_platform::sync_reads_on_this_thread();
+        v.compact_segment(target).await.unwrap();
+        let after = skeg_platform::sync_reads_on_this_thread();
+        assert_eq!(
+            after,
+            before,
+            "the compaction read {} times on the thread that serves requests",
+            after - before
+        );
+    }
+
+    /// Every pass over the source is work, and the receipt says so. A report
+    /// that counted the first pass only would understate the read cost of the
+    /// very maintenance it exists to explain.
+    #[tokio::test]
+    #[ignore = "reads the process-wide compaction budget; run serially"]
+    async fn the_receipt_counts_every_pass_over_the_source() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        for i in 0..8u32 {
+            v.set(
+                format!("k{i}").as_bytes(),
+                &[1u8; 256 << 10],
+                Durability::Relaxed,
+            )
+            .await
+            .unwrap();
+        }
+        for i in (1..8u32).step_by(2) {
+            v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+
+        let stats = v.reclaim_all_dead_stats().await.unwrap();
+        assert!(stats.completed_segments > 0, "{stats:?}");
+        assert!(
+            stats.scanned_bytes > stats.source_bytes,
+            "a compaction walks its source more than once - it classifies, then \
+             it moves - and the receipt reports {} read against {} held",
+            stats.scanned_bytes,
+            stats.source_bytes
+        );
+    }
+
+    /// The credit is the whole point: a compaction that allocated first and
+    /// asked afterwards would be bounded by nothing. With the budget held
+    /// elsewhere, a compaction cannot get past its first window - and while it
+    /// waits it holds no buffers, and the store it belongs to still answers.
+    #[tokio::test]
+    #[ignore = "reads the process-wide compaction budget; run serially"]
+    async fn a_full_budget_parks_a_compaction_before_it_reads_anything() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        for i in 0..8u32 {
+            v.set(
+                format!("k{i}").as_bytes(),
+                &[9u8; 256 << 10],
+                Durability::Relaxed,
+            )
+            .await
+            .unwrap();
+        }
+        // Half of them overwritten: the sealed segments hold dead bytes worth
+        // reclaiming AND live records that have to be moved, which is what
+        // makes the compaction ask for credit at all.
+        for i in (1..8u32).step_by(2) {
+            v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        let target = list_segments(dir.path()).unwrap()[0];
+
+        // The budget filled window by window: an oversized request would take
+        // the lease instead, and leave the budget open.
+        let mut all = Vec::new();
+        let windows = crate::compaction_budget::COMPACTION_BUDGET_BYTES / COMPACTION_WINDOW_BYTES;
+        for _ in 0..windows {
+            all.push(
+                crate::compaction_budget::take(COMPACTION_WINDOW_BYTES)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut compaction = Box::pin(v.compact_segment(target));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..8 {
+            assert!(
+                std::future::Future::poll(compaction.as_mut(), &mut cx).is_pending(),
+                "a compaction with no credit must wait, not read ahead"
+            );
+        }
+        assert_eq!(
+            crate::compaction_budget::outstanding_bytes(),
+            crate::compaction_budget::COMPACTION_BUDGET_BYTES,
+            "the parked compaction is holding nothing of its own"
+        );
+        // The store is not blocked by its own parked maintenance.
+        assert_eq!(
+            v.get(b"k1").await.unwrap().as_deref(),
+            Some(b"small".as_slice()),
+            "a parked compaction must not stop the store answering"
+        );
+        drop(all);
+        compaction.await.unwrap();
+        assert_eq!(crate::compaction_budget::outstanding_bytes(), 0);
+    }
+
+    /// A compaction abandoned halfway gives its credit back and leaves the
+    /// store whole: the source is still there, and every key still answers
+    /// from wherever its live copy is.
+    #[tokio::test]
+    #[ignore = "reads the process-wide compaction budget; run serially"]
+    async fn an_abandoned_compaction_gives_its_credit_back() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 16 << 20)
+            .await
+            .unwrap();
+        for i in 0..96u32 {
+            v.set(
+                format!("k{i}").as_bytes(),
+                &[7u8; 256 << 10],
+                Durability::Relaxed,
+            )
+            .await
+            .unwrap();
+        }
+        for i in (1..96u32).step_by(2) {
+            v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        let target = list_segments(dir.path()).unwrap()[0];
+
+        {
+            let mut compaction = Box::pin(v.compact_segment(target));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut polls = 0;
+            while std::future::Future::poll(compaction.as_mut(), &mut cx).is_pending() {
+                polls += 1;
+                if crate::compaction_budget::outstanding_bytes() > 0 {
+                    break; // caught it holding a window
+                }
+                assert!(polls < 10_000, "the compaction never took any credit");
+            }
+            assert!(
+                crate::compaction_budget::outstanding_bytes() > 0,
+                "the test has to abandon the compaction while it holds credit"
+            );
+        }
+        // The read the compaction had already started outlives the caller
+        // that abandoned it: the credit comes back when that buffer dies, not
+        // when the caller walks away. What must not happen is that it never
+        // comes back.
+        let mut waited = 0;
+        while crate::compaction_budget::outstanding_bytes() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+            assert!(
+                waited < 500,
+                "credit abandoned with the caller never came back: {} bytes",
+                crate::compaction_budget::outstanding_bytes()
+            );
+        }
+        assert!(
+            segment_path(dir.path(), target).exists(),
+            "an abandoned compaction must not have unlinked its source"
+        );
+        for i in 0..96u32 {
+            assert!(
+                v.get(format!("k{i}").as_bytes()).await.unwrap().is_some(),
+                "key {i} lost by an abandoned compaction"
+            );
+        }
+    }
+
+    /// The source goes only after its relocations are durable. A source
+    /// removed while the copies are in the page cache is one crash away from
+    /// losing them, and the unlink is the last irreversible step.
+    #[tokio::test]
+    #[ignore = "reads the process-wide compaction budget; run serially"]
+    async fn a_source_survives_a_destination_that_could_not_be_made_durable() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        for i in 0..8u32 {
+            v.set(
+                format!("k{i}").as_bytes(),
+                &[4u8; 256 << 10],
+                Durability::Relaxed,
+            )
+            .await
+            .unwrap();
+        }
+        for i in (1..8u32).step_by(2) {
+            v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        let target = list_segments(dir.path()).unwrap()[0];
+        let active = v.inner.active.borrow().id;
+        let dest = segment_file_of(&v, active);
+        crate::failpoint::arm_reclaim_at(
+            crate::failpoint::ReclaimFailpoint::DestinationSync,
+            crate::failpoint::file_key(&dest),
+        );
+        let failed = v.compact_segment(target).await;
+        crate::failpoint::disarm_reclaim_at(
+            crate::failpoint::ReclaimFailpoint::DestinationSync,
+            crate::failpoint::file_key(&dest),
+        );
+        assert!(failed.is_err(), "the destination could not be made durable");
+        assert!(
+            segment_path(dir.path(), target).exists(),
+            "the source was unlinked over relocations that were never durable"
+        );
+        assert!(
+            list_segments(dir.path()).unwrap().contains(&target),
+            "the source must stay in the inventory for a later pass"
+        );
+        assert_eq!(
+            crate::compaction_budget::outstanding_bytes(),
+            0,
+            "the failed run gave its credit back"
+        );
+        // Every key still answers, from wherever its live copy now is.
+        for i in 0..8u32 {
+            assert!(v.get(format!("k{i}").as_bytes()).await.unwrap().is_some());
+        }
+    }
+
+    /// A record wider than the window still moves - alone, charged for what it
+    /// is. Refusing it would leave its segment unreclaimable for ever.
+    #[tokio::test]
+    #[ignore = "reads the process-wide compaction budget; run serially"]
+    async fn a_record_wider_than_the_window_is_still_moved() {
+        let dir = TempDir::new().unwrap();
+        let big = vec![6u8; (COMPACTION_WINDOW_BYTES + (1 << 20)) as usize];
+        let v = VLog::open_with_max_segment(dir.path(), 32 << 20)
+            .await
+            .unwrap();
+        v.set(b"big", &big, Durability::Relaxed).await.unwrap();
+        v.set(b"dead", &[1u8; 1 << 20], Durability::Relaxed)
+            .await
+            .unwrap();
+        // Rotate, then kill the second record so the first segment is worth
+        // compacting and the oversized record has to be carried out of it.
+        v.set(b"filler", &[2u8; 26 << 20], Durability::Relaxed)
+            .await
+            .unwrap();
+        v.set(b"dead", b"gone", Durability::Relaxed).await.unwrap();
+        v.flush().await.unwrap();
+
+        let target = list_segments(dir.path()).unwrap()[0];
+        let before = crate::counting_allocator::global_live_bytes();
+        crate::counting_allocator::reset_global_peak();
+        v.compact_segment(target).await.unwrap();
+        let peak = crate::counting_allocator::global_peak_bytes() - before;
+        assert_eq!(
+            v.get(b"big").await.unwrap().map(|got| got.len()),
+            Some(big.len()),
+            "the oversized record must survive the compaction that moved it"
+        );
+        // The stated ceiling for a record too wide for a window: the budget,
+        // plus that one record, once - it travels as the single buffer it was
+        // read into, and only one such record moves at a time.
+        let ceiling =
+            isize::try_from(crate::compaction_budget::COMPACTION_BUDGET_BYTES + big.len() as u64)
+                .unwrap();
+        println!("oversized peak: {peak} against a {} byte record", big.len());
+        assert!(
+            peak < ceiling,
+            "moving a {} byte record peaked {peak}, above the {ceiling} the \
+             budget plus one such record allows",
+            big.len()
+        );
+        assert_eq!(crate::compaction_budget::outstanding_bytes(), 0);
+    }
+
+    /// Two compactions at once are two borrowers of one budget, not two
+    /// budgets. What the host holds is the sum, so the sum is what is bounded.
+    #[tokio::test]
+    #[ignore = "reads the process-wide compaction budget; run serially"]
+    async fn two_compactions_at_once_stay_inside_one_budget() {
+        let build = async |dir: &std::path::Path| -> (VLog, u16) {
+            let v = VLog::open_with_max_segment(dir, 16 << 20).await.unwrap();
+            for i in 0..96u32 {
+                v.set(
+                    format!("k{i}").as_bytes(),
+                    &[8u8; 256 << 10],
+                    Durability::Relaxed,
+                )
+                .await
+                .unwrap();
+            }
+            for i in (1..96u32).step_by(2) {
+                v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                    .await
+                    .unwrap();
+            }
+            v.flush().await.unwrap();
+            let target = list_segments(dir).unwrap()[0];
+            (v, target)
+        };
+        let one_dir = TempDir::new().unwrap();
+        let other_dir = TempDir::new().unwrap();
+        let (one, one_target) = build(one_dir.path()).await;
+        let (other, other_target) = build(other_dir.path()).await;
+
+        let before = crate::counting_allocator::global_live_bytes();
+        crate::counting_allocator::reset_global_peak();
+        let (a, b) = tokio::join!(
+            one.compact_segment(one_target),
+            other.compact_segment(other_target)
+        );
+        let peak = crate::counting_allocator::global_peak_bytes() - before;
+        a.unwrap();
+        b.unwrap();
+
+        println!("two compactions peak: {peak}");
+        let ceiling = isize::try_from(crate::compaction_budget::ceiling_bytes()).unwrap();
+        assert!(
+            peak < ceiling,
+            "two concurrent compactions peaked {peak}, above the {ceiling} the \
+             shared budget and the committer's tail allow"
+        );
+        assert_eq!(crate::compaction_budget::outstanding_bytes(), 0);
+    }
+
+    /// A compaction that fails still owes the credit back, and owes it once.
+    #[tokio::test]
+    #[ignore = "reads the process-wide compaction budget; run serially"]
+    async fn a_failed_compaction_returns_its_credit() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        for i in 0..8u32 {
+            v.set(
+                format!("k{i}").as_bytes(),
+                &[5u8; 256 << 10],
+                Durability::Relaxed,
+            )
+            .await
+            .unwrap();
+        }
+        // Half overwritten, so the compaction has records to move and credit
+        // to owe back when the unlink refuses.
+        for i in (1..8u32).step_by(2) {
+            v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        let target = list_segments(dir.path()).unwrap()[0];
+        let file = segment_file_of(&v, target);
+        crate::failpoint::arm_reclaim_at(
+            crate::failpoint::ReclaimFailpoint::SourceUnlink,
+            crate::failpoint::file_key(&file),
+        );
+        let failed = v.compact_segment(target).await;
+        crate::failpoint::disarm_reclaim_at(
+            crate::failpoint::ReclaimFailpoint::SourceUnlink,
+            crate::failpoint::file_key(&file),
+        );
+        assert!(
+            failed.is_err(),
+            "the unlink refused, so the compaction failed"
+        );
+        assert_eq!(
+            crate::compaction_budget::outstanding_bytes(),
+            0,
+            "a failure that kept its credit would shrink the budget for good"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_re_read_compares_a_timestamp_without_copying_the_value() {
+        let value = vec![7u8; 1 << 20];
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open(dir.path()).await.unwrap();
+        v.set(b"subject", &value, Durability::Relaxed)
+            .await
+            .unwrap();
+        v.flush().await.unwrap();
+
+        let entry = *v.inner.index.borrow().get(b"subject").unwrap();
+        let segments = v.inner.read_segments.borrow();
+        let mut winners = RecoveryWinners::new(1);
+
+        let before = crate::counting_allocator::live_bytes();
+        crate::counting_allocator::reset_peak();
+        let (ts, kind) = winners.timestamp_of(entry, &segments).unwrap();
+        let peak = crate::counting_allocator::peak_bytes() - before;
+        assert_eq!(kind, RecordKind::Scalar);
+        assert!(ts > 0, "the record carries a timestamp");
+        assert_eq!(winners.reads, 1, "the compare did read the record");
+
+        println!("re-read peak: {peak} for a {} byte value", value.len());
+        // The record has to be read into a buffer, and that buffer is the
+        // honest cost. A second copy of the value would double it.
+        let ceiling = isize::try_from(value.len() + (64 << 10)).unwrap();
+        assert!(
+            peak < ceiling,
+            "re-reading a {} byte record to compare its timestamp peaked \
+             {peak} bytes, above the {ceiling} one buffer costs",
+            value.len()
+        );
+    }
+
     #[tokio::test]
     async fn the_metadata_cache_pays_where_a_key_is_revisited_often() {
         // Measured on the Linux gate: 601,406 keys, 85,715 re-reads, ZERO cache
@@ -3751,7 +4504,7 @@ mod tests {
             v.write_snapshot().await.unwrap();
             for round in 0..rounds {
                 for key in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
-                    v.set(key, &round.to_le_bytes(), Durability::Kernel)
+                    v.set(key, &round.to_le_bytes(), Durability::Relaxed)
                         .await
                         .unwrap();
                 }
@@ -3785,19 +4538,19 @@ mod tests {
         let keys = 2_000u64;
         let v = store_that_falls_back(dir.path(), async |v: &VLog| {
             for i in 0..keys {
-                v.set(format!("k{i}").as_bytes(), b"first", Durability::Kernel)
+                v.set(format!("k{i}").as_bytes(), b"first", Durability::Relaxed)
                     .await
                     .unwrap();
             }
             v.write_snapshot().await.unwrap();
             for i in 0..keys {
                 if i % 2 == 0 {
-                    v.set(format!("k{i}").as_bytes(), b"second", Durability::Kernel)
+                    v.set(format!("k{i}").as_bytes(), b"second", Durability::Relaxed)
                         .await
                         .unwrap();
                 } else {
                     assert!(
-                        v.del(format!("k{i}").as_bytes(), Durability::Kernel)
+                        v.del(format!("k{i}").as_bytes(), Durability::Relaxed)
                             .await
                             .unwrap()
                     );
@@ -3937,6 +4690,193 @@ mod tests {
             Some(b"2".as_slice()),
             "a complete batch must be applied"
         );
+    }
+
+    /// The shared committer's half of the cancellation contract.
+    ///
+    /// Cancelling an append can also cancel the ROTATION it triggered, after
+    /// the new segment's file exists and before anything points at it. The
+    /// next rotation picks the same id, and creating it used to fail with
+    /// EEXIST - a healthy store refusing every further write.
+    ///
+    /// Serial by nature, like every case that moves the process-wide model.
+    #[tokio::test]
+    #[ignore = "forces the process-wide durability model; run serially"]
+    async fn a_cancelled_rotation_does_not_strand_the_segment_it_created() {
+        use skeg_platform::durability::{self, DurabilityModel};
+        use std::future::Future;
+        let _model = crate::failpoint::DURABILITY_MODEL_LOCK.write().await;
+        durability::set_durability_model_for_tests(DurabilityModel::DeviceGlobal);
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                durability::reset_durability_model_cache_for_tests();
+            }
+        }
+        let _restore = Restore;
+
+        let dir = TempDir::new().unwrap();
+        let cap = 4096u64;
+        let value = [7u8; 1600];
+        {
+            let vlog = VLog::open_with_max_segment(dir.path(), cap).await.unwrap();
+            for key in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
+                let mut pending = Box::pin(vlog.set(key, &value, Durability::Power));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(pending.as_mut().poll(&mut cx).is_pending());
+                // Queued, then abandoned: the bytes are still on their way.
+                drop(pending);
+            }
+            vlog.set(b"kept", b"confirmed", Durability::Power)
+                .await
+                .unwrap();
+            vlog.flush().await.unwrap();
+        }
+        for id in list_segments(dir.path()).unwrap() {
+            let file = PlatformFile::open(&segment_path(dir.path(), id)).unwrap();
+            let used = crate::segment::scan_file(&file, |_, _| {}).unwrap();
+            assert!(
+                used <= cap,
+                "a cancelled caller's queued write overfilled segment {id}: {used} > {cap}"
+            );
+        }
+        let reopened = VLog::open_with_max_segment(dir.path(), cap).await.unwrap();
+        assert_eq!(
+            reopened.get(b"kept").await.unwrap().as_deref(),
+            Some(b"confirmed".as_slice()),
+            "the write that was acknowledged must survive"
+        );
+    }
+
+    /// An append that has been answered is no longer in flight, so its room
+    /// is no longer reserved. Held past the ack instead, the caller's next
+    /// append adds its own bytes to room the previous one had already used,
+    /// crosses the cap, and rotates a segment that was not full - which makes
+    /// the layout depend on how fast the committer's task is scheduled.
+    #[tokio::test]
+    async fn an_answered_append_leaves_nothing_reserved() {
+        let dir = TempDir::new().unwrap();
+        let vlog = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        let reserved = Arc::clone(&vlog.inner.active.borrow().reserved);
+        for i in 0..8u32 {
+            vlog.set(format!("k{i}").as_bytes(), &[3u8; 96], Durability::Kernel)
+                .await
+                .unwrap();
+            assert_eq!(
+                reserved.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "append {i} was answered with its own room still reserved"
+            );
+        }
+        vlog.set_many(
+            &[(b"b0".as_slice(), [4u8; 96].as_slice())],
+            Durability::Kernel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reserved.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "an answered batch was left holding its room"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reservation_releases_its_own_bytes_and_no_one_elses() {
+        // The bug this replaces settled the TOTAL: one caller's error, or its
+        // completion, wiped out room another append was still holding, and the
+        // segment then looked shorter than the record that followed.
+        let dir = TempDir::new().unwrap();
+        let vlog = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        let counter = Arc::clone(&vlog.inner.active.borrow().reserved);
+        let outstanding = || counter.load(std::sync::atomic::Ordering::Acquire);
+        let reserve = |bytes: u64| {
+            counter.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+            Reservation {
+                counter: Arc::clone(&counter),
+                bytes,
+            }
+        };
+        let first = reserve(1024);
+        let second = reserve(2048);
+        assert_eq!(outstanding(), 3072);
+        drop(first);
+        assert_eq!(
+            outstanding(),
+            2048,
+            "releasing one reservation must leave the other standing"
+        );
+        drop(second);
+        assert_eq!(outstanding(), 0);
+    }
+
+    #[test]
+    fn occupancy_cannot_pair_an_old_frontier_with_a_released_reservation() {
+        use std::sync::atomic::Ordering;
+        let frontier = AtomicU64::new(0);
+        let reserved = AtomicU64::new(128);
+        let occupied = occupied_bytes(&reserved, || {
+            let observed = frontier.load(Ordering::Acquire);
+            // Force the publisher's transition immediately after the reader
+            // observes the old frontier, before the reader can continue.
+            frontier.store(128, Ordering::Release);
+            reserved.fetch_sub(128, Ordering::Release);
+            observed
+        });
+        assert!(
+            occupied >= 128,
+            "128 occupied bytes disappeared: {occupied}"
+        );
+        assert_eq!(
+            occupied_bytes(&reserved, || frontier.load(Ordering::Acquire)),
+            128
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_reservations_cannot_overfill_a_segment() {
+        // What the reservation exists for, beside recovery: two appends that
+        // each fit on their own must not both be admitted into room only one
+        // of them has. The check reads the committer's frontier PLUS what is
+        // still owed, so the second sees the first's bytes even though the
+        // first has not been written yet.
+        let dir = TempDir::new().unwrap();
+        let segment = 4096u64;
+        let vlog = VLog::open_with_max_segment(dir.path(), segment)
+            .await
+            .unwrap();
+        // Each value is a bit under half the segment: two fit, three do not.
+        let value = vec![b'v'; 1600];
+        let first = vlog.set(b"a", &value, Durability::Relaxed);
+        let second = vlog.set(b"b", &value, Durability::Relaxed);
+        let third = vlog.set(b"c", &value, Durability::Relaxed);
+        let (one, two, three) = tokio::join!(first, second, third);
+        one.unwrap();
+        two.unwrap();
+        three.unwrap();
+        vlog.flush().await.unwrap();
+
+        // Whatever order they took, no segment holds more than it may.
+        let segments = list_segments(dir.path()).unwrap();
+        for id in &segments {
+            let file = PlatformFile::open(&segment_path(dir.path(), *id)).unwrap();
+            let used = crate::segment::scan_file(&file, |_, _| {}).unwrap();
+            assert!(
+                used <= segment,
+                "segment {id} holds {used} bytes of a {segment}-byte cap"
+            );
+        }
+        for key in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
+            assert_eq!(
+                vlog.get(key).await.unwrap().as_deref(),
+                Some(value.as_slice()),
+                "every write that was acknowledged must be readable"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4173,14 +5113,14 @@ mod tests {
         let keys = 5_000u64;
         let v = store_that_falls_back(dir.path(), async |v: &VLog| {
             for i in 0..keys {
-                v.set(format!("k{i}").as_bytes(), b"v", Durability::Kernel)
+                v.set(format!("k{i}").as_bytes(), b"v", Durability::Relaxed)
                     .await
                     .unwrap();
             }
             v.write_snapshot().await.unwrap();
             for i in 0..keys {
                 assert!(
-                    v.del(format!("k{i}").as_bytes(), Durability::Kernel)
+                    v.del(format!("k{i}").as_bytes(), Durability::Relaxed)
                         .await
                         .unwrap()
                 );

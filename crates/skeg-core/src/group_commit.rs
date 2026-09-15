@@ -44,6 +44,17 @@ struct WriteReq {
     data: Vec<u8>,
     durability: Durability,
     tx: oneshot::Sender<io::Result<(u64, u32)>>,
+    /// Something the caller needs held until this write is done with, whatever
+    /// becomes of the caller itself.
+    ///
+    /// A cancelled future takes its own guards with it, but the request it
+    /// already queued is still written - so a guard that lived in the caller
+    /// released a segment's reserved room while the bytes for it were on their
+    /// way to the disk, and the next append was admitted into space that was
+    /// already spoken for.
+    /// Dropped once the write has landed and before the caller is answered;
+    /// that drop is the whole point of carrying it.
+    hold: Option<Box<dyn Send>>,
 }
 
 enum Msg {
@@ -112,17 +123,12 @@ impl GroupCommitter {
         Self { inner }
     }
 
-    /// Submit a pre-encoded record for a write at the given durability.
-    ///
-    /// Where the next append will land: the offset this committer has
-    /// actually reached.
+    /// Where the next append will land: the offset this committer has reached.
     ///
     /// The two models reach it at different moments - a per-file committer
-    /// advances only when the write AND its sync succeeded, the shared one
-    /// when the write landed - and that difference is exactly why a caller
-    /// must ask rather than assume. A reservation subtracted on any `Err`
-    /// pointed inside a record whose sync had failed after its bytes were on
-    /// disk, and the snapshot taken next marked a high-water point there.
+    /// advances only when the write AND its sync succeeded, the shared one as
+    /// soon as the write landed - so a caller that needs the file's true end
+    /// asks rather than assuming one of them.
     #[must_use]
     pub fn frontier(&self) -> u64 {
         match &self.inner {
@@ -131,6 +137,8 @@ impl GroupCommitter {
         }
     }
 
+    /// Submit a pre-encoded record for a write at the given durability.
+    ///
     /// Returns `(start_offset, padded_size_bytes)` once the containing
     /// batch has been flushed at (at least) the requested durability.
     ///
@@ -139,9 +147,25 @@ impl GroupCommitter {
     /// Returns an IO error if the committer task has shut down or if
     /// the underlying write or flush fails.
     pub async fn append(&self, data: Vec<u8>, durability: Durability) -> io::Result<(u64, u32)> {
+        self.append_holding(data, durability, None).await
+    }
+
+    /// [`append`](Self::append), holding `hold` until the write is finished
+    /// with - not until the caller is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IO error if the committer task has shut down or if the
+    /// underlying write or flush fails.
+    pub async fn append_holding(
+        &self,
+        data: Vec<u8>,
+        durability: Durability,
+        hold: Option<Box<dyn Send>>,
+    ) -> io::Result<(u64, u32)> {
         match &self.inner {
-            CommitterImpl::PerFile(c) => c.append(data, durability).await,
-            CommitterImpl::DeviceGlobal(c) => c.append(data, durability).await,
+            CommitterImpl::PerFile(c) => c.append(data, durability, hold).await,
+            CommitterImpl::DeviceGlobal(c) => c.append(data, durability, hold).await,
         }
     }
 
@@ -191,13 +215,19 @@ impl PerFileCommitter {
         }
     }
 
-    async fn append(&self, data: Vec<u8>, durability: Durability) -> io::Result<(u64, u32)> {
+    async fn append(
+        &self,
+        data: Vec<u8>,
+        durability: Durability,
+        hold: Option<Box<dyn Send>>,
+    ) -> io::Result<(u64, u32)> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Msg::Write(WriteReq {
                 data,
                 durability,
                 tx,
+                hold,
             }))
             .map_err(|_| io::Error::other("committer shut down"))?;
         rx.await
@@ -477,6 +507,12 @@ async fn flush_batch(
                     *dirty_bytes = 0;
                 }
             }
+            // The frontier covers the entire batch. Release all of its room
+            // before the first reply, so a woken caller cannot count another
+            // completed entry both in the frontier and in reservations.
+            for req in batch.iter_mut() {
+                drop(req.hold.take());
+            }
             for (req, (off, sz)) in batch.drain(..).zip(offsets) {
                 let result = match &sync_err {
                     None => Ok((off, sz)),
@@ -492,6 +528,9 @@ async fn flush_batch(
         Err(e) => {
             let kind = e.kind();
             let msg = e.to_string();
+            for req in batch.iter_mut() {
+                drop(req.hold.take());
+            }
             for req in batch.drain(..) {
                 let _ = req.tx.send(Err(io::Error::new(kind, msg.clone())));
             }
@@ -606,6 +645,7 @@ mod tests {
                 data,
                 durability,
                 tx,
+                hold: None,
             }),
             rx,
         )
@@ -614,6 +654,138 @@ mod tests {
     fn flush_msg() -> (Msg, oneshot::Receiver<io::Result<()>>) {
         let (tx, rx) = oneshot::channel();
         (Msg::Flush(tx), rx)
+    }
+
+    /// The per-file form of the hold's life: alive until the bytes are on the
+    /// file, gone before the caller is answered. Too early and the room goes
+    /// back while the write is still pending; too late and the caller wakes
+    /// holding room its own finished write already used, so its next append
+    /// rotates a segment that is not full.
+    ///
+    /// Both ends are microseconds apart, so the hold reports them itself: the
+    /// file's length is zero until the write lands, and its own reply channel
+    /// says whether the ack is already delivered.
+    async fn check_hold_order(write_fails: bool) {
+        let _model = force_per_file().await;
+        let _counter = crate::failpoint::FLUSH_FAILURE_COUNTER_LOCK.lock().await;
+        struct Probe {
+            path: std::path::PathBuf,
+            rx: oneshot::Receiver<io::Result<(u64, u32)>>,
+            len_at_drop: Arc<std::sync::atomic::AtomicU64>,
+            acked_at_drop: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                self.len_at_drop
+                    .store(len, std::sync::atomic::Ordering::Release);
+                self.acked_at_drop.store(
+                    self.rx.try_recv().is_ok(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("gc.bin");
+        let file = Arc::new(PlatformFile::create(path.as_path()).unwrap());
+        let key = crate::failpoint::file_key(&file);
+        let point = CommitFailpoint::PerFileBatchWrite;
+        if write_fails {
+            crate::failpoint::arm_at(point, key);
+        }
+        let len_at_drop = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let acked_at_drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx_reply, rx) = oneshot::channel();
+        let probe = Probe {
+            path: path.clone(),
+            rx,
+            len_at_drop: Arc::clone(&len_at_drop),
+            acked_at_drop: Arc::clone(&acked_at_drop),
+        };
+
+        let (tx, task) = queued_committer(Arc::clone(&file), 0);
+        tx.send(Msg::Write(WriteReq {
+            data: vec![5u8; 128],
+            durability: Durability::Power,
+            tx: tx_reply,
+            hold: Some(Box::new(probe)),
+        }))
+        .unwrap();
+        let (flush, flush_rx) = flush_msg();
+        tx.send(flush).unwrap();
+        let result = flush_rx.await.unwrap();
+        if write_fails {
+            let fired = crate::failpoint::fired_at(point, key);
+            crate::failpoint::disarm_at(point, key);
+            assert!(fired);
+        }
+        assert_eq!(result.is_err(), write_fails);
+        drop(tx);
+        task.await.unwrap();
+
+        assert_eq!(
+            len_at_drop.load(std::sync::atomic::Ordering::Acquire),
+            if write_fails { 0 } else { 128 },
+            "the hold was released before its bytes were on the file"
+        );
+        assert!(
+            !acked_at_drop.load(std::sync::atomic::Ordering::Acquire),
+            "the hold outlived the ack: the caller can act on room it still holds"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hold_dies_after_its_write_and_before_its_ack() {
+        check_hold_order(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_hold_dies_before_its_write_error_reply() {
+        check_hold_order(true).await;
+    }
+
+    #[tokio::test]
+    async fn all_batch_holds_are_released_before_the_first_reply() {
+        let _model = force_per_file().await;
+        struct Probe {
+            first_reply: oneshot::Receiver<io::Result<(u64, u32)>>,
+            replied: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.replied.store(
+                    self.first_reply.try_recv().is_ok(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+        }
+        let dir = TempDir::new().unwrap();
+        let file = Arc::new(PlatformFile::create(&dir.path().join("batch.bin")).unwrap());
+        let (tx, task) = queued_committer(file, 0);
+        let (first, first_reply) = write_msg(vec![1; 128], Durability::Power);
+        let replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (second_reply, _rx) = oneshot::channel();
+        tx.send(first).unwrap();
+        tx.send(Msg::Write(WriteReq {
+            data: vec![2; 128],
+            durability: Durability::Power,
+            tx: second_reply,
+            hold: Some(Box::new(Probe {
+                first_reply,
+                replied: Arc::clone(&replied),
+            })),
+        }))
+        .unwrap();
+        let (flush, rx) = flush_msg();
+        tx.send(flush).unwrap();
+        rx.await.unwrap().unwrap();
+        drop(tx);
+        task.await.unwrap();
+        assert!(
+            !replied.load(std::sync::atomic::Ordering::Acquire),
+            "first reply observed another completed write still held"
+        );
     }
 
     /// The process-wide flush-failure counter, held across a whole test so the
