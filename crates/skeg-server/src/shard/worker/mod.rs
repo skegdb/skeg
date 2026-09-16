@@ -316,6 +316,7 @@ pub(super) fn run_shard(
                         &dir,
                         shard_id,
                         &mut HashMap::new(),
+                        true,
                     )
                     .await;
                 }
@@ -379,6 +380,7 @@ pub(super) fn run_shard(
                                 &sdir,
                                 shard_id,
                                 &mut written,
+                                false,
                             )
                             .await;
                         }

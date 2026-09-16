@@ -288,11 +288,15 @@ struct VLogInner {
     recovered: Option<RecoveredFrom>,
     /// What the open that produced this state cost, for a gate to report.
     recovery_cost: RecoveryCost,
-    /// The revision the last snapshot to succeed describes. `None` until one
-    /// has. Advanced only after the file is on disk: a snapshot that failed
-    /// covers nothing, and changes that arrived while it was being written
-    /// belong to the next one.
-    snapshotted: Cell<Option<(u64, u64)>>,
+    /// The revision the last snapshot to succeed describes, and the position
+    /// it covers. `None` until one has. Advanced only after the file is on
+    /// disk: a snapshot that failed covers nothing, and changes that arrived
+    /// while it was being written belong to the next one.
+    ///
+    /// The position is kept because a caller that skips writing still has
+    /// derived state to stamp with it - a snapshot already saved is still the
+    /// snapshot their work belongs to.
+    snapshotted: Cell<Option<Saved>>,
     /// Exclusive advisory lock on the store directory, held for the lifetime of
     /// the open store so a second process cannot open it concurrently and race
     /// appends into the same segments. Released when the last holder drops it
@@ -2159,7 +2163,10 @@ impl VLog {
         .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))??;
         // Only now: a write that failed describes nothing, and the next
         // periodic pass has to try again rather than skip.
-        self.inner.snapshotted.set(Some(covers));
+        self.inner.snapshotted.set(Some(Saved {
+            covers,
+            stamp: (u64::from(hwm), hwm_offset),
+        }));
         // Returned so a caller can stamp its own derived state with the exact
         // position this snapshot covers, which is what makes that state
         // reusable at the next open.
@@ -2178,6 +2185,16 @@ impl VLog {
         )
     }
 
+    /// What the last successful snapshot covers, if there was one.
+    ///
+    /// A periodic pass that skipped writing still has work to stamp: the
+    /// snapshot on disk is the one that work belongs to, and answering "no
+    /// snapshot" there would strand everything derived from it.
+    #[must_use]
+    pub fn last_snapshot_stamp(&self) -> Option<(u64, u64)> {
+        self.inner.snapshotted.get().map(|saved| saved.stamp)
+    }
+
     /// Write a snapshot unless one already describes this exact state.
     ///
     /// For the periodic path, which runs whether or not anything happened. A
@@ -2192,7 +2209,9 @@ impl VLog {
     ///
     /// Whatever `write_snapshot` returns.
     pub async fn write_snapshot_if_changed(&self) -> Result<Option<(u64, u64)>> {
-        if self.inner.snapshotted.get() == Some(self.revision()) {
+        if let Some(saved) = self.inner.snapshotted.get()
+            && saved.covers == self.revision()
+        {
             return Ok(None);
         }
         self.write_snapshot().await.map(Some)
@@ -3519,6 +3538,15 @@ impl VLog {
             .set(self.inner.layout_revision.get() + 1);
         Ok(())
     }
+}
+
+/// What the last snapshot to succeed says about the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Saved {
+    /// The index and layout revisions it describes.
+    covers: (u64, u64),
+    /// The position it covers, for stamping whatever is derived from it.
+    stamp: (u64, u64),
 }
 
 /// A [`VLog`] scoped to one tenant for per-tenant cache accounting.

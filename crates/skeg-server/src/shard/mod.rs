@@ -2733,16 +2733,30 @@ async fn snapshot_and_payload_indexes(
     dir: &Path,
     shard_id: usize,
     written: &mut HashMap<String, (u64, u64)>,
+    force: bool,
 ) {
-    // The periodic pass, so it asks whether anything changed. A store being
-    // read and not written would otherwise rewrite the same file every
-    // interval, and on a large index that file is not cheap. Nothing changed
-    // in the log means nothing changed in what the payload indexes are built
-    // from either - their blobs are records in it - so this pass has nothing
-    // to do at all.
-    let stamp = match vlog.write_snapshot_if_changed().await {
+    // `force` is about the log. An explicit request always writes it; the
+    // periodic pass asks first, because
+    // a store being read and not written would otherwise rewrite the same file
+    // every interval and on a large index that file is not cheap.
+    //
+    // "The log is already saved" is not "the work is done": a payload index
+    // that failed last time, or one loaded since, is still owed a write, and
+    // the stamp it belongs to is the one the saved snapshot covers. Returning
+    // here left those pending for as long as nobody wrote a key.
+    let written_now = if force {
+        vlog.write_snapshot().await.map(Some)
+    } else {
+        vlog.write_snapshot_if_changed().await
+    };
+    let stamp = match written_now {
         Ok(Some(s)) => s,
-        Ok(None) => return,
+        Ok(None) => match vlog.last_snapshot_stamp() {
+            Some(s) => s,
+            // Nothing has ever been snapshotted, so there is no position to
+            // stamp a payload index with.
+            None => return,
+        },
         Err(e) => {
             error!("shard {shard_id}: snapshot failed: {e}");
             return;
@@ -2767,6 +2781,10 @@ async fn snapshot_and_payload_indexes(
         // is only being read, snapshots keep firing and rewriting hundreds of
         // megabytes for no reason; the stamp is exactly the signal that says
         // so, because it only moves when the log does.
+        // Already on disk at this exact position, so the file would come out
+        // byte for byte identical. What makes a forced request rewrite it is
+        // that it brings no memo: `force` decides whether the LOG is written,
+        // and the memo decides which payload indexes are.
         if written.get(&scoped) == Some(&stamp) {
             continue;
         }
@@ -4851,7 +4869,68 @@ impl ShardTenantView<'_> {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+mod snapshot_tick_audit;
+
+#[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn audit_payload_snapshot_retries_without_another_log_mutation() {
+        use super::*;
+        let dir = tempfile::TempDir::new().unwrap();
+        let vlog = VLog::open(dir.path()).await.unwrap();
+        let entry = Arc::new(index_lock::IndexLock::new(
+            "idx",
+            Vindex::new(
+                VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(
+                    4,
+                    skeg_vector::QuantKind::F32,
+                ))),
+                0,
+            ),
+        ));
+        let indexes = RwLock::new(HashMap::from([("idx".to_owned(), entry)]));
+        let vdir = dir.path().join("vindex-idx");
+        std::fs::create_dir(&vdir).unwrap();
+        // A directory at the destination makes the final rename fail.
+        let payload = vdir.join("payload.idx");
+        std::fs::create_dir(&payload).unwrap();
+        let mut written = HashMap::new();
+        snapshot_and_payload_indexes(&vlog, &indexes, dir.path(), 0, &mut written, false).await;
+        assert!(
+            skeg_core::snapshot::read(dir.path()).is_some(),
+            "log snapshot must succeed first"
+        );
+        assert!(
+            !written.contains_key("idx"),
+            "payload persistence must have failed"
+        );
+        std::fs::remove_dir(&payload).unwrap();
+        snapshot_and_payload_indexes(&vlog, &indexes, dir.path(), 0, &mut written, false).await;
+        assert!(
+            payload.is_file(),
+            "an unchanged log suppressed retry of a failed payload snapshot"
+        );
+        assert!(written.contains_key("idx"));
+    }
+
+    #[tokio::test]
+    async fn audit_explicit_snapshot_still_forces_a_write_on_idle_store() {
+        use super::*;
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards =
+            ShardSet::open_mode_with_workers(dir.path(), 1, false, skeg_vector::QuantKind::Int8, 1)
+                .unwrap();
+        shards.write_snapshot_and_payload_indexes().await;
+        let snapshot = dir.path().join("shard-0").join("index.snapshot");
+        assert!(snapshot.is_file(), "first snapshot must exist");
+        std::fs::remove_file(&snapshot).unwrap();
+        shards.write_snapshot_and_payload_indexes().await;
+        assert!(
+            snapshot.is_file(),
+            "explicit force became a no-op on an unchanged log"
+        );
+    }
+
     #[test]
     fn a_resolved_index_is_busy_for_eviction_before_it_takes_the_index_lock() {
         let entry = std::sync::Arc::new(super::index_lock::IndexLock::new(

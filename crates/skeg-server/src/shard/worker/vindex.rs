@@ -566,8 +566,9 @@ pub(in crate::shard) async fn on_snapshot_and_payload_indexes(cx: WorkerCx<'_>) 
         ..
     } = cx;
 
-    // Forced: no memo, so it always writes.
-    snapshot_and_payload_indexes(vlog, vindexes, dir, 0, &mut HashMap::new()).await;
+    // Forced: the log is written whatever its revision says, and every
+    // payload index with it - this is asked for when a file may be missing.
+    snapshot_and_payload_indexes(vlog, vindexes, dir, 0, &mut HashMap::new(), true).await;
     ShardResp::Done
 }
 
