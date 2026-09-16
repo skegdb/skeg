@@ -20,25 +20,73 @@ use crate::VectorVersion;
 use crate::quant::{QuantKind, QuantizedVectors};
 use crate::vamana::{SearchPlan, SearchStats};
 
-/// A hit ordered so that the WORST is the greatest: a max-heap of these keeps
-/// the weakest of the current best at its root, where it can be replaced.
-#[derive(Clone, Copy, PartialEq)]
-struct Weakest((u64, f32));
-
-impl Eq for Weakest {}
-
-impl PartialOrd for Weakest {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
+/// Keeps the best `k` hits of a stream in a block of bounded size.
+///
+/// Two things have to be cheap and they are not the same thing: refusing a
+/// candidate no better than the `k` already held, which is one comparison
+/// against the worst of them, and accepting one, which is a push and a share
+/// of the next partition. A heap of the best `k` refuses just as cheaply but
+/// pays a sift on every acceptance, so an input that improves at every step -
+/// worst score first, or equal scores with the ids arriving backwards - is its
+/// worst case: 3.66 ms at k=100 over 100,000 candidates, against 1.50 here.
+///
+/// What it costs is the block: memory bounded by `k` rather than by the number
+/// of candidates, but no longer the few hundred bytes a heap of ten needs.
+struct BlockSelect {
+    k: usize,
+    limit: usize,
+    held: Vec<(u64, f32)>,
+    /// The worst of the `k` currently held, once there are `k` of them:
+    /// nothing that loses to it can reach the answer.
+    worst: Option<(u64, f32)>,
 }
 
-impl Ord for Weakest {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // `rank` calls the better hit Less, and a `BinaryHeap` keeps its
-        // greatest at the root: ordering by `rank` as it stands puts the
-        // WORST of the current best there, which is the one to replace.
-        FlatIndex::rank(&self.0, &other.0)
+impl BlockSelect {
+    fn new(k: usize) -> Self {
+        let limit = k.saturating_add(FlatIndex::SELECTION_BLOCK);
+        Self {
+            k,
+            limit,
+            held: Vec::with_capacity(if k == 0 { 0 } else { limit }),
+            worst: None,
+        }
+    }
+
+    fn offer(&mut self, hit: (u64, f32)) {
+        if self.k == 0 {
+            return;
+        }
+        if let Some(worst) = self.worst
+            && FlatIndex::rank(&hit, &worst) != std::cmp::Ordering::Less
+        {
+            return;
+        }
+        self.held.push(hit);
+        if self.held.len() == self.limit {
+            self.worst = Some(self.keep_the_best());
+        }
+    }
+
+    fn finish(mut self) -> Vec<(u64, f32)> {
+        if self.held.len() > self.k {
+            self.keep_the_best();
+        }
+        self.held.sort_unstable_by(FlatIndex::rank);
+        // The block is scratch, and a caller holding the answer should not be
+        // holding the scratch with it.
+        self.held.shrink_to_fit();
+        self.held
+    }
+
+    /// Partitions around the `k`th best and drops the rest, returning that
+    /// `k`th - which is the worst of what is kept, and which the partition
+    /// puts in its final place rather than leaving to be searched for.
+    fn keep_the_best(&mut self) -> (u64, f32) {
+        self.held
+            .select_nth_unstable_by(self.k - 1, FlatIndex::rank);
+        let worst = self.held[self.k - 1];
+        self.held.truncate(self.k);
+        worst
     }
 }
 
@@ -339,24 +387,37 @@ impl FlatIndex {
             return (Vec::new(), None);
         }
         let t0 = Instant::now();
-        let hits = ids.iter().filter_map(|&id| {
-            let &row = self.id_to_row.get(&id)?;
-            self.live
-                .contains(row)
-                .then(|| (id, self.cosine(query, row)))
-        });
-        // For a handful, the scores go into the heap as they are computed:
+        // For a handful, the scores are selected as they are computed:
         // collecting a hundred thousand of them to return ten is a megabyte
-        // held for the length of a query, and the heap never looks at the
+        // held for the length of a query, and the selection never looks at the
         // other ninety-nine thousand nine hundred and ninety again.
-        let (scored, candidates) = if k <= Self::HEAP_UP_TO {
-            let mut counted = 0u64;
-            let best = Self::best_k_from(hits.inspect(|_| counted += 1), k);
-            (best, counted)
+        let mut candidates = 0u64;
+        let scored = if k <= Self::HEAP_UP_TO {
+            let mut select = BlockSelect::new(k);
+            for &id in ids {
+                let Some(&row) = self.id_to_row.get(&id) else {
+                    continue;
+                };
+                if !self.live.contains(row) {
+                    continue;
+                }
+                candidates += 1;
+                select.offer((id, self.cosine(query, row)));
+            }
+            select.finish()
         } else {
-            let all: Vec<(u64, f32)> = hits.collect();
-            let counted = all.len() as u64;
-            (Self::best_k(all, k), counted)
+            let mut all: Vec<(u64, f32)> = Vec::new();
+            for &id in ids {
+                let Some(&row) = self.id_to_row.get(&id) else {
+                    continue;
+                };
+                if !self.live.contains(row) {
+                    continue;
+                }
+                all.push((id, self.cosine(query, row)));
+            }
+            candidates = all.len() as u64;
+            Self::best_k(all, k)
         };
         let stats = SearchStats {
             plan: SearchPlan::FlatScan,
@@ -727,11 +788,17 @@ impl FlatIndex {
         Some(scored)
     }
 
-    /// Up to this many, a heap that replaces its weakest is the cheapest way
-    /// to keep `k`. Past it the heap replaces its root on nearly every
-    /// candidate and a partition is cheaper: 365 us against 191 at k=1000 over
-    /// 100,000 candidates, and 2182 against 356 at k=10,000.
+    /// Up to this many, keeping `k` as the candidates arrive costs less than
+    /// holding them all: past it the scratch block stops being small and a
+    /// single partition over everything is cheaper - 365 us against 191 at
+    /// k=1000 over 100,000 candidates, and 2182 against 356 at k=10,000.
     const HEAP_UP_TO: usize = 128;
+
+    /// How many candidates the small-`k` selection holds on top of the `k` it
+    /// is keeping. Large enough that the partition is amortised over a block
+    /// rather than run per candidate, small enough that the scratch stays a
+    /// few kilobytes: at k=128 it is 10 KiB.
+    const SELECTION_BLOCK: usize = 512;
 
     /// The order every path agrees on: higher score first, and on equal
     /// scores the smaller id.
@@ -764,7 +831,7 @@ impl FlatIndex {
             return scored;
         }
         if k <= Self::HEAP_UP_TO {
-            return Self::best_k_by_heap(scored, k);
+            return Self::best_k_small(scored, k);
         }
         // Already in order, one way or the other: there is nothing to select,
         // and a partition would shuffle a sorted array to find that out.
@@ -783,31 +850,19 @@ impl FlatIndex {
         scored
     }
 
-    /// `best_k` for a handful: a heap of the best `k` so far, whose weakest is
-    /// replaced where it stands rather than popped and pushed.
-    fn best_k_by_heap(scored: Vec<(u64, f32)>, k: usize) -> Vec<(u64, f32)> {
+    /// `best_k` for a handful, over candidates that are already in hand.
+    fn best_k_small(scored: Vec<(u64, f32)>, k: usize) -> Vec<(u64, f32)> {
         Self::best_k_from(scored.into_iter(), k)
     }
 
-    /// `best_k_by_heap` over hits that have not been collected: the caller
+    /// `best_k_small` over hits that have not been collected: the caller
     /// scores as it goes and nothing holds them all.
     fn best_k_from(hits: impl Iterator<Item = (u64, f32)>, k: usize) -> Vec<(u64, f32)> {
-        if k == 0 {
-            return Vec::new();
-        }
-        let mut heap: BinaryHeap<Weakest> = BinaryHeap::with_capacity(k + 1);
+        let mut select = BlockSelect::new(k);
         for hit in hits {
-            if heap.len() < k {
-                heap.push(Weakest(hit));
-            } else if let Some(mut weakest) = heap.peek_mut()
-                && Self::rank(&hit, &weakest.0) == std::cmp::Ordering::Less
-            {
-                *weakest = Weakest(hit);
-            }
+            select.offer(hit);
         }
-        let mut out: Vec<(u64, f32)> = heap.into_iter().map(|Weakest(hit)| hit).collect();
-        out.sort_unstable_by(Self::rank);
-        out
+        select.finish()
     }
 
     /// The `k` live rows with the greatest `key`, returned best-first.
@@ -927,13 +982,59 @@ mod tests {
         let peak = crate::counting_allocator::peak_bytes() - before;
         assert_eq!(got.len(), 10);
 
-        // A `(u64, f32)` for every candidate would be 1.2 MB.
+        // A `(u64, f32)` for every candidate would be 1.2 MB. What it may
+        // hold instead is the scratch block, and that is the bound worth
+        // asserting: it is the one that does not grow with the candidates.
+        let bound = (10 + FlatIndex::SELECTION_BLOCK) * size_of::<(u64, f32)>() + 4096;
         println!("peak for k=10 over {} candidates: {peak}", ids.len());
         assert!(
-            peak < 64 * 1024,
-            "keeping ten of {} candidates held {peak} bytes",
+            peak <= bound as isize,
+            "keeping ten of {} candidates held {peak} bytes, over {bound}",
             ids.len()
         );
+    }
+
+    /// The same `k` whatever order the candidates arrive in.
+    ///
+    /// The selection keeps a block and refuses anything that loses to the
+    /// worst it is holding, so both halves have to be right: worst-first
+    /// input is accepted at every step and refills the block repeatedly,
+    /// best-first is refused after the first `k`, and all-equal scores decide
+    /// on the id alone.
+    #[test]
+    fn the_selection_answers_the_same_in_any_input_order() {
+        let dim = 4;
+        for equal in [false, true] {
+            let mut index = FlatIndex::new(dim, QuantKind::F32);
+            let n = 4 * FlatIndex::SELECTION_BLOCK + 37;
+            for id in 0..n as u64 {
+                let x = if equal { 0.5 } else { id as f32 / n as f32 };
+                index.insert(id, &[x, (1.0 - x * x).sqrt(), 0.0, 0.0]);
+            }
+            let query = [1.0, 0.0, 0.0, 0.0];
+            let best: Vec<u64> = (0..n as u64).collect();
+            let reference = index.score_ids(&query, &best, n);
+            let worst: Vec<u64> = reference.iter().rev().map(|&(id, _)| id).collect();
+            let mut shuffled: Vec<u64> = reference.iter().map(|&(id, _)| id).collect();
+            let mut state = 0x2545_f491_4f6c_dd1du64;
+            for at in (1..shuffled.len()).rev() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                shuffled.swap(at, state as usize % (at + 1));
+            }
+            for k in [1usize, 10, 128, FlatIndex::SELECTION_BLOCK + 1] {
+                for ids in [&best, &worst, &shuffled] {
+                    let (got, stats) = index.score_ids_stats(&query, ids, k);
+                    assert_eq!(got, reference[..k], "equal={equal} k={k}");
+                    assert_eq!(
+                        stats.expect("a scan happened").candidates,
+                        n as u64,
+                        "every live match is a candidate whatever the order"
+                    );
+                }
+            }
+        }
     }
 
     /// Nothing to choose from, and more asked for than there is.

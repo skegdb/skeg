@@ -22,6 +22,10 @@ use skeg_vector::{DiskVamanaIndex, QuantKind};
 const CORPUS: &str = "/Users/lupodevelop/Git/GitHub/skegdb/hf_data/mxbai-demo_corpus.npy";
 const N: usize = 100_000;
 const QUERIES: usize = 1_000;
+/// Recall is checked against brute force, and brute force over a thousand
+/// queries is a hundred million cosines of a thousand dimensions. The tail is
+/// measured on every query; recall on this many of them.
+const TRUTH_QUERIES: usize = 200;
 const DIM: usize = 1024;
 const KS: [usize; 2] = [10, 100];
 const L_SWEEP: [usize; 4] = [0, 64, 128, 256];
@@ -104,7 +108,7 @@ fn main() {
 
     // Brute force once, at the largest k: the smaller k is its prefix.
     let biggest = *KS.iter().max().unwrap();
-    let truth: Vec<Vec<u64>> = (0..QUERIES)
+    let truth: Vec<Vec<u64>> = (0..TRUTH_QUERIES)
         .map(|q| {
             let query = vector(N + q);
             let mut scored: Vec<(f32, u64)> = (0..N)
@@ -137,13 +141,15 @@ fn main() {
             let mut latencies = Vec::with_capacity(QUERIES);
             let mut hits = 0usize;
             let at = Instant::now();
-            for (q, want) in truth.iter().enumerate() {
+            for q in 0..QUERIES {
                 let query = vector(N + q);
                 let one = Instant::now();
                 let got = idx.search_with_l(query, k, l).unwrap();
                 latencies.push(one.elapsed().as_secs_f64() * 1e3);
-                let want = &want[..k];
-                hits += got.iter().filter(|(id, _)| want.contains(id)).count();
+                if let Some(want) = truth.get(q) {
+                    let want = &want[..k];
+                    hits += got.iter().filter(|(id, _)| want.contains(id)).count();
+                }
             }
             // Sequential, one query at a time: the same number on both
             // versions, and not a claim about a server under load.
@@ -155,7 +161,7 @@ fn main() {
                 percentile(&latencies, 0.50),
                 percentile(&latencies, 0.90),
                 percentile(&latencies, 0.99),
-                hits as f64 / (QUERIES * k) as f64,
+                hits as f64 / (TRUTH_QUERIES * k) as f64,
             );
         }
     }

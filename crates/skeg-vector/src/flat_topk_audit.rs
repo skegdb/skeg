@@ -6,6 +6,123 @@ use std::time::Instant;
 
 type Hit = (u64, f32);
 
+fn score_in_bounded_blocks(index: &FlatIndex, query: &[f32], ids: &[u64], k: usize) -> Vec<Hit> {
+    if k == 0 {
+        return Vec::new();
+    }
+    assert!(k <= 128, "this experimental path only targets small k");
+    let limit = k + 512;
+    let mut hits = Vec::with_capacity(limit);
+    for &id in ids {
+        let Some(&row) = index.id_to_row.get(&id) else {
+            continue;
+        };
+        if !index.live.contains(row) {
+            continue;
+        }
+        hits.push((id, index.cosine(query, row)));
+        if hits.len() == limit {
+            hits.select_nth_unstable_by(k, order);
+            hits.truncate(k);
+        }
+    }
+    if hits.len() > k {
+        hits.select_nth_unstable_by(k, order);
+        hits.truncate(k);
+    }
+    hits.sort_unstable_by(order);
+    hits
+}
+
+#[test]
+fn bounded_block_probe_preserves_results_and_its_memory_bound() {
+    let mut index = FlatIndex::new(4, crate::QuantKind::F32);
+    for id in 0..2000 {
+        index.insert(id, &[id as f32, 1.0, 0.0, 0.0]);
+    }
+    for id in [4, 8, 20] {
+        assert!(index.delete(id));
+    }
+    let mut ids: Vec<_> = (0..2010).rev().collect();
+    ids.extend([1, 1, 13]);
+    let query = [1.0, 0.0, 0.0, 0.0];
+    let expected = index.score_ids(&query, &ids, ids.len());
+    for k in [0, 1, 10, 100, 128] {
+        let before = crate::counting_allocator::live_bytes();
+        crate::counting_allocator::reset_peak();
+        let result = score_in_bounded_blocks(&index, &query, &ids, k);
+        let peak = crate::counting_allocator::peak_bytes() - before;
+        assert_eq!(result, expected[..k]);
+        assert!(
+            peak <= ((k + 512) * std::mem::size_of::<Hit>() + 4096) as isize,
+            "block scratch exceeded its declared bound: {peak}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "release diagnostic, caller order and small-k worst case"]
+fn profile_public_small_k_input_orders() {
+    const N: usize = 100_000;
+    let query = [1.0, 0.0, 0.0, 0.0];
+    println!("shape,k,round,variant,ns");
+    for equal in [false, true] {
+        let mut index = FlatIndex::new(4, crate::QuantKind::F32);
+        for id in 0..N {
+            let x = if equal { 0.5 } else { id as f32 / N as f32 };
+            index.insert(id as u64, &[x, (1.0 - x * x).sqrt(), 0.0, 0.0]);
+        }
+        let ids: Vec<u64> = (0..N as u64).collect();
+        let expected = index.score_ids(&query, &ids, N);
+        let best: Vec<_> = expected.iter().map(|h| h.0).collect();
+        let worst: Vec<_> = best.iter().rev().copied().collect();
+        let mut shuffled = best.clone();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for at in (1..shuffled.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            shuffled.swap(at, state as usize % (at + 1));
+        }
+        // Use the measured scores, not the id order, to define each shape.
+        assert!(
+            expected
+                .windows(2)
+                .all(|w| order(&w[0], &w[1]) != Ordering::Greater)
+        );
+        for k in [10, 100, 128] {
+            for round in 0..14 {
+                for i in 0..3 {
+                    let shape = (i + round) % 3;
+                    let (name, candidates) = match (equal, shape) {
+                        (false, 0) => ("best_first", &best),
+                        (false, 1) => ("worst_first", &worst),
+                        (false, _) => ("shuffled", &shuffled),
+                        (true, 0) => ("equal_best_id_first", &best),
+                        (true, 1) => ("equal_worst_id_first", &worst),
+                        (true, _) => ("equal_shuffled", &shuffled),
+                    };
+                    for j in 0..2 {
+                        let blocks = (j + round) % 2 == 1;
+                        let start = Instant::now();
+                        let result = black_box(if blocks {
+                            score_in_bounded_blocks(&index, &query, candidates, k)
+                        } else {
+                            index.score_ids(&query, candidates, k)
+                        });
+                        let elapsed = start.elapsed().as_nanos();
+                        assert_eq!(result, expected[..k]);
+                        if round >= 2 {
+                            let variant = if blocks { "blocks" } else { "current" };
+                            println!("{name},{k},{},{variant},{elapsed}", round - 2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn order(a: &Hit, b: &Hit) -> Ordering {
     b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
 }

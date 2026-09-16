@@ -7,8 +7,10 @@
 //!
 //! Four shapes, because a selection that suits random scores can be the worst
 //! possible choice for another: all-equal scores make a heap replace its
-//! weakest on nearly every candidate, and already-ordered input makes a
-//! partition shuffle an array that was already an answer.
+//! weakest on nearly every candidate, already-ordered input makes a partition
+//! shuffle an array that was already an answer, and the reverse of that
+//! order - worst score first - makes every candidate an improvement on what a
+//! bounded structure is holding.
 //!
 //! Medians and spread, not minima: the minimum is the luckiest round, and a
 //! query that is usually slower is not made faster by having once been quick.
@@ -38,13 +40,31 @@ fn vectors(n: usize, dim: usize) -> Vec<Vec<f32>> {
 }
 
 /// The ids a query is filtered to, in the order the caller passes them.
-fn matches(shape: &str, n: usize) -> Vec<u64> {
+///
+/// For `ordered` that order is BY SCORE, which is the shape a selection can be
+/// worst at - and which reversing the ids does not produce: the scores are
+/// cosines against a query, and they have nothing to do with the order the ids
+/// happen to be in.
+fn matches(shape: &str, index: &mut FlatIndex, query: &[f32], n: usize) -> Vec<u64> {
     let ids: Vec<u64> = (0..n as u64).collect();
-    match shape {
-        // The scores follow the ids, so descending ids arrive best-first.
-        "ordered" => ids.into_iter().rev().collect(),
-        _ => ids,
+    if shape != "ordered" && shape != "reverse" {
+        return ids;
     }
+    let mut scored = index.score_ids(query, &ids, n);
+    // `score_ids` already returns them best-first; this is the contract being
+    // relied on, so it is checked rather than assumed.
+    for pair in scored.windows(2) {
+        assert!(
+            pair[0].1 >= pair[1].1,
+            "the ordered shape is not ordered: {} then {}",
+            pair[0].1,
+            pair[1].1
+        );
+    }
+    if shape == "reverse" {
+        scored.reverse();
+    }
+    scored.drain(..).map(|(id, _)| id).collect()
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -58,7 +78,7 @@ fn main() {
         "shape", "dim", "matches", "k", "p50 us", "p90 us"
     );
     for dim in [4usize, 128] {
-        for shape in ["random", "equal", "ordered"] {
+        for shape in ["random", "equal", "ordered", "reverse"] {
             for n in [1_000usize, 100_000] {
                 let rows = vectors(n, dim);
                 let mut index = FlatIndex::new(dim, QuantKind::F32);
@@ -67,8 +87,9 @@ fn main() {
                     let v = if shape == "equal" { &rows[0] } else { v };
                     index.insert(i as u64, v);
                 }
-                let ids = matches(shape, n);
-                let query = &rows[0];
+                let query = rows[0].clone();
+                let ids = matches(shape, &mut index, &query, n);
+                let query = &query;
                 for k in [10usize, 100, 1_000, 10_000] {
                     if k > n {
                         continue;
@@ -80,11 +101,13 @@ fn main() {
                         times.push(at.elapsed().as_secs_f64() * 1e6);
                         assert_eq!(got.len(), k.min(ids.len()));
                     }
+                    let samples: Vec<String> = times.iter().map(|t| format!("{t:.0}")).collect();
                     times.sort_by(f64::total_cmp);
                     println!(
-                        "  {shape:>8} {dim:>5} {n:>9} {k:>7} {:>10.0} {:>10.0}",
+                        "  {shape:>8} {dim:>5} {n:>9} {k:>7} {:>10.0} {:>10.0}   [{}]",
                         percentile(&times, 0.50),
                         percentile(&times, 0.90),
+                        samples.join(" "),
                     );
                 }
             }
