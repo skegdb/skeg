@@ -591,6 +591,10 @@ pub enum SearchFailpoint {
     /// a refill of the cell it chose would hand it a mixed pair.
     /// SYNCHRONOUS, like the publish gate.
     ReaderHoldsHalfTheMirror,
+    /// One payload read of a WITHPAYLOAD search, before it asks the value
+    /// log: keyed by the row's id, so a test can park one read while the
+    /// others finish and see what order the answer comes back in.
+    PayloadReadHolds,
 }
 
 impl SearchFailpoint {
@@ -607,6 +611,7 @@ impl SearchFailpoint {
             SearchFailpoint::CheckHoldsTheIndexLock => 1 << 6,
             SearchFailpoint::ReaderHoldsHalfTheMirror => 1 << 7,
             SearchFailpoint::InfoHoldsTheIndexLock => 1 << 8,
+            SearchFailpoint::PayloadReadHolds => 1 << 9,
         }
     }
 }

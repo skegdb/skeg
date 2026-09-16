@@ -1520,7 +1520,21 @@ impl VLog {
     ///
     /// Returns an error on IO failure, CRC mismatch, or corrupt record.
     pub async fn get_bounded(&self, key: &[u8], max_record_bytes: u32) -> Result<BoundedGet> {
-        self.get_scoped_bounded(key, 0, max_record_bytes).await
+        self.get_scoped_bounded(key, 0, max_record_bytes, None)
+            .await
+    }
+
+    /// The value if the hot-key cache already holds it, and nothing if it
+    /// does not: no read, no allocation, no wait.
+    ///
+    /// For a caller that reserves memory for what a read would allocate. A
+    /// cached value allocates NOTHING - the `Bytes` handed back shares the
+    /// buffer the cache is already holding and already counting - so a
+    /// reservation for it would be a reservation against a copy nobody is
+    /// going to make.
+    #[must_use]
+    pub fn get_cached(&self, key: &[u8]) -> Option<Bytes> {
+        self.inner.cache.borrow_mut().get(key)
     }
 
     async fn get_scoped_bounded(
@@ -1528,6 +1542,7 @@ impl VLog {
         key: &[u8],
         tenant: u128,
         max_record_bytes: u32,
+        hold: Option<Box<dyn Send>>,
     ) -> Result<BoundedGet> {
         // The cache holds the value itself, so what it would hand back is
         // measurable directly. Checked against the same ceiling: a cache hit
@@ -1564,7 +1579,7 @@ impl VLog {
             msg: "index references missing segment",
         })?;
         let buf = file
-            .pread(u64::from(entry.offset), entry.size as usize)
+            .pread_holding(u64::from(entry.offset), entry.size as usize, hold)
             .await?;
         let rec = decode_record(&buf)?;
         let value = Bytes::from(rec.value);
@@ -3632,7 +3647,36 @@ impl TenantView<'_> {
     /// Returns an error on IO failure, CRC mismatch, or corrupt record.
     pub async fn get_bounded(&self, key: &[u8], max_record_bytes: u32) -> Result<BoundedGet> {
         self.vlog
-            .get_scoped_bounded(key, self.tenant, max_record_bytes)
+            .get_scoped_bounded(key, self.tenant, max_record_bytes, None)
+            .await
+    }
+
+    /// [`VLog::get_cached`]: the value if the hot-key cache holds it, without
+    /// reading or allocating anything.
+    #[must_use]
+    pub fn get_cached(&self, key: &[u8]) -> Option<Bytes> {
+        self.vlog.get_cached(key)
+    }
+
+    /// [`get_bounded`](Self::get_bounded) carrying something until the read
+    /// itself is over.
+    ///
+    /// Dropping this future does not drop the queued read, which allocates
+    /// its buffer regardless; whatever accounts for that buffer belongs to
+    /// the read and not to the waiting, so it travels with it. A cache hit
+    /// reads nothing and drops it at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IO failure, CRC mismatch, or corrupt record.
+    pub async fn get_bounded_holding(
+        &self,
+        key: &[u8],
+        max_record_bytes: u32,
+        hold: Box<dyn Send>,
+    ) -> Result<BoundedGet> {
+        self.vlog
+            .get_scoped_bounded(key, self.tenant, max_record_bytes, Some(hold))
             .await
     }
 

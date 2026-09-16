@@ -473,6 +473,7 @@ pub(super) fn run_shard(
                             },
                             msg.req,
                             read_only,
+                            Some(&msg.reply),
                         )
                         .await;
                         // VSearch is recorded once by the scatter in `vsearch`,
@@ -664,6 +665,10 @@ async fn process(
     cx: crate::shard::worker::WorkerCx<'_>,
     req: ShardReq,
     read_only: bool,
+    // Where this reply is going, so that work which can still be stopped can
+    // notice nobody is waiting for it: a caller whose deadline fired, or whose
+    // task was dropped, has already let go of the other end.
+    reply: Option<&tokio::sync::oneshot::Sender<ShardResp>>,
 ) -> ShardResp {
     if read_only && is_mutation(&req) {
         return ShardResp::Err("server is in serve mode (read-only)".to_owned());
@@ -819,6 +824,7 @@ async fn process(
                 want_payload,
                 filter,
                 explain,
+                reply,
             )
             .await
         }

@@ -177,6 +177,10 @@ pub fn decode_record(buf: &[u8]) -> Result<Record, crate::Error> {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "record_read_audit.rs"]
+mod read_audit;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

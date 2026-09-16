@@ -569,6 +569,7 @@ pub(in crate::shard) async fn on_vsearch(
     want_payload: bool,
     filter: Option<Filter>,
     explain: bool,
+    wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>,
 ) -> ShardResp {
     let WorkerCx {
         vlog,
@@ -724,13 +725,12 @@ pub(in crate::shard) async fn on_vsearch(
             // attach: WITHPAYLOAD on a search with no hit reads no blob.
             let attaching = want_payload && !hits.is_empty();
             let t_payload = std::time::Instant::now();
-            match attach_payloads(vlog, scope, hits, want_payload).await {
+            match attach_payloads(vlog, scope, hits, want_payload, wanted).await {
                 Ok(out) => {
                     stats.payload_ns = attaching.then(|| t_payload.elapsed().as_nanos() as u64);
                     ShardResp::Vsearch(
                         out.into_iter()
-                            .zip(versions)
-                            .map(|((id, score, blob), version)| (id, score, blob, version))
+                            .map(|(id, score, version, blob)| (id, score, blob, version))
                             .collect(),
                         explain.then_some(stats),
                         identity,

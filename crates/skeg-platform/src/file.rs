@@ -220,9 +220,34 @@ impl PlatformFile {
     ///
     /// Returns an IO error on read failure or if `spawn_blocking` is not available.
     pub async fn pread(&self, offset: u64, size: usize) -> io::Result<Vec<u8>> {
+        self.pread_holding(offset, size, None).await
+    }
+
+    /// [`pread`](Self::pread) carrying something until the read is over.
+    ///
+    /// Dropping the future does not drop the work: the job is queued on the
+    /// blocking pool and runs, and allocates its buffer, whether or not
+    /// anyone is still waiting for it. Anything that accounts for that buffer
+    /// has to live as long as the JOB, so it travels with it and is dropped
+    /// where the read ends rather than where the await did.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IO error on read failure.
+    pub async fn pread_holding(
+        &self,
+        offset: u64,
+        size: usize,
+        hold: Option<Box<dyn Send>>,
+    ) -> io::Result<Vec<u8>> {
         self.read_count.fetch_add(1, Ordering::Relaxed);
         let file = self.inner.clone();
-        tokio::task::spawn_blocking(move || pread_sync(&file, offset, size)).await?
+        tokio::task::spawn_blocking(move || {
+            let read = pread_sync(&file, offset, size);
+            drop(hold);
+            read
+        })
+        .await?
     }
 
     /// Write all of `data` at `offset` using `pwrite` (seekless).
@@ -994,6 +1019,56 @@ fn preallocate_file(file: &File, len: u64) -> io::Result<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn audit_dropped_pread_keeps_its_queued_worker_resources() {
+        use std::future::Future;
+        use std::sync::mpsc;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = TempDir::new().unwrap();
+            let file = PlatformFile::create(&dir.path().join("queued-read")).unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered_tx.send(()).unwrap();
+                // Bound the gate even if the test panics before cleanup.
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let initial = Arc::strong_count(&file.inner);
+            let mut read = Box::pin(file.pread(0, 4096));
+            let pending = read
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending();
+            let dispatched = file.read_count();
+            drop(read);
+            let after_drop = Arc::strong_count(&file.inner);
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while Arc::strong_count(&file.inner) != initial {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("queued read did not release its file after the pool unblocked");
+            assert!(pending);
+            assert_eq!(dispatched, 1, "the actual pread path was not submitted");
+            assert_eq!(
+                after_drop,
+                initial + 1,
+                "diagnostic changed: revisit the worker-lifetime assessment"
+            );
+        });
+    }
 
     #[test]
     fn sequential_file_advice_accepts_a_regular_file_range() {
