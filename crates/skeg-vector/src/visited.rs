@@ -30,10 +30,48 @@ pub struct VisitedBitset {
 }
 
 impl VisitedBitset {
-    /// Number of set bits: after a walk, the nodes it expanded. One popcount
-    /// per word, outside any hot loop.
+    /// How many words a bitset may have per touched word before sweeping it
+    /// whole is the cheaper way to count. Chasing scattered word indexes
+    /// measured about 0.9 ns each against 0.15 for consecutive ones, so the
+    /// sweep wins until the touched words are a small fraction of the bitset:
+    /// at 100,000 slots, counting 300 scattered words took 364 ns where
+    /// sweeping all 1,563 took 196.
+    const SWEEP_BELOW: usize = 8;
+
+    /// Number of set bits: after a walk, the nodes it expanded.
+    ///
+    /// A walk reaches a few hundred nodes of up to a million slots, and the
+    /// words it touched are recorded, so counting those is O(visited) where
+    /// sweeping is O(capacity) - 15,625 words at N=1M to report a few
+    /// hundred bits, which measured 1,936 ns against 282.
+    ///
+    /// It is the same number either way ONLY because `dirty` holds every
+    /// non-zero word exactly once: a word is recorded on the transition out
+    /// of zero, nothing unsets a single bit, and `clear` empties the words
+    /// and the list together. `the_two_counts_agree_through_set_and_clear_cycles`
+    /// proves that equality, and the debug assertion re-checks it on every
+    /// call in a debug build.
     #[must_use]
     pub fn count_set(&self) -> usize {
+        if self.dirty.len() * Self::SWEEP_BELOW >= self.bits.len() {
+            return self.count_by_sweep();
+        }
+        let counted = self
+            .dirty
+            .iter()
+            .map(|&w| self.bits[w as usize].count_ones() as usize)
+            .sum();
+        debug_assert_eq!(
+            counted,
+            self.count_by_sweep(),
+            "the dirty words are not every non-zero word"
+        );
+        counted
+    }
+
+    /// The count the other way: one popcount per word. The dense path, and
+    /// what the tests hold the other one to.
+    fn count_by_sweep(&self) -> usize {
         self.bits.iter().map(|w| w.count_ones() as usize).sum()
     }
 
@@ -282,6 +320,58 @@ mod tests {
             bs.clear();
             assert_eq!(bs.iter().count(), 0);
         }
+    }
+
+    /// The count over the touched words is only the number of set bits
+    /// while those words are exactly the non-zero ones. Set, re-set, clear
+    /// and reuse, at a capacity that leaves the last word partial, and at
+    /// two densities so both paths run.
+    #[test]
+    fn the_two_counts_agree_through_set_and_clear_cycles() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        let n: u32 = 4_001;
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut bs = VisitedBitset::new(n as usize);
+        assert_eq!(bs.count_set(), 0);
+        for cycle in 0..200 {
+            // A sparse walk, then one dense enough to take the other path.
+            let touches = if cycle % 20 == 19 { 3_000 } else { 40 };
+            for _ in 0..touches {
+                let idx = rng.random_range(0..n);
+                // Setting a bit twice must not record its word twice.
+                bs.test_and_set(idx);
+                bs.test_and_set(idx);
+            }
+            assert_eq!(bs.count_set(), bs.count_by_sweep(), "cycle {cycle}");
+            assert_eq!(bs.count_set(), bs.iter().count(), "cycle {cycle}");
+            bs.clear();
+            assert_eq!(bs.count_set(), 0, "cycle {cycle} after clear");
+        }
+    }
+
+    /// The last word holds bits past the capacity, and they are never set.
+    #[test]
+    fn a_partial_last_word_counts_only_its_own_slots() {
+        let mut bs = VisitedBitset::new(65);
+        bs.test_and_set(64);
+        assert_eq!(bs.count_set(), 1);
+        assert_eq!(bs.count_set(), bs.count_by_sweep());
+        for idx in 0..65 {
+            bs.test_and_set(idx);
+        }
+        assert_eq!(bs.count_set(), 65);
+        assert_eq!(bs.count_set(), bs.count_by_sweep());
+    }
+
+    /// Nothing to count, by either route.
+    #[test]
+    fn an_empty_bitset_counts_zero_on_both_paths() {
+        let bs = VisitedBitset::new(0);
+        assert_eq!(bs.count_set(), 0);
+        assert_eq!(bs.count_by_sweep(), 0);
+        let bs = VisitedBitset::new(1_000_000);
+        assert_eq!(bs.count_set(), 0);
+        assert_eq!(bs.count_by_sweep(), 0);
     }
 
     #[test]

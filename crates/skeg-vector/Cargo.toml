@@ -276,3 +276,7 @@ harness = false
 [[bench]]
 name = "range_e2e"
 harness = false
+
+[[bench]]
+name = "visited_count"
+harness = false
