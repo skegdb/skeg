@@ -335,13 +335,20 @@ mod tests {
         assert_eq!(bs.count_set(), 0);
         for cycle in 0..200 {
             // A sparse walk, then one dense enough to take the other path.
-            let touches = if cycle % 20 == 19 { 3_000 } else { 40 };
+            // 63 words: fewer than 8 dirty words are required for sparse
+            // counting. Four touches guarantee that branch, unlike forty.
+            let touches = if cycle % 20 == 19 { 3_000 } else { 4 };
             for _ in 0..touches {
                 let idx = rng.random_range(0..n);
                 // Setting a bit twice must not record its word twice.
                 bs.test_and_set(idx);
                 bs.test_and_set(idx);
             }
+            assert_eq!(
+                bs.dirty.len() * VisitedBitset::SWEEP_BELOW < bs.bits.len(),
+                cycle % 20 != 19,
+                "fixture did not exercise its declared counting path in cycle {cycle}"
+            );
             assert_eq!(bs.count_set(), bs.count_by_sweep(), "cycle {cycle}");
             assert_eq!(bs.count_set(), bs.iter().count(), "cycle {cycle}");
             bs.clear();
@@ -361,6 +368,27 @@ mod tests {
         }
         assert_eq!(bs.count_set(), 65);
         assert_eq!(bs.count_set(), bs.count_by_sweep());
+    }
+
+    #[test]
+    fn sparse_count_and_threshold_preserve_multiple_bits_per_word() {
+        // 65 words, so eight dirty words are sparse, nine take the sweep.
+        let mut bs = VisitedBitset::new(4097);
+        for words in 1..=9 {
+            let base = (words - 1) * 64;
+            for bit in [base, base + 1, base + 63] {
+                assert!(!bs.test_and_set(bit));
+                assert!(bs.test_and_set(bit));
+            }
+            assert_eq!(bs.dirty.len(), words as usize);
+            assert_eq!(bs.count_set(), words as usize * 3);
+            assert_eq!(bs.count_set(), bs.count_by_sweep());
+        }
+        bs.clear();
+        bs.test_and_set(4096);
+        assert_eq!(bs.dirty.len(), 1);
+        assert_eq!(bs.count_set(), 1);
+        assert_eq!(bs.iter().collect::<Vec<_>>(), vec![4096]);
     }
 
     /// Nothing to count, by either route.
