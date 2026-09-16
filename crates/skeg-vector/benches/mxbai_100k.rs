@@ -21,7 +21,7 @@ use skeg_vector::{DiskVamanaIndex, QuantKind};
 
 const CORPUS: &str = "/Users/lupodevelop/Git/GitHub/skegdb/hf_data/mxbai-demo_corpus.npy";
 const N: usize = 100_000;
-const QUERIES: usize = 200;
+const QUERIES: usize = 1_000;
 const DIM: usize = 1024;
 const KS: [usize; 2] = [10, 100];
 const L_SWEEP: [usize; 4] = [0, 64, 128, 256];
@@ -126,8 +126,8 @@ fn main() {
         N as f64 / build_s
     );
     println!(
-        "  {:>4} {:>6} {:>10} {:>10} {:>10} {:>9}",
-        "k", "L", "p50 ms", "p99 ms", "QPS", "recall"
+        "  {:>4} {:>6} {:>10} {:>10} {:>10} {:>10} {:>9}",
+        "k", "L", "p50 ms", "p90 ms", "p99 ms", "QPS", "recall"
     );
     for k in KS {
         for l in L_SWEEP {
@@ -151,8 +151,9 @@ fn main() {
             latencies.sort_by(f64::total_cmp);
             let width = if l == 0 { "default" } else { "" };
             println!(
-                "  {k:>4} {l:>6} {:>10.3} {:>10.3} {qps:>10.0} {:>9.4} {width}",
+                "  {k:>4} {l:>6} {:>10.3} {:>10.3} {:>10.3} {qps:>10.0} {:>9.4} {width}",
                 percentile(&latencies, 0.50),
+                percentile(&latencies, 0.90),
                 percentile(&latencies, 0.99),
                 hits as f64 / (QUERIES * k) as f64,
             );

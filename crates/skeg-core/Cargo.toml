@@ -92,6 +92,10 @@ name = "snapshot_write"
 harness = false
 
 [[bench]]
+name = "kv_checkpoint"
+harness = false
+
+[[bench]]
 name = "maintenance_interference"
 harness = false
 
