@@ -6,6 +6,69 @@ use std::time::Instant;
 
 type Hit = (u64, f32);
 
+#[test]
+fn production_blocks_match_total_order_at_every_flush_boundary() {
+    // Compare bits, not float equality: signed zeros and NaN payloads are
+    // part of the total order, and duplicate hits retain their multiplicity.
+    let bits = [
+        0,
+        0x8000_0000,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_0001,
+        0x7fc0_0002,
+        0xffc0_0001,
+        0x3f80_0000,
+    ];
+    for k in [0usize, 1, 10, 127, 128] {
+        let block = k + FlatIndex::SELECTION_BLOCK;
+        for n in [
+            0,
+            k,
+            k + 1,
+            block - 1,
+            block,
+            block + 1,
+            block + 512 - 1,
+            block + 512,
+            block + 512 + 1,
+            4097,
+        ] {
+            let hits: Vec<Hit> = (0..n)
+                .map(|i| ((i % 37) as u64, f32::from_bits(bits[i % bits.len()])))
+                .collect();
+            let mut expected = hits.clone();
+            expected.sort_unstable_by(order);
+            expected.truncate(k);
+            for shape in 0..3 {
+                let mut input = hits.clone();
+                if shape != 0 {
+                    input.sort_unstable_by(order);
+                }
+                if shape == 2 {
+                    input.reverse();
+                }
+                let result = FlatIndex::best_k_from(input.into_iter(), k);
+                let exact = |v: &[Hit]| {
+                    v.iter()
+                        .map(|(id, score)| (*id, score.to_bits()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    exact(&result),
+                    exact(&expected),
+                    "k={k}, n={n}, shape={shape}"
+                );
+                assert_eq!(
+                    result.capacity(),
+                    result.len(),
+                    "scratch retained in the response"
+                );
+            }
+        }
+    }
+}
+
 fn score_in_bounded_blocks(index: &FlatIndex, query: &[f32], ids: &[u64], k: usize) -> Vec<Hit> {
     if k == 0 {
         return Vec::new();

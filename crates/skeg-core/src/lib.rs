@@ -183,6 +183,8 @@ mod section_tests {
     }
 }
 
+#[cfg(feature = "commit-phases")]
+pub mod commit_phases;
 pub(crate) mod compaction_budget;
 pub(crate) mod dir_lock_retry;
 pub mod failpoint;

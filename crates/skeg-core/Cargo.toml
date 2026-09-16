@@ -28,6 +28,7 @@ tokio = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
 
 [features]
+commit-phases = []
 # Typed commit-path failpoints (see `src/failpoint.rs`). Off in a normal
 # build: `failpoint::hit` is then a `const false` and the commit path carries
 # no branch. Turned on for this crate's own tests by `cfg(test)`, and exposed
@@ -105,3 +106,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[[example]]
+name = "commit_phase_probe"
+required-features = ["commit-phases"]
