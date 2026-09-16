@@ -32,7 +32,8 @@ fn entries(count: usize, len: usize) -> Vec<(Vec<u8>, IndexEntry)> {
         .collect()
 }
 
-// Kept independent of stream: the encoder before 01544c7, fixed header values.
+// The whole-file encoder, written out here rather than called: a baseline
+// that shares code with what it measures is not a baseline.
 fn legacy(entries: &Entries) -> Vec<u8> {
     let mut b = Vec::with_capacity(27 + entries.len() * 32 + 4);
     b.extend_from_slice(&0x534B_5350u32.to_le_bytes());

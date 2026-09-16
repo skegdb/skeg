@@ -183,6 +183,10 @@ name = "mxbai_100k"
 harness = false
 
 [[bench]]
+name = "filtered_top_k"
+harness = false
+
+[[bench]]
 name = "mxbai_protocol"
 harness = false
 
