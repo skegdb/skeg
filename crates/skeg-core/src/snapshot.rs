@@ -83,7 +83,7 @@ pub fn encode(
 /// megabyte buffer before a single byte reached the disk, and the number grew
 /// with the store. What has to be held is a buffer, and a buffer does not have
 /// to be the file.
-const STREAM_BUFFER: usize = 64 << 10;
+pub(crate) const STREAM_BUFFER: usize = 256 << 10;
 
 /// Write the snapshot to `out`, holding [`STREAM_BUFFER`] bytes at a time.
 ///
@@ -137,6 +137,27 @@ pub fn stream<W: Write>(
         &(entries.len() as u32).to_le_bytes(),
     )?;
     for (key, e) in entries {
+        // An entry that fits goes in whole, without asking six times whether
+        // there is room for the next few bytes: the answer is the same for all
+        // of them, and at two hundred thousand entries that question is most
+        // of the cost. One that does not fit - because the buffer is nearly
+        // full, or because the key is larger than the buffer - takes the
+        // piecewise path, which is the only one that can split it.
+        let fits = 4 + key.len() + 4 + 2 + 4 + 4;
+        if buf.len() + fits <= STREAM_BUFFER {
+            buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            buf.extend_from_slice(key);
+            buf.extend_from_slice(&e.fingerprint.to_le_bytes());
+            buf.extend_from_slice(&e.segment_id.to_le_bytes());
+            buf.extend_from_slice(&e.offset.to_le_bytes());
+            buf.extend_from_slice(&e.size.to_le_bytes());
+            if buf.len() == STREAM_BUFFER {
+                crc = crc32c_append(crc, &buf);
+                out.write_all(&buf)?;
+                buf.clear();
+            }
+            continue;
+        }
         feed(&mut buf, &mut crc, out, &(key.len() as u32).to_le_bytes())?;
         feed(&mut buf, &mut crc, out, key)?;
         feed(&mut buf, &mut crc, out, &e.fingerprint.to_le_bytes())?;
@@ -559,7 +580,9 @@ mod tests {
                 Ok(())
             }
         }
-        let entries: Vec<(Vec<u8>, IndexEntry)> = (0..4_000u32)
+        // Enough to fill the buffer several times over, whatever it is set
+        // to: a fixture that never spills cannot test a failure after one.
+        let entries: Vec<(Vec<u8>, IndexEntry)> = (0..(STREAM_BUFFER / 8) as u32)
             .map(|i| (format!("key-{i:09}").into_bytes(), entry(1, i * 128)))
             .collect();
         // Refuses only after a buffer has already gone out: a failure at the

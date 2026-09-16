@@ -88,6 +88,10 @@ name = "recovery_profile"
 harness = false
 
 [[bench]]
+name = "snapshot_write"
+harness = false
+
+[[bench]]
 name = "maintenance_interference"
 harness = false
 

@@ -1,8 +1,66 @@
-//! Snapshot contract probes. Run serially until the failpoint is target-scoped:
+//! Snapshot contract probes with directory-scoped failpoints:
 //! `cargo test -p skeg-core --lib snapshot:: -- --test-threads=1`.
 use super::*;
 use std::io::{Error, ErrorKind};
 use tempfile::TempDir;
+
+#[test]
+fn streaming_emits_full_blocks_and_a_bounded_tail_not_one_write_per_field() {
+    struct Calls {
+        lengths: Vec<usize>,
+        bytes: Vec<u8>,
+    }
+    impl Write for Calls {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.lengths.push(bytes.len());
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    // A one-entry body is 45 bytes plus the key. Include no tail, a tiny
+    // tail and a near-full tail, with a key spanning several buffers.
+    for tail in [0, 1, STREAM_BUFFER - 1] {
+        let body = STREAM_BUFFER * 3 + tail;
+        let records = entries(body - 45);
+        let mut writer = Calls {
+            lengths: Vec::new(),
+            bytes: Vec::new(),
+        };
+        stream(&mut writer, 7, 4096, 99, &records).unwrap();
+        let mut expected_calls = vec![STREAM_BUFFER; 3];
+        if tail != 0 {
+            expected_calls.push(tail);
+        }
+        expected_calls.push(4); // CRC trailer, outside the checksum.
+        assert_eq!(writer.lengths, expected_calls, "tail={tail}");
+        assert_eq!(writer.bytes, legacy_bytes(&records));
+    }
+}
+
+#[test]
+fn streaming_peak_stays_near_one_buffer_for_short_keys_and_giant_keys() {
+    let mut small = entries(16);
+    small.resize(20_000, small[0].clone());
+    for records in [small, entries(STREAM_BUFFER * 32)] {
+        let file_size = 31 + records.iter().map(|(key, _)| 18 + key.len()).sum::<usize>();
+        // The input must distinguish streaming from buffering the entire file.
+        assert!(
+            file_size > STREAM_BUFFER * 2,
+            "fixture is too small to discriminate"
+        );
+        let before = crate::counting_allocator::live_bytes();
+        crate::counting_allocator::reset_peak();
+        stream(&mut std::io::sink(), 7, 4096, 99, &records).unwrap();
+        let peak = crate::counting_allocator::peak_bytes() - before;
+        assert!(
+            peak <= (STREAM_BUFFER + 4096) as isize,
+            "{file_size} byte snapshot allocated {peak} beyond its capture; expected one buffer plus 4 KiB scratch"
+        );
+    }
+}
 
 #[tokio::test]
 async fn directory_failpoints_follow_workers_and_disarm_independently() {

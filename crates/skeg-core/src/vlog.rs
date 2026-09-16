@@ -4835,10 +4835,15 @@ mod tests {
             "snapshot of {} entries: capture {capture} B, writing {writing} B, file {file} B",
             entries.len()
         );
+        // Against the buffer, not against a fraction of the capture: the
+        // capture's size is a property of the fixture, and a snapshot of a
+        // smaller store would make that comparison pass or fail for reasons
+        // that have nothing to do with how the file is written.
+        let buffer = isize::try_from(crate::snapshot::STREAM_BUFFER + (64 << 10)).unwrap();
         assert!(
-            writing < capture / 4,
-            "writing peaked {writing} against a capture of {capture}: the file is \
-             still being built in memory"
+            writing < buffer,
+            "writing peaked {writing} against a buffer of {buffer}: the file is \
+             still being built in memory (the capture was {capture})"
         );
         assert!(
             writing < isize::try_from(file).unwrap(),
