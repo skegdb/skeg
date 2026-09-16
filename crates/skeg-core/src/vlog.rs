@@ -252,7 +252,12 @@ struct VLogInner {
     /// `old_id + 1` file, colliding with `EEXIST`. Rotation is rare (once per
     /// full segment), so the fast path skips the lock entirely and only a
     /// rotation pays for it; the body re-checks the fill under the lock.
-    rotate_lock: tokio::sync::Mutex<()>,
+    rotate_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Changes to the segments themselves: one retired by a compaction, one
+    /// created by a rotation. The index does not see these, and a snapshot
+    /// that named a segment which has since gone is no better than one whose
+    /// index has moved.
+    layout_revision: Cell<u64>,
     /// Held for reading by every write from the moment it takes a timestamp
     /// to the moment its index entry is published, and for writing by
     /// `write_snapshot` while it captures.
@@ -283,12 +288,23 @@ struct VLogInner {
     recovered: Option<RecoveredFrom>,
     /// What the open that produced this state cost, for a gate to report.
     recovery_cost: RecoveryCost,
+    /// The revision the last snapshot to succeed describes. `None` until one
+    /// has. Advanced only after the file is on disk: a snapshot that failed
+    /// covers nothing, and changes that arrived while it was being written
+    /// belong to the next one.
+    snapshotted: Cell<Option<(u64, u64)>>,
     /// Exclusive advisory lock on the store directory, held for the lifetime of
     /// the open store so a second process cannot open it concurrently and race
-    /// appends into the same segments. Released when the last `VLog` clone drops
+    /// appends into the same segments. Released when the last holder drops it
     /// (or the process exits). Declared last so it is dropped after the rest of
     /// the store state.
-    _lock: skeg_platform::DirLock,
+    ///
+    /// Shared, because a rotation's blocking preparation is one of those
+    /// holders: it can outlive the store that started it - a cancelled caller
+    /// and a dropped store leave it running - and while it is still creating
+    /// and preallocating a segment, no second process may open this directory
+    /// and start writing into the same one.
+    _lock: Arc<skeg_platform::DirLock>,
 }
 
 /// Where recovery started and what it had to replay on top.
@@ -884,6 +900,13 @@ struct CompactionWork {
 /// away mid-read.
 struct Window {
     bytes: Vec<u8>,
+    /// Record bytes this window holds, counted where it was read.
+    ///
+    /// Counting walks every record and validates it, CRC included - the same
+    /// work the walk that follows does. Doing it on the thread that answers
+    /// requests made it a third of every long stretch of a reclaim, so it
+    /// happens on the blocking thread that did the read.
+    held: u64,
     /// Shared, because the copies made out of this window outlive it: each one
     /// carries a clone into the committer, and the borrowed bytes come back
     /// when the last of them is dropped.
@@ -1159,11 +1182,38 @@ impl VLog {
         // a torn tail, so even opening must be single-process. A read-only open
         // takes the shared lock instead: it never truncates, and many readers
         // coexist while any writer is excluded.
-        let store_lock = if read_only {
-            skeg_platform::DirLock::acquire_shared(dir)?
-        } else {
-            skeg_platform::DirLock::acquire_exclusive(dir)?
-        };
+        // A rotation's blocking preparation holds this directory too, and it
+        // outlives the store that started it - a cancelled caller and a closed
+        // store leave it finishing. That is deliberate: no second opener may
+        // rotate into a segment another thread is still creating. It also
+        // means a close followed immediately by an open can meet a lock that
+        // is on its way out.
+        //
+        // So this is a retry policy on the lock, and nothing cleverer: it
+        // cannot tell a preparation that is about to finish from a store
+        // genuinely open elsewhere, and it does not try. It waits until a
+        // deadline and then reports the conflict it found - which is also why
+        // the deadline is measured from a clock and not summed from the sleeps
+        // asked for: a busy executor turns two hundred and fifty naps of two
+        // milliseconds into considerably more than half a second.
+        const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+        const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+        let store_lock = Arc::new(
+            crate::dir_lock_retry::acquire_before(
+                || {
+                    if read_only {
+                        skeg_platform::DirLock::acquire_shared(dir)
+                    } else {
+                        skeg_platform::DirLock::acquire_exclusive(dir)
+                    }
+                },
+                tokio::time::sleep,
+                std::time::Instant::now,
+                LOCK_WAIT,
+                LOCK_POLL,
+            )
+            .await?,
+        );
         let seg_ids = list_segments(dir)?;
         if read_only && seg_ids.is_empty() {
             return Err(Error::Io(std::io::Error::new(
@@ -1397,8 +1447,10 @@ impl VLog {
                     reserved: Arc::new(AtomicU64::new(0)),
                     committer,
                 }),
+                snapshotted: Cell::new(None),
                 publication: tokio::sync::RwLock::new(()),
-                rotate_lock: tokio::sync::Mutex::new(()),
+                rotate_lock: Arc::new(tokio::sync::Mutex::new(())),
+                layout_revision: Cell::new(0),
                 append_lock: tokio::sync::Mutex::new(()),
                 clock: Cell::new(max_ts + 1),
                 recovered,
@@ -1406,7 +1458,7 @@ impl VLog {
                     elapsed: opened_at.elapsed(),
                     ..cost
                 },
-                _lock: store_lock,
+                _lock: Arc::clone(&store_lock),
             }),
         })
     }
@@ -2072,6 +2124,11 @@ impl VLog {
         // the records these entries describe, and every timestamp already
         // handed out is in them. See `VLogInner::publication`.
         let capture = self.inner.publication.write().await;
+        // Taken inside the instant, with the entries: a change that arrives
+        // while the file is being written belongs to the next snapshot, and
+        // would be lost if this one claimed to cover the state at the moment
+        // it finished.
+        let covers = self.revision();
         // The committer's frontier, not the reserved size: a reservation can
         // stand for an append that failed, or for one whose caller was
         // cancelled before it could reconcile anything, and a high-water mark
@@ -2100,10 +2157,45 @@ impl VLog {
         })
         .await
         .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))??;
+        // Only now: a write that failed describes nothing, and the next
+        // periodic pass has to try again rather than skip.
+        self.inner.snapshotted.set(Some(covers));
         // Returned so a caller can stamp its own derived state with the exact
         // position this snapshot covers, which is what makes that state
         // reusable at the next open.
         Ok((u64::from(hwm), hwm_offset))
+    }
+
+    /// What a snapshot taken now would describe: the index's revision and the
+    /// segments'.
+    ///
+    /// Two numbers, because two things can make a snapshot stale and neither
+    /// sees the other: the index moving, and a segment being retired or made.
+    fn revision(&self) -> (u64, u64) {
+        (
+            self.inner.index.borrow().revision(),
+            self.inner.layout_revision.get(),
+        )
+    }
+
+    /// Write a snapshot unless one already describes this exact state.
+    ///
+    /// For the periodic path, which runs whether or not anything happened. A
+    /// store that is being read and not written would otherwise rewrite the
+    /// same file for ever - and on a large index that file is not cheap.
+    ///
+    /// `None` means nothing had changed. An explicit
+    /// [`write_snapshot`](Self::write_snapshot) is a different request and
+    /// keeps its own contract: it always writes.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `write_snapshot` returns.
+    pub async fn write_snapshot_if_changed(&self) -> Result<Option<(u64, u64)>> {
+        if self.inner.snapshotted.get() == Some(self.revision()) {
+            return Ok(None);
+        }
+        self.write_snapshot().await.map(Some)
     }
 
     /// Where recovery started and what it replayed on top, when it seeded from
@@ -2523,20 +2615,22 @@ impl VLog {
             };
             let next = {
                 let index = self.inner.index.borrow();
-                crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
-                    let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
-                    used = used.saturating_add(padded);
-                    if rec.kind == RecordKind::Tombstone {
-                        tombs = tombs.saturating_add(padded);
-                        match index.get(rec.key) {
-                            // The key came back: this tombstone buries nothing.
-                            Some(_) => recoverable = true,
-                            None => tally.note_tombstone(rec.key, rec.ts, seg_id, off),
+                crate::scanning(|| {
+                    crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
+                        let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
+                        used = used.saturating_add(padded);
+                        if rec.kind == RecordKind::Tombstone {
+                            tombs = tombs.saturating_add(padded);
+                            match index.get(rec.key) {
+                                // The key came back: this tombstone buries nothing.
+                                Some(_) => recoverable = true,
+                                None => tally.note_tombstone(rec.key, rec.ts, seg_id, off),
+                            }
+                        } else if !index_points_at(&index, rec.key, seg_id, off) {
+                            recoverable = true;
                         }
-                    } else if !index_points_at(&index, rec.key, seg_id, off) {
-                        recoverable = true;
-                    }
-                    std::ops::ControlFlow::Continue(())
+                        std::ops::ControlFlow::Continue(())
+                    })
                 })
             };
             if next == offset {
@@ -2676,19 +2770,21 @@ impl VLog {
             };
             let next = {
                 let index = self.inner.index.borrow();
-                crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
-                    let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
-                    source_bytes = source_bytes.saturating_add(padded);
-                    if rec.kind == RecordKind::Tombstone {
-                        tombstones_seen += 1;
-                        tombstone_bytes = tombstone_bytes.saturating_add(padded);
-                        if index.get(rec.key).is_none() {
-                            tally.note_tombstone(rec.key, rec.ts, seg_id, off);
+                crate::scanning(|| {
+                    crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
+                        let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
+                        source_bytes = source_bytes.saturating_add(padded);
+                        if rec.kind == RecordKind::Tombstone {
+                            tombstones_seen += 1;
+                            tombstone_bytes = tombstone_bytes.saturating_add(padded);
+                            if index.get(rec.key).is_none() {
+                                tally.note_tombstone(rec.key, rec.ts, seg_id, off);
+                            }
+                        } else if !index_points_at(&index, rec.key, seg_id, off) {
+                            dead_data_seen = true;
                         }
-                    } else if !index_points_at(&index, rec.key, seg_id, off) {
-                        dead_data_seen = true;
-                    }
-                    std::ops::ControlFlow::Continue(())
+                        std::ops::ControlFlow::Continue(())
+                    })
                 })
             };
             if next == offset {
@@ -2735,15 +2831,17 @@ impl VLog {
                 };
                 let next = {
                     let index = self.inner.index.borrow();
-                    crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
-                        if rec.kind == RecordKind::Tombstone
-                            && !(index.get(rec.key).is_none()
-                                && tally.is_kept_tombstone(rec.key, rec.ts, seg_id, off))
-                        {
-                            a_tombstone_can_go = true;
-                            return std::ops::ControlFlow::Break(());
-                        }
-                        std::ops::ControlFlow::Continue(())
+                    crate::scanning(|| {
+                        crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
+                            if rec.kind == RecordKind::Tombstone
+                                && !(index.get(rec.key).is_none()
+                                    && tally.is_kept_tombstone(rec.key, rec.ts, seg_id, off))
+                            {
+                                a_tombstone_can_go = true;
+                                return std::ops::ControlFlow::Break(());
+                            }
+                            std::ops::ControlFlow::Continue(())
+                        })
                     })
                 };
                 if next == offset {
@@ -2774,19 +2872,21 @@ impl VLog {
             let mut movers: Vec<(u64, std::ops::Range<usize>)> = Vec::new();
             let next = {
                 let index = self.inner.index.borrow();
-                crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
-                    let padded = padded_record_size(rec.key.len(), rec.value.len());
-                    let moves = if rec.kind == RecordKind::Tombstone {
-                        index.get(rec.key).is_none()
-                            && tally.is_kept_tombstone(rec.key, rec.ts, seg_id, off)
-                    } else {
-                        index_points_at(&index, rec.key, seg_id, off)
-                    };
-                    if moves {
-                        let at = usize::try_from(off - offset).expect("inside the window");
-                        movers.push((off, at..at + padded));
-                    }
-                    std::ops::ControlFlow::Continue(())
+                crate::scanning(|| {
+                    crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
+                        let padded = padded_record_size(rec.key.len(), rec.value.len());
+                        let moves = if rec.kind == RecordKind::Tombstone {
+                            index.get(rec.key).is_none()
+                                && tally.is_kept_tombstone(rec.key, rec.ts, seg_id, off)
+                        } else {
+                            index_points_at(&index, rec.key, seg_id, off)
+                        };
+                        if moves {
+                            let at = usize::try_from(off - offset).expect("inside the window");
+                            movers.push((off, at..at + padded));
+                        }
+                        std::ops::ControlFlow::Continue(())
+                    })
                 })
             };
             if window.one_oversized_record && movers.len() == 1 {
@@ -2823,7 +2923,7 @@ impl VLog {
                     moved += batch_moved;
                     moved_bytes += batch_bytes;
                 }
-                drop(window);
+                crate::sections::timed(crate::sections::Section::Release, || drop(window));
             }
             if next == offset {
                 break;
@@ -2915,6 +3015,9 @@ impl VLog {
             .read_segments
             .borrow_mut()
             .retain(|s| s.id != seg_id);
+        self.inner
+            .layout_revision
+            .set(self.inner.layout_revision.get() + 1);
         // Any existing snapshot may reference the now-removed segment.
         let _ = snapshot::remove(&self.inner.dir);
         // The source is gone, so now the segment is finished and its dead
@@ -2964,8 +3067,10 @@ impl VLog {
                 let read = file.pread_sync(offset, &mut buf);
                 read.map(|n| {
                     buf.truncate(n);
+                    let held = crate::segment::records_len(&buf);
                     Window {
                         bytes: buf,
+                        held,
                         credit,
                         one_oversized_record: oversized,
                     }
@@ -2973,7 +3078,7 @@ impl VLog {
             })
             .await
             .map_err(|why| Error::Io(std::io::Error::other(why)))??;
-            tally.read(crate::segment::records_len(&read.bytes));
+            tally.read(read.held);
             if read.bytes.is_empty() {
                 return Ok(None);
             }
@@ -3015,18 +3120,14 @@ impl VLog {
                 // committer drops them, which is neither when this future ends
                 // nor when its caller does. Asking the budget again here, while
                 // the window is held, is what deadlocked four compactions.
-                let key = {
-                    let rec = crate::record::decode_record_ref(&window.bytes[range.clone()])?;
-                    rec.key
-                };
-                self.relocate_one(
-                    seg_id,
-                    offset,
-                    key,
-                    window.bytes[range].to_vec(),
-                    Arc::clone(&window.credit),
-                )
-                .await
+                let key = crate::sections::timed(crate::sections::Section::Decode, || {
+                    crate::record::decode_record_ref(&window.bytes[range.clone()]).map(|r| r.key)
+                })?;
+                let copy = crate::sections::timed(crate::sections::Section::Copy, || {
+                    window.bytes[range].to_vec()
+                });
+                self.relocate_one(seg_id, offset, key, copy, Arc::clone(&window.credit))
+                    .await
             })
             .buffer_unordered(RELOCATE_CONCURRENCY)
             .collect()
@@ -3069,7 +3170,9 @@ impl VLog {
         encoded: Vec<u8>,
         credit: Arc<crate::compaction_budget::Credit>,
     ) -> Result<Option<(u16, Arc<PlatformFile>, u32, bool)>> {
-        let kind = crate::record::decode_record_ref(&encoded)?.kind;
+        let kind = crate::sections::timed(crate::sections::Section::Decode, || {
+            crate::record::decode_record_ref(&encoded).map(|r| r.kind)
+        })?;
         if kind != RecordKind::Tombstone && !self.index_points_at(key, seg_id, offset) {
             return Ok(None);
         }
@@ -3096,18 +3199,20 @@ impl VLog {
         // `repoint` rather than `set`: the index already holds these key
         // bytes, and a key can be megabytes - copying it to hand it back would
         // be memory nobody budgeted for, held for the length of one call.
-        if self.index_points_at(key, seg_id, offset) {
-            let entry = IndexEntry {
-                fingerprint: fingerprint(key),
-                segment_id: nseg,
-                _pad: 0,
-                offset: noff,
-                size: npad,
-            };
-            if self.inner.index.borrow_mut().repoint(key, entry) {
-                self.inc_live(nseg, npad);
+        crate::sections::timed(crate::sections::Section::Index, || {
+            if self.index_points_at(key, seg_id, offset) {
+                let entry = IndexEntry {
+                    fingerprint: fingerprint(key),
+                    segment_id: nseg,
+                    _pad: 0,
+                    offset: noff,
+                    size: npad,
+                };
+                if self.inner.index.borrow_mut().repoint(key, entry) {
+                    self.inc_live(nseg, npad);
+                }
             }
-        }
+        });
         Ok(Some((nseg, dest_file, npad, true)))
     }
 
@@ -3307,7 +3412,7 @@ impl VLog {
         // loser). Re-check the fill under the lock: if a peer rotated while we
         // waited, the active is fresh and our record now fits, so there is
         // nothing to do.
-        let _rotating = self.inner.rotate_lock.lock().await;
+        let rotating = Arc::clone(&self.inner.rotate_lock).lock_owned().await;
         let needs = {
             let a = self.inner.active.borrow();
             occupied_bytes(&a.reserved, || a.committer.frontier()) + incoming
@@ -3322,39 +3427,72 @@ impl VLog {
             msg: "segment id overflow",
         })?;
         let path = segment_path(&self.inner.dir, new_id);
-        let pf = match PlatformFile::create(&path) {
-            Ok(file) => Arc::new(file),
-            // A rotation that was cancelled between creating this file and
-            // publishing it leaves the file behind: the id was chosen under
-            // this same lock, so the only writer that could have made it is
-            // that abandoned rotation. Adopt it - but only if it holds no
-            // record, because anything else means this id is a segment that
-            // was never retired, and reusing it would overwrite data.
-            Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists => {
-                let existing = PlatformFile::open(&path)?;
-                let used = scan_file(&existing, |_, _| {})?;
-                if used != 0 {
-                    return Err(Error::InvalidRecord {
-                        msg: "rotation target already holds records",
-                    });
+        let dir = self.inner.dir.clone();
+        let cap = self.inner.max_seg_size;
+        // Creating the file, preallocating it and fsyncing the directory are
+        // three blocking calls - about ten milliseconds together on an APFS
+        // volume - and they used to run on the thread that answers requests.
+        // Every request behind them waited for all three.
+        //
+        // The lock travels INTO the blocking work and comes back out with it.
+        // A caller cancelled mid-rotation leaves the preparation running, and
+        // that preparation still holds the lock until it is done: without
+        // that, the next rotation would choose the same id and adopt a file
+        // another thread was still preallocating.
+        // The directory's own lock goes with it. The rotation mutex only
+        // serialises rotations of THIS store; a store that is dropped while a
+        // preparation runs would otherwise let another process open the
+        // directory and rotate into the same id.
+        let store_lock = Arc::clone(&self.inner._lock);
+        let prepared = tokio::task::spawn_blocking(move || {
+            crate::failpoint::wait_at_rotation_prep();
+            let file = match PlatformFile::create(&path) {
+                Ok(file) => file,
+                // A rotation cancelled between creating this file and
+                // publishing it leaves the file behind: the id was chosen
+                // under this same lock, so the only writer that could have
+                // made it is that abandoned rotation. Adopt it - but only if
+                // it holds no record, because anything else means this id is a
+                // segment that was never retired, and reusing it would
+                // overwrite data.
+                Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing = PlatformFile::open(&path)?;
+                    let used = scan_file(&existing, |_, _| {})?;
+                    if used != 0 {
+                        return Err(std::io::Error::other(
+                            "rotation target already holds records",
+                        ));
+                    }
+                    existing
                 }
-                Arc::new(existing)
+                Err(why) => return Err(why),
+            };
+            // Fix the new segment's length at the rotation cap up front: later
+            // appends into it never change its length, so the Power tier can
+            // downgrade to fdatasync on Linux (see `PlatformFile::preallocate`).
+            // The old segment is deliberately left untouched (not truncated to
+            // its true used length) - shrinking it here would race a write
+            // that is still in flight through its own committer; the wasted
+            // tail is reclaimed whenever that segment is later compacted away.
+            file.preallocate_sync(cap)?;
+            // Keyed 0: a test arms this before the file it would name exists.
+            if crate::failpoint::reclaim_hit(crate::failpoint::ReclaimFailpoint::RotationSync, 0) {
+                return Err(std::io::Error::other("rotation failpoint: sync refused"));
             }
-            Err(why) => return Err(why.into()),
-        };
-        // Fix the new segment's length at the rotation cap up front: later
-        // appends into it never change its length, so the Power tier can
-        // downgrade to fdatasync on Linux (see `PlatformFile::preallocate`).
-        // The old segment is deliberately left untouched (not truncated to
-        // its true used length) - shrinking it here would race a write that
-        // is still in flight through its own committer; the wasted tail is
-        // reclaimed whenever that segment is later compacted away.
-        pf.preallocate_sync(self.inner.max_seg_size)?;
-        // Persist the new segment's directory entry before any Power-durable
-        // write lands in it. fsync of the file alone does not commit the dirent
-        // on ext4/APFS, so without this a just-rotated segment (and the acked
-        // record it holds) could vanish on power loss.
-        skeg_platform::sync_dir(&self.inner.dir)?;
+            // Persist the new segment's directory entry before any
+            // Power-durable write lands in it. fsync of the file alone does
+            // not commit the dirent on ext4/APFS, so without this a
+            // just-rotated segment (and the acked record it holds) could
+            // vanish on power loss.
+            skeg_platform::sync_dir(&dir)?;
+            Ok((file, rotating, store_lock))
+        })
+        .await
+        .map_err(|why| Error::Io(std::io::Error::other(why)))?;
+        // A preparation that failed publishes nothing: the active segment is
+        // the one it was, and the next append tries again.
+        let (pf, _rotating, _store_lock) = prepared?;
+        let pf = Arc::new(pf);
         skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogPreallocations);
         let committer = GroupCommitter::start(pf.clone(), 0).await;
         self.inner.read_segments.borrow_mut().push(ReadSegment {
@@ -3376,6 +3514,9 @@ impl VLog {
             reserved: Arc::new(AtomicU64::new(0)),
             committer,
         };
+        self.inner
+            .layout_revision
+            .set(self.inner.layout_revision.get() + 1);
         Ok(())
     }
 }
@@ -4259,6 +4400,544 @@ mod tests {
             "moving a record with a {} byte key peaked {peak}, above the \
              {ceiling} the budget, that record and its key allow",
             key.len()
+        );
+    }
+
+    /// A store that is filled one record to a segment, so the next write has
+    /// to rotate. Returns the value each record carries.
+    async fn store_that_rotates_on_every_write(dir: &std::path::Path) -> (VLog, Vec<u8>) {
+        let value = vec![4u8; 600 << 10];
+        let v = VLog::open_with_max_segment(dir, 1 << 20).await.unwrap();
+        v.set(b"first", &value, Durability::Relaxed).await.unwrap();
+        v.set(b"warm", b"value", Durability::Relaxed).await.unwrap();
+        (v, value)
+    }
+
+    /// While a rotation's preparation is parked, the store still answers.
+    ///
+    /// The gate is what makes this a proof rather than a race: the write is
+    /// stopped INSIDE the blocking preparation, and the read is served with it
+    /// still stopped there. A threshold on how long a poll took would be a
+    /// statement about this machine.
+    #[tokio::test]
+    #[ignore = "closes a process-wide rotation gate; run serially"]
+    // The gate is held across awaits on purpose: that is what parks the
+    // preparation while the rest of the test asks what the store can still
+    // do. One thread, one runtime, no other holder.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_read_is_answered_while_a_rotation_is_parked_in_its_preparation() {
+        let dir = TempDir::new().unwrap();
+        let (v, value) = store_that_rotates_on_every_write(dir.path()).await;
+        let before = skeg_telemetry::counter_value(skeg_telemetry::Counter::VlogPreallocations);
+        let entered = crate::failpoint::rotation_gate::entered();
+        let gate = crate::failpoint::rotation_gate::close();
+
+        let mut rotating = Box::pin(v.set(b"rotates", &value, Durability::Relaxed));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut spins = 0;
+        while crate::failpoint::rotation_gate::entered() == entered {
+            assert!(
+                std::future::Future::poll(rotating.as_mut(), &mut cx).is_pending(),
+                "the write finished without ever reaching the preparation"
+            );
+            tokio::task::yield_now().await;
+            spins += 1;
+            assert!(spins < 100_000, "the preparation never reached the gate");
+        }
+        // Parked in the preparation, and the store answers anyway.
+        assert_eq!(
+            v.get(b"warm").await.unwrap().as_deref(),
+            Some(b"value".as_slice()),
+            "a read waited for a rotation parked in its preparation"
+        );
+        drop(gate);
+        rotating.await.unwrap();
+        assert!(
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::VlogPreallocations) > before,
+            "the write under test has to have rotated"
+        );
+    }
+
+    /// A caller that walks away while the preparation is parked leaves it
+    /// running, and the next rotation waits for it rather than adopting a file
+    /// that is still being made.
+    #[tokio::test]
+    #[ignore = "closes a process-wide rotation gate; run serially"]
+    // The gate is held across awaits on purpose: that is what parks the
+    // preparation while the rest of the test asks what the store can still
+    // do. One thread, one runtime, no other holder.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_rotation_cancelled_while_parked_does_not_collide_with_the_next_one() {
+        let dir = TempDir::new().unwrap();
+        let (v, value) = store_that_rotates_on_every_write(dir.path()).await;
+        let entered = crate::failpoint::rotation_gate::entered();
+        let gate = crate::failpoint::rotation_gate::close();
+        {
+            let mut rotating = Box::pin(v.set(b"abandoned", &value, Durability::Relaxed));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut spins = 0;
+            while crate::failpoint::rotation_gate::entered() == entered {
+                assert!(std::future::Future::poll(rotating.as_mut(), &mut cx).is_pending());
+                tokio::task::yield_now().await;
+                spins += 1;
+                assert!(spins < 100_000, "the preparation never reached the gate");
+            }
+        }
+        // The abandoned preparation is still parked, and still holds the
+        // rotation lock. A second rotation must wait for it: not merely
+        // succeed afterwards, but not even reach its own preparation.
+        let entered_before_second = crate::failpoint::rotation_gate::entered();
+        let mut second = Box::pin(v.set(b"after", &value, Durability::Relaxed));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..1_000 {
+            assert!(
+                std::future::Future::poll(second.as_mut(), &mut cx).is_pending(),
+                "the second rotation ran while the first was still preparing"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            crate::failpoint::rotation_gate::entered(),
+            entered_before_second,
+            "a second preparation started while the first one was still going"
+        );
+
+        drop(gate);
+        second.await.unwrap();
+        assert_eq!(
+            v.get(b"after").await.unwrap().as_deref(),
+            Some(value.as_slice()),
+            "the write after a cancelled rotation must land"
+        );
+        v.flush().await.unwrap();
+        drop(v);
+        let reopened = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.get(b"after").await.unwrap().as_deref(),
+            Some(value.as_slice()),
+            "and must still be there after a reopen"
+        );
+    }
+
+    /// An open waits for a directory lock that is on its way out.
+    #[tokio::test]
+    async fn an_open_waits_for_a_lock_that_is_released() {
+        let dir = TempDir::new().unwrap();
+        VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        let held = skeg_platform::DirLock::acquire_exclusive(dir.path()).unwrap();
+        let path = dir.path().to_path_buf();
+        let opening = tokio::spawn(async move { VLog::open(&path).await.map(|_| ()) });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(held);
+        opening
+            .await
+            .unwrap()
+            .expect("the lock was released well inside the wait");
+    }
+
+    /// And reports the conflict it found when the lock does not come free.
+    ///
+    /// That it stops AT the deadline, and does not retry after a late
+    /// wake-up, is `dir_lock_retry`'s own test: a stopwatch here would be a
+    /// statement about this machine's scheduler.
+    #[tokio::test]
+    async fn an_open_reports_a_lock_it_could_not_take() {
+        let dir = TempDir::new().unwrap();
+        VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        let _held = skeg_platform::DirLock::acquire_exclusive(dir.path()).unwrap();
+        let Err(Error::Io(why)) = VLog::open(dir.path()).await else {
+            panic!("a locked directory must be refused");
+        };
+        assert_eq!(why.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// A failure that is not contention is returned as it is.
+    ///
+    /// That it is returned WITHOUT waiting is `dir_lock_retry`'s test; what
+    /// this one adds is that a real open takes that path at all.
+    #[tokio::test]
+    async fn an_open_does_not_retry_a_failure_that_is_not_contention() {
+        let dir = TempDir::new().unwrap();
+        VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        let lock_file = dir.path().join(skeg_platform::LOCK_FILE);
+        let mode = std::fs::metadata(&lock_file).unwrap().permissions();
+        let mut sealed = mode.clone();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut sealed, 0o000);
+        std::fs::set_permissions(&lock_file, sealed).unwrap();
+        // Root ignores the mode, and a container often runs as root: if the
+        // file is still readable there is no failure here to observe, and
+        // pretending otherwise would make this test lie on that machine.
+        let sealed_for_real = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_file)
+            .is_err();
+
+        let refused = VLog::open(dir.path()).await;
+        std::fs::set_permissions(&lock_file, mode).unwrap();
+        if sealed_for_real {
+            let Err(Error::Io(why)) = refused else {
+                panic!("a lock it cannot open is an error");
+            };
+            assert_ne!(
+                why.kind(),
+                std::io::ErrorKind::WouldBlock,
+                "this is not contention and must not be reported as it"
+            );
+        }
+    }
+
+    /// The periodic path writes when something changed, and only then.
+    ///
+    /// Every mutator is asked in turn, because "nothing changed" has to be
+    /// wrong for every way of changing something - one that forgets to say so
+    /// leaves a snapshot describing a store that has moved on.
+    #[tokio::test]
+    async fn a_periodic_snapshot_writes_once_per_change() {
+        let dir = TempDir::new().unwrap();
+        let value = [1u8; 256 << 10];
+        let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_some(),
+            "the first snapshot has nothing to compare against"
+        );
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_none(),
+            "nothing changed and it wrote anyway"
+        );
+
+        // A write.
+        v.set(b"one", b"v", Durability::Relaxed).await.unwrap();
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_some(),
+            "a set left the snapshot describing the store before it"
+        );
+        assert!(v.write_snapshot_if_changed().await.unwrap().is_none());
+
+        // A batch.
+        v.set_many(&[(b"two".as_slice(), b"v".as_slice())], Durability::Relaxed)
+            .await
+            .unwrap();
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_some(),
+            "a batch left the snapshot behind"
+        );
+
+        // A delete.
+        assert!(v.del(b"one", Durability::Relaxed).await.unwrap());
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_some(),
+            "a delete left the snapshot behind"
+        );
+
+        // A rotation, and then a compaction that retires a segment: neither
+        // moves the index by itself, and both make a snapshot stale.
+        for i in 0..6u32 {
+            v.set(format!("k{i}").as_bytes(), &value, Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_some(),
+            "rotations left the snapshot behind"
+        );
+        for i in 0..6u32 {
+            v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        v.write_snapshot_if_changed().await.unwrap();
+        let target = list_segments(dir.path()).unwrap()[0];
+        v.compact_segment(target).await.unwrap();
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_some(),
+            "a compaction retired a segment and the snapshot still named it"
+        );
+    }
+
+    /// A segment can go without the index moving, and that still leaves a
+    /// snapshot describing a store that is not there.
+    ///
+    /// Compacting a segment whose every record is dead relocates nothing: the
+    /// index is untouched, the segment is unlinked - and the snapshot naming
+    /// it was deleted with it. A periodic pass that called this "no change"
+    /// would leave the store with no snapshot at all until someone wrote a
+    /// key, and the next open would read every segment.
+    #[tokio::test]
+    async fn a_segment_retired_without_touching_the_index_is_still_a_change() {
+        let dir = TempDir::new().unwrap();
+        let value = [2u8; 256 << 10];
+        let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        for i in 0..6u32 {
+            v.set(format!("k{i}").as_bytes(), &value, Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        // Every key of the first segment overwritten: it holds nothing live.
+        for i in 0..6u32 {
+            v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        v.write_snapshot_if_changed().await.unwrap();
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_none(),
+            "the store is settled before the compaction"
+        );
+
+        let target = list_segments(dir.path()).unwrap()[0];
+        let index_before = v.inner.index.borrow().revision();
+        let moved = v.compact_segment(target).await.unwrap();
+        assert_eq!(moved, 0, "this fixture has nothing to relocate");
+        assert_eq!(
+            v.inner.index.borrow().revision(),
+            index_before,
+            "and nothing to change in the index"
+        );
+        assert!(
+            !list_segments(dir.path()).unwrap().contains(&target),
+            "the segment has to be gone for this to be the case it is about"
+        );
+
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_some(),
+            "a segment was retired and the periodic pass called it no change"
+        );
+    }
+
+    /// A change that arrives while the snapshot is being written is the next
+    /// snapshot's, not this one's.
+    #[tokio::test]
+    async fn a_change_during_a_snapshot_stays_pending() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        v.set(b"before", b"v", Durability::Relaxed).await.unwrap();
+
+        // Drive the snapshot to the point where its state is captured and the
+        // file is still being written, then change the store.
+        let mut writing = Box::pin(v.write_snapshot());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::future::Future::poll(writing.as_mut(), &mut cx).is_pending(),
+            "the snapshot has to be in flight for this to mean anything"
+        );
+        v.set(b"during", b"v", Durability::Relaxed).await.unwrap();
+        writing.await.unwrap();
+
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_some(),
+            "the write that arrived mid-snapshot was counted as covered by it"
+        );
+    }
+
+    /// A snapshot that failed covers nothing.
+    #[tokio::test]
+    async fn a_failed_snapshot_does_not_mark_the_state_as_saved() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        v.set(b"k", b"v", Durability::Relaxed).await.unwrap();
+
+        {
+            let _armed = crate::snapshot::fail_after::bytes(dir.path(), 0);
+            assert!(v.write_snapshot().await.is_err(), "the write was refused");
+        }
+        assert!(
+            v.write_snapshot_if_changed().await.unwrap().is_some(),
+            "a snapshot that failed was taken for one that saved the state"
+        );
+    }
+
+    /// The two costs of a snapshot, apart: the capture and the writing.
+    ///
+    /// Streaming the file does not remove the copy of the index the capture
+    /// takes - that copy is what makes the snapshot an instant - so reporting
+    /// one number for both would credit the streaming with memory it never
+    /// touched. This measures them separately, on the same store.
+    #[tokio::test]
+    async fn a_snapshot_capture_and_its_writing_cost_their_own_bytes() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 64 << 20)
+            .await
+            .unwrap();
+        for i in 0..20_000u32 {
+            v.set(format!("k{i:06}").as_bytes(), b"v", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+
+        // The capture: every key copied out of the index, under the lock.
+        let before = crate::counting_allocator::live_bytes();
+        crate::counting_allocator::reset_peak();
+        let entries: Vec<(Vec<u8>, IndexEntry)> = {
+            let index = v.inner.index.borrow();
+            index.iter().map(|(k, e)| (k.to_vec(), *e)).collect()
+        };
+        let capture = crate::counting_allocator::peak_bytes() - before;
+
+        // The writing, with the capture already in hand.
+        let held = crate::counting_allocator::live_bytes();
+        crate::counting_allocator::reset_peak();
+        crate::snapshot::write(dir.path(), 1, 0, 0, &entries).unwrap();
+        let writing = crate::counting_allocator::peak_bytes() - held;
+
+        let file = std::fs::metadata(crate::snapshot::snapshot_path(dir.path()))
+            .unwrap()
+            .len();
+        println!(
+            "snapshot of {} entries: capture {capture} B, writing {writing} B, file {file} B",
+            entries.len()
+        );
+        assert!(
+            writing < capture / 4,
+            "writing peaked {writing} against a capture of {capture}: the file is \
+             still being built in memory"
+        );
+        assert!(
+            writing < isize::try_from(file).unwrap(),
+            "writing a {file} byte snapshot peaked {writing}"
+        );
+    }
+
+    /// A preparation that cannot be made durable publishes nothing, and the
+    /// store is exactly what it was: same active segment, same inventory.
+    #[tokio::test]
+    #[ignore = "arms a process-wide rotation failpoint; run serially"]
+    async fn a_rotation_that_cannot_sync_leaves_the_active_segment_alone() {
+        let dir = TempDir::new().unwrap();
+        let (v, value) = store_that_rotates_on_every_write(dir.path()).await;
+        let active_before = v.inner.active.borrow().id;
+        // The inventory as it is BEFORE the failure, to compare against.
+        let segments_before = {
+            let segs = v.inner.read_segments.borrow();
+            let mut ids: Vec<u16> = segs.iter().map(|s| s.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let on_disk_before = list_segments(dir.path()).unwrap();
+
+        crate::failpoint::arm_reclaim_at(crate::failpoint::ReclaimFailpoint::RotationSync, 0);
+        let refused = v.set(b"rotates", &value, Durability::Relaxed).await;
+        crate::failpoint::disarm_reclaim_at(crate::failpoint::ReclaimFailpoint::RotationSync, 0);
+        assert!(refused.is_err(), "the directory could not be made durable");
+
+        // Checked before anything else touches the store: a rotation that
+        // failed must not have moved the active segment, and must not have
+        // left its half-made one in the inventory.
+        assert_eq!(
+            v.inner.active.borrow().id,
+            active_before,
+            "a failed rotation published its segment anyway"
+        );
+        assert_eq!(
+            {
+                let segs = v.inner.read_segments.borrow();
+                let mut ids: Vec<u16> = segs.iter().map(|s| s.id).collect();
+                ids.sort_unstable();
+                ids
+            },
+            segments_before,
+            "the inventory changed under a rotation that failed"
+        );
+        for i in ["first", "warm"] {
+            assert!(
+                v.get(i.as_bytes()).await.unwrap().is_some(),
+                "{i} was lost by a rotation that failed"
+            );
+        }
+
+        v.set(b"later", &value, Durability::Relaxed).await.unwrap();
+        v.flush().await.unwrap();
+        drop(v);
+        let reopened = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.get(b"later").await.unwrap().as_deref(),
+            Some(value.as_slice()),
+            "the write after the failure must survive a reopen"
+        );
+        assert!(
+            list_segments(dir.path()).unwrap().len() >= on_disk_before.len(),
+            "a failed rotation must not have removed a segment"
+        );
+    }
+
+    /// The directory stays locked until the preparation finishes, even when
+    /// the store that started it is gone.
+    ///
+    /// Otherwise a second process opens the directory while a segment is still
+    /// being created and preallocated in it, and rotates into the same id.
+    #[tokio::test]
+    #[ignore = "closes a process-wide rotation gate; run serially"]
+    // The gate is held across awaits on purpose: that is what parks the
+    // preparation while the rest of the test asks what the store can still
+    // do. One thread, one runtime, no other holder.
+    #[allow(clippy::await_holding_lock)]
+    async fn the_directory_stays_locked_until_the_preparation_finishes() {
+        let dir = TempDir::new().unwrap();
+        let (v, value) = store_that_rotates_on_every_write(dir.path()).await;
+        let entered = crate::failpoint::rotation_gate::entered();
+        let gate = crate::failpoint::rotation_gate::close();
+        {
+            let mut rotating = Box::pin(v.set(b"abandoned", &value, Durability::Relaxed));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut spins = 0;
+            while crate::failpoint::rotation_gate::entered() == entered {
+                assert!(std::future::Future::poll(rotating.as_mut(), &mut cx).is_pending());
+                tokio::task::yield_now().await;
+                spins += 1;
+                assert!(spins < 100_000, "the preparation never reached the gate");
+            }
+        }
+        drop(v);
+        // The store is gone; the preparation is not.
+        assert!(
+            skeg_platform::DirLock::acquire_exclusive(dir.path()).is_err(),
+            "the directory was open to a second writer while a segment was \
+             still being made in it"
+        );
+        drop(gate);
+        // Once the preparation is done the directory is free, and the store
+        // opens and works.
+        let mut spins = 0;
+        while skeg_platform::DirLock::acquire_exclusive(dir.path()).is_err() {
+            tokio::task::yield_now().await;
+            spins += 1;
+            assert!(
+                spins < 100_000,
+                "the preparation never released the directory"
+            );
+        }
+        let reopened = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        reopened
+            .set(b"later", &value, Durability::Relaxed)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.get(b"later").await.unwrap().as_deref(),
+            Some(value.as_slice())
         );
     }
 

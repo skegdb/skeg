@@ -2734,8 +2734,15 @@ async fn snapshot_and_payload_indexes(
     shard_id: usize,
     written: &mut HashMap<String, (u64, u64)>,
 ) {
-    let stamp = match vlog.write_snapshot().await {
-        Ok(s) => s,
+    // The periodic pass, so it asks whether anything changed. A store being
+    // read and not written would otherwise rewrite the same file every
+    // interval, and on a large index that file is not cheap. Nothing changed
+    // in the log means nothing changed in what the payload indexes are built
+    // from either - their blobs are records in it - so this pass has nothing
+    // to do at all.
+    let stamp = match vlog.write_snapshot_if_changed().await {
+        Ok(Some(s)) => s,
+        Ok(None) => return,
         Err(e) => {
             error!("shard {shard_id}: snapshot failed: {e}");
             return;

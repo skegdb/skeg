@@ -21,10 +21,10 @@
 //!
 //! Written atomically: `index.snapshot.tmp` -> fsync -> rename.
 
-use std::io::Write as _;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crc32c::crc32c;
+use crc32c::{crc32c, crc32c_append};
 
 use crate::index::IndexEntry;
 
@@ -71,24 +71,83 @@ pub fn encode(
     max_ts: u64,
     entries: &[(Vec<u8>, IndexEntry)],
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(HEADER_LEN + entries.len() * 32 + 4);
-    buf.extend_from_slice(&MAGIC.to_le_bytes());
-    buf.push(VERSION);
-    buf.extend_from_slice(&hwm.to_le_bytes());
-    buf.extend_from_slice(&hwm_offset.to_le_bytes());
-    buf.extend_from_slice(&max_ts.to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    let mut out = Vec::with_capacity(HEADER_LEN + entries.len() * 32 + 4);
+    // Infallible: a `Vec` never refuses bytes.
+    stream(&mut out, hwm, hwm_offset, max_ts, entries).expect("a Vec accepts every write");
+    out
+}
+
+/// How much of a snapshot is held in memory while it is written.
+///
+/// The whole file used to be: twenty thousand keys of 128 bytes built a five
+/// megabyte buffer before a single byte reached the disk, and the number grew
+/// with the store. What has to be held is a buffer, and a buffer does not have
+/// to be the file.
+const STREAM_BUFFER: usize = 64 << 10;
+
+/// Write the snapshot to `out`, holding [`STREAM_BUFFER`] bytes at a time.
+///
+/// The bytes are exactly [`encode`]'s - it is this function - and the CRC is
+/// carried forward over them as they go, rather than computed over a copy of
+/// the file that had to exist first.
+///
+/// # Errors
+///
+/// Whatever `out` returns. A failed write leaves the snapshot unwritten: the
+/// caller is writing to a temporary file that is only renamed on success.
+pub fn stream<W: Write>(
+    out: &mut W,
+    hwm: u16,
+    hwm_offset: u64,
+    max_ts: u64,
+    entries: &[(Vec<u8>, IndexEntry)],
+) -> std::io::Result<()> {
+    let mut buf: Vec<u8> = Vec::with_capacity(STREAM_BUFFER);
+    let mut crc = 0u32;
+
+    // Bytes go in as much as there is room for, and what is full leaves. A
+    // field is not an amount of room: a key can be megabytes, and copying it
+    // whole before asking would make the buffer as large as the largest key -
+    // which is the thing this exists to avoid. `clear` keeps the capacity, so
+    // one oversized copy would stay for the rest of the file.
+    let feed = |buf: &mut Vec<u8>, crc: &mut u32, out: &mut W, mut data: &[u8]| {
+        while !data.is_empty() {
+            let room = STREAM_BUFFER - buf.len();
+            let take = room.min(data.len());
+            buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if buf.len() == STREAM_BUFFER {
+                *crc = crc32c_append(*crc, buf);
+                out.write_all(buf)?;
+                buf.clear();
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    };
+
+    feed(&mut buf, &mut crc, out, &MAGIC.to_le_bytes())?;
+    feed(&mut buf, &mut crc, out, &[VERSION])?;
+    feed(&mut buf, &mut crc, out, &hwm.to_le_bytes())?;
+    feed(&mut buf, &mut crc, out, &hwm_offset.to_le_bytes())?;
+    feed(&mut buf, &mut crc, out, &max_ts.to_le_bytes())?;
+    feed(
+        &mut buf,
+        &mut crc,
+        out,
+        &(entries.len() as u32).to_le_bytes(),
+    )?;
     for (key, e) in entries {
-        buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
-        buf.extend_from_slice(key);
-        buf.extend_from_slice(&e.fingerprint.to_le_bytes());
-        buf.extend_from_slice(&e.segment_id.to_le_bytes());
-        buf.extend_from_slice(&e.offset.to_le_bytes());
-        buf.extend_from_slice(&e.size.to_le_bytes());
+        feed(&mut buf, &mut crc, out, &(key.len() as u32).to_le_bytes())?;
+        feed(&mut buf, &mut crc, out, key)?;
+        feed(&mut buf, &mut crc, out, &e.fingerprint.to_le_bytes())?;
+        feed(&mut buf, &mut crc, out, &e.segment_id.to_le_bytes())?;
+        feed(&mut buf, &mut crc, out, &e.offset.to_le_bytes())?;
+        feed(&mut buf, &mut crc, out, &e.size.to_le_bytes())?;
     }
-    let crc = crc32c(&buf);
-    buf.extend_from_slice(&crc.to_le_bytes());
-    buf
+    crc = crc32c_append(crc, &buf);
+    out.write_all(&buf)?;
+    // The CRC covers everything before it, and nothing covers the CRC.
+    out.write_all(&crc.to_le_bytes())
 }
 
 /// Decode a snapshot buffer. Returns `None` if the buffer is malformed,
@@ -165,6 +224,100 @@ pub fn decode(buf: &[u8]) -> Option<Snapshot> {
 /// # Errors
 ///
 /// Returns an IO error if the file cannot be written.
+/// Make a snapshot write to one directory fail once it has written `bytes`.
+///
+/// A temporary file that cannot even be opened proves nothing about a snapshot
+/// half on disk: the interesting failure is the one that arrives with bytes
+/// already written, and this is how a test arranges it.
+///
+/// Armed against the DIRECTORY being written, not the process: a snapshot is
+/// written from a blocking worker, so a thread-local would miss it, and a
+/// single global would fail every other store in the process - including the
+/// ones another test is using at that moment.
+#[cfg(any(test, feature = "failpoints"))]
+pub mod fail_after {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static ARMED: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+
+    /// Arm the failure for `dir`; it disarms when the guard drops.
+    pub fn bytes(dir: &Path, after: usize) -> Armed {
+        let mut armed = ARMED
+            .lock()
+            .expect("the snapshot failpoint is not poisoned");
+        armed
+            .get_or_insert_with(HashMap::new)
+            .insert(dir.to_path_buf(), after);
+        Armed {
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    pub struct Armed {
+        dir: PathBuf,
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            if let Ok(mut armed) = ARMED.lock()
+                && let Some(map) = armed.as_mut()
+            {
+                map.remove(&self.dir);
+            }
+        }
+    }
+
+    /// What `dir`'s next write is allowed to put on disk.
+    pub(super) fn limit_for(dir: &Path) -> usize {
+        ARMED
+            .lock()
+            .ok()
+            .and_then(|armed| armed.as_ref().and_then(|map| map.get(dir).copied()))
+            .unwrap_or(usize::MAX)
+    }
+}
+
+/// A writer that refuses once it has passed its limit, having written
+/// everything up to it.
+struct Limited<W> {
+    inner: W,
+    left: usize,
+}
+
+impl<W: Write> Write for Limited<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Err(std::io::Error::other("snapshot write limit reached"));
+        }
+        // Spend what the writer took, after it took it. Charging for the bytes
+        // offered would make the limit depend on how the caller happened to
+        // split them - four bytes would not fit in four if they arrived one at
+        // a time - and an error would consume credit for bytes nobody wrote.
+        let offered = data.len().min(self.left);
+        let written = self.inner.write(&data[..offered])?;
+        self.left -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_limit(dir: &Path) -> usize {
+    #[cfg(any(test, feature = "failpoints"))]
+    {
+        fail_after::limit_for(dir)
+    }
+    #[cfg(not(any(test, feature = "failpoints")))]
+    {
+        let _ = dir;
+        usize::MAX
+    }
+}
+
 pub fn write(
     dir: &Path,
     hwm: u16,
@@ -172,7 +325,6 @@ pub fn write(
     max_ts: u64,
     entries: &[(Vec<u8>, IndexEntry)],
 ) -> std::io::Result<()> {
-    let buf = encode(hwm, hwm_offset, max_ts, entries);
     let tmp = snapshot_tmp_path(dir);
     {
         // The snapshot holds tenant key names and fingerprints; create it
@@ -184,9 +336,15 @@ pub fn write(
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&buf)?;
-        f.sync_all()?;
+        let f = opts.open(&tmp)?;
+        // Straight to the file, a buffer at a time: the snapshot of a large
+        // store is larger than anything this should hold at once.
+        let mut f = Limited {
+            inner: f,
+            left: write_limit(dir),
+        };
+        stream(&mut f, hwm, hwm_offset, max_ts, entries)?;
+        f.inner.sync_all()?;
     }
     std::fs::rename(&tmp, snapshot_path(dir))?;
     // Persist the rename so the snapshot is not lost on power failure.
@@ -218,9 +376,240 @@ pub fn remove(dir: &Path) -> std::io::Result<()> {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "snapshot_audit_tests.rs"]
+mod audit_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn audit_snapshot_failure_does_not_reach_an_unrelated_writer() {
+        let armed_dir = TempDir::new().unwrap();
+        let _armed = fail_after::bytes(armed_dir.path(), 0);
+        let result = std::thread::spawn(|| {
+            let dir = TempDir::new().unwrap();
+            write(dir.path(), 1, 0, 0, &[])
+        })
+        .join()
+        .unwrap();
+        assert!(
+            result.is_ok(),
+            "an unrelated snapshot inherited the failpoint: {result:?}"
+        );
+    }
+
+    #[test]
+    fn audit_write_limit_counts_only_bytes_accepted_by_a_short_writer() {
+        struct Short;
+        impl Write for Short {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len().min(1))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Limited {
+            inner: Short,
+            left: 4,
+        };
+        assert!(
+            writer.write_all(b"abcd").is_ok(),
+            "four accepted bytes must fit a four-byte limit"
+        );
+    }
+
+    /// The file on disk is the bytes `encode` describes, at every shape that
+    /// could put a boundary in a different place.
+    #[test]
+    fn what_is_written_is_what_the_format_says() {
+        let shapes: Vec<Vec<(Vec<u8>, IndexEntry)>> = vec![
+            // Empty.
+            Vec::new(),
+            // One key of a few bytes.
+            vec![(b"k".to_vec(), entry(1, 128))],
+            // A key larger than the whole buffer.
+            vec![(vec![b'k'; STREAM_BUFFER * 3], entry(2, 256))],
+            // Enough small keys to cross the buffer boundary many times, and
+            // to land a record across one.
+            (0..4_000u32)
+                .map(|i| (format!("key-{i:09}").into_bytes(), entry(3, i * 128)))
+                .collect(),
+        ];
+        for entries in shapes {
+            let dir = TempDir::new().unwrap();
+            write(dir.path(), 7, 4096, 99, &entries).unwrap();
+            let on_disk = std::fs::read(snapshot_path(dir.path())).unwrap();
+            assert_eq!(
+                on_disk,
+                encode(7, 4096, 99, &entries),
+                "{} entries wrote something other than the format",
+                entries.len()
+            );
+            let back = decode(&on_disk).expect("and it decodes");
+            assert_eq!(back.entries.len(), entries.len());
+        }
+    }
+
+    /// Writing the snapshot holds a buffer, not the snapshot.
+    #[test]
+    fn writing_a_snapshot_holds_a_buffer_and_not_the_file() {
+        let entries: Vec<(Vec<u8>, IndexEntry)> = (0..20_000u32)
+            .map(|i| (vec![b'k'; 128], entry(1, i * 128)))
+            .collect();
+        let mut sink = std::io::sink();
+
+        let before = crate::counting_allocator::live_bytes();
+        crate::counting_allocator::reset_peak();
+        stream(&mut sink, 1, 0, 0, &entries).unwrap();
+        let peak = crate::counting_allocator::peak_bytes() - before;
+
+        let file_would_be = encode(1, 0, 0, &entries).len();
+        println!("snapshot peak: {peak} for a {file_would_be} byte snapshot");
+        assert!(
+            peak < isize::try_from(STREAM_BUFFER * 4).unwrap(),
+            "writing a {file_would_be} byte snapshot peaked {peak}, which is the \
+             file and not a buffer"
+        );
+    }
+
+    /// A large key is already owned by the capture; streaming must not copy
+    /// it whole into a second allocation before flushing the buffer.
+    #[test]
+    fn audit_streaming_a_large_key_keeps_the_same_buffer_bound() {
+        let entries = vec![(vec![b'k'; 8 << 20], entry(1, 128))];
+        let before = crate::counting_allocator::live_bytes();
+        crate::counting_allocator::reset_peak();
+        stream(&mut std::io::sink(), 1, 0, 0, &entries).unwrap();
+        let peak = crate::counting_allocator::peak_bytes() - before;
+        assert!(
+            peak < isize::try_from(STREAM_BUFFER * 4).unwrap(),
+            "streaming one large key allocated {peak} bytes beyond the capture; \
+             the buffer must not grow with the key"
+        );
+    }
+
+    /// The format, written out by hand, against what the code produces.
+    ///
+    /// Comparing `write` with `encode` proves they agree with each other -
+    /// they are the same function now - not that either still writes the
+    /// format the files already on disk are in.
+    #[test]
+    fn the_bytes_are_the_format_a_reader_expects() {
+        let entries = vec![
+            (b"alpha".to_vec(), entry(3, 256)),
+            (b"".to_vec(), entry(9, 128)),
+        ];
+        let mut want: Vec<u8> = Vec::new();
+        want.extend_from_slice(&MAGIC.to_le_bytes());
+        want.push(VERSION);
+        want.extend_from_slice(&7u16.to_le_bytes());
+        want.extend_from_slice(&4096u64.to_le_bytes());
+        want.extend_from_slice(&99u64.to_le_bytes());
+        want.extend_from_slice(&2u32.to_le_bytes());
+        for (key, e) in &entries {
+            want.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            want.extend_from_slice(key);
+            want.extend_from_slice(&e.fingerprint.to_le_bytes());
+            want.extend_from_slice(&e.segment_id.to_le_bytes());
+            want.extend_from_slice(&e.offset.to_le_bytes());
+            want.extend_from_slice(&e.size.to_le_bytes());
+        }
+        want.extend_from_slice(&crc32c(&want).to_le_bytes());
+
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), 7, 4096, 99, &entries).unwrap();
+        let on_disk = std::fs::read(snapshot_path(dir.path())).unwrap();
+        assert_eq!(on_disk, want, "the snapshot is no longer in the format");
+
+        // And every field comes back, not only how many.
+        let back = decode(&on_disk).expect("it decodes");
+        assert_eq!((back.hwm, back.hwm_offset, back.max_ts), (7, 4096, 99));
+        assert_eq!(back.entries.len(), entries.len());
+        for ((got_key, got), (key, want)) in back.entries.iter().zip(&entries) {
+            assert_eq!(got_key, key);
+            assert_eq!(got.fingerprint, want.fingerprint);
+            assert_eq!(got.segment_id, want.segment_id);
+            assert_eq!(got.offset, want.offset);
+            assert_eq!(got.size, want.size);
+        }
+    }
+
+    /// A writer that refuses says so, and nothing is left claiming to be a
+    /// snapshot.
+    #[test]
+    fn a_writer_that_fails_leaves_no_snapshot() {
+        struct Refuses {
+            after: usize,
+            written: usize,
+        }
+        impl Write for Refuses {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                // Counted only when accepted: adding the refused bytes would
+                // let a writer that never wrote anything claim it had.
+                if self.written + data.len() > self.after {
+                    return Err(std::io::Error::other("the disk said no"));
+                }
+                self.written += data.len();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let entries: Vec<(Vec<u8>, IndexEntry)> = (0..4_000u32)
+            .map(|i| (format!("key-{i:09}").into_bytes(), entry(1, i * 128)))
+            .collect();
+        // Refuses only after a buffer has already gone out: a failure at the
+        // first byte would say nothing about a partly written file.
+        let mut refusing = Refuses {
+            after: STREAM_BUFFER,
+            written: 0,
+        };
+        let refused = stream(&mut refusing, 1, 0, 0, &entries);
+        assert!(
+            refused.is_err(),
+            "the writer refused and it was not reported"
+        );
+        assert_eq!(
+            refusing.written, STREAM_BUFFER,
+            "a whole buffer has to have been accepted before the refusal, or \
+             this proves nothing about a half-written file"
+        );
+
+        // And through the file path, with bytes actually on disk before the
+        // failure: that is the case a snapshot could be published half
+        // written, and the one an open temporary file cannot stand in for.
+        let dir = TempDir::new().unwrap();
+        let good: Vec<(Vec<u8>, IndexEntry)> = vec![(b"kept".to_vec(), entry(5, 640))];
+        write(dir.path(), 5, 640, 11, &good).unwrap();
+        let before = std::fs::read(snapshot_path(dir.path())).unwrap();
+
+        {
+            let _armed = fail_after::bytes(dir.path(), STREAM_BUFFER);
+            assert!(
+                write(dir.path(), 1, 0, 0, &entries).is_err(),
+                "the write was supposed to fail once it had written a buffer"
+            );
+        }
+        let half = std::fs::metadata(snapshot_tmp_path(dir.path()))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(
+            half >= STREAM_BUFFER as u64,
+            "the temporary file holds {half} bytes: the failure did not come \
+             after a real write"
+        );
+        assert_eq!(
+            std::fs::read(snapshot_path(dir.path())).unwrap(),
+            before,
+            "a half-written snapshot was published over the one already there"
+        );
+        let back = decode(&before).expect("and it still reads");
+        assert_eq!(back.entries.len(), 1);
+    }
 
     fn entry(seg: u16, off: u32) -> IndexEntry {
         IndexEntry {

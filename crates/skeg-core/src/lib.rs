@@ -3,7 +3,188 @@
 //! `skeg-core` - vLog, index, compaction, cache, group commit.
 
 pub mod cache;
+/// Where maintenance spends a poll.
+///
+/// A poll that did not hand the executor back was doing something, and the
+/// engine's counters only say WHICH kinds of work it touched - not how much of
+/// the poll each one took. These are the synchronous stretches inside it,
+/// timed separately so a stall can be read as "half of it was walking records
+/// and a third was copying" instead of "a scan happened somewhere in it".
+///
+/// The sections are DISJOINT: entering one while another is running is a bug,
+/// not a nesting to be unpicked later, because the same nanoseconds would be
+/// counted twice and the shares would add up past the poll. What no section
+/// claims is residue, and residue is not evidence about any of them.
+///
+/// Per thread for attribution, and process-wide only as an aggregate: a
+/// maintenance on another shard finishing its own work between two readings
+/// would otherwise land in this poll's share. Two clock reads per section
+/// entered, and the sections are whole walks and whole copies, not records.
+///
+/// They measure elapsed time, which includes any moment the thread spent
+/// descheduled. They are not CPU measurements.
+pub mod sections {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// One kind of synchronous work inside a maintenance poll.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Section {
+        /// Walking the records of a window: decode and the index lookups that
+        /// decide what each one is.
+        Walk = 0,
+        /// Copying a record out of a window, to hand to the append path.
+        Copy = 1,
+        /// Pointing the index at a relocated record.
+        Index = 2,
+        /// Letting a window's buffer go.
+        Release = 3,
+        /// Reading a record's header and key out of the window, to decide and
+        /// to repoint with.
+        Decode = 4,
+        /// Counting the record bytes a window holds, for the receipt.
+        Count = 5,
+    }
+
+    const COUNT: usize = 6;
+
+    thread_local! {
+        static HERE: [Cell<u64>; COUNT] = const { [const { Cell::new(0) }; COUNT] };
+        /// The section this thread is inside, if any. Sections are disjoint,
+        /// so this is how one notices it has stopped being true.
+        static INSIDE: Cell<Option<Section>> = const { Cell::new(None) };
+    }
+    static EVERYWHERE: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+
+    /// Nanoseconds this thread has spent in `section`. The number to attribute
+    /// a poll with: the poll ran here.
+    #[must_use]
+    pub fn nanos_on_this_thread(section: Section) -> u64 {
+        HERE.with(|here| here[section as usize].get())
+    }
+
+    /// Nanoseconds every thread has spent in `section`. An aggregate, not an
+    /// attribution.
+    #[must_use]
+    pub fn nanos_everywhere(section: Section) -> u64 {
+        EVERYWHERE[section as usize].load(Ordering::Acquire)
+    }
+
+    /// Run `work` as `section`, counting how long it took.
+    pub(crate) fn timed<T>(section: Section, work: impl FnOnce() -> T) -> T {
+        let _inside = Inside::enter(section);
+        work()
+    }
+
+    /// The section a thread is in, and the one it goes back to.
+    ///
+    /// A guard rather than a pair of statements: `work` can panic, and a
+    /// thread left marked as being inside a section would make every later
+    /// section on it look like an overlap - the assertion would fire on
+    /// innocent code, and the first thing anyone would do is delete it.
+    struct Inside {
+        outer: Option<Section>,
+        section: Section,
+        at: std::time::Instant,
+    }
+
+    impl Inside {
+        fn enter(section: Section) -> Self {
+            let outer = INSIDE.with(|inside| inside.replace(Some(section)));
+            debug_assert!(
+                outer.is_none(),
+                "{section:?} started inside {outer:?}: sections must not overlap, or \
+                 the same nanoseconds are counted twice"
+            );
+            Self {
+                outer,
+                section,
+                at: std::time::Instant::now(),
+            }
+        }
+    }
+
+    impl Drop for Inside {
+        fn drop(&mut self) {
+            let took = self.at.elapsed().as_nanos() as u64;
+            HERE.with(|here| {
+                let slot = &here[self.section as usize];
+                slot.set(slot.get() + took);
+            });
+            EVERYWHERE[self.section as usize].fetch_add(took, Ordering::AcqRel);
+            INSIDE.with(|inside| inside.set(self.outer));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A section whose work panics leaves the thread free of it.
+        #[test]
+        fn a_panic_does_not_leave_the_thread_inside_a_section() {
+            let panicked = std::panic::catch_unwind(|| {
+                timed(Section::Walk, || panic!("the work went wrong"));
+            });
+            assert!(panicked.is_err(), "the panic has to reach the caller");
+            assert_eq!(
+                INSIDE.with(Cell::get),
+                None,
+                "the thread is still marked as being inside a section"
+            );
+            // And the next section is not taken for an overlap.
+            timed(Section::Copy, || ());
+        }
+    }
+}
+
+/// Run `walk` as [`sections::Section::Walk`].
+pub(crate) fn scanning<T>(walk: impl FnOnce() -> T) -> T {
+    sections::timed(sections::Section::Walk, walk)
+}
+
+#[cfg(test)]
+mod section_tests {
+    /// One thread's walk is not another thread's. A poll is attributed with
+    /// the thread it ran on, and a maintenance finishing elsewhere between two
+    /// readings would otherwise be charged to it - enough, on a short poll, to
+    /// claim more than the whole poll was spent walking.
+    #[test]
+    fn a_walk_on_another_thread_is_not_charged_to_this_one() {
+        use super::sections::Section;
+        let here_before = super::sections::nanos_on_this_thread(Section::Walk);
+        let everywhere_before = super::sections::nanos_everywhere(Section::Walk);
+        std::thread::spawn(|| {
+            super::scanning(|| std::thread::sleep(std::time::Duration::from_millis(20)));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            super::sections::nanos_on_this_thread(Section::Walk),
+            here_before,
+            "another thread's walk landed in this thread's attribution"
+        );
+        assert!(
+            super::sections::nanos_everywhere(Section::Walk) >= everywhere_before + 15_000_000,
+            "the aggregate has to have seen it"
+        );
+    }
+
+    /// And this thread's walk is counted where it happened.
+    #[test]
+    fn a_walk_here_is_counted_here() {
+        use super::sections::Section;
+        let before = super::sections::nanos_on_this_thread(Section::Walk);
+        super::scanning(|| std::thread::sleep(std::time::Duration::from_millis(10)));
+        assert!(
+            super::sections::nanos_on_this_thread(Section::Walk) >= before + 8_000_000,
+            "a walk on this thread was not attributed to it"
+        );
+    }
+}
+
 pub(crate) mod compaction_budget;
+pub(crate) mod dir_lock_retry;
 pub mod failpoint;
 pub mod group_commit;
 pub mod index;

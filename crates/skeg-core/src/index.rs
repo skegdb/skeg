@@ -24,6 +24,9 @@ const _: () = assert!(std::mem::size_of::<IndexEntry>() == 16);
 /// In-RAM index mapping key bytes → `IndexEntry`.
 pub struct Index {
     map: AHashMap<Vec<u8>, IndexEntry>,
+    /// Changes made to this index, ever. A snapshot taken at one value
+    /// describes the index at that value and no other.
+    revision: u64,
 }
 
 impl Index {
@@ -32,6 +35,7 @@ impl Index {
     pub fn new() -> Self {
         Self {
             map: AHashMap::new(),
+            revision: 0,
         }
     }
 
@@ -46,6 +50,7 @@ impl Index {
     pub fn with_capacity(n: usize) -> Self {
         Self {
             map: AHashMap::with_capacity(n),
+            revision: 0,
         }
     }
 
@@ -57,12 +62,27 @@ impl Index {
     /// anonymous memory on a 620,000-key store under a 256 MiB budget.
     #[must_use]
     pub fn from_map(map: AHashMap<Vec<u8>, IndexEntry>) -> Self {
-        Self { map }
+        Self { map, revision: 0 }
     }
 
     /// Insert or overwrite entry for `key`.
     pub fn set(&mut self, key: Vec<u8>, entry: IndexEntry) {
+        self.changed();
         self.map.insert(key, entry);
+    }
+
+    /// How many times this index has changed.
+    ///
+    /// Counted here rather than at each call site: a snapshot is stale the
+    /// moment the index moves, and a mutator added later cannot forget to say
+    /// so if saying so is what changing it means.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn changed(&mut self) {
+        self.revision += 1;
     }
 
     /// Point an existing key at a new entry, without a second copy of the key.
@@ -77,6 +97,7 @@ impl Index {
         match self.map.get_mut(key) {
             Some(slot) => {
                 *slot = entry;
+                self.revision += 1;
                 true
             }
             None => false,
@@ -91,6 +112,7 @@ impl Index {
 
     /// Remove `key`. Returns `true` if it existed.
     pub fn remove(&mut self, key: &[u8]) -> bool {
+        self.changed();
         self.map.remove(key).is_some()
     }
 

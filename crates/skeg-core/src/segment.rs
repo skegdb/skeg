@@ -283,6 +283,74 @@ mod tests {
     /// `F_NOCACHE`, so a read per record is a trip to the device per record.
     /// Reading forward in chunks is what keeps a cold start proportional to
     /// the bytes on disk instead of to the number of keys in them.
+    /// What a window holds, counted at its four boundaries.
+    ///
+    /// The count decides the receipt, and it is taken on the thread that read
+    /// the window rather than the one answering requests - so the boundaries
+    /// have to be exactly what the walk that follows will find, or the receipt
+    /// and the work would describe different segments.
+    #[test]
+    fn a_count_stops_where_the_walk_stops() {
+        let one = encode_record(b"k", b"value", RecordKind::Scalar, 7);
+        let two = encode_record(b"other", b"value", RecordKind::Scalar, 8);
+        let whole = one.len() + two.len();
+
+        let mut both = one.clone();
+        both.extend_from_slice(&two);
+        assert_eq!(records_len(&both), whole as u64, "two whole records");
+
+        // Preallocated tail: zeros are not records.
+        let mut padded = both.clone();
+        padded.extend_from_slice(&[0u8; 4096]);
+        assert_eq!(
+            records_len(&padded),
+            whole as u64,
+            "the padding of a preallocated segment was counted as records"
+        );
+
+        // A record the buffer cut in half belongs to the next window.
+        let cut = &padded[..whole - 8];
+        assert_eq!(
+            records_len(cut),
+            one.len() as u64,
+            "a record cut by the end of the buffer was counted whole"
+        );
+
+        // A bad CRC ends the buffer, exactly as the walk ends there.
+        let mut corrupt = both.clone();
+        corrupt[one.len() + 30] ^= 0xff;
+        assert_eq!(
+            records_len(&corrupt),
+            one.len() as u64,
+            "a record that does not decode was counted"
+        );
+
+        // A length no segment could hold is not a length.
+        let mut absurd = both.clone();
+        absurd[one.len() + 16..one.len() + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            records_len(&absurd),
+            one.len() as u64,
+            "an implausible length was taken at face value"
+        );
+
+        // And the walk agrees, record for record - on the truncated buffer
+        // too, which is the one case where the count could have been read
+        // without asking whether the walk stops in the same place.
+        for buffer in [&both[..], &padded[..], cut, &corrupt[..], &absurd[..]] {
+            let mut walked = 0u64;
+            for_each_record_in(buffer, 0, |_, rec| {
+                walked += padded_record_size(rec.key.len(), rec.value.len()) as u64;
+                ControlFlow::Continue(())
+            });
+            assert_eq!(
+                walked,
+                records_len(buffer),
+                "the count and the walk disagree about this buffer"
+            );
+        }
+    }
+
     #[test]
     fn a_scan_reads_the_file_in_chunks_not_once_per_record() {
         let dir = TempDir::new().unwrap();

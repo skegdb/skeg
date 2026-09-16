@@ -82,6 +82,10 @@ pub enum ReclaimFailpoint {
     /// source removed while its relocations are only in the page cache is a
     /// crash away from losing them.
     DestinationSync,
+    /// The directory fsync that publishes a new segment's name, inside the
+    /// rotation's blocking preparation: the step whose failure must leave the
+    /// active segment exactly as it was, with nothing published.
+    RotationSync,
 }
 
 impl ReclaimFailpoint {
@@ -92,6 +96,7 @@ impl ReclaimFailpoint {
         match self {
             ReclaimFailpoint::SourceUnlink => 1 << 8,
             ReclaimFailpoint::DestinationSync => 1 << 9,
+            ReclaimFailpoint::RotationSync => 1 << 10,
         }
     }
 }
@@ -327,6 +332,47 @@ mod state {
                 .any(|e| e.bit == fp.bit() && e.key == key && e.fired)
         })
     }
+}
+
+/// A gate a test can close in front of a rotation's blocking preparation.
+///
+/// Parking the preparation is the only way to ask what the store can do WHILE
+/// a segment is being made: a timing threshold answers the same question with
+/// a number that belongs to one machine.
+#[cfg(any(test, feature = "failpoints"))]
+pub mod rotation_gate {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static GATE: Mutex<()> = Mutex::new(());
+    static ENTERED: AtomicU64 = AtomicU64::new(0);
+
+    /// Close the gate. The preparation stops at it until this is dropped.
+    pub fn close() -> std::sync::MutexGuard<'static, ()> {
+        GATE.lock().expect("the rotation gate is not poisoned")
+    }
+
+    /// How many preparations have reached the gate so far.
+    #[must_use]
+    pub fn entered() -> u64 {
+        ENTERED.load(Ordering::Acquire)
+    }
+
+    /// Called by the preparation itself, on its blocking thread.
+    pub(crate) fn pass() {
+        ENTERED.fetch_add(1, Ordering::AcqRel);
+        drop(GATE.lock().expect("the rotation gate is not poisoned"));
+    }
+}
+
+/// The rotation gate is open unless a test closed it.
+#[cfg(not(any(test, feature = "failpoints")))]
+pub(crate) fn wait_at_rotation_prep() {}
+
+/// Stop here while a test holds the gate.
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) fn wait_at_rotation_prep() {
+    rotation_gate::pass();
 }
 
 #[cfg(any(test, feature = "failpoints"))]
