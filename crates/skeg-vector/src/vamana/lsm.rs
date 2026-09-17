@@ -285,7 +285,7 @@ impl DiskVamanaIndex {
             match loc {
                 Self::LOC_DELTA => vectors.extend_from_slice(&self.delta[&id]),
                 Self::LOC_FLUSHING => vectors.extend_from_slice(&self.flushing[&id]),
-                seg => vectors.extend(self.read_vector(segs[seg], row)?),
+                seg => vectors.extend_from_slice(&self.read_vector(segs[seg], row)?),
             }
             ids.push(id);
             versions.push(version);

@@ -77,6 +77,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 pub use wal::PayloadRef;
@@ -1650,7 +1651,7 @@ fn open_segment(
             medoid,
             quant,
             vectors_file,
-            row_cache: new_row_cache(dim),
+            row_cache: new_row_cache(dim, n as usize, rerank_cache_budget()),
             entry_cache: new_entry_cache(),
         },
         dim,
@@ -1658,55 +1659,91 @@ fn open_segment(
     ))
 }
 
+mod row_cache_admission;
+
 /// One-probe direct-mapped row cache: slot = row % capacity, eviction is
 /// overwrite. No recency bookkeeping on purpose - the hit pattern this
 /// exists for is hub rows recurring across queries, which a direct map
 /// captures, and the miss path is exactly one probe over the disk read it
 /// was already going to do.
 struct RowSlotCache {
-    slots: Vec<Option<(VecId, Vec<f32>)>>,
+    slots: Vec<row_cache_admission::RowCacheSlot>,
 }
 
 impl RowSlotCache {
-    fn new(budget_bytes: usize, dim: usize) -> RowSlotCache {
-        let per_row = dim * 4 + std::mem::size_of::<Option<(VecId, Vec<f32>)>>();
-        let n = (budget_bytes / per_row).max(16);
-        RowSlotCache {
+    /// A cache that fits `budget_bytes`, or `None` when not one row does.
+    ///
+    /// The count is what the budget pays for and nothing more: a floor under
+    /// it - sixteen rows, as this had - is a floor under the MEMORY too, and
+    /// at a large dimension it walks straight through the ceiling. A
+    /// configured mebibyte bought 4,194,816 bytes at dimension 65,536,
+    /// because sixteen rows of that size is what sixteen rows cost.
+    ///
+    /// A budget too small for a single row buys no cache rather than one
+    /// slot of any size: the caller asked for a ceiling, and a cache that
+    /// cannot hold a row under it is not a smaller cache, it is none.
+    fn new(budget_bytes: usize, dim: usize) -> Option<RowSlotCache> {
+        let n = row_cache_admission::row_cache_slots(budget_bytes, dim);
+        (n > 0).then(|| RowSlotCache {
             slots: vec![None; n],
-        }
+        })
     }
 
-    fn get(&self, row: VecId) -> Option<Vec<f32>> {
+    /// The row, SHARED rather than copied: the caller borrows it to compute
+    /// one cosine, and a copy of four kilobytes for that was most of what a
+    /// hit cost. What the cache holds and what the reader holds are then the
+    /// same bytes, so a row outlives its eviction until the last reader is
+    /// done with it - which is what it did before too, as a separate copy.
+    fn get(&self, row: VecId) -> Option<Arc<Vec<f32>>> {
         match &self.slots[row as usize % self.slots.len()] {
-            Some((r, v)) if *r == row => Some(v.clone()),
+            Some((r, v)) if *r == row => Some(Arc::clone(v)),
             _ => None,
         }
     }
 
-    fn put(&mut self, row: VecId, v: Vec<f32>) {
+    fn put(&mut self, row: VecId, v: Arc<Vec<f32>>) {
         let n = self.slots.len();
         self.slots[row as usize % n] = Some((row, v));
     }
 }
 
+#[cfg(test)]
+mod cache_bench;
+#[cfg(test)]
+mod row_cache_audit;
+
 /// Per-segment re-rank cache budget. `SKEG_RERANK_CACHE_MB` (default 8) is
-/// megabytes per open segment; at dim 1024 the default holds ~2k rows per
+/// mebibytes per open segment; at dim 1024 the default holds ~2k rows per
 /// shard segment. `0` disables.
+///
+/// Read when a segment opens rather than once per process, which costs one
+/// environment lookup per open - a file was just opened, so it is not the
+/// expense there. Benchmarks inject budgets privately; they must not mutate
+/// the process environment after worker threads have started.
 fn rerank_cache_budget() -> usize {
-    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *B.get_or_init(|| {
-        std::env::var("SKEG_RERANK_CACHE_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(8)
-            * 1024
-            * 1024
-    })
+    let mib = std::env::var("SKEG_RERANK_CACHE_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8);
+    row_cache_admission::budget_bytes(mib)
 }
 
-fn new_row_cache(dim: usize) -> Option<std::sync::Mutex<RowSlotCache>> {
-    let b = rerank_cache_budget();
-    (b > 0).then(|| std::sync::Mutex::new(RowSlotCache::new(b, dim)))
+/// The row out of its shared handle, copying it only if someone else still
+/// holds it - which, for a read that no cache kept, is nobody.
+fn owned(row: Arc<Vec<f32>>) -> Vec<f32> {
+    Arc::try_unwrap(row).unwrap_or_else(|shared| (*shared).clone())
+}
+
+/// The segment's cache: what the budget pays for, but never more slots than
+/// the segment has rows.
+///
+/// A slot per row is already every row this segment can ever be asked for, so
+/// anything past that is memory that can only stay empty - and a configured
+/// size far beyond the corpus asked for an allocation the process cannot
+/// make, which aborts it at open rather than serving anything.
+fn new_row_cache(dim: usize, rows: usize, budget: usize) -> Option<std::sync::Mutex<RowSlotCache>> {
+    let all_rows = row_cache_admission::budget_for_rows(rows, dim);
+    RowSlotCache::new(budget.min(all_rows), dim).map(std::sync::Mutex::new)
 }
 
 /// Removes a partially-built maintenance directory on every early return or
@@ -3790,8 +3827,12 @@ impl DiskVamanaIndex {
         // stated the same rule in two places again - which is how they came to
         // disagree in the first place.
         match self.newest_location(id) {
-            Some((0, row)) => Ok(Some(self.read_vector(&self.base, row)?)),
-            Some((seg, row)) => Ok(Some(self.read_vector(&self.runs[seg - 1], row)?)),
+            // This hands a row to a caller that owns it, where the re-rank
+            // only borrows one to score it. Owning it need not mean copying
+            // it: a row no cache kept is held by nobody else, and `owned`
+            // takes it instead of duplicating it.
+            Some((0, row)) => Ok(Some(owned(self.read_vector(&self.base, row)?))),
+            Some((seg, row)) => Ok(Some(owned(self.read_vector(&self.runs[seg - 1], row)?))),
             None => Ok(None),
         }
     }
@@ -3814,7 +3855,7 @@ impl DiskVamanaIndex {
 
     /// Read one f32 vector from `vectors.bin` by positioned read, through the
     /// segment's row cache when one is configured.
-    fn read_vector(&self, seg: &Segment, id: VecId) -> io::Result<Vec<f32>> {
+    fn read_vector(&self, seg: &Segment, id: VecId) -> io::Result<Arc<Vec<f32>>> {
         if let Some(cache) = &seg.row_cache
             && let Some(v) = cache.lock().expect("row cache poisoned").get(id)
         {
@@ -3828,9 +3869,13 @@ impl DiskVamanaIndex {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
+        let v = Arc::new(v);
         if let Some(cache) = &seg.row_cache {
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::RerankCacheMisses);
-            cache.lock().expect("row cache poisoned").put(id, v.clone());
+            cache
+                .lock()
+                .expect("row cache poisoned")
+                .put(id, Arc::clone(&v));
         }
         Ok(v)
     }

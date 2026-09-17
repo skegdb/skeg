@@ -123,6 +123,11 @@ pub(crate) mod counting_allocator {
 
     thread_local! {
         static LIVE: Cell<isize> = const { Cell::new(0) };
+        /// Everything this thread has ever allocated, freed or not. A peak
+        /// cannot see a buffer that was released before the next one was
+        /// taken, so a copy made where one already ended is invisible to it
+        /// and plain in this.
+        static TOTAL: Cell<usize> = const { Cell::new(0) };
         /// The highest `LIVE` has been since the last reset. A measurement
         /// taken after the fact sees what a window KEPT, and a window that
         /// allocated a gigabyte and freed it before returning looks identical
@@ -130,6 +135,7 @@ pub(crate) mod counting_allocator {
         static PEAK: Cell<isize> = const { Cell::new(0) };
     }
 
+    #[cfg_attr(skeg_rerank_bench, allow(dead_code))]
     pub struct Counting;
 
     // SAFETY: every method forwards to `System` unchanged and only adds
@@ -158,7 +164,11 @@ pub(crate) mod counting_allocator {
         }
     }
 
+    #[cfg_attr(skeg_rerank_bench, allow(dead_code))]
     fn add(delta: isize) {
+        if delta > 0 {
+            let _ = TOTAL.try_with(|total| total.set(total.get() + delta as usize));
+        }
         // A thread that has already destroyed its locals is past counting.
         let _ = LIVE.try_with(|live| {
             let now = live.get() + delta;
@@ -175,6 +185,12 @@ pub(crate) mod counting_allocator {
     #[must_use]
     pub fn live_bytes() -> isize {
         LIVE.with(Cell::get)
+    }
+
+    /// Bytes this thread has ever allocated, whether or not they were freed.
+    #[must_use]
+    pub fn total_bytes() -> usize {
+        TOTAL.with(Cell::get)
     }
 
     /// Start a window: the peak follows what is live from here on.
@@ -221,6 +237,6 @@ pub(crate) mod counting_allocator {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(skeg_rerank_bench)))]
 #[global_allocator]
 static COUNTING: counting_allocator::Counting = counting_allocator::Counting;

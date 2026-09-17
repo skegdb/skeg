@@ -280,3 +280,11 @@ harness = false
 [[bench]]
 name = "visited_count"
 harness = false
+
+[[bench]]
+name = "index_memory"
+harness = false
+
+[[bench]]
+name = "rerank_cache_matrix"
+harness = false
