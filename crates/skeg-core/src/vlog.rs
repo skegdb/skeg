@@ -38,6 +38,7 @@ use crate::record::{Record, RecordKind, decode_record, encode_record, padded_rec
 use futures_util::stream::{self, StreamExt};
 
 use crate::segment::{MAX_SEGMENT_SIZE, list_segments, scan_file, scan_file_from, segment_path};
+use crate::segment_lookup::position_by_id;
 use crate::snapshot;
 use crate::{Error, Result};
 
@@ -181,6 +182,22 @@ struct ReadSegment {
     /// nothing" would hide its dead bytes for the life of the store - so
     /// until it has been read, it is always worth reading.
     verified: Cell<bool>,
+}
+
+/// `segs` is kept sorted ascending by id at every call site, so a lookup by
+/// id does not need to be linear.
+///
+/// The proof is in three places, not one, because any of them breaking the
+/// order would be silent until this assumed it: `list_segments` sorts the
+/// directory scan that seeds it at open; a new segment's id is the current
+/// active one's plus one, and the active segment is always `segs.last()`, so
+/// every `push` extends the order rather than just preserving it; and the one
+/// removal site uses `retain`, which drops entries without reordering what is
+/// kept. `segment_order_survives_push_and_retain` in this module's tests
+/// re-derives the invariant from those three operations rather than trusting
+/// the argument.
+fn segment_at(segs: &[ReadSegment], id: u16) -> Option<&ReadSegment> {
+    position_by_id(segs, id, |s| s.id).map(|at| &segs[at])
 }
 
 /// The currently-appended segment and its committer.
@@ -462,9 +479,7 @@ impl RecoveryWinners {
             self.hits += 1;
             return Ok(found);
         }
-        let file = segments
-            .iter()
-            .find(|s| s.id == entry.segment_id)
+        let file = segment_at(segments, entry.segment_id)
             .map(|s| &s.file)
             .ok_or(Error::InvalidRecord {
                 msg: "recovery lost the segment a winner lives in",
@@ -1311,7 +1326,7 @@ impl VLog {
                 tail_keys.insert(key);
             }
             for (id, used, tombs, read_in_full) in tail.counts {
-                if let Some(seg) = read_segments.iter().find(|s| s.id == id) {
+                if let Some(seg) = segment_at(&read_segments, id) {
                     seg.used.set(used);
                     seg.tombs.set(tombs);
                     seg.verified.set(read_in_full);
@@ -1402,7 +1417,7 @@ impl VLog {
 
         // Seed the per-segment live-bytes counters from the final index.
         for (_key, entry) in index.iter() {
-            if let Some(seg) = read_segments.iter().find(|s| s.id == entry.segment_id) {
+            if let Some(seg) = segment_at(&read_segments, entry.segment_id) {
                 seg.live.set(seg.live.get() + u64::from(entry.size));
             }
         }
@@ -1571,9 +1586,7 @@ impl VLog {
         }
         let file = {
             let segs = self.inner.read_segments.borrow();
-            segs.iter()
-                .find(|s| s.id == entry.segment_id)
-                .map(|s| s.file.clone())
+            segment_at(&segs, entry.segment_id).map(|s| s.file.clone())
         };
         let file = file.ok_or(Error::InvalidRecord {
             msg: "index references missing segment",
@@ -1623,9 +1636,7 @@ impl VLog {
         };
         let file = {
             let segs = self.inner.read_segments.borrow();
-            segs.iter()
-                .find(|s| s.id == entry.segment_id)
-                .map(|s| s.file.clone())
+            segment_at(&segs, entry.segment_id).map(|s| s.file.clone())
         };
         let file = file.ok_or(Error::InvalidRecord {
             msg: "index references missing segment",
@@ -2324,11 +2335,7 @@ impl VLog {
         let segs = self.inner.read_segments.borrow();
         self.reclaim_targets()
             .into_iter()
-            .filter_map(|id| {
-                segs.iter()
-                    .find(|s| s.id == id)
-                    .map(|s| (id, s.file.clone()))
-            })
+            .filter_map(|id| segment_at(&segs, id).map(|s| (id, s.file.clone())))
             .collect()
     }
 
@@ -2606,12 +2613,8 @@ impl VLog {
     /// cannot say. False only for a segment whose records this process has
     /// counted and found none among them.
     fn may_hold_a_tombstone(&self, seg_id: u16) -> bool {
-        self.inner
-            .read_segments
-            .borrow()
-            .iter()
-            .find(|s| s.id == seg_id)
-            .is_none_or(|s| !s.verified.get() || s.tombs.get() > 0)
+        let segs = self.inner.read_segments.borrow();
+        segment_at(&segs, seg_id).is_none_or(|s| !s.verified.get() || s.tombs.get() > 0)
     }
 
     /// Read one segment to learn what it holds, writing nothing.
@@ -2630,7 +2633,7 @@ impl VLog {
     async fn survey_segment(&self, seg_id: u16, tally: &mut ReclaimTally) -> Result<bool> {
         let file = {
             let segs = self.inner.read_segments.borrow();
-            segs.iter().find(|s| s.id == seg_id).map(|s| s.file.clone())
+            segment_at(&segs, seg_id).map(|s| s.file.clone())
         };
         let Some(file) = file else {
             return Ok(false); // already gone
@@ -2672,13 +2675,8 @@ impl VLog {
             }
             offset = next;
         }
-        if let Some(seg) = self
-            .inner
-            .read_segments
-            .borrow()
-            .iter()
-            .find(|s| s.id == seg_id)
-        {
+        let segs = self.inner.read_segments.borrow();
+        if let Some(seg) = segment_at(&segs, seg_id) {
             seg.used.set(used);
             seg.tombs.set(tombs);
             seg.verified.set(true);
@@ -2769,7 +2767,7 @@ impl VLog {
         }
         let file = {
             let segs = self.inner.read_segments.borrow();
-            segs.iter().find(|s| s.id == seg_id).map(|s| s.file.clone())
+            segment_at(&segs, seg_id).map(|s| s.file.clone())
         };
         let Some(file) = file else {
             return Ok(CompactionWork::default()); // already gone
@@ -2830,17 +2828,20 @@ impl VLog {
         // carried over from anywhere. A segment that came up unverified stops
         // being a candidate on every pass from here on, and one whose numbers
         // had drifted gets them back.
-        if let Some(seg) = self
-            .inner
-            .read_segments
-            .borrow()
-            .iter()
-            .find(|s| s.id == seg_id)
         {
-            seg.used.set(source_bytes);
-            seg.tombs.set(tombstone_bytes);
-            seg.verified.set(true);
+            let segs = self.inner.read_segments.borrow();
+            if let Some(seg) = segment_at(&segs, seg_id) {
+                seg.used.set(source_bytes);
+                seg.tombs.set(tombstone_bytes);
+                seg.verified.set(true);
+            }
         }
+        // The block above must release its borrow before the `retain` this
+        // function reaches further down: this survived unnoticed as long as
+        // the lookup was a `.borrow()` temporary living only for the `if let`
+        // - naming it `segs` as a local extends it to the end of the
+        // function, which is exactly what a later `borrow_mut` does not
+        // survive. Kept explicit rather than trusted to NLL a second time.
 
         // Nothing to recover, nothing to do. A segment whose every record is
         // still the live copy of its key would be read, written out again byte
@@ -3370,12 +3371,8 @@ impl VLog {
     /// Look up the currently-open file handle for `seg_id`, if the segment
     /// is still present in `read_segments`.
     fn segment_file(&self, seg_id: u16) -> Option<Arc<PlatformFile>> {
-        self.inner
-            .read_segments
-            .borrow()
-            .iter()
-            .find(|s| s.id == seg_id)
-            .map(|s| s.file.clone())
+        let segs = self.inner.read_segments.borrow();
+        segment_at(&segs, seg_id).map(|s| s.file.clone())
     }
 
     /// Record `bytes` appended to `seg_id`, and whether they are a
@@ -3383,13 +3380,8 @@ impl VLog {
     /// [`inc_live`](Self::inc_live) - which counts only the ones the index
     /// points at.
     fn inc_used(&self, seg_id: u16, bytes: u32, tombstone: bool) {
-        if let Some(s) = self
-            .inner
-            .read_segments
-            .borrow()
-            .iter()
-            .find(|s| s.id == seg_id)
-        {
+        let segs = self.inner.read_segments.borrow();
+        if let Some(s) = segment_at(&segs, seg_id) {
             s.used.set(s.used.get().saturating_add(u64::from(bytes)));
             if tombstone {
                 s.tombs.set(s.tombs.get().saturating_add(u64::from(bytes)));
@@ -3398,25 +3390,15 @@ impl VLog {
     }
 
     fn inc_live(&self, seg_id: u16, bytes: u32) {
-        if let Some(s) = self
-            .inner
-            .read_segments
-            .borrow()
-            .iter()
-            .find(|s| s.id == seg_id)
-        {
+        let segs = self.inner.read_segments.borrow();
+        if let Some(s) = segment_at(&segs, seg_id) {
             s.live.set(s.live.get() + u64::from(bytes));
         }
     }
 
     fn dec_live(&self, seg_id: u16, bytes: u32) {
-        if let Some(s) = self
-            .inner
-            .read_segments
-            .borrow()
-            .iter()
-            .find(|s| s.id == seg_id)
-        {
+        let segs = self.inner.read_segments.borrow();
+        if let Some(s) = segment_at(&segs, seg_id) {
             s.live.set(s.live.get().saturating_sub(u64::from(bytes)));
         }
     }
@@ -7089,11 +7071,8 @@ mod tests {
     /// The open file of segment `id`, so a test can arm a failpoint keyed on
     /// it.
     fn segment_file_of(v: &VLog, id: u16) -> Arc<PlatformFile> {
-        v.inner
-            .read_segments
-            .borrow()
-            .iter()
-            .find(|s| s.id == id)
+        let segs = v.inner.read_segments.borrow();
+        segment_at(&segs, id)
             .map(|s| s.file.clone())
             .expect("segment is open")
     }
@@ -8379,6 +8358,213 @@ mod tests {
         // `tests/reclaim_counters.rs`, which has a process to itself: they
         // are process-global, and every other test in this binary moves
         // them.
+    }
+
+    /// `segment_at` over a hand-built inventory: holes (ids present but not
+    /// contiguous), the two extremes (first and last id), a missing id
+    /// (never issued, and one issued then removed), and an empty inventory.
+    /// The rest of the module trusts this function to be correct wherever
+    /// the real inventory is sorted; this is where that trust is earned.
+    #[test]
+    fn segment_at_holes_extremes_and_absence() {
+        let scratch = TempDir::new().unwrap();
+        let seg = |id: u16| ReadSegment {
+            id,
+            file: Arc::new(
+                PlatformFile::create(&scratch.path().join(format!("{id}.tmp"))).unwrap(),
+            ),
+            live: Cell::new(0),
+            used: Cell::new(0),
+            tombs: Cell::new(0),
+            verified: Cell::new(false),
+        };
+        let segs = vec![seg(0), seg(1), seg(3), seg(7), seg(65_535)];
+        assert!(segment_at(&[], 0).is_none(), "empty inventory");
+        assert_eq!(segment_at(&segs, 0).map(|s| s.id), Some(0), "first id");
+        assert_eq!(
+            segment_at(&segs, 65_535).map(|s| s.id),
+            Some(65_535),
+            "last id, the u16 extreme"
+        );
+        assert_eq!(
+            segment_at(&segs, 3).map(|s| s.id),
+            Some(3),
+            "an id after a hole"
+        );
+        for missing in [2u16, 4, 5, 6, 8, 65_534] {
+            assert!(
+                segment_at(&segs, missing).is_none(),
+                "id {missing} sits in a hole and must not be found"
+            );
+        }
+    }
+
+    /// The real inventory, not a hand-built one: rotate into several small
+    /// segments, remove a MIDDLE one by compaction (not the first, not the
+    /// last), and confirm every lookup path - reads on both sides of the
+    /// hole, the segment list, and the same reads again after a reopen -
+    /// still finds exactly what is still there and nothing that is not.
+    #[tokio::test]
+    async fn a_removed_middle_segment_leaves_a_hole_every_lookup_survives() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 512).await.unwrap();
+        for i in 0u32..60 {
+            v.set(
+                format!("k{i:04}").as_bytes(),
+                b"some-value-bytes",
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+        }
+        let ids = segment_ids(&v);
+        assert!(ids.len() >= 3, "need at least a first, a middle and a last");
+
+        // Keys 0..20 and 40..60 stay live; 20..40 all die, so only the
+        // segments that hold nothing but middle keys become fully dead and
+        // reclaimable, leaving the first and last segments untouched: a hole
+        // with survivors on both sides, not a collapse to nothing.
+        for i in 20u32..40 {
+            v.del(format!("k{i:04}").as_bytes(), Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        v.reclaim_all_dead().await.unwrap();
+        v.flush().await.unwrap();
+
+        // A real hole: some surviving id is followed by a surviving id more
+        // than one past it. Proves the surviving ids are not contiguous,
+        // which is the shape `segment_at` has to handle - not that reclaim
+        // shrank the count, which churn from the deletes themselves (their
+        // own tombstones rotate segments too) makes a noisy comparison.
+        let remaining = segment_ids(&v);
+        assert!(
+            remaining.windows(2).any(|w| w[1] > w[0] + 1),
+            "no gap in the surviving ids: {remaining:?} (before: {ids:?})"
+        );
+        for i in 0u32..20 {
+            assert_eq!(
+                v.get(format!("k{i:04}").as_bytes())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(b"some-value-bytes".as_slice()),
+                "key {i}, before the hole"
+            );
+        }
+        for i in 40u32..60 {
+            assert_eq!(
+                v.get(format!("k{i:04}").as_bytes())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(b"some-value-bytes".as_slice()),
+                "key {i}, after the hole"
+            );
+        }
+
+        // Fresh data, spread by the same rotation, so there is something to
+        // read on both sides of whatever hole the reclaim left.
+        for i in 0u32..60 {
+            v.set(
+                format!("j{i:04}").as_bytes(),
+                b"after-the-hole",
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0u32..60 {
+            assert_eq!(
+                v.get(format!("j{i:04}").as_bytes())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(b"after-the-hole".as_slice()),
+                "key {i} unreadable with a hole in the segment inventory"
+            );
+        }
+        drop(v);
+        let v = VLog::open(dir.path()).await.unwrap();
+        for i in 0u32..60 {
+            assert_eq!(
+                v.get(format!("j{i:04}").as_bytes())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(b"after-the-hole".as_slice()),
+                "key {i} unreadable after reopening with a hole in the inventory"
+            );
+        }
+    }
+
+    /// `segment_at`'s binary search against the linear scan it replaced, at
+    /// 1 and a few segments (where a scan was already fast, so the question
+    /// is whether the search costs anything there) up to many (where the
+    /// scan was the thing this exists to fix). Every id in the inventory is
+    /// looked up once per round, in a fixed pseudo-random order so no branch
+    /// predictor gets to memorise a pattern; the target rotates too, hits
+    /// and misses both counted.
+    ///
+    /// `cargo test --release --locked -p skeg-core --lib
+    /// segment_lookup_cost_by_inventory_size -- --ignored --nocapture`
+    #[test]
+    #[ignore = "release timing diagnostic; run explicitly"]
+    fn segment_lookup_cost_by_inventory_size() {
+        fn linear_scan(segs: &[ReadSegment], id: u16) -> Option<&ReadSegment> {
+            segs.iter().find(|s| s.id == id)
+        }
+        let scratch = TempDir::new().unwrap();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        println!("inventory size, ns/lookup, binary search vs linear scan");
+        println!("  {:>8} {:>12} {:>12}", "n", "binary", "linear");
+        for n in [1usize, 4, 16, 64, 256, 1024, 4096] {
+            // Ids spread out (id = index * 3) so most lookups in between are
+            // real misses, not just "the array has a hole at every other
+            // slot" - a shape a branch predictor could learn.
+            let segs: Vec<ReadSegment> = (0..n)
+                .map(|i| {
+                    let id = u16::try_from(i * 3).unwrap_or(u16::MAX);
+                    ReadSegment {
+                        id,
+                        file: Arc::new(
+                            PlatformFile::create(&scratch.path().join(format!("{i}-{n}.tmp")))
+                                .unwrap(),
+                        ),
+                        live: Cell::new(0),
+                        used: Cell::new(0),
+                        tombs: Cell::new(0),
+                        verified: Cell::new(false),
+                    }
+                })
+                .collect();
+            let targets: Vec<u16> = (0..20_000)
+                .map(|_| (next() % (n as u64 * 3 + 3)) as u16)
+                .collect();
+
+            let at = std::time::Instant::now();
+            let mut sink = 0usize;
+            for &id in &targets {
+                sink += usize::from(segment_at(&segs, id).is_some());
+            }
+            let binary_ns = at.elapsed().as_nanos() as f64 / targets.len() as f64;
+
+            let at = std::time::Instant::now();
+            for &id in &targets {
+                sink += usize::from(linear_scan(&segs, id).is_some());
+            }
+            let linear_ns = at.elapsed().as_nanos() as f64 / targets.len() as f64;
+
+            std::hint::black_box(sink);
+            println!("  {n:>8} {binary_ns:>12.1} {linear_ns:>12.1}");
+        }
     }
 
     #[tokio::test]

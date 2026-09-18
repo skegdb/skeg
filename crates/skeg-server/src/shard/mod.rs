@@ -722,8 +722,11 @@ impl VectorBackend {
         if want == 0 {
             return Vec::new();
         }
-        let mut best: std::collections::BinaryHeap<u64> =
-            std::collections::BinaryHeap::with_capacity(want + 1);
+        // Do not reserve `want`: callers may use a saturating bound, while
+        // the live population is the only number of ids this heap can ever
+        // hold. In particular, `usize::MAX + 1` would defeat that saturation
+        // before the first id was examined.
+        let mut best: std::collections::BinaryHeap<u64> = std::collections::BinaryHeap::new();
         for id in self.live_ids() {
             if after.is_some_and(|a| id <= a) {
                 continue;
