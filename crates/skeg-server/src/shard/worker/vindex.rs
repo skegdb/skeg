@@ -111,6 +111,9 @@ pub(in crate::shard) async fn on_vindex_info(
             }
             VectorBackend::Flat(_) => (0, 0, Ok(None)),
         };
+        let engine_mem = backend.memory_breakdown();
+        let (payload_directory_heap, payload_postings_mapped, payload_delta_heap) =
+            idx.payload.memory_bytes();
         let row = VindexInfoRow {
             dim: backend.dim() as u32,
             kind: idx.kind,
@@ -125,7 +128,12 @@ pub(in crate::shard) async fn on_vindex_info(
             base: backend.main_len() as u64,
             dirty: backend.has_unfolded_state(),
             bytes_disk: None,
-            bytes_ram: backend.approx_ram_bytes(),
+            bytes_ram: engine_mem.estimated_heap_bytes()
+                + payload_directory_heap
+                + payload_delta_heap,
+            bytes_mapped: engine_mem.mapped_bytes() + payload_postings_mapped,
+            query_cache_heap: engine_mem.query_cache_heap,
+            query_cache_budget: skeg_vector::configured_rerank_cache_budget_bytes(),
             created_ms: generation_millis(idx.generation),
             base_written_ms: 0,
             rows_considered: 0,

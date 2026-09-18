@@ -31,7 +31,11 @@ pub(super) fn budget_for_rows(rows: usize, dim: usize) -> usize {
     rows.saturating_mul(per_row(dim))
 }
 
-fn per_row(dim: usize) -> usize {
+/// What every slot of a `dim`-wide row cache costs, occupied or not: the
+/// table is fixed-size at construction (`vec![None; n]`), so reporting its
+/// memory is `slots * per_row(dim)` regardless of how many are populated -
+/// the same reservation the admission side already charges.
+pub(super) fn per_row(dim: usize) -> usize {
     let shared = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Vec<f32>>();
     dim * 4 + shared + std::mem::size_of::<RowCacheSlot>()
 }

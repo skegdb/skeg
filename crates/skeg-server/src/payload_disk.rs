@@ -271,6 +271,43 @@ impl DiskPostings {
         &self.directory
     }
 
+    /// The whole mapped file's length: the ceiling on what `all_ids` and the
+    /// postings occupy, since both are windows into it rather than separate
+    /// allocations.
+    #[must_use]
+    pub fn mapped_len(&self) -> u64 {
+        self.mapped.len() as u64
+    }
+
+    /// A conservative estimate of what the parsed directory costs on the
+    /// heap: the field and keyword text plus a fixed overhead per entry for
+    /// the two nested `BTreeMap`s, whose node/allocator overhead is not
+    /// something this crate can know exactly. Over-estimates rather than
+    /// under - the guidance this exists under is "documented and tested",
+    /// not "exact".
+    #[must_use]
+    pub fn directory_heap_bytes(&self) -> u64 {
+        const FIELD_OVERHEAD: u64 = 64;
+        const VALUE_OVERHEAD: u64 = 48;
+        self.directory
+            .iter()
+            .map(|(field, values)| {
+                FIELD_OVERHEAD
+                    + field.len() as u64
+                    + values
+                        .keys()
+                        .map(|value| {
+                            VALUE_OVERHEAD
+                                + match value {
+                                    Value::Int(_) => 8,
+                                    Value::Keyword(s) => s.len() as u64,
+                                }
+                        })
+                        .sum::<u64>()
+            })
+            .sum()
+    }
+
     /// The ids of one `(field, value)` pair, sorted. Empty when absent.
     #[must_use]
     pub fn postings(&self, field: &str, value: &Value) -> Vec<u64> {
@@ -457,5 +494,38 @@ mod tests {
             "open() peaked at {peaked} bytes opening a {file_len}-byte file,              even if none of it stayed live - a transient full copy is not              the fix either"
         );
         assert!(!postings.is_empty());
+    }
+
+    /// `mapped_len` is the whole file, and `directory_heap_bytes` grows with
+    /// the field/value text, not with how many ids each posting holds - the
+    /// directory's cost is what it NAMES, the postings' cost is mapped and
+    /// counted separately.
+    #[test]
+    fn mapped_len_and_directory_heap_track_what_they_should() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_large(tmp.path(), 5_000);
+        let file_len = std::fs::metadata(tmp.path().join(super::FILE))
+            .unwrap()
+            .len();
+        let small = DiskPostings::open(tmp.path(), STAMP, GEN).unwrap();
+        assert_eq!(small.mapped_len(), file_len);
+        let small_dir_bytes = small.directory_heap_bytes();
+        assert!(small_dir_bytes > 0);
+
+        // Same two fields and eight buckets, ten times the ids: the
+        // directory names the same shape, so its heap cost should not have
+        // grown much, while the file (postings-dominated) did.
+        write_large(tmp.path(), 50_000);
+        let big = DiskPostings::open(tmp.path(), STAMP, GEN).unwrap();
+        assert!(
+            big.mapped_len() > file_len * 5,
+            "ten times the ids should roughly scale the file"
+        );
+        assert_eq!(
+            big.directory_heap_bytes(),
+            small_dir_bytes,
+            "the directory names fields and values, not ids - its cost \
+             should not move with the id count"
+        );
     }
 }

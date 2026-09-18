@@ -42,6 +42,15 @@ impl CodeBacking {
             CodeBacking::Mapped { len, .. } => *len,
         }
     }
+
+    /// This backing's bytes, in the column its storage actually occupies.
+    fn heap_mapped_bytes(&self) -> (u64, u64) {
+        let bytes = self.len() as u64;
+        match self {
+            CodeBacking::Owned(_) => (bytes, 0),
+            CodeBacking::Mapped { .. } => (0, bytes),
+        }
+    }
 }
 
 use crate::turboquant::{FastRotation, lm_boundaries_n01, lm_centroids_n01, tq1_adc_swar};
@@ -1732,6 +1741,43 @@ impl QuantizedVectors {
                     + boundaries.len() * 4
                     + rot_bytes
                     + aniso.bytes()
+            }
+        }
+    }
+
+    /// [`memory_bytes`](Self::memory_bytes), split by where it lives. Only
+    /// `TurboQuant.codes` can be mapped (`--tier-mmap`); scales, centroids,
+    /// boundaries and the rotation are small auxiliary tables that stay heap
+    /// regardless, and `Int8`/`Binary`/`Pq` have no mapped form at all - a
+    /// tier this crate never offered mapped storage for is not one this
+    /// method can under-report as mapped.
+    #[must_use]
+    pub fn heap_mapped_bytes(&self) -> (u64, u64) {
+        match &self.repr {
+            QuantRepr::Int8 { data, .. } => (data.len() as u64, 0),
+            QuantRepr::Binary { data, .. } => (data.len() as u64, 0),
+            QuantRepr::Pq {
+                codes, codebook, ..
+            } => {
+                let heap = codes.len() + codebook.iter().map(|c| c.len() * 4).sum::<usize>();
+                (heap as u64, 0)
+            }
+            QuantRepr::TurboQuant {
+                codes,
+                scales,
+                centroids,
+                boundaries,
+                aniso,
+                ..
+            } => {
+                let rot_bytes = 3 * self.dim.div_ceil(8);
+                let aux = scales.len() * 4
+                    + centroids.len() * 4
+                    + boundaries.len() * 4
+                    + rot_bytes
+                    + aniso.bytes();
+                let (codes_heap, codes_mapped) = codes.heap_mapped_bytes();
+                (codes_heap + aux as u64, codes_mapped)
             }
         }
     }

@@ -15,6 +15,14 @@ use super::{
     validate_vindex_name,
 };
 
+/// What a trained router costs: one `Vec<f32>` of `k * dim` centroids plus
+/// small fixed fields. Conservative - the allocator's own bookkeeping is not
+/// knowable exactly - and documented rather than presented as exact.
+fn router_heap_bytes(router: &crate::router::Router) -> u64 {
+    const FIXED: u64 = 32;
+    FIXED + (router.centroids.len() * std::mem::size_of::<f32>()) as u64
+}
+
 /// The payload sample budget of one `SKEG.VINDEX.INFO`, for the whole
 /// index across every shard: rows the sample looks at and bytes of blobs it
 /// reads. Split evenly across the shards by the coordinator.
@@ -472,7 +480,16 @@ impl ShardSet {
                 of: self.inner.n,
             });
         }
-        Self::merge_info(rows)
+        let merged = Self::merge_info(rows)?;
+        // The router is process-wide per name, not per shard: adding it once
+        // here, after the per-shard sum, is what keeps it from being counted
+        // `n_shards` times.
+        Ok(merged.map(|mut row| {
+            if let Some(router) = self.inner.routers.read().get(scoped) {
+                row.bytes_ram = row.bytes_ram.saturating_add(router_heap_bytes(router));
+            }
+            row
+        }))
     }
 
     /// Test-only: flush the index's delta on every shard now. `Ok(true)`
@@ -534,6 +551,13 @@ impl ShardSet {
                 _ => None,
             };
             acc.bytes_ram = acc.bytes_ram.saturating_add(row.bytes_ram);
+            acc.bytes_mapped = acc.bytes_mapped.saturating_add(row.bytes_mapped);
+            acc.query_cache_heap = acc.query_cache_heap.saturating_add(row.query_cache_heap);
+            // A process-wide configuration value, not a per-fragment one:
+            // every shard reads the same `SKEG_RERANK_CACHE_MB`, so summing
+            // it would multiply one setting by the shard count. Kept as
+            // `acc`'s own (the first shard's) rather than re-assigned, which
+            // is already what it is by construction.
             acc.created_ms = match (acc.created_ms, row.created_ms) {
                 (0, b) | (b, 0) => b,
                 (x, y) => x.min(y),

@@ -200,6 +200,27 @@ impl FlatIndex {
             + self.absent_tombstones.len() * TOMBSTONE_BYTES
     }
 
+    /// [`resident_bytes`](Self::resident_bytes), in the same
+    /// [`crate::IndexMemory`] shape the disk backend reports. A flat index
+    /// has no graph, no separate tier and no mapped form of anything - the
+    /// raw f32 rows ARE the index, so they are counted as `graph_heap`
+    /// (the closest analogue: the thing scored against, not a proxy of it)
+    /// and everything else this index owns lands in
+    /// `ids_versions_maps_heap`. `graph_mapped`, `quant_heap`,
+    /// `quant_mapped` and `query_cache_heap` are always zero: nothing here
+    /// is ever mapped, and a flat index keeps no row/entry cache.
+    #[must_use]
+    pub fn memory_breakdown(&self) -> crate::IndexMemory {
+        crate::IndexMemory {
+            graph_heap: (self.f32_data.len() * std::mem::size_of::<f32>()) as u64,
+            ids_versions_maps_heap: (self.ids.len() * std::mem::size_of::<u64>()
+                + self.versions.len() * std::mem::size_of::<u64>()
+                + self.absent_tombstones.len() * TOMBSTONE_BYTES)
+                as u64,
+            ..crate::IndexMemory::default()
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.live_count
     }

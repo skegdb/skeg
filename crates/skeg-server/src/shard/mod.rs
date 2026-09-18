@@ -578,6 +578,17 @@ impl VectorBackend {
         }
     }
 
+    /// [`approx_ram_bytes`](Self::approx_ram_bytes), split truthfully by
+    /// where the bytes live instead of folded into one number. Unlike
+    /// `approx_ram_bytes` - used for admission, unchanged by this task - this
+    /// is for REPORTING: `VINDEX.INFO`, the tiering controller and metrics.
+    fn memory_breakdown(&self) -> skeg_vector::IndexMemory {
+        match self {
+            VectorBackend::Flat(i) => i.memory_breakdown(),
+            VectorBackend::Disk(i) => i.memory_breakdown(),
+        }
+    }
+
     /// Wire backend byte: 0 = flat, 1 = disk Vamana.
     fn backend_byte(&self) -> u8 {
         match self {
@@ -2025,7 +2036,29 @@ pub struct VindexInfoRow {
     /// Bytes of the index's files on this shard; `None` when the walk could
     /// not read every entry, so that a partial figure is never a figure.
     pub bytes_disk: Option<u64>,
+    /// Heap this fragment holds and cannot give back on its own:
+    /// `IndexMemory::estimated_heap_bytes()` plus this fragment's share of
+    /// the payload index's directory and mutable maps. NOT `resident_bytes`
+    /// any more where the two differ - a graph or tier opened `--*-mmap`
+    /// used to count its full logical size here as if it were owned heap;
+    /// what the kernel can reclaim is `bytes_mapped` now, not this.
     pub bytes_ram: u64,
+    /// Mapped file bytes this fragment's graph and quantised tier occupy:
+    /// not owned RAM, reclaimable by the kernel under pressure. Zero unless
+    /// `--graph-mmap`/`--tier-mmap` promoted the backing.
+    pub bytes_mapped: u64,
+    /// Heap the re-rank row cache and the semantic entry cache hold on this
+    /// fragment, occupied slots or not - both are fixed-size at
+    /// construction. Not part of `bytes_ram`: query caches are admitted and
+    /// released through their own budget, and summing them here would
+    /// double-count against it.
+    pub query_cache_heap: u64,
+    /// The configured per-segment ceiling (`SKEG_RERANK_CACHE_MB`,
+    /// mebibytes-to-bytes) the row cache is built against - the SAME value
+    /// on every shard today, carried through unsummed rather than added
+    /// per fragment, which would multiply a single process setting by the
+    /// shard count.
+    pub query_cache_budget: u64,
     /// Unix milliseconds the index's generation was minted; 0 for a legacy
     /// generation recorded before generations existed.
     pub created_ms: u64,

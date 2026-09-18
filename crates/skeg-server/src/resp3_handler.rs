@@ -3112,6 +3112,9 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
         (key("count"), int(row.count)),
         (key("bytes_disk"), row.bytes_disk.map_or(Frame::Null, int)),
         (key("bytes_ram"), int(row.bytes_ram)),
+        (key("bytes_mapped"), int(row.bytes_mapped)),
+        (key("query_cache_bytes"), int(row.query_cache_heap)),
+        (key("query_cache_budget"), int(row.query_cache_budget)),
         (key("created_at"), optional_ms(row.created_ms)),
         // The index's identity, to compare and not to read: one index keeps
         // it for its whole life, and a drop and re-create under the same
@@ -5436,6 +5439,9 @@ mod tests {
             base: 1,
             bytes_disk: Some(10),
             bytes_ram: 10,
+            bytes_mapped: 0,
+            query_cache_heap: 0,
+            query_cache_budget: 0,
             created_ms: 5,
             base_written_ms: 0,
             dirty: false,

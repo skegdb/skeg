@@ -1014,6 +1014,20 @@ impl std::ops::Deref for NodeBacking {
     }
 }
 
+impl NodeBacking {
+    /// The graph's bytes, split by where they actually live: heap for
+    /// `Owned`, mapped for a `MappedFile` view the kernel can reclaim. The
+    /// logical size (`len() * size_of::<Node>()`) is the same number either
+    /// way - only which COLUMN it lands in changes with the backing.
+    fn heap_mapped_bytes(&self) -> (u64, u64) {
+        let bytes = (self.len() * std::mem::size_of::<Node>()) as u64;
+        match self {
+            NodeBacking::Owned(_) => (bytes, 0),
+            NodeBacking::Mapped { .. } => (0, bytes),
+        }
+    }
+}
+
 /// A Vamana index served from disk: the immutable main graph and an int8
 /// tier-1 quantisation are held in RAM, the full-precision f32 vectors stay
 /// in `vectors.bin`. Live inserts land in an in-RAM `delta` (a small flat
@@ -1059,6 +1073,15 @@ impl EntrySlotCache {
         EntrySlotCache {
             slots: vec![None; 4096],
         }
+    }
+
+    /// What this cache costs. Fixed-size (4,096 slots) regardless of dim or
+    /// population, at the INLINE size of each slot: a `SmallVec<[VecId; 8]>`
+    /// holds up to eight seeds without allocating, and a walk that seeds more
+    /// than that spills onto the heap this does not count - conservative, not
+    /// exact, and stated as such rather than measured per query.
+    fn heap_bytes(&self) -> u64 {
+        (self.slots.len() * std::mem::size_of::<Option<(u16, SmallVec<[VecId; 8]>)>>()) as u64
     }
 
     fn get(&self, sketch: u16) -> Option<SmallVec<[VecId; 8]>> {
@@ -1689,6 +1712,13 @@ impl RowSlotCache {
         })
     }
 
+    /// What this cache costs, occupied slots or not: fixed at construction,
+    /// so this is the same admission formula run backwards over the slot
+    /// count rather than a walk of what happens to be populated.
+    fn heap_bytes(&self, dim: usize) -> u64 {
+        (self.slots.len() * row_cache_admission::per_row(dim)) as u64
+    }
+
     /// The row, SHARED rather than copied: the caller borrows it to compute
     /// one cosine, and a copy of four kilobytes for that was most of what a
     /// hit cost. What the cache holds and what the reader holds are then the
@@ -1726,6 +1756,14 @@ fn rerank_cache_budget() -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(8);
     row_cache_admission::budget_bytes(mib)
+}
+
+/// [`rerank_cache_budget`], for a caller outside this module that wants to
+/// SHOW the configured ceiling (e.g. `VINDEX.INFO`'s `query_cache_budget`)
+/// rather than admit against it.
+#[must_use]
+pub fn configured_rerank_cache_budget_bytes() -> u64 {
+    rerank_cache_budget() as u64
 }
 
 /// The row out of its shared handle, copying it only if someone else still
@@ -2565,6 +2603,45 @@ struct Tq1Runtime {
     ctr: std::sync::atomic::AtomicU64,
 }
 
+/// What an index accounts for, split truthfully by where the bytes live:
+/// HEAP that the process can only give back by dropping the index, and
+/// MAPPED file views the kernel can reclaim under pressure without this
+/// process doing anything. Estimated from the structures this index owns,
+/// not measured RSS or page residency - a mapped byte counted here may or
+/// may not be resident right now, and that is exactly the distinction
+/// `resident_bytes` used to blur by counting both columns as one number.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexMemory {
+    pub graph_heap: u64,
+    pub graph_mapped: u64,
+    pub quant_heap: u64,
+    pub quant_mapped: u64,
+    pub ids_versions_maps_heap: u64,
+    pub mutable_heap: u64,
+    pub query_cache_heap: u64,
+}
+
+impl IndexMemory {
+    /// Heap this index will not give back on its own: what admission needs
+    /// to see. Does not include `query_cache_heap` on purpose - query caches
+    /// are admitted and released through their own budget
+    /// (`SKEG_RERANK_CACHE_MB`, and the process-wide governor A6a.3 tracks
+    /// separately), not through vector-index admission, and summing them
+    /// here would double-count against that budget.
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> u64 {
+        self.graph_heap + self.quant_heap + self.ids_versions_maps_heap + self.mutable_heap
+    }
+
+    /// Mapped bytes: not owned RAM, reclaimable by the kernel, reported
+    /// separately because a byte here is not a byte `estimated_heap_bytes`
+    /// should also be charged for.
+    #[must_use]
+    pub fn mapped_bytes(&self) -> u64 {
+        self.graph_mapped + self.quant_mapped
+    }
+}
+
 impl DiskVamanaIndex {
     /// L0 (delta) size that triggers a flush into a navigable run. Small, so a
     /// flush is a cheap few-thousand-vector bulk build and the brute-forced
@@ -3197,6 +3274,47 @@ impl DiskVamanaIndex {
             + self.runs.iter().map(seg_bytes).sum::<usize>()
             + delta_bytes
             + self.tombstones.len() * 8
+    }
+
+    /// [`resident_bytes`](Self::resident_bytes), truthfully split by where
+    /// each byte lives instead of folded into one number. The graph and the
+    /// quantised tier are heap by default and mapped only under
+    /// `--graph-mmap`/`--tier-mmap`; this reports whichever backing each
+    /// segment actually has, not the backing this index started with.
+    ///
+    /// Also corrects an omission `resident_bytes` had: `versions` is counted
+    /// here and was not there.
+    #[must_use]
+    pub fn memory_breakdown(&self) -> IndexMemory {
+        let row_bytes = (self.dim * std::mem::size_of::<f32>() + 24) as u64;
+        let mutable_heap = (self.delta.len() + self.flushing.len()) as u64 * row_bytes;
+
+        let mut mem = IndexMemory {
+            mutable_heap,
+            ids_versions_maps_heap: (self.tombstones.len() * 8) as u64,
+            ..IndexMemory::default()
+        };
+        for seg in std::iter::once(&self.base).chain(self.runs.iter()) {
+            let (g_heap, g_mapped) = seg.nodes.heap_mapped_bytes();
+            let (q_heap, q_mapped) = seg.quant.heap_mapped_bytes();
+            mem.graph_heap += g_heap;
+            mem.graph_mapped += g_mapped;
+            mem.quant_heap += q_heap;
+            mem.quant_mapped += q_mapped;
+            mem.ids_versions_maps_heap += (seg.ids.len() * 8) as u64
+                + (seg.versions.len() * 8) as u64
+                + (seg.id_to_main_row.len() * 16) as u64;
+            if let Some(cache) = &seg.row_cache {
+                mem.query_cache_heap += cache
+                    .lock()
+                    .expect("row cache poisoned")
+                    .heap_bytes(self.dim);
+            }
+            if let Some(cache) = &seg.entry_cache {
+                mem.query_cache_heap += cache.lock().expect("entry cache poisoned").heap_bytes();
+            }
+        }
+        mem
     }
 
     /// True if `id` currently resolves to a live vector.
@@ -3913,6 +4031,110 @@ mod tests {
             .sum();
         assert_eq!(walked, 37 * (dim * 4 + 24));
         assert_eq!(idx.resident_bytes() - empty, walked);
+    }
+
+    /// The logical size a `memory_breakdown` column reports is the same
+    /// whether the graph and tier are heap or mapped - only which COLUMN it
+    /// lands in moves. This is the mutation the design asks for: swap the
+    /// backing and watch heap and mapped bytes trade places, not vanish or
+    /// double.
+    #[test]
+    fn memory_breakdown_moves_bytes_between_columns_when_backing_swaps() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dim = 16;
+        {
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                tmp.path(),
+                dim,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            for id in 0..200u64 {
+                idx.insert(id, &vec![(id % 7) as f32; dim]).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+        }
+
+        let heap = DiskVamanaIndex::open_with_tier_full(
+            tmp.path(),
+            QuantKind::TurboQuant { bits: 2 },
+            false,
+            false,
+        )
+        .unwrap()
+        .memory_breakdown();
+        let mapped = DiskVamanaIndex::open_with_tier_full(
+            tmp.path(),
+            QuantKind::TurboQuant { bits: 2 },
+            true,
+            true,
+        )
+        .unwrap()
+        .memory_breakdown();
+
+        assert!(heap.graph_heap > 0, "heap open reported no graph heap");
+        assert_eq!(heap.graph_mapped, 0, "heap open reported graph as mapped");
+        assert!(heap.quant_heap > 0, "heap open reported no quant heap");
+        assert_eq!(heap.quant_mapped, 0, "heap open reported quant as mapped");
+
+        assert_eq!(mapped.graph_heap, 0, "mapped open still charged graph heap");
+        assert!(
+            mapped.graph_mapped > 0,
+            "mapped open reported no graph mapped"
+        );
+        // The tier cache file carries only the codes; scales/centroids/
+        // boundaries/rotation stay heap regardless of the flag, so
+        // quant_heap does not go to zero the way graph_heap does.
+        assert!(
+            mapped.quant_mapped > 0,
+            "mapped open reported no quant mapped"
+        );
+
+        assert_eq!(
+            heap.graph_heap + heap.graph_mapped,
+            mapped.graph_heap + mapped.graph_mapped,
+            "the graph's logical size moved, not just its column"
+        );
+        assert_eq!(
+            heap.quant_heap + heap.quant_mapped,
+            mapped.quant_heap + mapped.quant_mapped,
+            "the quant tier's logical size moved, not just its column"
+        );
+        // Rows/versions/ids-to-row and the mutable delta never move with the
+        // graph/tier backing - the swap must not disturb them.
+        assert_eq!(heap.ids_versions_maps_heap, mapped.ids_versions_maps_heap);
+        assert_eq!(heap.mutable_heap, mapped.mutable_heap);
+        // The query cache's cost is a property of its configured budget and
+        // dim, not of whether the graph or tier happen to be mapped - the
+        // two backings must report the SAME row/entry cache heap.
+        assert!(
+            heap.query_cache_heap > 0,
+            "the default budget cached nothing"
+        );
+        assert_eq!(heap.query_cache_heap, mapped.query_cache_heap);
+    }
+
+    /// The other half of the design's mutation check: a row cache that
+    /// exists reports exactly its slot count times the admission formula's
+    /// own per-row cost - not a walk of what happens to be populated, since
+    /// the slots are fixed at construction - and a disabled cache
+    /// contributes nothing at all.
+    #[test]
+    fn row_cache_heap_matches_the_admission_formula_and_zero_when_disabled() {
+        let dim = 32;
+        let budget = row_cache_admission::budget_bytes(8);
+        let cache = RowSlotCache::new(budget, dim).expect("8 MiB fits rows at dim 32");
+        let slots = row_cache_admission::row_cache_slots(budget, dim);
+        assert_eq!(
+            cache.heap_bytes(dim),
+            (slots * row_cache_admission::per_row(dim)) as u64
+        );
+        assert!(
+            RowSlotCache::new(0, dim).is_none(),
+            "a zero budget must disable the cache"
+        );
     }
 
     #[test]

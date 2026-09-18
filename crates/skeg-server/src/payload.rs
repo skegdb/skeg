@@ -92,6 +92,60 @@ pub struct PayloadIndex {
 }
 
 impl PayloadIndex {
+    /// What this index accounts for, split the way the vindex-wide memory
+    /// report wants it: the parsed directory and the mutable maps written
+    /// since `disk`
+    /// was built are heap; the postings themselves are a mapped file view,
+    /// reported by their whole length, not walked entry by entry.
+    ///
+    /// The mutable side is a conservative estimate, documented rather than
+    /// exact: `shadowed` at 8 bytes an id plus a fixed per-entry overhead for
+    /// the hash table; `by_field`'s two nested `BTreeMap`s at a fixed
+    /// overhead per (field, value) pair plus the text and one id's worth of
+    /// `BTreeSet` per posting; `by_id` at its stored canonical text plus a
+    /// fixed per-entry overhead. None of these know the allocator's real
+    /// per-node cost, which is why the fixed parts exist and are named
+    /// rather than folded silently into the totals.
+    #[must_use]
+    pub fn memory_bytes(
+        &self,
+    ) -> (
+        u64, /* directory_heap */
+        u64, /* postings_mapped */
+        u64, /* delta_heap */
+    ) {
+        const HASH_ENTRY: u64 = 48;
+        const BTREE_ENTRY: u64 = 48;
+        const SET_ENTRY: u64 = 40;
+
+        let (directory_heap, postings_mapped) = self
+            .disk
+            .as_ref()
+            .map_or((0, 0), |d| (d.directory_heap_bytes(), d.mapped_len()));
+
+        let shadowed = self.shadowed.len() as u64 * (HASH_ENTRY + 8);
+        let by_field: u64 = self
+            .by_field
+            .values()
+            .flat_map(|values| values.iter())
+            .map(|(value, ids)| {
+                BTREE_ENTRY
+                    + match value {
+                        Value::Int(_) => 8,
+                        Value::Keyword(s) => s.len() as u64,
+                    }
+                    + ids.len() as u64 * SET_ENTRY
+            })
+            .sum();
+        let by_id: u64 = self
+            .by_id
+            .values()
+            .map(|text| BTREE_ENTRY + text.len() as u64)
+            .sum();
+
+        (directory_heap, postings_mapped, shadowed + by_field + by_id)
+    }
+
     /// Index `id`'s fields, replacing anything previously indexed for that id.
     /// Indexing the same id again is how an overwrite VSET stays consistent.
     pub fn upsert(&mut self, id: u64, fields: Vec<(String, Value)>) {
@@ -667,6 +721,57 @@ mod tests {
             ]
         );
         assert!(parse_fields(&[0xff, 0xfe]).is_empty());
+    }
+
+    /// A fresh index costs nothing. Upserting grows the mutable side and
+    /// only it; `remove` shrinks it back. Adopting a `disk` snapshot (a
+    /// fold) is what puts anything on the mapped/directory side, and it
+    /// does so without disturbing the mutable accounting already there.
+    #[test]
+    fn memory_bytes_tracks_mutation_and_a_disk_fold_separately() {
+        let mut idx = PayloadIndex::default();
+        assert_eq!(idx.memory_bytes(), (0, 0, 0));
+
+        idx.upsert(1, vec![("user".into(), kw("alice"))]);
+        let (dir0, mapped0, delta0) = idx.memory_bytes();
+        assert_eq!((dir0, mapped0), (0, 0));
+        assert!(delta0 > 0, "an upsert grew nothing");
+
+        idx.upsert(2, vec![("user".into(), kw("alice"))]);
+        let (_, _, delta1) = idx.memory_bytes();
+        assert!(delta1 > delta0, "a second upsert did not grow the delta");
+
+        idx.remove(2);
+        let (_, _, delta2) = idx.memory_bytes();
+        assert!(
+            delta2 < delta1,
+            "removing an id did not shrink the delta back"
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        crate::payload_disk::write(
+            tmp.path(),
+            (1, 0),
+            0xabc,
+            &[10, 20],
+            std::iter::once(("user", &kw("alice"), [10u64, 20].as_slice())),
+        )
+        .unwrap();
+        let disk = crate::payload_disk::DiskPostings::open(tmp.path(), (1, 0), 0xabc).unwrap();
+        let mut folded = PayloadIndex::from_disk(disk);
+        let (dir3, mapped3, delta3) = folded.memory_bytes();
+        assert!(dir3 > 0, "a disk-backed index reported no directory heap");
+        assert!(mapped3 > 0, "a disk-backed index reported no mapped bytes");
+        assert_eq!(delta3, 0, "a fresh fold should carry no shadow/mutation");
+
+        folded.upsert(30, vec![("user".into(), kw("dave"))]);
+        let (dir4, mapped4, delta4) = folded.memory_bytes();
+        assert_eq!(dir4, dir3, "a mutation after a fold moved the directory");
+        assert_eq!(
+            mapped4, mapped3,
+            "a mutation after a fold moved the mapping"
+        );
+        assert!(delta4 > 0, "a mutation after a fold grew no delta");
     }
 
     #[test]
