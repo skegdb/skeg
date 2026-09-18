@@ -145,7 +145,7 @@ impl ShardSet {
         // From here every write routes semantically; the map records them.
         let mut moved = 0u64;
         for source in 0..self.inner.n {
-            let mut after = 0u64;
+            let mut after = None;
             loop {
                 let req = ShardReq::CollectMoves {
                     name: name.to_owned(),
@@ -306,7 +306,7 @@ impl ShardSet {
                     moved += 1;
                 }
                 match cursor {
-                    Some(c) => after = c,
+                    Some(c) => after = Some(c),
                     None => break,
                 }
             }
@@ -373,7 +373,7 @@ impl ShardSet {
         self.ensure_owner_map(name).await?;
         let mut replicated = 0u64;
         for source in 0..self.inner.n {
-            let mut after = 0u64;
+            let mut after = None;
             loop {
                 let req = ShardReq::CollectBoundary {
                     name: name.to_owned(),
@@ -534,7 +534,7 @@ impl ShardSet {
                     replicated += 1;
                 }
                 match cursor {
-                    Some(c) => after = c,
+                    Some(c) => after = Some(c),
                     None => break,
                 }
             }

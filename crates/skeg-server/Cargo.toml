@@ -116,3 +116,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "reshard_page_cost"
+harness = false

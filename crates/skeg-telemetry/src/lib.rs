@@ -537,10 +537,20 @@ pub enum Counter {
     /// Source segments a reclaim read, rewrote and unlinked in full. A
     /// segment it could not finish is not counted here.
     ReclaimSegments = 70,
+    /// Reshard pages a shard answered (`CollectMoves`), across every reshard
+    /// this process ran. What decides whether a page is cheap is not its own
+    /// count but how many ids it had to look at to answer - see
+    /// `ReshardIdsExamined` - so read them together.
+    ReshardPagesServed = 71,
+    /// Ids a reshard page read and assigned, whether or not they moved. A
+    /// page bounded by rows emitted alone would let a population with
+    /// nothing to move examine itself whole before answering; this is what
+    /// proves the examine limit is real under it.
+    ReshardIdsExamined = 72,
 }
 
 impl Counter {
-    pub const COUNT: usize = 71;
+    pub const COUNT: usize = 73;
     pub const ALL: [Counter; Self::COUNT] = [
         Counter::CacheHits,
         Counter::CacheMisses,
@@ -613,6 +623,8 @@ impl Counter {
         Counter::ReclaimDestinationBytes,
         Counter::ReclaimReclaimedBytes,
         Counter::ReclaimSegments,
+        Counter::ReshardPagesServed,
+        Counter::ReshardIdsExamined,
     ];
 
     #[inline]
@@ -689,6 +701,8 @@ impl Counter {
             Counter::ReclaimDestinationBytes => "skeg_reclaim_destination_bytes_total",
             Counter::ReclaimReclaimedBytes => "skeg_reclaim_reclaimed_bytes_total",
             Counter::ReclaimSegments => "skeg_reclaim_segments_total",
+            Counter::ReshardPagesServed => "skeg_reshard_pages_served_total",
+            Counter::ReshardIdsExamined => "skeg_reshard_ids_examined_total",
         }
     }
 }

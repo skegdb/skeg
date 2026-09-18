@@ -924,12 +924,18 @@ pub(in crate::shard) async fn on_live_ids(cx: WorkerCx<'_>, name: String) -> Sha
     }
 }
 
+/// Ids a reshard page may LOOK AT for each row it is allowed to return.
+///
+/// The page's real cost is here: one row read and one assignment per id
+/// examined, against one entry in the answer per id moved. Sized so that a
+/// population where nothing moves still advances a page at a time instead of
+/// being walked whole under one lock.
 pub(in crate::shard) async fn on_collect_moves(
     cx: WorkerCx<'_>,
     name: String,
     centroids: Arc<crate::router::Router>,
     own: u8,
-    after: u64,
+    after: Option<u64>,
     limit: usize,
     tenant: u128,
 ) -> ShardResp {
@@ -956,11 +962,21 @@ pub(in crate::shard) async fn on_collect_moves(
             // vlog after, so the lock never spans an await.
             let (mut batch, cursor, generation) = {
                 let idx = arc.read_async().await;
-                let mut ids = idx.backend.live_ids();
-                ids.sort_unstable();
+                // Two limits, because the expensive one is not the rows this
+                // page RETURNS. Every id looked at costs a row read and an
+                // assignment, so a shard whose rows all stay put used to read
+                // its whole population under this lock before answering, and
+                // then say `None` - "finished" - with nothing paged at all.
+                let examine = super::super::reshard_page::examine_limit(limit);
+                let ids = idx.backend.live_ids_after(after, examine);
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::ReshardPagesServed);
+                skeg_telemetry::add_counter(
+                    skeg_telemetry::Counter::ReshardIdsExamined,
+                    ids.len() as u64,
+                );
                 let mut out: Vec<MoveRow> = Vec::new();
                 let mut cursor = None;
-                for &id in ids.iter().filter(|&&i| i > after) {
+                for &id in &ids {
                     match idx.backend.get(id) {
                         Ok(Some(v)) => {
                             let owner = centroids.assign(&v) as u8;
@@ -974,11 +990,22 @@ pub(in crate::shard) async fn on_collect_moves(
                             return ShardResp::Err(format!("reshard read failed: {e}"));
                         }
                     }
+                    // Whatever stopped this page, the caller resumes from the
+                    // last id it looked at - not from the last it moved.
+                    cursor = Some(id);
                     if out.len() >= limit {
-                        cursor = Some(id);
                         break;
                     }
                 }
+                // `None` means one thing only: there is nothing after this.
+                // A page that emitted nothing is not that.
+                let cursor = super::super::reshard_page::cursor_after(
+                    cursor,
+                    ids.len(),
+                    out.len(),
+                    limit,
+                    examine,
+                );
                 (out, cursor, idx.generation)
             };
             let scope = BlobScope {
@@ -1003,7 +1030,7 @@ pub(in crate::shard) async fn on_collect_boundary(
     cx: WorkerCx<'_>,
     name: String,
     centroids: Arc<crate::router::Router>,
-    after: u64,
+    after: Option<u64>,
     limit: usize,
     tau: f32,
     tenant: u128,
@@ -1029,11 +1056,13 @@ pub(in crate::shard) async fn on_collect_boundary(
         Ok(arc) => {
             let (mut batch, cursor, generation) = {
                 let idx = arc.read_async().await;
-                let mut ids = idx.backend.live_ids();
-                ids.sort_unstable();
+                // Two limits, as in `on_collect_moves`: what a page costs is
+                // the rows it reads and normalises, not the few it returns.
+                let examine = super::super::reshard_page::examine_limit(limit);
+                let ids = idx.backend.live_ids_after(after, examine);
                 let mut out: Vec<MoveRow> = Vec::new();
                 let mut cursor = None;
-                for &id in ids.iter().filter(|&&i| i > after) {
+                for &id in &ids {
                     match idx.backend.get(id) {
                         Ok(Some(v)) => {
                             let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
@@ -1061,11 +1090,18 @@ pub(in crate::shard) async fn on_collect_boundary(
                             return ShardResp::Err(format!("overlap read failed: {e}"));
                         }
                     }
+                    cursor = Some(id);
                     if out.len() >= limit {
-                        cursor = Some(id);
                         break;
                     }
                 }
+                let cursor = super::super::reshard_page::cursor_after(
+                    cursor,
+                    ids.len(),
+                    out.len(),
+                    limit,
+                    examine,
+                );
                 (out, cursor, idx.generation)
             };
             let scope = BlobScope {

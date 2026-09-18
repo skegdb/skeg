@@ -96,6 +96,7 @@ use registry::{persist_registry, persist_registry_removing, read_registry};
 #[cfg(test)]
 use registry::{VINDEX_REGISTRY, VINDEX_REGISTRY_V2_MAGIC, write_registry};
 mod reshard;
+mod reshard_page;
 mod tenant;
 mod vector;
 /// The fixture that writes a pre-generation `SVI2` registry, for the crate's
@@ -706,6 +707,38 @@ impl VectorBackend {
             VectorBackend::Flat(i) => Ok(i.get(id)),
             VectorBackend::Disk(i) => i.get(id),
         }
+    }
+
+    /// The smallest `want` live ids greater than `after`, ascending.
+    ///
+    /// What a paged walk over the population needs, and bounded by what it
+    /// asked for rather than by how many rows there are: a bounded heap keeps
+    /// the candidates, so nothing sorts the whole set to return a page of it.
+    ///
+    /// The enumeration behind it is still linear - the backend hands back
+    /// every live id - and only the RESULT is bounded. Making that streaming
+    /// too is a change to the vector engine, recorded and not taken here.
+    fn live_ids_after(&self, after: Option<u64>, want: usize) -> Vec<u64> {
+        if want == 0 {
+            return Vec::new();
+        }
+        let mut best: std::collections::BinaryHeap<u64> =
+            std::collections::BinaryHeap::with_capacity(want + 1);
+        for id in self.live_ids() {
+            if after.is_some_and(|a| id <= a) {
+                continue;
+            }
+            if best.len() < want {
+                best.push(id);
+            } else if let Some(mut worst) = best.peek_mut()
+                && id < *worst
+            {
+                *worst = id;
+            }
+        }
+        let mut page = best.into_vec();
+        page.sort_unstable();
+        page
     }
 
     /// Every live vector id. Used to reclaim per-id payload blobs on
@@ -1803,7 +1836,10 @@ enum ShardReq {
         name: String,
         centroids: Arc<crate::router::Router>,
         own: u8,
-        after: u64,
+        /// Resume after this id; `None` starts at the beginning. An id is a
+        /// number a client chose, and zero is one of them: a cursor that
+        /// starts AT zero and advances past it never looks at that row.
+        after: Option<u64>,
         limit: usize,
         tenant: u128,
     },
@@ -1836,7 +1872,8 @@ enum ShardReq {
     CollectBoundary {
         name: String,
         centroids: Arc<crate::router::Router>,
-        after: u64,
+        /// Resume after this id; `None` starts at the beginning.
+        after: Option<u64>,
         limit: usize,
         tau: f32,
         tenant: u128,
@@ -4427,6 +4464,18 @@ impl ShardSet {
         self.inner.n
     }
 
+    /// [`call`](Self::call) for a test that drives one request at a time, so
+    /// that a page contract can be asserted where it is produced rather than
+    /// through what a whole reshard happens to move.
+    #[cfg(test)]
+    pub(in crate::shard) async fn call_for_test(
+        &self,
+        shard: usize,
+        req: ShardReq,
+    ) -> Result<ShardResp, ShardError> {
+        self.call(shard, req).await
+    }
+
     async fn call(&self, shard: usize, req: ShardReq) -> Result<ShardResp, ShardError> {
         let (tx, rx) = oneshot::channel();
         // A bounded `send` awaits if the shard inbox is full: backpressure.
@@ -5167,6 +5216,9 @@ impl ShardTenantView<'_> {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod reshard_page_audit;
 
 #[cfg(test)]
 mod snapshot_tick_audit;
