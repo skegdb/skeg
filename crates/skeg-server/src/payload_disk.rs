@@ -19,7 +19,7 @@
 //! The id lists, which are the weight, live in the file.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 use crate::payload::Value;
@@ -182,10 +182,19 @@ where
 }
 
 /// The id lists of one vindex, read back.
+///
+/// `all_ids` and the postings come from a read-only mapping of the file, not
+/// a heap copy: `parsed.len()` bytes were once `body_len` bytes on the heap
+/// for every open, and this is the whole reason the format moved out of
+/// memory in the first place. Only the directory - a real `BTreeMap`, needed
+/// for its ordering, not its bytes - still lives on the heap.
 pub struct DiskPostings {
     directory: Directory,
-    /// `all_ids` then the postings block, exactly as written.
-    body: Vec<u8>,
+    /// The whole file, header included: mapping from an offset needs a
+    /// platform primitive this crate does not have, and slicing the header
+    /// off a full-file map costs nothing a second syscall would not also
+    /// cost.
+    mapped: skeg_platform::MappedFile,
     ids_at: usize,
     n_ids: usize,
     postings_at: usize,
@@ -199,11 +208,14 @@ impl DiskPostings {
     /// different stamp, a file written by another incarnation of the name, a
     /// failed checksum, or a directory that does not parse. The caller then
     /// builds the index from the log, which is always correct.
+    ///
+    /// Every length and offset below is read off the file before this
+    /// returns `Some`, so nothing published can later index past the
+    /// mapping: `body()` is bounds-checked once here, not on every access.
     #[must_use]
     pub fn open(dir: &Path, stamp: (u64, u64), generation: u128) -> Option<Self> {
-        let mut f = std::fs::File::open(dir.join(FILE)).ok()?;
-        let mut head = [0u8; HEADER];
-        f.read_exact(&mut head).ok()?;
+        let mapped = skeg_platform::MappedFile::open(&dir.join(FILE)).ok()?;
+        let head = mapped.get(..HEADER)?;
         let u32_at =
             |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]);
         let u64_at = |o: usize| {
@@ -229,12 +241,8 @@ impl DiskPostings {
         let dir_len = usize::try_from(u64_at(32)).ok()?;
         let expected_crc = u32_at(40);
 
-        let body_len =
-            usize::try_from(f.metadata().ok()?.len().checked_sub(HEADER as u64)?).ok()?;
-        let mut body = Vec::new();
-        body.try_reserve_exact(body_len).ok()?;
-        f.read_to_end(&mut body).ok()?;
-        if crc32c::crc32c(&body) != expected_crc {
+        let body = mapped.get(HEADER..)?;
+        if crc32c::crc32c(body) != expected_crc {
             return None;
         }
         let ids_bytes = n_ids.checked_mul(8)?;
@@ -247,8 +255,14 @@ impl DiskPostings {
             ids_at: dir_len,
             n_ids,
             postings_at: dir_len + ids_bytes,
-            body,
+            mapped,
         })
+    }
+
+    /// The body, past the header: what every offset stored in the directory
+    /// and computed by `open` is relative to.
+    fn body(&self) -> &[u8] {
+        &self.mapped[HEADER..]
     }
 
     /// What the file contains: fields, their values, and where each id list is.
@@ -305,7 +319,7 @@ impl DiskPostings {
         (0..self.n_ids).map(move |i| {
             let o = self.ids_at + i * 8;
             let mut b = [0u8; 8];
-            b.copy_from_slice(&self.body[o..o + 8]);
+            b.copy_from_slice(&self.body()[o..o + 8]);
             u64::from_le_bytes(b)
         })
     }
@@ -325,10 +339,11 @@ impl DiskPostings {
     fn decode(&self, span: Span) -> Vec<u64> {
         let start = self.postings_at + span.off as usize;
         let end = start + span.len as usize;
-        if end > self.body.len() {
+        let body = self.body();
+        if end > body.len() {
             return Vec::new();
         }
-        let buf = &self.body[start..end];
+        let buf = &body[start..end];
         let mut p = 0usize;
         let Some(count) = get_varint(buf, &mut p) else {
             return Vec::new();
@@ -382,4 +397,65 @@ fn parse_directory(buf: &[u8]) -> Option<Directory> {
         out.insert(field, values);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiskPostings, Value, write};
+    use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+
+    const STAMP: (u64, u64) = (7, 0);
+    const GEN: u128 = 0xabc;
+
+    /// A postings file large enough that heap-vs-mapped is not noise: many
+    /// ids, several fields, several values per field, so the body is well
+    /// past what a stray small allocation could account for.
+    fn write_large(dir: &std::path::Path, n: u64) {
+        let all_ids: Vec<u64> = (0..n).collect();
+        let mut owned: Vec<(String, Value, Vec<u64>)> = Vec::new();
+        for field in ["license", "task"] {
+            for bucket in 0u64..8 {
+                let ids: Vec<u64> = all_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| id % 8 == bucket)
+                    .collect();
+                owned.push((field.to_owned(), Value::Int(bucket as i64), ids));
+            }
+        }
+        let lists = owned
+            .iter()
+            .map(|(f, v, ids)| (f.as_str(), v, ids.as_slice()));
+        write(dir, STAMP, GEN, &all_ids, lists).unwrap();
+    }
+
+    /// Was RED against `read_to_end`: opening a large file grew live heap
+    /// bytes by roughly the file's own body length. The directory - a real
+    /// `BTreeMap`, deliberately still on the heap - is the only heap growth
+    /// `open` should cause; `all_ids` and the postings must come from the
+    /// mapping, not a copy of it.
+    #[test]
+    fn opening_a_large_file_does_not_copy_its_body_onto_the_heap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_large(tmp.path(), 20_000);
+        let file_len = std::fs::metadata(tmp.path().join(super::FILE))
+            .unwrap()
+            .len() as isize;
+
+        let before = live_bytes();
+        reset_peak();
+        let postings = DiskPostings::open(tmp.path(), STAMP, GEN).expect("file opens");
+        let grew = live_bytes() - before;
+        let peaked = peak_bytes() - before;
+
+        assert!(
+            grew < file_len / 4,
+            "open() grew live heap by {grew} bytes opening a {file_len}-byte              file - the body is still being copied onto the heap"
+        );
+        assert!(
+            peaked < file_len / 4,
+            "open() peaked at {peaked} bytes opening a {file_len}-byte file,              even if none of it stayed live - a transient full copy is not              the fix either"
+        );
+        assert!(!postings.is_empty());
+    }
 }

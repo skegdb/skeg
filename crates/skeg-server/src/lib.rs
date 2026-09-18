@@ -719,3 +719,85 @@ mod configuration_tests {
         assert_eq!(bounded_max_connections(usize::MAX), max);
     }
 }
+
+/// Thread-local allocation counting, active only under `cargo test`. A
+/// trimmed copy of `skeg-vector`'s: this crate needs no bench-time variant,
+/// only the test-time question "did this touch the heap".
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) mod counting_allocator {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        /// The highest `LIVE` has been since the last reset. A measurement
+        /// taken after the fact sees what a window KEPT, and a window that
+        /// allocated a lot and freed it before returning looks identical to
+        /// one that allocated nothing.
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    pub struct Counting;
+
+    // SAFETY: every method forwards to `System` unchanged and only adds
+    // bookkeeping in a `Cell` that allocates nothing, so the allocator's
+    // contract is `System`'s.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let pointer = unsafe { System.alloc(layout) };
+            if !pointer.is_null() {
+                add(layout.size() as isize);
+            }
+            pointer
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            add(-(layout.size() as isize));
+            unsafe { System.dealloc(pointer, layout) };
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let moved = unsafe { System.realloc(pointer, layout, new_size) };
+            if !moved.is_null() {
+                add(new_size as isize - layout.size() as isize);
+            }
+            moved
+        }
+    }
+
+    fn add(delta: isize) {
+        // A thread that has already destroyed its locals is past counting.
+        let _ = LIVE.try_with(|live| {
+            let now = live.get() + delta;
+            live.set(now);
+            let _ = PEAK.try_with(|peak| {
+                if now > peak.get() {
+                    peak.set(now);
+                }
+            });
+        });
+    }
+
+    /// Bytes this thread has allocated and not freed, as the allocator saw it.
+    #[must_use]
+    pub fn live_bytes() -> isize {
+        LIVE.with(Cell::get)
+    }
+
+    /// Start a window: the peak follows what is live from here on.
+    pub fn reset_peak() {
+        let live = LIVE.with(Cell::get);
+        PEAK.with(|peak| peak.set(live));
+    }
+
+    /// The highest live total seen since [`reset_peak`].
+    #[must_use]
+    pub fn peak_bytes() -> isize {
+        PEAK.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static COUNTING: counting_allocator::Counting = counting_allocator::Counting;
