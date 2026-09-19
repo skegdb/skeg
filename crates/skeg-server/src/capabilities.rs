@@ -114,9 +114,12 @@ pub(crate) fn capabilities(profile: ServerProfile<'_>) -> Frame {
             bulk_static("create_default_kind"),
             bulk_static(default_kind),
         ),
+        // Flat is not durable across a restart (never written to the
+        // on-disk registry), so `SKEG.VINDEX.CREATE` refuses it and it is
+        // not advertised here - it stays a Rust-internal backend.
         (
             bulk_static("backends"),
-            Frame::Array(vec![bulk_static("flat"), bulk_static("disk")]),
+            Frame::Array(vec![bulk_static("disk")]),
         ),
         (bulk_static("features"), Frame::Array(features)),
         (

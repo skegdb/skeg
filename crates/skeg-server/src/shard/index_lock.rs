@@ -99,6 +99,10 @@ struct ResidentCell {
     /// and looks no further at it.
     stamp: AtomicU64,
     resident_bytes: AtomicU64,
+    bytes_ram: AtomicU64,
+    bytes_mapped: AtomicU64,
+    query_cache_bytes: AtomicU64,
+    query_cache_budget: AtomicU64,
     vectors: AtomicU64,
 }
 
@@ -112,6 +116,13 @@ impl ResidentCell {
         self.stamp.store(FILLING, Ordering::Release);
         self.resident_bytes
             .store(snapshot.resident_bytes as u64, Ordering::Relaxed);
+        self.bytes_ram.store(snapshot.bytes_ram, Ordering::Relaxed);
+        self.bytes_mapped
+            .store(snapshot.bytes_mapped, Ordering::Relaxed);
+        self.query_cache_bytes
+            .store(snapshot.query_cache_bytes, Ordering::Relaxed);
+        self.query_cache_budget
+            .store(snapshot.query_cache_budget, Ordering::Relaxed);
         self.vectors
             .store(snapshot.vectors as u64, Ordering::Relaxed);
         self.stamp.store(stamp, Ordering::Release);
@@ -125,6 +136,10 @@ impl ResidentCell {
             return None;
         }
         let resident_bytes = self.resident_bytes.load(Ordering::Relaxed) as usize;
+        let bytes_ram = self.bytes_ram.load(Ordering::Relaxed);
+        let bytes_mapped = self.bytes_mapped.load(Ordering::Relaxed);
+        let query_cache_bytes = self.query_cache_bytes.load(Ordering::Relaxed);
+        let query_cache_budget = self.query_cache_budget.load(Ordering::Relaxed);
         // A test parks the reader here, with one field of the pair in hand,
         // and publishes until this very cell is refilled underneath it.
         crate::search_gate_blocking_at!(
@@ -134,6 +149,10 @@ impl ResidentCell {
         let vectors = self.vectors.load(Ordering::Relaxed) as usize;
         let snapshot = ResidentSnapshot {
             resident_bytes,
+            bytes_ram,
+            bytes_mapped,
+            query_cache_bytes,
+            query_cache_budget,
             vectors,
         };
         // Still the same publish after reading both: nothing refilled the
@@ -146,6 +165,10 @@ impl ResidentCell {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ResidentSnapshot {
     pub(super) resident_bytes: usize,
+    pub(super) bytes_ram: u64,
+    pub(super) bytes_mapped: u64,
+    pub(super) query_cache_bytes: u64,
+    pub(super) query_cache_budget: u64,
     pub(super) vectors: usize,
 }
 
@@ -154,13 +177,7 @@ impl IndexLock {
         let evictable = matches!(vindex.backend, VectorBackend::Disk(_));
         // Read before the move: nobody else can see the lock yet.
         let mirror: [ResidentCell; CELLS] = Default::default();
-        mirror[0].store(
-            0,
-            ResidentSnapshot {
-                resident_bytes: vindex.backend.approx_ram_bytes() as usize,
-                vectors: vindex.backend.len(),
-            },
-        );
+        mirror[0].store(0, vindex.memory_snapshot());
         Self {
             name: name.to_owned(),
             mirror,
@@ -178,13 +195,7 @@ impl IndexLock {
     /// ever called by the write guard's `Drop`, so publishes are serial.
     fn publish(&self, vindex: &Vindex) {
         let stamp = self.published.load(Ordering::Relaxed) + 1;
-        self.mirror[stamp as usize % CELLS].store(
-            stamp,
-            ResidentSnapshot {
-                resident_bytes: vindex.backend.approx_ram_bytes() as usize,
-                vectors: vindex.backend.len(),
-            },
-        );
+        self.mirror[stamp as usize % CELLS].store(stamp, vindex.memory_snapshot());
         // A test parks the publish here, between filling the cell and
         // naming it, to prove a reader takes the previous complete pair
         // rather than a half-written one, and takes it without waiting.

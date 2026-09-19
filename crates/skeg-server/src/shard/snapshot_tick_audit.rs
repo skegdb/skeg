@@ -9,7 +9,7 @@ struct Fixture {
     dir: TempDir,
     vlog: VLog,
     indexes: RwLock<VindexSet>,
-    written: HashMap<String, (u64, u64)>,
+    written: HashMap<String, super::PayloadMemo>,
 }
 
 impl Fixture {
@@ -83,11 +83,17 @@ impl Fixture {
             })
             .await;
     }
+    /// The stamp the memo records for `name`, without its adoption flag:
+    /// these tests are about which stamp was persisted, which the memo still
+    /// answers exactly as it did when it WAS a stamp.
+    fn memo_stamp(&self, name: &str) -> Option<(u64, u64)> {
+        self.written.get(name).map(|m| m.stamp)
+    }
     fn assert_payload(&self, name: &str, value: &str) {
         let stamp = self.stamp();
         assert_eq!(
-            self.written.get(name),
-            Some(&stamp),
+            self.memo_stamp(name),
+            Some(stamp),
             "memo must describe persisted data"
         );
         let payload = DiskPostings::open(&self.vdir(name), stamp, 0)
@@ -204,7 +210,7 @@ async fn failed_payload_update_preserves_old_file_and_retries_new_stamp() {
         old_stamp,
         "log must advance despite the payload failure"
     );
-    assert_eq!(f.written.get("a"), Some(&old_stamp));
+    assert_eq!(f.memo_stamp("a"), Some(old_stamp));
     assert_eq!(std::fs::read(f.payload("a")).unwrap(), old);
     std::fs::remove_dir(&blocker).unwrap();
     f.tick().await;
@@ -223,7 +229,7 @@ async fn log_failure_does_not_advance_payload_memo_and_retry_is_consistent() {
     f.tick().await;
     std::fs::remove_dir(&blocker).unwrap();
     assert_eq!(f.stamp(), stamp);
-    assert_eq!(f.written.get("a"), Some(&stamp));
+    assert_eq!(f.memo_stamp("a"), Some(stamp));
     assert_eq!(std::fs::read(f.payload("a")).unwrap(), old);
     f.tick().await;
     f.assert_payload("a", "new");
@@ -240,6 +246,184 @@ async fn mutation_between_payload_failure_and_retry_uses_latest_stamp() {
     f.tick().await;
     assert_ne!(f.stamp(), old_stamp);
     f.assert_payload("a", "new");
+}
+
+/// A tick through the real periodic path, not the isolated `try_fold_payload`
+/// unit: the delta a fixture starts with (one upserted row) folds to the
+/// mapped file it just wrote, and a filtered search sees the same row after
+/// as before.
+#[tokio::test]
+async fn tick_folds_the_delta_into_the_mapped_file_it_just_wrote() {
+    let mut f = Fixture::new(&["a"]).await;
+    let index = f.indexes.read().get("a").unwrap().clone();
+    let delta_before = index.with_read(|g| g.payload.memory_bytes().2).await;
+    assert!(delta_before > 0, "the fixture must start with a live delta");
+
+    f.tick().await;
+
+    let (mapped, delta_after, hits) = index
+        .with_read(|g| {
+            let (_, mapped, delta) = g.payload.memory_bytes();
+            let hits = crate::payload::Filter::Eq("tag".into(), Value::Keyword("old".into()))
+                .evaluate(&g.payload);
+            (mapped, delta, hits)
+        })
+        .await;
+    assert_eq!(delta_after, 0, "the tick did not fold the delta away");
+    assert!(mapped > 0, "the tick did not adopt the mapped file");
+    assert_eq!(
+        hits,
+        vec![1],
+        "the fold changed what a filtered search sees"
+    );
+}
+
+/// A write racing the fold - landing after the tick read the index to write
+/// `payload.idx` but represented in memory before the swap decision runs -
+/// must survive: the next tick's own epoch check is what proves this, since
+/// a lost row here would still show up as a correct filtered search only by
+/// accident of timing.
+#[tokio::test]
+async fn a_write_between_two_ticks_is_never_lost_to_a_fold() {
+    let mut f = Fixture::new(&["a"]).await;
+    f.tick().await;
+    f.change("a", "new").await;
+    f.tick().await;
+    let index = f.indexes.read().get("a").unwrap().clone();
+    let hits = index
+        .with_read(|g| {
+            crate::payload::Filter::Eq("tag".into(), Value::Keyword("new".into()))
+                .evaluate(&g.payload)
+        })
+        .await;
+    assert_eq!(hits, vec![1], "a write between two folds must not be lost");
+    f.assert_payload("a", "new");
+}
+
+/// The epoch guard is only useful if it protects the real gap between the
+/// completed file write and the short write-lock swap.  Park exactly there,
+/// commit a new payload, then release the fold: it must leave the old in-RAM
+/// delta published, and the following tick may fold the newer stamp.
+#[tokio::test]
+async fn a_write_in_the_real_fold_gap_is_not_replaced_by_the_stale_file() {
+    use crate::failpoint::{
+        SearchFailpoint, arm_search_gate_at, fired_search_gate_at, release_search_gate_at,
+        wait_search_reached,
+    };
+
+    let mut f = Fixture::new(&["fold-write"]).await;
+    arm_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "fold-write");
+    {
+        let tick = snapshot_and_payload_indexes(
+            &f.vlog,
+            &f.indexes,
+            f.dir.path(),
+            0,
+            &mut f.written,
+            false,
+        );
+        tokio::pin!(tick);
+        tokio::select! {
+            _ = &mut tick => panic!("the fold completed without entering its gate"),
+            _ = wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, "fold-write") => {}
+        }
+
+        // This is the mutation whose fields the just-written file cannot contain.
+        f.vlog
+            .set(b"fixture-payload", b"new", skeg_core::Durability::Relaxed)
+            .await
+            .unwrap();
+        let index = f.indexes.read().get("fold-write").unwrap().clone();
+        index
+            .with_write(|g| {
+                g.payload
+                    .upsert(1, vec![("tag".into(), Value::Keyword("new".into()))])
+            })
+            .await;
+
+        release_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "fold-write");
+        tick.as_mut().await;
+        assert!(
+            fired_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "fold-write"),
+            "the test never reached the persist-to-swap window"
+        );
+        let (mapped, delta, hits) = index
+            .with_read(|g| {
+                let (_, mapped, delta) = g.payload.memory_bytes();
+                let hits = crate::payload::Filter::Eq("tag".into(), Value::Keyword("new".into()))
+                    .evaluate(&g.payload);
+                (mapped, delta, hits)
+            })
+            .await;
+        assert_eq!(hits, vec![1], "the stale file replaced the committed write");
+        assert_eq!(mapped, 0, "a skipped swap adopted the stale mapping");
+        assert!(delta > 0, "a skipped swap discarded the live delta");
+    }
+
+    f.tick().await;
+    f.assert_payload("fold-write", "new");
+}
+
+/// Deletion is the dual of VSET for the fold guard: a stale file still
+/// contains the old posting, so adopting it after VDEL would resurrect a
+/// filter match that the client has already removed.
+#[tokio::test]
+async fn a_delete_in_the_real_fold_gap_does_not_resurrect_a_stale_posting() {
+    use crate::failpoint::{
+        SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+    };
+
+    let mut f = Fixture::new(&["fold-delete"]).await;
+    arm_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "fold-delete");
+    {
+        let tick = snapshot_and_payload_indexes(
+            &f.vlog,
+            &f.indexes,
+            f.dir.path(),
+            0,
+            &mut f.written,
+            false,
+        );
+        tokio::pin!(tick);
+        tokio::select! {
+            _ = &mut tick => panic!("the fold completed without entering its gate"),
+            _ = wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, "fold-delete") => {}
+        }
+
+        assert!(
+            f.vlog
+                .del(b"fixture-payload", skeg_core::Durability::Relaxed)
+                .await
+                .unwrap()
+        );
+        let index = f.indexes.read().get("fold-delete").unwrap().clone();
+        index.with_write(|g| g.payload.remove(1)).await;
+
+        release_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "fold-delete");
+        tick.as_mut().await;
+        let (mapped, old_hits) = index
+            .with_read(|g| {
+                let (_, mapped, _) = g.payload.memory_bytes();
+                let old_hits =
+                    crate::payload::Filter::Eq("tag".into(), Value::Keyword("old".into()))
+                        .evaluate(&g.payload);
+                (mapped, old_hits)
+            })
+            .await;
+        assert!(old_hits.is_empty(), "the stale file resurrected VDEL");
+        assert_eq!(mapped, 0, "a skipped swap adopted the stale mapping");
+    }
+
+    f.tick().await;
+    let stamp = f.stamp();
+    let payload =
+        DiskPostings::open(&f.vdir("fold-delete"), stamp, 0).expect("current payload file");
+    assert!(
+        payload
+            .postings("tag", &Value::Keyword("old".into()))
+            .is_empty(),
+        "the next tick must persist the deletion"
+    );
 }
 
 #[tokio::test]

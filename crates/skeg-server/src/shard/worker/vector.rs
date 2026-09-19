@@ -80,6 +80,12 @@ pub(in crate::shard) async fn on_vset(
         ..
     } = cx;
 
+    // Parsed once, here: reused both for the upfront admission estimate
+    // below and for the actual `payload.upsert` in W3, so the fields a
+    // write is admitted for are exactly the fields it indexes - never a
+    // second, possibly different, parse of the same blob.
+    let fields = payload.as_ref().map(|blob| parse_fields(blob));
+
     // Outer read to look up the entry; clone the Arc and drop the
     // outer lock before taking the per-vindex write. This lets
     // another vindex's ops run in parallel with this one.
@@ -198,7 +204,14 @@ pub(in crate::shard) async fn on_vset(
                 requested: want,
                 usable: 0,
             });
-            if let Some(rejected) = forced.or_else(|| idx.reserve_memory(memory, want).err()) {
+            let payload_want = fields.as_ref().map(|fs| {
+                idx.payload
+                    .payload_heap_bytes()
+                    .saturating_add(crate::payload::PayloadIndex::estimate_upsert_bytes(fs))
+            });
+            if let Some(rejected) =
+                forced.or_else(|| idx.reserve_write_memory(memory, want, payload_want).err())
+            {
                 if was_new {
                     quota.sub(tenant, 1);
                 }
@@ -335,8 +348,8 @@ pub(in crate::shard) async fn on_vset(
                 );
                 match applied {
                     Ok(()) => {
-                        if let Some(blob) = &payload {
-                            idx.payload.upsert(id, parse_fields(blob));
+                        if let Some(fs) = fields {
+                            idx.payload.upsert(id, fs);
                         }
                     }
                     Err(e) => {
@@ -352,6 +365,20 @@ pub(in crate::shard) async fn on_vset(
                              are rebuilt"
                         );
                     }
+                }
+                // W3 can decline to apply fields after the vector has
+                // committed.  In that case the old payload index is still
+                // the truth, so release the speculative admission rather
+                // than making a recoverable post-commit fault consume a
+                // governor chunk until an unrelated later write.
+                let want = idx.payload.payload_heap_bytes();
+                if let Err(e) = idx.reserve_payload_memory(memory, want) {
+                    tracing::warn!(
+                        index = %name,
+                        error = %e,
+                        "payload memory promise could not be trued up after W3: \
+                         it stays at its wider estimate until the next write recomputes it"
+                    );
                 }
                 Ok(())
             }
@@ -461,7 +488,7 @@ pub(in crate::shard) async fn on_vdel(
         Ok(arc) => {
             // Delete the vector and drop its payload postings under one
             // lock; the blob in the vLog is reclaimed by the await below.
-            let (result, held, generation) = {
+            let outcome = {
                 let mut g = arc.write_async().await;
                 let generation = g.generation;
                 // `version: None` with `effect: Delete` means the
@@ -479,7 +506,7 @@ pub(in crate::shard) async fn on_vdel(
                     && matches!(effect, crate::quota::QuotaEffect::Delete)
                     && !g.backend.contains(id)
                 {
-                    (Ok(false), 0, generation)
+                    Ok((Ok(false), 0, generation))
                 } else {
                     // The version of the copy being removed, read
                     // BEFORE the tombstone lands on top of it: after
@@ -489,12 +516,51 @@ pub(in crate::shard) async fn on_vdel(
                     // Saturating, same reason as the write path.
                     let version =
                         version.map_or_else(|| VectorVersion::new(held).next(), VectorVersion::new);
-                    let r = g.backend.delete(id, version);
-                    if matches!(r, Ok(true)) {
-                        g.payload.remove(id);
+                    // Admission BEFORE any mutation. `remove` only ever
+                    // shrinks `by_field`/`by_id`, but shadowing a mapped
+                    // posting so a filtered search stops finding it (see
+                    // `estimate_remove_growth_bytes`) can grow the heap -
+                    // the one way a delete grows what it is deleting
+                    // from. Refusing AFTER the vector side is already
+                    // tombstoned would leave the delete half-applied: gone
+                    // from the vector backend, still searchable through a
+                    // stale disk posting the shadow update never landed to
+                    // hide. So this is decided first, and a refusal here
+                    // touches neither the vector nor the payload.
+                    let growth = g.payload.estimate_remove_growth_bytes(id);
+                    let want = g.payload.payload_heap_bytes().saturating_add(growth);
+                    match g.reserve_payload_memory(memory, want) {
+                        Err(e) => Err(ShardResp::Refused(ShardError::Admission(
+                            crate::admission::AdmissionError::MemoryAtWrite(e),
+                        ))),
+                        Ok(()) => {
+                            let r = g.backend.delete(id, version);
+                            if matches!(r, Ok(true)) {
+                                g.payload.remove(id);
+                                // Settles to exactly `want` (the
+                                // reservation just admitted), asserted
+                                // rather than assumed - the same
+                                // discipline every other true-up here
+                                // follows.
+                                let settled = g.payload.payload_heap_bytes();
+                                if let Err(e) = g.reserve_payload_memory(memory, settled) {
+                                    tracing::warn!(
+                                        index = %name,
+                                        error = %e,
+                                        "payload memory promise could not be trued up \
+                                         after a delete: it stays at its wider estimate \
+                                         until the next write recomputes it"
+                                    );
+                                }
+                            }
+                            Ok((r, held, generation))
+                        }
                     }
-                    (r, held, generation)
                 }
+            };
+            let (result, held, generation) = match outcome {
+                Err(refused) => return refused,
+                Ok(outcome) => outcome,
             };
             match result {
                 Ok(existed) => {
@@ -642,6 +708,7 @@ pub(in crate::shard) async fn on_vsearch(
             tenant,
             &name,
             false,
+            memory,
         )
         .await
         {

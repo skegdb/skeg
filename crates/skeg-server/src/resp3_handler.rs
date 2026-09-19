@@ -1546,10 +1546,16 @@ fn parse_kind_arg(b: &Bytes) -> Result<u8, Frame> {
     )))
 }
 
+/// Flat (`0`) is never written to the on-disk registry
+/// (`shard::registry::persist_registry_removing`), so it does not survive a
+/// restart - it stays a Rust-internal backend for tests, benchmarks and
+/// exact baselines, never a choice a client can make over the wire.
 fn parse_backend_arg(b: &Bytes) -> Result<u8, Frame> {
     let s = parse_utf8_arg(b, "backend")?;
     match s.to_ascii_lowercase().as_str() {
-        "flat" | "0" => Ok(0),
+        "flat" | "0" => Err(Frame::Error(
+            "ERR BACKEND flat is not durable across a restart; use disk".into(),
+        )),
         "disk" | "1" => Ok(1),
         other => Err(Frame::Error(format!(
             "ERR unknown backend '{other}'; expected flat | disk"
@@ -5065,14 +5071,26 @@ mod tests {
     }
 
     /// Create `docs` and write `n` rows with a payload `lang=<id mod 2>`.
+    ///
+    /// `backend == "flat"` goes straight to `ShardSet::vindex_create`: flat
+    /// is Rust-internal only now (`SKEG.VINDEX.CREATE` refuses it over the
+    /// wire), and several fixtures here still need one to exercise
+    /// flat-specific `INFO`/`EXPLAIN` output.
     async fn docs_with_rows(shards: &ShardSet, n: u64, backend: &str) {
         let tenant = TenantId::ZERO;
-        let created =
-            skeg_vindex_create(&args(&["docs", "4", "tq2", backend]), shards, tenant).await;
-        assert!(
-            matches!(created, Frame::Simple(ref s) if s == "OK"),
-            "{created:?}"
-        );
+        if backend == "flat" {
+            shards
+                .vindex_create("docs", 4, DEFAULT_KIND_TQ2, 0)
+                .await
+                .unwrap();
+        } else {
+            let created =
+                skeg_vindex_create(&args(&["docs", "4", "tq2", backend]), shards, tenant).await;
+            assert!(
+                matches!(created, Frame::Simple(ref s) if s == "OK"),
+                "{created:?}"
+            );
+        }
         for id in 1..=n {
             let set = skeg_vset(
                 &[
@@ -5779,7 +5797,7 @@ mod tests {
         docs_with_rows(&shards, 5, "disk").await;
         let before = info_map(&skeg_vindex_info(b"docs", &shards, tenant).await);
         assert_eq!(int(&before["count"]), 5);
-        for form in [vec!["docs", "4", "tq2", "disk"], vec!["docs", "8", "flat"]] {
+        for form in [vec!["docs", "4", "tq2", "disk"], vec!["docs", "8", "disk"]] {
             let again = skeg_vindex_create(&args(&form), &shards, tenant).await;
             assert!(
                 matches!(again, Frame::Error(ref m) if m.contains("already exists")),
@@ -5877,7 +5895,7 @@ mod tests {
         );
         // The keyword form without KIND takes the same default as the 3-arg one.
         let created =
-            skeg_vindex_create(&args(&["c", "4", "BACKEND", "flat"]), &shards, tenant).await;
+            skeg_vindex_create(&args(&["c", "4", "BACKEND", "disk"]), &shards, tenant).await;
         assert!(
             matches!(created, Frame::Simple(ref s) if s == "OK"),
             "{created:?}"
@@ -5895,7 +5913,7 @@ mod tests {
         let tenant = TenantId::ZERO;
         let refused: Vec<(&str, Vec<&str>, &str)> = vec![
             (
-                "L on a flat index",
+                "BACKEND flat, refused outright before L is even considered",
                 vec!["docs", "4", "BACKEND", "flat", "L", "37"],
                 "flat",
             ),
@@ -6047,10 +6065,14 @@ mod tests {
                 "{field}: the error names the field: {message}"
             );
         }
-        let backend_diverges = ["docs", "4", "KIND", "tq2", "BACKEND", "flat", "IFNOTEXISTS"];
-        let reply = skeg_vindex_create(&args(&backend_diverges), &shards, tenant).await;
+        // IFNOTEXISTS does not let a refused backend through either, even
+        // naming an index that already exists: the refusal happens during
+        // parsing, before IFNOTEXISTS's own divergence check ever runs.
+        let flat_despite_ifnotexists =
+            ["docs", "4", "KIND", "tq2", "BACKEND", "flat", "IFNOTEXISTS"];
+        let reply = skeg_vindex_create(&args(&flat_despite_ifnotexists), &shards, tenant).await;
         assert!(
-            matches!(reply, Frame::Error(ref m) if m.contains("backend")),
+            matches!(reply, Frame::Error(ref m) if m.contains("flat")),
             "{reply:?}"
         );
     }
@@ -6282,8 +6304,9 @@ mod tests {
         let t = TenantId::ZERO;
         let q = vec_arg(&[1.0, 0.0]);
 
-        let created = skeg_vindex_create(&args(&["idx", "2", "f32", "flat"]), &shards, t).await;
-        assert!(matches!(created, Frame::Simple(ref s) if s == "OK"));
+        // Flat, direct: not what this test is about, and flat is
+        // Rust-internal only now (`SKEG.VINDEX.CREATE` refuses it).
+        shards.vindex_create("idx", 2, 0, 0).await.unwrap();
 
         let set = skeg_vset(
             &[
@@ -6359,8 +6382,9 @@ mod tests {
     async fn vsearch_filter_selects_matching_ids() {
         let (_dir, shards) = fresh_shards().await;
         let t = TenantId::ZERO;
-        let created = skeg_vindex_create(&args(&["idx", "2", "f32", "flat"]), &shards, t).await;
-        assert!(matches!(created, Frame::Simple(ref s) if s == "OK"));
+        // Flat, direct: not what this test is about, and flat is
+        // Rust-internal only now (`SKEG.VINDEX.CREATE` refuses it).
+        shards.vindex_create("idx", 2, 0, 0).await.unwrap();
 
         for (id, who) in [("1", "user=bob"), ("2", "user=alice"), ("3", "user=alice")] {
             let set = skeg_vset(
@@ -6634,6 +6658,35 @@ mod tests {
         );
     }
 
+    /// Flat is never written to the on-disk registry, so it does not
+    /// survive a restart - `SKEG.VINDEX.CREATE` refuses it before any shard
+    /// is touched, in every form (`flat` or `0`, positional or keyword),
+    /// leaving it a Rust-internal backend for tests, benchmarks and exact
+    /// baselines.
+    #[tokio::test]
+    async fn vindex_create_refuses_the_flat_backend_in_every_form() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        for form in [
+            vec!["flatty", "8", "flat"],
+            vec!["flatty", "8", "0"],
+            vec!["flatty", "8", "f32", "flat"],
+            vec!["flatty", "8", "BACKEND", "flat"],
+            vec!["flatty", "8", "BACKEND", "0"],
+        ] {
+            let reply = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            assert!(
+                matches!(&reply, Frame::Error(e) if e.contains("flat") && e.contains("not durable")),
+                "{form:?}: {reply:?}"
+            );
+        }
+        let rows = shards.vindex_list().await.unwrap();
+        assert!(
+            !rows.iter().any(|r| r.name == "flatty"),
+            "a refused create must not exist: {rows:?}"
+        );
+    }
+
     #[tokio::test]
     async fn tenant_zero_cannot_squat_the_name_another_tenant_would_use() {
         // Name squatting, the second half of the P1: even without the erase,
@@ -6729,19 +6782,26 @@ mod tests {
 
     // ── SKEG.VSEARCH ... EXPLAIN ─────────────────────────────────────────
 
-    /// An index with three payloaded rows, `L 37`, on the given backend.
+    /// An index with three payloaded rows, `L 37` on disk, on the given
+    /// backend. `backend == "flat"` bypasses the wire, which refuses it
+    /// (see `docs_with_rows`): this fixture still needs one to exercise
+    /// EXPLAIN on a flat index.
     async fn explain_fixture(backend: &str) -> (TempDir, ShardSet) {
         let (dir, shards) = fresh_shards().await;
         let tenant = TenantId::ZERO;
-        let mut form = vec!["docs", "4", "KIND", "tq2", "BACKEND", backend];
-        if backend == "disk" {
-            form.extend(["L", "37"]);
+        if backend == "flat" {
+            shards
+                .vindex_create("docs", 4, DEFAULT_KIND_TQ2, 0)
+                .await
+                .unwrap();
+        } else {
+            let form = vec!["docs", "4", "KIND", "tq2", "BACKEND", backend, "L", "37"];
+            let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            assert!(
+                matches!(created, Frame::Simple(ref s) if s == "OK"),
+                "{created:?}"
+            );
         }
-        let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
-        assert!(
-            matches!(created, Frame::Simple(ref s) if s == "OK"),
-            "{created:?}"
-        );
         for (id, payload) in [
             (1, "lang=en topic=db"),
             (2, "lang=it topic=db"),
@@ -7179,12 +7239,20 @@ mod tests {
         let tenant = TenantId::ZERO;
         for backend in ["disk", "flat"] {
             let (_dir, shards) = fresh_shards().await;
-            let form = vec!["empty", "4", "KIND", "tq2", "BACKEND", backend];
-            let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
-            assert!(
-                matches!(created, Frame::Simple(ref s) if s == "OK"),
-                "{created:?}"
-            );
+            if backend == "flat" {
+                // Rust-internal only now (`SKEG.VINDEX.CREATE` refuses it).
+                shards
+                    .vindex_create("empty", 4, DEFAULT_KIND_TQ2, 0)
+                    .await
+                    .unwrap();
+            } else {
+                let form = vec!["empty", "4", "KIND", "tq2", "BACKEND", backend];
+                let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
+                assert!(
+                    matches!(created, Frame::Simple(ref s) if s == "OK"),
+                    "{created:?}"
+                );
+            }
             let q = vec_arg(&[1.0, 0.0, 0.0, 2.0]);
             let search = |name: &'static str, k: &'static str, filter: Option<&'static str>| {
                 let mut a = vec![
@@ -7679,7 +7747,11 @@ mod tests {
         let kinds = texts(&caps["kinds"]);
         assert_eq!(kinds, ["f32", "int8", "binary", "tq1", "tq2", "tq4"]);
         let backends = texts(&caps["backends"]);
-        assert_eq!(backends, ["flat", "disk"]);
+        assert_eq!(
+            backends,
+            ["disk"],
+            "flat is not durable across a restart and is not a public backend"
+        );
         // `kind_constraints` is the engine's own rule, from the function
         // `validate_dim` uses: `multiple` and `2 * multiple` create, `multiple
         // + 1` is refused where the multiple is above one, and the

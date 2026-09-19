@@ -221,6 +221,17 @@ fn response_for_version(response: Bytes, version: u8) -> Bytes {
 /// Native v1 is deliberately limited to its original three kinds. Its code 3
 /// meant PQ in released Python clients, so accepting it as today's TQ1 would
 /// silently create a different index than the caller requested.
+/// Flat (`0`) is never written to the on-disk registry
+/// (`shard::registry::persist_registry_removing`), so it does not survive a
+/// restart - it stays a Rust-internal backend for tests, benchmarks and
+/// exact baselines, never a choice a client can make over the wire.
+fn native_vindex_backend_is_allowed(backend: u8) -> Result<(), &'static str> {
+    match backend {
+        0 => Err("flat is not durable across a restart; use disk"),
+        _ => Ok(()),
+    }
+}
+
 fn native_vindex_kind_is_allowed(version: u8, kind: u8) -> Result<(), &'static str> {
     match version {
         VERSION_V1 => match kind {
@@ -542,6 +553,9 @@ async fn dispatch(
             if let Err(message) = native_vindex_kind_is_allowed(frame.header.version, kind) {
                 return Some(encode_err(req_id, ErrCode::InvalidRequest, message));
             }
+            if let Err(message) = native_vindex_backend_is_allowed(backend) {
+                return Some(encode_err(req_id, ErrCode::InvalidRequest, message));
+            }
             match shards.vindex_create(name, dim, kind, backend).await {
                 Ok(()) => Some(encode_ok(req_id)),
                 Err(e) => Some(shard_err_to_response(req_id, &e)),
@@ -799,6 +813,32 @@ mod tests {
         assert!(
             !rows.iter().any(|r| r.name == squat),
             "the refused name must not exist: {rows:?}"
+        );
+    }
+
+    /// Flat (`backend=0`) is never written to the on-disk registry, so it
+    /// does not survive a restart; the native door refuses it before any
+    /// shard is touched, same as `SKEG.VINDEX.CREATE` over RESP3.
+    #[tokio::test]
+    async fn a_native_create_refuses_the_flat_backend() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+
+        let frame = native_roundtrip(
+            &shards,
+            skeg_proto::encode_vindex_create(7, "flatty", 8, 0, 0),
+        )
+        .await;
+        let msg = err_message(&frame);
+        assert!(
+            msg.contains("flat") && msg.contains("not durable"),
+            "the native door must name why flat is refused, got: {msg}"
+        );
+
+        let rows = shards.vindex_list().await.unwrap();
+        assert!(
+            !rows.iter().any(|r| r.name == "flatty"),
+            "a refused create must not exist: {rows:?}"
         );
     }
 

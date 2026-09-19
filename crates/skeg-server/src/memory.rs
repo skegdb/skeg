@@ -386,16 +386,38 @@ impl MemoryGovernor {
     /// the SUM of their allocations is what kills the process. Only one wins
     /// the exchange; the other retries against the new total.
     pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Result<MemoryReservation, MemoryRejected> {
+        self.try_claim(bytes)?;
+        Ok(MemoryReservation {
+            governor: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    /// Add a promise to the governor without creating a second RAII owner.
+    /// [`MemoryReservation::resize`] uses this to grow an existing promise:
+    /// creating a temporary reservation and dropping it again would either
+    /// double-account the promise or leave a gap between release and retry.
+    fn try_claim(&self, bytes: u64) -> Result<(), MemoryRejected> {
         let usable = match self.usable() {
             Ok(Some(u)) => u,
             // No budget applies: still tracked, so the counters report
             // something true and a limit can be applied later.
             Ok(None) => {
-                self.outstanding.fetch_add(bytes, Ordering::AcqRel);
-                return Ok(MemoryReservation {
-                    governor: Arc::clone(self),
-                    bytes,
-                });
+                let mut held = self.outstanding.load(Ordering::Acquire);
+                loop {
+                    let wanted = held
+                        .checked_add(bytes)
+                        .ok_or(MemoryRejected::ArithmeticOverflow { requested: bytes })?;
+                    match self.outstanding.compare_exchange_weak(
+                        held,
+                        wanted,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(actual) => held = actual,
+                    }
+                }
             }
             Err(()) => return Err(MemoryRejected::Unknown),
         };
@@ -420,12 +442,7 @@ impl MemoryGovernor {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => {
-                    return Ok(MemoryReservation {
-                        governor: Arc::clone(self),
-                        bytes,
-                    });
-                }
+                Ok(_) => return Ok(()),
                 Err(actual) => held = actual,
             }
         }
@@ -500,6 +517,24 @@ pub struct MemoryReservation {
 impl MemoryReservation {
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Change this reservation without a release/reacquire window.
+    ///
+    /// Shrinking cannot be refused: it atomically returns the difference.
+    /// Growing first claims just the difference and changes this owner's
+    /// accounting only after that claim succeeds.
+    pub fn resize(&mut self, bytes: u64) -> Result<(), MemoryRejected> {
+        if bytes <= self.bytes {
+            self.governor
+                .outstanding
+                .fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+            self.bytes = bytes;
+            return Ok(());
+        }
+        self.governor.try_claim(bytes - self.bytes)?;
+        self.bytes = bytes;
+        Ok(())
     }
 }
 
@@ -614,6 +649,43 @@ mod tests {
         let g = gov(Headroom::Unlimited, 0);
         let _r = g.try_reserve(u64::MAX / 2).unwrap();
         assert_eq!(g.reserved_bytes(), u64::MAX / 2);
+    }
+
+    #[test]
+    fn unlimited_tracking_refuses_an_arithmetic_wrap() {
+        let g = gov(Headroom::Unlimited, 0);
+        let _held = g.try_reserve(u64::MAX).unwrap();
+        assert!(matches!(
+            g.try_reserve(1),
+            Err(MemoryRejected::ArithmeticOverflow { requested: 1 })
+        ));
+        assert_eq!(g.reserved_bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn resizing_a_reservation_is_exact_and_a_failed_growth_keeps_the_old_size() {
+        let g = gov(Headroom::Known(10), 0);
+        let mut held = g.try_reserve(4).unwrap();
+        held.resize(7).unwrap();
+        assert_eq!(held.bytes(), 7);
+        assert_eq!(g.reserved_bytes(), 7, "growth charged only its delta");
+
+        let refused = held.resize(11);
+        assert!(matches!(refused, Err(MemoryRejected::NoHeadroom { .. })));
+        assert_eq!(held.bytes(), 7, "a refused resize changed its owner");
+        assert_eq!(
+            g.reserved_bytes(),
+            7,
+            "a refused resize changed the governor"
+        );
+
+        held.resize(3).unwrap();
+        assert_eq!(held.bytes(), 3);
+        assert_eq!(
+            g.reserved_bytes(),
+            3,
+            "shrink returned its exact difference"
+        );
     }
 
     #[test]

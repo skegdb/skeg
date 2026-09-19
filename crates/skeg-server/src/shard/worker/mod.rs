@@ -127,6 +127,7 @@ pub(super) fn run_shard(
     workers: usize,
     mmap_tier: bool,
     mmap_graph: bool,
+    #[cfg(test)] snapshot_tick: Arc<tokio::sync::Notify>,
     quota: Arc<crate::quota::TenantVectorQuota>,
     memory: Arc<crate::memory::MemoryGovernor>,
     disk_counter: skeg_core::SharedTenantDisk,
@@ -289,7 +290,7 @@ pub(super) fn run_shard(
                 // there so the port opening means queryable, and a search that
                 // still has to rebuild an index is not being served, it is
                 // finishing the startup someone else skipped.
-                let rebuilt = warm_payload_indexes(&vlog, &vindexes, &dir).await;
+                let rebuilt = warm_payload_indexes(&vlog, &vindexes, &dir, &memory).await;
                 let _ = ready.send(Ok(report));
                 // Ready first, then persist: the file is an optimisation for the
                 // next open, never a precondition for serving this one.
@@ -362,17 +363,33 @@ pub(super) fn run_shard(
                     let svindexes = vindexes.clone();
                     let sdir = dir.clone();
                     let mut stop = background_stop_rx.clone();
+                    #[cfg(test)]
+                    let snapshot_tick = snapshot_tick.clone();
                     background.spawn_local(async move {
                         // Stamp of the last cache written per vindex, so an
                         // idle store stops rewriting the same bytes.
-                        let mut written: HashMap<String, (u64, u64)> = HashMap::new();
+                        let mut written: HashMap<String, crate::shard::PayloadMemo> =
+                            HashMap::new();
                         loop {
-                            tokio::select! {
-                                _ = tokio::time::sleep(SNAPSHOT_INTERVAL) => {}
+                            #[cfg(test)]
+                            let tick = tokio::select! {
+                                _ = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
+                                _ = snapshot_tick.notified() => true,
                                 changed = stop.changed() => {
                                     let _ = changed;
-                                    break;
+                                    false
                                 }
+                            };
+                            #[cfg(not(test))]
+                            let tick = tokio::select! {
+                                _ = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
+                                changed = stop.changed() => {
+                                    let _ = changed;
+                                    false
+                                }
+                            };
+                            if !tick {
+                                break;
                             }
                             snapshot_and_payload_indexes(
                                 &svlog,
@@ -508,6 +525,10 @@ pub(super) fn run_shard(
                         failures.push(failure);
                     }
                 }
+                crate::search_gate_at!(
+                    crate::failpoint::SearchFailpoint::ShutdownBeforeBackgroundDrain,
+                    "shutdown-background-drain"
+                );
                 while let Some(done) = background.join_next().await {
                     if let Err(e) = done {
                         failures.push(format!(

@@ -717,6 +717,8 @@ impl Counter {
 /// - `VlogSegmentsCompacting` wired by RAII guard in `vlog::compact_segment`
 /// - `VindexSizeBytes`        wired in `skeg-server` `STATS` handler
 /// - `VindexVectors`          wired in `skeg-server` `STATS` handler
+/// - `VindexHeapBytes`, `VindexMappedBytes`, `VindexQueryCacheBytes`, and
+///   `VindexQueryCacheBudgetBytes` wired in the same handler
 ///
 /// The vlog-segment and vindex gauges refresh on every `STATS` call
 /// (cheap arithmetic, no allocation). The compaction gauges use
@@ -731,6 +733,10 @@ pub enum Gauge {
     CompactionInProgress = 4,
     VindexSizeBytes = 5,
     VindexVectors = 6,
+    VindexHeapBytes = 8,
+    VindexMappedBytes = 9,
+    VindexQueryCacheBytes = 10,
+    VindexQueryCacheBudgetBytes = 11,
     /// Heavy maintenance builds parked at the process-wide fold budget. A
     /// non-zero value while latency is fine means the budget is doing its job;
     /// a persistently high one means folds are being produced faster than the
@@ -739,7 +745,7 @@ pub enum Gauge {
 }
 
 impl Gauge {
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 12;
     pub const ALL: [Gauge; Self::COUNT] = [
         Gauge::VlogSegmentsLive,
         Gauge::VlogSegmentsCompacting,
@@ -748,6 +754,10 @@ impl Gauge {
         Gauge::CompactionInProgress,
         Gauge::VindexSizeBytes,
         Gauge::VindexVectors,
+        Gauge::VindexHeapBytes,
+        Gauge::VindexMappedBytes,
+        Gauge::VindexQueryCacheBytes,
+        Gauge::VindexQueryCacheBudgetBytes,
         Gauge::FoldsWaiting,
     ];
 
@@ -761,6 +771,10 @@ impl Gauge {
             Gauge::CompactionInProgress => "skeg_compaction_in_progress",
             Gauge::VindexSizeBytes => "skeg_vindex_size_bytes",
             Gauge::VindexVectors => "skeg_vindex_vectors",
+            Gauge::VindexHeapBytes => "skeg_vindex_heap_bytes",
+            Gauge::VindexMappedBytes => "skeg_vindex_mapped_bytes",
+            Gauge::VindexQueryCacheBytes => "skeg_vindex_query_cache_bytes",
+            Gauge::VindexQueryCacheBudgetBytes => "skeg_vindex_query_cache_budget_bytes",
             Gauge::FoldsWaiting => "skeg_folds_waiting",
         }
     }

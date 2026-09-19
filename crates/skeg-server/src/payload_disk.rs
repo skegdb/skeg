@@ -46,6 +46,46 @@ const HEADER: usize = 4 + 4 + 8 + 8 + 8 + 8 + 4 + 16;
 /// File name inside a `vindex-<name>/` directory.
 pub const FILE: &str = "payload.idx";
 
+/// Per-entry overheads for `directory_heap_bytes`'s two nested `BTreeMap`s,
+/// shared with [`estimate_directory_heap_bytes`] so the parsed and pre-parse
+/// figures never drift into two formulas.
+///
+/// Sized at the WORST per-entry cost a `BTreeMap` reaches, not its
+/// asymptote. A node holds up to 11 entries, so the ratio of allocated
+/// nodes to entries peaks immediately after the first split - at 12 entries
+/// there are three node allocations (a root and two half-filled leaves) for
+/// twelve entries, and the per-entry cost is roughly 1,7x what it settles
+/// to by 100 entries. Measured across 1..50,000 entries on this platform's
+/// allocator, the per-entry maxima are 150,8 (outer) and 100,0 (inner),
+/// both at exactly 12 entries; these carry a small margin over that.
+///
+/// The consequence is deliberate: a large, well-packed directory is charged
+/// about 1,7x what it really occupies. That is the price of a bound that
+/// holds at EVERY size rather than at the sizes a fixture happened to
+/// probe - the shortfall this replaces was 45.346 bytes past the chunk
+/// slack at 4.600 fields, and grew with the corpus. A figure tuned to the
+/// asymptote is not an upper bound, it is an average with a name.
+const FIELD_OVERHEAD: u64 = 160;
+const VALUE_OVERHEAD: u64 = 104;
+/// A `BTreeMap<String, BTreeMap<Value, Span>>` node's own allocation,
+/// measured with a single entry in it: below 12 entries no split has
+/// happened yet, so one node's cost is the whole cost and the per-entry
+/// rate above undercounts it. See [`crate::payload::node_floored`].
+const FIELD_NODE_FLOOR: u64 = 552;
+/// The inner `BTreeMap<Value, Span>`'s own allocation, single entry -
+/// smaller than `FIELD_NODE_FLOOR` because `Span` is `Copy` and inline,
+/// unlike the `BTreeSet` `PayloadIndex`'s own inner map holds.
+const VALUE_NODE_FLOOR: u64 = 368;
+
+/// The V2 directory stores every on-disk span and text length as a `u32`.
+/// Refuse rather than truncate: a final posting list used to evade the
+/// following entry's offset check, so its length could wrap after 4 GiB and
+/// publish a file whose directory described different bytes from the body.
+fn u32_len(len: usize, what: &str) -> std::io::Result<u32> {
+    u32::try_from(len)
+        .map_err(|_| std::io::Error::other(format!("payload index {what} exceeds 4 GiB")))
+}
+
 fn put_varint(mut v: u64, out: &mut Vec<u8>) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
@@ -116,7 +156,7 @@ where
             put_varint(id - prev, &mut postings);
             prev = *id;
         }
-        let len = (postings.len() - off as usize) as u32;
+        let len = u32_len(postings.len() - off as usize, "posting list")?;
         directory
             .entry(field.to_owned())
             .or_default()
@@ -124,12 +164,38 @@ where
     }
 
     // body = directory | all_ids | postings
-    let mut body = Vec::new();
-    body.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+    //
+    // Sized exactly rather than grown: a `Vec` that doubles its way to a
+    // multi-megabyte body holds the old buffer alongside the new one at every
+    // step, and the last of those doublings is itself most of the body. The
+    // serialized directory's length is computable from what is already built,
+    // so nothing here is an estimate.
+    let directory_bytes: usize = 4 + directory
+        .iter()
+        .map(|(field, values)| {
+            4 + field.len()
+                + 4
+                + values
+                    .keys()
+                    .map(|value| {
+                        1 + match value {
+                            Value::Int(_) => 8,
+                            Value::Keyword(s) => 4 + s.len(),
+                        } + 8
+                    })
+                    .sum::<usize>()
+        })
+        .sum::<usize>();
+    let mut body = Vec::with_capacity(
+        directory_bytes
+            .saturating_add(all_ids.len().saturating_mul(8))
+            .saturating_add(postings.len()),
+    );
+    body.extend_from_slice(&u32_len(directory.len(), "directory")?.to_le_bytes());
     for (field, values) in &directory {
-        body.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        body.extend_from_slice(&u32_len(field.len(), "field name")?.to_le_bytes());
         body.extend_from_slice(field.as_bytes());
-        body.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        body.extend_from_slice(&u32_len(values.len(), "field values")?.to_le_bytes());
         for (value, span) in values {
             match value {
                 Value::Int(n) => {
@@ -138,7 +204,7 @@ where
                 }
                 Value::Keyword(s) => {
                     body.push(1);
-                    body.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                    body.extend_from_slice(&u32_len(s.len(), "keyword")?.to_le_bytes());
                     body.extend_from_slice(s.as_bytes());
                 }
             }
@@ -147,22 +213,35 @@ where
         }
     }
     let dir_len = body.len();
+    debug_assert_eq!(
+        dir_len, directory_bytes,
+        "the directory's serialized length and the capacity computed for it \
+         must agree, or one of the two is wrong"
+    );
     for id in all_ids {
         body.extend_from_slice(&id.to_le_bytes());
     }
     body.extend_from_slice(&postings);
 
-    let mut out = Vec::with_capacity(HEADER + body.len());
-    out.extend_from_slice(&MAGIC.to_le_bytes());
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&stamp.0.to_le_bytes());
-    out.extend_from_slice(&stamp.1.to_le_bytes());
-    out.extend_from_slice(&(all_ids.len() as u64).to_le_bytes());
-    out.extend_from_slice(&(dir_len as u64).to_le_bytes());
-    out.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
-    out.extend_from_slice(&generation.to_le_bytes());
-    out.extend_from_slice(&body);
+    // The header alone, written ahead of `body` rather than prepended to a
+    // copy of it. A fold persists while the payload it is folding is still
+    // fully resident AND the candidate it is about to parse still has to be
+    // admitted, so a second transient copy of the whole serialized index
+    // comes out of exactly the budget the fold then asks for: at 256 MiB it
+    // was the difference between a fold that admits its candidate and one
+    // refused for want of room it had just spent on itself.
+    let mut head = Vec::with_capacity(HEADER);
+    head.extend_from_slice(&MAGIC.to_le_bytes());
+    head.extend_from_slice(&VERSION.to_le_bytes());
+    head.extend_from_slice(&stamp.0.to_le_bytes());
+    head.extend_from_slice(&stamp.1.to_le_bytes());
+    head.extend_from_slice(&(all_ids.len() as u64).to_le_bytes());
+    head.extend_from_slice(&(dir_len as u64).to_le_bytes());
+    head.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
+    head.extend_from_slice(&generation.to_le_bytes());
+    debug_assert_eq!(head.len(), HEADER, "header must be exactly HEADER bytes");
 
+    std::fs::create_dir_all(dir)?;
     let path = dir.join(FILE);
     let tmp = path.with_extension("idx.tmp");
     {
@@ -174,7 +253,8 @@ where
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp)?;
-        f.write_all(&out)?;
+        f.write_all(&head)?;
+        f.write_all(&body)?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
@@ -200,7 +280,85 @@ pub struct DiskPostings {
     postings_at: usize,
 }
 
+/// The three header fields `open` needs before it looks at the body, and
+/// `peek_dir_len` needs and nothing more: shared so the two never validate
+/// magic, version, stamp and generation differently.
+struct Header {
+    n_ids: usize,
+    dir_len: usize,
+    expected_crc: u32,
+}
+
+/// Validate the header against `stamp` and `generation`, and read out what
+/// bounds the body: `None` for absent, wrong magic or version, a different
+/// stamp, or a file written by another incarnation of the name. Does not
+/// touch the body - the CRC and the directory's own well-formedness are
+/// `open`'s to check, not this.
+fn read_header(
+    mapped: &skeg_platform::MappedFile,
+    stamp: (u64, u64),
+    generation: u128,
+) -> Option<Header> {
+    let head = mapped.get(..HEADER)?;
+    let u32_at = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]);
+    let u64_at = |o: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&head[o..o + 8]);
+        u64::from_le_bytes(b)
+    };
+    if u32_at(0) != MAGIC || u32_at(4) != VERSION {
+        return None;
+    }
+    if (u64_at(8), u64_at(16)) != stamp {
+        return None;
+    }
+    let stamped_generation = {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&head[44..60]);
+        u128::from_le_bytes(b)
+    };
+    if stamped_generation != generation {
+        return None;
+    }
+    Some(Header {
+        n_ids: usize::try_from(u64_at(24)).ok()?,
+        dir_len: usize::try_from(u64_at(32)).ok()?,
+        expected_crc: u32_at(40),
+    })
+}
+
 impl DiskPostings {
+    /// A safe, allocation-free upper bound on `directory_heap_bytes()`,
+    /// computed BEFORE `open` builds the real thing: checked only against
+    /// the header (magic, version, stamp, generation), not the body's CRC
+    /// or the directory's own well-formedness, which `open` still checks in
+    /// full when it is actually called.
+    ///
+    /// `dir_len` alone used to be the answer here, on the reasoning that
+    /// `open` slices the body to exactly that many bytes before parsing
+    /// it, so the parse could not cost more than the bytes it reads. True
+    /// for the RAW BYTES, false for what parsing them allocates: 4,000
+    /// short field names measured 118,894 bytes serialized and 1,861,034
+    /// parsed - `BTreeMap` node overhead does not shrink just because the
+    /// text inside each node is short. This walks the same bytes
+    /// `parse_directory` does - skipping field and value text with slice
+    /// bounds instead of copying it into `String`s and `BTreeMap`s - and
+    /// folds the walk through the SAME per-collection floor
+    /// `directory_heap_bytes` reports after the real parse, via the
+    /// shared constants above: the two can no longer drift into two
+    /// formulas the way `dir_len` alone silently did.
+    #[must_use]
+    pub fn peek_directory_heap_bytes(
+        dir: &Path,
+        stamp: (u64, u64),
+        generation: u128,
+    ) -> Option<u64> {
+        let mapped = skeg_platform::MappedFile::open(&dir.join(FILE)).ok()?;
+        let header = read_header(&mapped, stamp, generation)?;
+        let body = mapped.get(HEADER..)?;
+        estimate_directory_heap_bytes(body, header.dir_len)
+    }
+
     /// Open the file if it exists, is intact, and carries `stamp` AND
     /// `generation`.
     ///
@@ -215,31 +373,11 @@ impl DiskPostings {
     #[must_use]
     pub fn open(dir: &Path, stamp: (u64, u64), generation: u128) -> Option<Self> {
         let mapped = skeg_platform::MappedFile::open(&dir.join(FILE)).ok()?;
-        let head = mapped.get(..HEADER)?;
-        let u32_at =
-            |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]);
-        let u64_at = |o: usize| {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&head[o..o + 8]);
-            u64::from_le_bytes(b)
-        };
-        if u32_at(0) != MAGIC || u32_at(4) != VERSION {
-            return None;
-        }
-        if (u64_at(8), u64_at(16)) != stamp {
-            return None;
-        }
-        let stamped_generation = {
-            let mut b = [0u8; 16];
-            b.copy_from_slice(&head[44..60]);
-            u128::from_le_bytes(b)
-        };
-        if stamped_generation != generation {
-            return None;
-        }
-        let n_ids = usize::try_from(u64_at(24)).ok()?;
-        let dir_len = usize::try_from(u64_at(32)).ok()?;
-        let expected_crc = u32_at(40);
+        let Header {
+            n_ids,
+            dir_len,
+            expected_crc,
+        } = read_header(&mapped, stamp, generation)?;
 
         let body = mapped.get(HEADER..)?;
         if crc32c::crc32c(body) != expected_crc {
@@ -250,11 +388,15 @@ impl DiskPostings {
             return None;
         }
         let directory = parse_directory(&body[..dir_len])?;
+        let postings_at = dir_len + ids_bytes;
+        if !spans_fit(&directory, body.len() - postings_at) {
+            return None;
+        }
         Some(Self {
             directory,
             ids_at: dir_len,
             n_ids,
-            postings_at: dir_len + ids_bytes,
+            postings_at,
             mapped,
         })
     }
@@ -280,32 +422,49 @@ impl DiskPostings {
     }
 
     /// A conservative estimate of what the parsed directory costs on the
-    /// heap: the field and keyword text plus a fixed overhead per entry for
-    /// the two nested `BTreeMap`s, whose node/allocator overhead is not
-    /// something this crate can know exactly. Over-estimates rather than
-    /// under - the guidance this exists under is "documented and tested",
-    /// not "exact".
+    /// heap: the field and keyword text, plus [`node_floored`]'s
+    /// per-collection correction for the two nested `BTreeMap`s - a node
+    /// this sparse costs a whole node's allocation regardless of how few
+    /// entries fill it, which a plain per-entry share undercounts by close
+    /// to an order of magnitude (measured: 913 real bytes for one field
+    /// with one value, reported 121 before this fix). Over-estimates
+    /// rather than under for a well-populated directory too - the guidance
+    /// this exists under is "documented and tested", not "exact" - but is
+    /// no longer wrong in the direction that matters.
     #[must_use]
     pub fn directory_heap_bytes(&self) -> u64 {
-        const FIELD_OVERHEAD: u64 = 64;
-        const VALUE_OVERHEAD: u64 = 48;
-        self.directory
-            .iter()
-            .map(|(field, values)| {
-                FIELD_OVERHEAD
-                    + field.len() as u64
-                    + values
-                        .keys()
-                        .map(|value| {
-                            VALUE_OVERHEAD
-                                + match value {
-                                    Value::Int(_) => 8,
-                                    Value::Keyword(s) => s.len() as u64,
-                                }
-                        })
-                        .sum::<u64>()
+        let field_text: u64 = self
+            .directory
+            .keys()
+            .map(|f| f.len() as u64)
+            .fold(0, u64::saturating_add);
+        let fields_structural = crate::payload::node_floored(
+            self.directory.len() as u64,
+            FIELD_OVERHEAD,
+            FIELD_NODE_FLOOR,
+        );
+        let values_total: u64 = self
+            .directory
+            .values()
+            .map(|values| {
+                let value_text: u64 = values
+                    .keys()
+                    .map(|value| match value {
+                        Value::Int(_) => 8,
+                        Value::Keyword(s) => s.len() as u64,
+                    })
+                    .fold(0, u64::saturating_add);
+                let structural = crate::payload::node_floored(
+                    values.len() as u64,
+                    VALUE_OVERHEAD,
+                    VALUE_NODE_FLOOR,
+                );
+                value_text.saturating_add(structural)
             })
-            .sum()
+            .fold(0, u64::saturating_add);
+        field_text
+            .saturating_add(fields_structural)
+            .saturating_add(values_total)
     }
 
     /// The ids of one `(field, value)` pair, sorted. Empty when absent.
@@ -436,13 +595,102 @@ fn parse_directory(buf: &[u8]) -> Option<Directory> {
     Some(out)
 }
 
+/// [`parse_directory`]'s walk, without building a single `String` or
+/// `BTreeMap`: same field count, same per-field value count, same text
+/// lengths skipped over with slice bounds instead of copied - so this can
+/// never read past `dir_len` any more than `parse_directory` itself can,
+/// and costs nothing on the heap regardless of how large the directory it
+/// is walking turns out to be. `None` on anything `parse_directory` would
+/// also refuse: a length that runs past `body`, or an unknown value tag.
+fn estimate_directory_heap_bytes(body: &[u8], dir_len: usize) -> Option<u64> {
+    let buf = body.get(..dir_len)?;
+    let mut p = 0usize;
+    let take = |n: usize, p: &mut usize| -> Option<&[u8]> {
+        let s = buf.get(*p..*p + n)?;
+        *p += n;
+        Some(s)
+    };
+    let n_fields = u32::from_le_bytes(take(4, &mut p)?.try_into().ok()?) as usize;
+    let mut total = 0u64;
+    for _ in 0..n_fields {
+        let flen = u32::from_le_bytes(take(4, &mut p)?.try_into().ok()?) as usize;
+        take(flen, &mut p)?;
+        let n_vals = u32::from_le_bytes(take(4, &mut p)?.try_into().ok()?) as usize;
+        let mut value_text = 0u64;
+        for _ in 0..n_vals {
+            let tag = take(1, &mut p)?[0];
+            let vlen = match tag {
+                0 => {
+                    take(8, &mut p)?;
+                    8u64
+                }
+                1 => {
+                    let slen = u32::from_le_bytes(take(4, &mut p)?.try_into().ok()?) as usize;
+                    take(slen, &mut p)?;
+                    slen as u64
+                }
+                _ => return None,
+            };
+            take(8, &mut p)?; // off + len
+            value_text = value_text.saturating_add(vlen);
+        }
+        let values_structural =
+            crate::payload::node_floored(n_vals as u64, VALUE_OVERHEAD, VALUE_NODE_FLOOR);
+        total = total
+            .saturating_add(flen as u64)
+            .saturating_add(value_text)
+            .saturating_add(values_structural);
+    }
+    let fields_structural =
+        crate::payload::node_floored(n_fields as u64, FIELD_OVERHEAD, FIELD_NODE_FLOOR);
+    Some(total.saturating_add(fields_structural))
+}
+
+/// A directory is untrusted until every span is contained in the postings
+/// suffix. `open` validates this once, so `decode` never turns an impossible
+/// V2 directory into a silently-empty filter later in a query.
+fn spans_fit(directory: &Directory, postings_len: usize) -> bool {
+    directory
+        .values()
+        .flat_map(|values| values.values())
+        .all(|span| {
+            (span.off as usize)
+                .checked_add(span.len as usize)
+                .is_some_and(|end| end <= postings_len)
+        })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DiskPostings, Value, write};
+    use std::collections::BTreeMap;
+
+    use super::{Directory, DiskPostings, Span, Value, spans_fit, u32_len, write};
     use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
 
     const STAMP: (u64, u64) = (7, 0);
     const GEN: u128 = 0xabc;
+
+    #[test]
+    fn v2_length_fields_refuse_values_that_would_truncate() {
+        assert_eq!(u32_len(u32::MAX as usize, "test").unwrap(), u32::MAX);
+        #[cfg(target_pointer_width = "64")]
+        assert!(
+            u32_len(u32::MAX as usize + 1, "test").is_err(),
+            "a V2 u32 field must refuse, never truncate"
+        );
+    }
+
+    #[test]
+    fn directory_spans_must_stay_inside_the_postings_suffix() {
+        let mut values = BTreeMap::new();
+        values.insert(Value::Keyword("ok".into()), Span { off: 4, len: 6 });
+        let directory = Directory::from([("tag".into(), values)]);
+        assert!(spans_fit(&directory, 10));
+        assert!(
+            !spans_fit(&directory, 9),
+            "a span past the suffix must reject the file at open"
+        );
+    }
 
     /// A postings file large enough that heap-vs-mapped is not noise: many
     /// ids, several fields, several values per field, so the body is well
@@ -494,6 +742,94 @@ mod tests {
             "open() peaked at {peaked} bytes opening a {file_len}-byte file,              even if none of it stayed live - a transient full copy is not              the fix either"
         );
         assert!(!postings.is_empty());
+    }
+
+    /// The write side of `opening_a_large_file_does_not_copy_its_body_onto_
+    /// the_heap`: a fold persists its file at the moment the payload it is
+    /// folding is still fully resident and the candidate it is about to parse
+    /// still has to be admitted, so a transient second copy of the whole
+    /// serialized index is taken from exactly the budget the fold then needs.
+    /// It showed up as a fold refused for want of room at 256 MiB while the
+    /// write's own buffers still held ~80 MB.
+    #[test]
+    fn writing_a_large_file_does_not_hold_two_copies_of_its_body() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let n = 20_000u64;
+        let all_ids: Vec<u64> = (0..n).collect();
+        // One long keyword per id: the body is dominated by text this write
+        // has to serialize, which is the shape a real payload corpus has.
+        let owned: Vec<(String, Value, Vec<u64>)> = all_ids
+            .iter()
+            .map(|id| {
+                (
+                    "tag".to_owned(),
+                    Value::Keyword(format!("{id:08x}{}", "x".repeat(256))),
+                    vec![*id],
+                )
+            })
+            .collect();
+        let before = live_bytes();
+        reset_peak();
+        write(
+            tmp.path(),
+            STAMP,
+            GEN,
+            &all_ids,
+            owned
+                .iter()
+                .map(|(f, v, ids)| (f.as_str(), v, ids.as_slice())),
+        )
+        .unwrap();
+        let peaked = (peak_bytes() - before) as u64;
+        let file_len = std::fs::metadata(tmp.path().join(super::FILE))
+            .unwrap()
+            .len();
+        assert!(
+            file_len > 4 * 1024 * 1024,
+            "fixture must be large: {file_len}"
+        );
+        // The honest cost is one serialized copy plus the directory being
+        // serialized - so that is what the bound is written against, rather
+        // than a round multiple of the file that would pass or fail on how
+        // text-heavy the fixture happens to be. `directory_heap_bytes` is
+        // itself a conservative over-estimate, which only makes this
+        // generous; what it still catches is a SECOND full copy of the body,
+        // which is a whole `file_len` step.
+        let directory = DiskPostings::open(tmp.path(), STAMP, GEN)
+            .expect("the file just written must open")
+            .directory_heap_bytes();
+        let honest = file_len + directory;
+        assert!(
+            peaked < honest,
+            "write peaked at {peaked} bytes for a {file_len}-byte file whose \
+             directory costs {directory}: it is still holding a second copy \
+             of the body"
+        );
+    }
+
+    /// A flat vindex has no directory of its own on disk - nothing else
+    /// ever creates one (a disk/Vamana backend's graph files do, which is
+    /// why this went unnoticed) - so the fold's first write into
+    /// `vindex-<name>/` must create it, not assume a caller already did.
+    #[test]
+    fn write_creates_the_vindex_directory_when_nothing_else_has() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vdir = tmp.path().join("vindex-gate");
+        assert!(
+            !vdir.exists(),
+            "the fixture must start without the directory"
+        );
+        let all_ids = [1u64, 2, 3];
+        let values = BTreeMap::from([(Value::Keyword("v".into()), vec![1u64, 2, 3])]);
+        write(
+            &vdir,
+            STAMP,
+            GEN,
+            &all_ids,
+            values.iter().map(|(v, ids)| ("tag", v, ids.as_slice())),
+        )
+        .expect("write must create its own directory rather than fail with ENOENT");
+        assert!(vdir.join(super::FILE).is_file());
     }
 
     /// `mapped_len` is the whole file, and `directory_heap_bytes` grows with

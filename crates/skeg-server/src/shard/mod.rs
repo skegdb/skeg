@@ -79,6 +79,8 @@ mod health;
 mod index_lock;
 mod kv;
 mod maintenance;
+#[path = "../memory_report.rs"]
+pub(crate) mod memory_report;
 mod payload_budget;
 use maintenance::{MaintenanceOutcome, Rung, maintenance_tick, try_off_thread_maintenance};
 // Seen by the tests through `use super::*`.
@@ -234,6 +236,13 @@ struct Vindex {
     /// do. Upgrade path, if the halving ever costs: subtract what is
     /// outstanding from the observed headroom inside the source.
     memory: Option<crate::memory::MemoryReservation>,
+    /// What this index has promised the process-wide governor for
+    /// `payload`'s mutable delta heap (`shadowed`/`by_field`/`by_id`) -
+    /// the same governor and the same chunked grow/shrink shape as
+    /// `memory` above, kept as a SEPARATE promise because the two grow on
+    /// different writes and a shared one would let a payload-only VSET
+    /// double-charge the vector delta it never touched.
+    payload_memory: Option<crate::memory::MemoryReservation>,
     /// Effective quantization kind exposed to clients. Disk f32/binary requests
     /// use the int8 disk fallback, so this records the tier actually in use.
     kind: u8,
@@ -280,35 +289,169 @@ impl Vindex {
     /// Growing takes the new promise BEFORE dropping the old, so a refusal
     /// leaves the existing one intact. It also means the two overlap for an
     /// instant; chunking makes that instant rare.
+    #[cfg(test)]
     fn reserve_memory(
         &mut self,
         governor: &Arc<crate::memory::MemoryGovernor>,
         want: u64,
     ) -> Result<(), crate::memory::MemoryRejected> {
-        let chunks = want.div_ceil(MEMORY_CHUNK);
-        let need = chunks.saturating_mul(MEMORY_CHUNK);
-        if self.memory.as_ref().is_some_and(|r| r.bytes() == need) {
+        Self::reserve_into(&mut self.memory, governor, want)
+    }
+
+    /// [`Self::reserve_memory`]'s counterpart for `payload`'s delta heap.
+    /// Same chunked grow/shrink promise, a separate `Option` so the two
+    /// budgets never overwrite each other.
+    fn reserve_payload_memory(
+        &mut self,
+        governor: &Arc<crate::memory::MemoryGovernor>,
+        want: u64,
+    ) -> Result<(), crate::memory::MemoryRejected> {
+        Self::reserve_into(&mut self.payload_memory, governor, want)
+    }
+
+    /// Admit the two mutable heaps of one VSET as one decision.
+    ///
+    /// A vector promise must not become wider if the payload half of the same
+    /// write is refused (nor vice versa).  The first growth is rolled back by
+    /// resizing its existing RAII promise, so there is neither a stale chunk
+    /// nor a double-reservation peak while the two admissions are decided.
+    fn reserve_write_memory(
+        &mut self,
+        governor: &Arc<crate::memory::MemoryGovernor>,
+        vector_want: u64,
+        payload_want: Option<u64>,
+    ) -> Result<(), crate::memory::MemoryRejected> {
+        let vector_before = Self::reservation_bytes(&self.memory);
+        let vector_grew = Self::grow_into(&mut self.memory, governor, vector_want)?;
+        if let Some(want) = payload_want
+            && let Err(rejected) = Self::grow_into(&mut self.payload_memory, governor, want)
+        {
+            if vector_grew {
+                Self::set_reservation(&mut self.memory, governor, vector_before)
+                    .expect("rolling a reservation back to a smaller size cannot refuse");
+            }
+            return Err(rejected);
+        }
+        Ok(())
+    }
+
+    fn reservation_bytes(promise: &Option<crate::memory::MemoryReservation>) -> u64 {
+        promise
+            .as_ref()
+            .map_or(0, crate::memory::MemoryReservation::bytes)
+    }
+
+    /// Grow only.  A write that has not committed must not shrink a promise
+    /// which still covers the old heap; post-commit true-up owns shrinking.
+    fn grow_into(
+        promise: &mut Option<crate::memory::MemoryReservation>,
+        governor: &Arc<crate::memory::MemoryGovernor>,
+        want: u64,
+    ) -> Result<bool, crate::memory::MemoryRejected> {
+        let need = Self::chunked_memory(want);
+        let held = Self::reservation_bytes(promise);
+        if need <= held {
+            return Ok(false);
+        }
+        match promise {
+            Some(reservation) => reservation.resize(need)?,
+            None => *promise = Some(governor.try_reserve(need)?),
+        }
+        Ok(true)
+    }
+
+    fn set_reservation(
+        promise: &mut Option<crate::memory::MemoryReservation>,
+        governor: &Arc<crate::memory::MemoryGovernor>,
+        bytes: u64,
+    ) -> Result<(), crate::memory::MemoryRejected> {
+        let need = Self::chunked_memory(bytes);
+        match (promise.as_mut(), need) {
+            (Some(_), 0) => *promise = None,
+            (Some(reservation), _) => reservation.resize(need)?,
+            (None, 0) => {}
+            (None, _) => *promise = Some(governor.try_reserve(need)?),
+        }
+        Ok(())
+    }
+
+    fn chunked_memory(want: u64) -> u64 {
+        want.div_ceil(MEMORY_CHUNK).saturating_mul(MEMORY_CHUNK)
+    }
+
+    /// The chunked grow/shrink promise both `memory` and `payload_memory`
+    /// use, parameterised over which one - one formula, checked against the
+    /// governor the same way regardless of which delta is growing.
+    fn reserve_into(
+        promise: &mut Option<crate::memory::MemoryReservation>,
+        governor: &Arc<crate::memory::MemoryGovernor>,
+        want: u64,
+    ) -> Result<(), crate::memory::MemoryRejected> {
+        let need = Self::chunked_memory(want);
+        if promise.as_ref().is_some_and(|r| r.bytes() == need) {
             return Ok(()); // the common case: same chunk count as last time
         }
-        let held = self
-            .memory
-            .as_ref()
-            .map_or(0, crate::memory::MemoryReservation::bytes);
-        if need <= held {
-            // SHRINKING: release first. Taking the smaller promise while still
-            // holding the larger one puts both outstanding for an instant, and
-            // against a tight budget that instant can be refused - turning a
-            // reduction into a rejected write.
-            self.memory = None;
-            if need == 0 {
-                return Ok(());
-            }
-        }
-        // Growing: take the new promise before dropping the old, so a refusal
-        // leaves the existing one intact.
-        let next = governor.try_reserve(need)?;
-        self.memory = Some(next);
+        Self::set_reservation(promise, governor, need)?;
         Ok(())
+    }
+
+    /// Swap `payload`'s mutable delta for the mapped `disk` a fold just wrote
+    /// to `payload.idx`, freeing the heap the delta was holding - but ONLY if
+    /// this is still the same incarnation (`generation`), nothing mutated the
+    /// index (`epoch_before` still current) since the caller took the
+    /// snapshot it persisted, AND the new index's directory (an ordinary
+    /// heap `BTreeMap` - only the postings become a mapping) fits the
+    /// governor's admission. A write that committed in between must never
+    /// vanish from the postings a filtered search relies on, and a directory
+    /// too large to admit must never become resident anyway: either failure
+    /// leaves the old, fully-populated index published and the file just
+    /// sitting on disk as a warm-start candidate for the next open or the
+    /// next successful fold.
+    ///
+    /// `candidate_credit` is the candidate's OWN reservation, taken by the
+    /// caller before `disk` was opened and parsed. It is deliberately NOT
+    /// drawn from `self.payload_memory`: the live index keeps its credit for
+    /// as long as its memory is alive, and this call either transfers the
+    /// candidate's credit in (on a swap, where the old memory dies with the
+    /// assignment) or drops it (on any refusal). Nothing here ever has to
+    /// re-buy credit it gave up - a shrink-then-restore cannot be made safe
+    /// on a governor other indexes draw from, because the room released in
+    /// between is free for any of them to take and no restore can demand it
+    /// back.
+    ///
+    /// Returns whether the swap happened.
+    fn try_fold_payload(
+        &mut self,
+        generation: u128,
+        epoch_before: u64,
+        disk: crate::payload_disk::DiskPostings,
+        candidate_credit: crate::memory::MemoryReservation,
+    ) -> bool {
+        if self.generation.get() != generation || self.payload.epoch() != Some(epoch_before) {
+            return false;
+        }
+        // Built, then measured through the SAME `payload_heap_bytes` every
+        // other admission site uses - wrapping `disk` costs nothing, so
+        // measuring the real value costs nothing either, and it is what
+        // keeps this from silently drifting from a second formula. The
+        // parsed size can exceed the pre-parse estimate the caller reserved
+        // against (a `BTreeMap`'s nodes are not in the serialized bytes),
+        // so the candidate's own promise grows here if it must.
+        let folded = PayloadIndex::from_disk(disk);
+        let mut credit = candidate_credit;
+        if credit
+            .resize(Self::chunked_memory(folded.payload_heap_bytes()))
+            .is_err()
+        {
+            return false;
+        }
+        // One step, so there is no instant where the published payload and
+        // the promise covering it disagree: the old payload's memory is
+        // freed by the assignment, and the old promise is dropped by the
+        // one that replaces it.
+        self.payload = folded;
+        self.payload_memory = Some(credit);
+        true
     }
 
     /// An index whose incarnation is not known: the pre-generation one. Used
@@ -342,6 +485,7 @@ impl Vindex {
             backend,
             governor,
             memory: None,
+            payload_memory: None,
             kind,
             generation,
             payload: PayloadIndex::default(),
@@ -381,6 +525,41 @@ impl Vindex {
             incarnation: Incarnation::from(self.generation),
         }
     }
+
+    /// One canonical snapshot for every reporting surface.  The lock mirror
+    /// and `VINDEX.INFO` must not each rebuild this accounting independently:
+    /// doing so lets `SKEG.STATS`, `IndexStat`, and the operator-facing info
+    /// disagree about the same index.
+    fn memory_snapshot(&self) -> index_lock::ResidentSnapshot {
+        let engine = self.backend.memory_breakdown();
+        let (payload_directory_heap, payload_postings_mapped, payload_delta_heap) =
+            self.payload.memory_bytes();
+        let report = memory_report::per_index(
+            self.backend.approx_ram_bytes() as usize,
+            self.backend.len(),
+            memory_report::EngineMemory {
+                graph_heap: engine.graph_heap,
+                graph_mapped: engine.graph_mapped,
+                quant_heap: engine.quant_heap,
+                quant_mapped: engine.quant_mapped,
+                ids_versions_maps_heap: engine.ids_versions_maps_heap,
+                mutable_heap: engine.mutable_heap,
+                query_cache_heap: engine.query_cache_heap,
+            },
+            payload_directory_heap,
+            payload_postings_mapped,
+            payload_delta_heap,
+            skeg_vector::configured_rerank_cache_budget_bytes(),
+        );
+        index_lock::ResidentSnapshot {
+            resident_bytes: report.legacy_resident_bytes,
+            bytes_ram: report.bytes_ram,
+            bytes_mapped: report.bytes_mapped,
+            query_cache_bytes: report.query_cache_bytes,
+            query_cache_budget: report.query_cache_budget,
+            vectors: report.vectors,
+        }
+    }
 }
 
 type VectorEntry = Arc<index_lock::IndexLock>;
@@ -403,6 +582,10 @@ type IdentityCatalogue = HashMap<String, IndexIdentity>;
 pub(crate) struct ShardIndexStats {
     name: String,
     resident_bytes: usize,
+    bytes_ram: u64,
+    bytes_mapped: u64,
+    query_cache_bytes: u64,
+    query_cache_budget: u64,
     last_access_ms: u64,
     vectors: usize,
     evictable: bool,
@@ -2632,14 +2815,21 @@ async fn ensure_payload_loaded(
     tenant: u128,
     name: &str,
     allow_cache: bool,
+    memory: &Arc<crate::memory::MemoryGovernor>,
 ) -> Result<bool, String> {
-    let (scope_generation, ids) = {
+    let (scope_generation, payload_epoch, ids) = {
         let g = arc.read_async().await;
         if g.payload_loaded {
             return Ok(false);
         }
+        let Some(payload_epoch) = g.payload.epoch() else {
+            return Err(format!(
+                "payload index rebuild for '{name}' is unavailable after epoch saturation"
+            ));
+        };
         (
             g.generation,
+            payload_epoch,
             g.backend
                 .live_ids_with_versions()
                 .into_iter()
@@ -2657,60 +2847,157 @@ async fn ensure_payload_loaded(
     // ids the log tail touched since the file was stamped are re-read, because
     // only those can have changed; everything else is answered straight from
     // the file, which is why this does not put the corpus back on the heap.
-    if allow_cache
-        && let Some(rec) = vlog.recovered_from()
-        && let Some(disk) =
-            crate::payload_disk::DiskPostings::open(vdir, rec.stamp, scope.generation.get())
-    {
-        let covered = disk.len();
-        let mut payload = PayloadIndex::from_disk(disk);
-        let mut refreshed = 0usize;
-        for &(id, version) in &ids {
-            // The keys the row could be under: its own, and - for an index
-            // that predates generations - the pre-generation one. A tail that
-            // touched EITHER is a tail that changed this row.
-            let keys: Vec<Vec<u8>> = std::iter::once(scope.key(id, version))
-                .chain(scope.legacy_key(id))
-                .collect();
-            if !keys.iter().any(|k| rec.tail_keys.contains(k)) {
-                continue;
-            }
-            refreshed += 1;
-            let mut found = None;
-            for key in &keys {
-                match vlog.get_uncached(key).await {
-                    Ok(Some(blob)) => {
-                        found = Some(blob);
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(e) => return Err(format!("payload index rebuild failed: {e}")),
+    if allow_cache && let Some(rec) = vlog.recovered_from() {
+        let file_generation = scope.generation.get();
+        // Admitted against BEFORE the directory is built, not after: see
+        // `peek_directory_heap_bytes`. A cache too large for the budget is
+        // refused without a single byte of it landing on the heap - the
+        // previous shape opened and parsed the file FIRST and only then
+        // measured what it had built, so a refusal here used to arrive
+        // after the allocation it was meant to prevent.
+        if let Some(estimate) = crate::payload_disk::DiskPostings::peek_directory_heap_bytes(
+            vdir,
+            rec.stamp,
+            file_generation,
+        ) {
+            let mut credit = match memory.try_reserve(Vindex::chunked_memory(estimate)) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    return Err(format!(
+                        "payload index cache for '{name}' ran out of memory: {e}"
+                    ));
                 }
-            }
-            match found {
-                Some(blob) => payload.upsert(id, parse_fields(&blob)),
-                // Written and then deleted after the stamp: the file may still
-                // list it, so say so explicitly rather than leaving it there.
-                None => payload.remove(id),
+            };
+            // `open` re-validates the header and checks what the peek does
+            // not: the body's CRC and the directory's own well-formedness.
+            // A refusal here is a file problem - a race with a writer, or
+            // damage - not a memory one, so it falls through to the slow
+            // rebuild below exactly as an absent or corrupt file always
+            // has; the provisional credit is released with it.
+            if let Some(disk) =
+                crate::payload_disk::DiskPostings::open(vdir, rec.stamp, file_generation)
+            {
+                let covered = disk.len();
+                let mut payload = PayloadIndex::from_disk(disk);
+                // Settle the provisional reservation (sized to the raw
+                // serialized directory) to the real parsed cost, through
+                // the SAME `payload_heap_bytes` every other admission site
+                // uses (`try_fold_payload` included), never a second
+                // formula - a `BTreeMap`'s own node overhead is not in
+                // `dir_len`, so this can still refuse.
+                let settle = Vindex::chunked_memory(payload.payload_heap_bytes());
+                if let Err(e) = credit
+                    .as_mut()
+                    .expect("just reserved above, before `open`")
+                    .resize(settle)
+                {
+                    return Err(format!(
+                        "payload index cache for '{name}' ran out of memory: {e}"
+                    ));
+                }
+                let mut refreshed = 0usize;
+                for &(id, version) in &ids {
+                    // The keys the row could be under: its own, and - for an index
+                    // that predates generations - the pre-generation one. A tail that
+                    // touched EITHER is a tail that changed this row.
+                    let keys: Vec<Vec<u8>> = std::iter::once(scope.key(id, version))
+                        .chain(scope.legacy_key(id))
+                        .collect();
+                    if !keys.iter().any(|k| rec.tail_keys.contains(k)) {
+                        continue;
+                    }
+                    refreshed += 1;
+                    let mut found = None;
+                    for key in &keys {
+                        match vlog.get_uncached(key).await {
+                            Ok(Some(blob)) => {
+                                found = Some(blob);
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(e) => return Err(format!("payload index rebuild failed: {e}")),
+                        }
+                    }
+                    match found {
+                        Some(blob) => {
+                            let fields = parse_fields(&blob);
+                            // One upsert's upper bound at a time, the same admission
+                            // shape as the slow rebuild below - a tail refresh this
+                            // large is refused before it grows the cache, not after.
+                            let want = payload
+                                .payload_heap_bytes()
+                                .saturating_add(PayloadIndex::estimate_upsert_bytes(&fields));
+                            let need = Vindex::chunked_memory(want);
+                            let claimed = match &mut credit {
+                                Some(r) if r.bytes() == need => Ok(()),
+                                Some(r) => r.resize(need),
+                                None => match memory.try_reserve(need) {
+                                    Ok(r) => {
+                                        credit = Some(r);
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                },
+                            };
+                            if let Err(e) = claimed {
+                                return Err(format!(
+                                    "payload index cache refresh for '{name}' ran out of memory: {e}"
+                                ));
+                            }
+                            payload.upsert(id, fields);
+                        }
+                        // Written and then deleted after the stamp: the file may still
+                        // list it, so say so explicitly rather than leaving it there.
+                        None => payload.remove(id),
+                    }
+                }
+                // Settle before publication, the same way the slow rebuild does: a
+                // tail refresh only ever shrinks or holds the directory-sized floor,
+                // so this is expected to succeed.
+                let want = Vindex::chunked_memory(payload.payload_heap_bytes());
+                match &mut credit {
+                    Some(reservation) => reservation.resize(want).map_err(|e| {
+                        format!("payload index cache for '{name}' ran out of memory: {e}")
+                    })?,
+                    None if want == 0 => {}
+                    None => {
+                        credit = Some(memory.try_reserve(want).map_err(|e| {
+                            format!("payload index cache for '{name}' ran out of memory: {e}")
+                        })?);
+                    }
+                }
+                let mut g = arc.write_async().await;
+                if g.payload_loaded {
+                    return Ok(false);
+                }
+                if g.generation != scope_generation || g.payload.epoch() != Some(payload_epoch) {
+                    return Err(format!(
+                        "payload index rebuild for '{name}' raced a mutation; retry the filtered search"
+                    ));
+                }
+                {
+                    g.payload = payload;
+                    g.payload_loaded = true;
+                    // Move the exact same RAII promise into the vindex, as the fold
+                    // and the slow rebuild both do: releasing and reacquiring under
+                    // the write lock would leave a window in which another index
+                    // takes the budget and this published heap becomes unaccounted.
+                    g.payload_memory = credit;
+                    skeg_telemetry::add_counter(
+                        skeg_telemetry::Counter::PayloadIndexFromDisk,
+                        (covered.saturating_sub(refreshed)) as u64,
+                    );
+                    skeg_telemetry::add_counter(
+                        skeg_telemetry::Counter::PayloadIndexRefreshed,
+                        refreshed as u64,
+                    );
+                    tracing::info!(
+                        "payload index for '{name}' read from disk: {covered} ids, {refreshed} re-read from the log"
+                    );
+                }
+                return Ok(false);
             }
         }
-        let mut g = arc.write_async().await;
-        if !g.payload_loaded {
-            g.payload = payload;
-            g.payload_loaded = true;
-            skeg_telemetry::add_counter(
-                skeg_telemetry::Counter::PayloadIndexFromDisk,
-                (covered.saturating_sub(refreshed)) as u64,
-            );
-            skeg_telemetry::add_counter(
-                skeg_telemetry::Counter::PayloadIndexRefreshed,
-                refreshed as u64,
-            );
-            tracing::info!(
-                "payload index for '{name}' read from disk: {covered} ids, {refreshed} re-read from the log"
-            );
-        }
-        return Ok(false);
     }
 
     // The persisted cache, when the store recovered from the snapshot it was
@@ -2759,24 +3046,91 @@ async fn ensure_payload_loaded(
         }
     }))
     .buffer_unordered(PAYLOAD_READ_CONCURRENCY);
-    let mut parsed = Vec::new();
+    // Built privately, off to the side, rather than into a `Vec<_>` sized to
+    // the whole corpus: a store with millions of rows once put every one of
+    // their parsed fields on the heap at once here, unbounded and unadmitted,
+    // on nothing more than a stale or missing `payload.idx`. Credit is taken
+    // from the SAME governor a VSET does, one upsert's upper bound at a time,
+    // so a rebuild that would out-grow the budget is refused before it does -
+    // never after, and never by evicting something else to make room.
+    let mut private = PayloadIndex::default();
+    let mut credit: Option<crate::memory::MemoryReservation> = None;
     while let Some(next) = futures_util::StreamExt::next(&mut stream).await {
         match next {
-            Ok((id, Some(blob))) => parsed.push((id, parse_fields(&blob))),
+            Ok((id, Some(blob))) => {
+                let fields = parse_fields(&blob);
+                let want = private
+                    .payload_heap_bytes()
+                    .saturating_add(PayloadIndex::estimate_upsert_bytes(&fields));
+                let need = Vindex::chunked_memory(want);
+                let claimed = match &mut credit {
+                    Some(r) if r.bytes() == need => Ok(()),
+                    Some(r) => r.resize(need),
+                    None => match memory.try_reserve(need) {
+                        Ok(r) => {
+                            credit = Some(r);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                if let Err(e) = claimed {
+                    return Err(format!(
+                        "payload index rebuild for '{name}' ran out of memory: {e}"
+                    ));
+                }
+                private.upsert(id, fields);
+            }
             Ok((_, None)) => {}
             Err(e) => return Err(format!("payload index rebuild failed: {e}")),
         }
     }
 
-    let mut g = arc.write_async().await;
-    // Re-check under the write lock: another task may have loaded it meanwhile.
-    if !g.payload_loaded {
-        for (id, fields) in parsed {
-            g.payload.upsert(id, fields);
+    // Settle the private reservation before publication. It starts at a
+    // conservative upper bound, so this normally only shrinks; if a future
+    // estimator is ever wrong, refusing here leaves the old unloaded index
+    // intact instead of publishing bytes the governor did not admit.
+    let want = Vindex::chunked_memory(private.payload_heap_bytes());
+    match &mut credit {
+        Some(reservation) => reservation
+            .resize(want)
+            .map_err(|e| format!("payload index rebuild for '{name}' ran out of memory: {e}"))?,
+        None if want == 0 => {}
+        None => {
+            credit = Some(memory.try_reserve(want).map_err(|e| {
+                format!("payload index rebuild for '{name}' ran out of memory: {e}")
+            })?);
         }
-        g.payload_loaded = true;
-        skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadIndexRebuilds);
     }
+
+    crate::search_gate_at!(
+        crate::failpoint::SearchFailpoint::PayloadRebuildBeforePublish,
+        name
+    );
+    let mut g = arc.write_async().await;
+    // Re-check under the write lock. `payload_loaded` alone is insufficient:
+    // VSET/VDEL update the still-unloaded delta, and replacing it with this
+    // private rebuild would lose that committed mutation.
+    if g.payload_loaded {
+        return Ok(false);
+    }
+    if g.generation != scope_generation || g.payload.epoch() != Some(payload_epoch) {
+        return Err(format!(
+            "payload index rebuild for '{name}' raced a mutation; retry the filtered search"
+        ));
+    }
+    g.payload = private;
+    g.payload_loaded = true;
+    // Move the exact same RAII promise into the vindex. Releasing it and
+    // reacquiring under the write lock leaves a window in which another index
+    // can take the budget and this published heap becomes unaccounted.
+    g.payload_memory = credit;
+    debug_assert_eq!(
+        Vindex::reservation_bytes(&g.payload_memory),
+        want,
+        "the transferred payload reservation must cover the published delta"
+    );
+    skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadIndexRebuilds);
     Ok(true)
 }
 
@@ -2811,12 +3165,31 @@ fn vindex_entry(vindexes: &RwLock<VindexSet>, scoped: &str) -> Option<VectorEntr
 /// Writing the cache is best effort. It is an optimisation for the next open,
 /// so a failure is logged and the store carries on; the worst outcome is a slow
 /// warm, and the snapshot itself has already succeeded by then.
+/// What a periodic pass already did for one vindex's `payload.idx`: the log
+/// stamp it was written at, the incarnation and epoch it DESCRIBES, and
+/// whether the fold that adopts it has happened.
+///
+/// The last field is why this is a struct and not the stamp it used to be.
+/// Writing the file and adopting it are two steps that can fail
+/// independently - the adoption needs credit the writing does not - and a
+/// memo that records only the write makes a refused fold indistinguishable
+/// from a finished one, so it is never retried. The two kept apart, a pass
+/// that finds room again adopts the file already on disk without rewriting
+/// it, and the epoch recorded here is what that retry is held to.
+#[derive(Clone, Copy)]
+struct PayloadMemo {
+    stamp: (u64, u64),
+    generation: u128,
+    epoch: u64,
+    adopted: bool,
+}
+
 async fn snapshot_and_payload_indexes(
     vlog: &VLog,
     vindexes: &RwLock<VindexSet>,
     dir: &Path,
     shard_id: usize,
-    written: &mut HashMap<String, (u64, u64)>,
+    written: &mut HashMap<String, PayloadMemo>,
     force: bool,
 ) {
     // `force` is about the log. An explicit request always writes it; the
@@ -2865,24 +3238,127 @@ async fn snapshot_and_payload_indexes(
         // is only being read, snapshots keep firing and rewriting hundreds of
         // megabytes for no reason; the stamp is exactly the signal that says
         // so, because it only moves when the log does.
-        // Already on disk at this exact position, so the file would come out
-        // byte for byte identical. What makes a forced request rewrite it is
-        // that it brings no memo: `force` decides whether the LOG is written,
-        // and the memo decides which payload indexes are.
-        if written.get(&scoped) == Some(&stamp) {
+        // Already on disk at this exact position AND already adopted, so the
+        // file would come out byte for byte identical and there is no fold
+        // left owed. What makes a forced request rewrite it is that it brings
+        // no memo: `force` decides whether the LOG is written, and the memo
+        // decides which payload indexes are.
+        //
+        // Persisting and adopting are two facts, and the memo keeps them
+        // apart: a fold refused for want of credit leaves a perfectly good
+        // file on disk with the delta still resident, and this pass must be
+        // able to retry the ADOPTION without rewriting a byte. Keyed on the
+        // stamp alone, a refusal stayed refused until something moved the
+        // log - which on a store under memory pressure is exactly when the
+        // release the fold exists for matters most.
+        let memo = written.get(&scoped).copied().filter(|m| m.stamp == stamp);
+        if memo.is_some_and(|m| m.adopted) {
             continue;
         }
         let vdir = dir.join(format!("vindex-{scoped}"));
-        let result = {
+        let (persisted, generation, epoch_before) = {
             let g = arc.read_async().await;
             if !g.payload_loaded {
                 continue;
             }
-            g.payload.persist(&vdir, stamp, g.generation.get())
+            let generation = g.generation.get();
+            let Some(epoch_before) = g.payload.epoch() else {
+                tracing::warn!(
+                    "shard {shard_id}: payload fold for '{scoped}' is disabled after epoch saturation"
+                );
+                continue;
+            };
+            // A retry adopts the file already written, so it must be held to
+            // the incarnation and epoch that file DESCRIBES - the ones
+            // recorded when it was written, never today's, which would make
+            // the staleness check vacuous and adopt a file that a write in
+            // between has already overtaken. When they no longer match, the
+            // content moved: rewrite it here rather than retry an obsolete
+            // candidate, which is one write on a real change, not a rewrite
+            // of identical bytes every tick.
+            match memo {
+                Some(m) if m.generation == generation && m.epoch == epoch_before => {
+                    (None, generation, epoch_before)
+                }
+                _ => (
+                    Some(g.payload.persist(&vdir, stamp, generation)),
+                    generation,
+                    epoch_before,
+                ),
+            }
         };
-        match result {
+        match persisted.unwrap_or(Ok(())) {
             Ok(()) => {
-                written.insert(scoped.clone(), stamp);
+                written.insert(
+                    scoped.clone(),
+                    PayloadMemo {
+                        stamp,
+                        generation,
+                        epoch: epoch_before,
+                        adopted: false,
+                    },
+                );
+                // Fold: free the mutable heap the delta was holding by
+                // swapping it for the file just written, mapped rather
+                // than parsed. Gated on nothing having mutated the index
+                // since the read lock above was released - a write that
+                // already committed must never vanish from postings a
+                // filtered search relies on, so a swap that cannot prove
+                // that is skipped, not risked. The file stays on disk
+                // either way: a skipped swap still leaves it as a warm-start
+                // candidate for the next open or the next successful fold.
+                // Admitted against a safe upper bound on the parsed
+                // directory's heap cost, see
+                // `DiskPostings::peek_directory_heap_bytes` - BEFORE the
+                // file is opened: `try_fold_payload` still settles to the
+                // exact real size once it has actually parsed the
+                // candidate, but this is what stops one too large for the
+                // budget from ever being built in the first place, the
+                // same fix `ensure_payload_loaded`'s fast path needed for
+                // the same reason.
+                if let Some(estimate) = crate::payload_disk::DiskPostings::peek_directory_heap_bytes(
+                    &vdir, stamp, generation,
+                ) {
+                    crate::search_gate_at!(
+                        crate::failpoint::SearchFailpoint::PayloadFoldBeforeSwap,
+                        &scoped
+                    );
+                    // The candidate's own credit, taken before `open`
+                    // parses anything and separate from the live index's:
+                    // the live promise is never reduced to make room for a
+                    // candidate, so a refusal below releases only the
+                    // candidate's own and the live index is never left
+                    // needing to re-buy room another index may have taken
+                    // in the meantime.
+                    //
+                    // Refused outright rather than waited on. Holding this
+                    // index's memory while blocking for room another holder
+                    // must release first is how a fold would deadlock
+                    // against a peer doing the same; a skipped fold costs
+                    // one interval and leaves the file on disk as a
+                    // warm-start candidate - and, with the memo above
+                    // recording it as unadopted, a pass that finds room
+                    // again retries the adoption on that same file.
+                    let governor = arc.read_async().await.governor.clone();
+                    let Ok(candidate_credit) =
+                        governor.try_reserve(Vindex::chunked_memory(estimate))
+                    else {
+                        continue;
+                    };
+                    if let Some(disk) =
+                        crate::payload_disk::DiskPostings::open(&vdir, stamp, generation)
+                    {
+                        let adopted = arc.write_async().await.try_fold_payload(
+                            generation,
+                            epoch_before,
+                            disk,
+                            candidate_credit,
+                        );
+                        if adopted && let Some(memo) = written.get_mut(&scoped) {
+                            memo.adopted = true;
+                        }
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -2906,7 +3382,12 @@ async fn snapshot_and_payload_indexes(
 /// Returns whether any vindex had to be rebuilt from the log rather than read
 /// from its file, which is what makes persisting it straight afterwards worth
 /// the write.
-async fn warm_payload_indexes(vlog: &VLog, vindexes: &RwLock<VindexSet>, dir: &Path) -> bool {
+async fn warm_payload_indexes(
+    vlog: &VLog,
+    vindexes: &RwLock<VindexSet>,
+    dir: &Path,
+    memory: &Arc<crate::memory::MemoryGovernor>,
+) -> bool {
     let mut rebuilt_any = false;
     for scoped in vindex_names(vindexes) {
         let Some(arc) = vindex_entry(vindexes, &scoped) else {
@@ -2928,7 +3409,7 @@ async fn warm_payload_indexes(vlog: &VLog, vindexes: &RwLock<VindexSet>, dir: &P
         // stamp. A vindex reopened later, after an eviction, is a different
         // situation: hours of writes may have landed that no tail records, so
         // it rebuilds from the log and the cache is not consulted.
-        match ensure_payload_loaded(vlog, &vdir, &arc, tenant, &scoped, true).await {
+        match ensure_payload_loaded(vlog, &vdir, &arc, tenant, &scoped, true, memory).await {
             Ok(rebuilt) => rebuilt_any |= rebuilt,
             Err(e) => {
                 tracing::warn!("warming payload index for vindex '{scoped}' failed: {e}");
@@ -3903,6 +4384,12 @@ struct ShardSetInner {
     /// internal, never on the wire, and not persisted: the map is derived, and
     /// the store lock is what guarantees a single authority per store.
     placement: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::RwLock<u64>>>>,
+    /// Test-only wakeup for the actual periodic snapshot task. It reaches the
+    /// task owned by the worker's `JoinSet`, not the request handler that can
+    /// also force a snapshot, so shutdown tests can distinguish drain from
+    /// abort without waiting for the production five-minute interval.
+    #[cfg(test)]
+    snapshot_tick: Arc<tokio::sync::Notify>,
 }
 
 /// The SHARED placement authority for one index, held for the whole span in
@@ -4033,6 +4520,11 @@ impl ShardSet {
             .get(shard)
             .cloned()
             .ok_or(ShardError::Unavailable)
+    }
+
+    #[cfg(test)]
+    fn trigger_snapshot_tick_for_test(&self) {
+        self.inner.snapshot_tick.notify_one();
     }
 
     /// `base_dir/shard-{id}/`.
@@ -4287,6 +4779,9 @@ impl ShardSet {
             )));
         }
 
+        #[cfg(test)]
+        let snapshot_tick = Arc::new(tokio::sync::Notify::new());
+
         for id in 0..n_shards {
             let dir = base_dir.join(format!("shard-{id}"));
             let in_flight = in_flight.clone();
@@ -4296,6 +4791,8 @@ impl ShardSet {
             let disk_counter = disk_counter.clone();
             let routed = routed.clone();
             let ready_tx = ready_tx.clone();
+            #[cfg(test)]
+            let snapshot_tick = snapshot_tick.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("skeg-shard-{id}"))
                 .spawn(move || {
@@ -4308,6 +4805,8 @@ impl ShardSet {
                         workers,
                         mmap_tier,
                         mmap_graph,
+                        #[cfg(test)]
+                        snapshot_tick,
                         quota,
                         memory,
                         disk_counter,
@@ -4418,6 +4917,8 @@ impl ShardSet {
                 catalog: tokio::sync::Mutex::new(()),
                 owner_locks: (0..256).map(|_| tokio::sync::Mutex::new(())).collect(),
                 placement: parking_lot::Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                snapshot_tick,
             }),
         };
         // Every shard has now applied the decision against its own registry (it
@@ -5001,6 +5502,14 @@ pub struct IndexStat {
     /// release of the fragment's write lock. The payload index a filtered
     /// search builds is not counted here.
     pub resident_bytes: usize,
+    /// Canonical owned heap bytes for this fragment.
+    pub bytes_ram: u64,
+    /// Canonical mapped bytes for this fragment.
+    pub bytes_mapped: u64,
+    /// Query-cache heap bytes held by this fragment.
+    pub query_cache_bytes: u64,
+    /// Configured query-cache budget represented by the process.
+    pub query_cache_budget: u64,
     /// `now_ms()` of the last access on this shard.
     pub last_access_ms: u64,
     /// Live vectors in this fragment.
@@ -5035,11 +5544,32 @@ impl IndexStat {
             index,
             shard,
             resident_bytes,
+            bytes_ram: 0,
+            bytes_mapped: 0,
+            query_cache_bytes: 0,
+            query_cache_budget: 0,
             last_access_ms,
             vectors,
             evictable,
             busy: false,
         }
+    }
+
+    /// Attach the canonical memory snapshot while preserving the stable
+    /// constructor used by policy consumers.
+    #[must_use]
+    pub fn with_memory(
+        mut self,
+        bytes_ram: u64,
+        bytes_mapped: u64,
+        query_cache_bytes: u64,
+        query_cache_budget: u64,
+    ) -> Self {
+        self.bytes_ram = bytes_ram;
+        self.bytes_mapped = bytes_mapped;
+        self.query_cache_bytes = query_cache_bytes;
+        self.query_cache_budget = query_cache_budget;
+        self
     }
 
     /// Mark the row as read while the fragment could not be evicted.
@@ -5098,6 +5628,12 @@ impl ControlHandle {
                         row.last_access_ms,
                         row.vectors,
                         row.evictable,
+                    )
+                    .with_memory(
+                        row.bytes_ram,
+                        row.bytes_mapped,
+                        row.query_cache_bytes,
+                        row.query_cache_budget,
                     )
                     .with_busy(row.busy),
                 );
@@ -5260,7 +5796,1182 @@ mod reshard_page_audit;
 mod snapshot_tick_audit;
 
 #[cfg(test)]
+mod payload_memory_tests;
+
+#[cfg(test)]
 mod tests {
+    fn payload_disk_of(
+        dir: &std::path::Path,
+        stamp: (u64, u64),
+        generation: u128,
+        id: u64,
+        field: &str,
+        value: &crate::payload::Value,
+    ) -> crate::payload_disk::DiskPostings {
+        crate::payload_disk::write(
+            dir,
+            stamp,
+            generation,
+            &[id],
+            std::iter::once((field, value, [id].as_slice())),
+        )
+        .unwrap();
+        crate::payload_disk::DiskPostings::open(dir, stamp, generation)
+            .expect("the file just written must open")
+    }
+
+    fn payload_vindex(governor: &Arc<crate::memory::MemoryGovernor>) -> Vindex {
+        let backend = VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(
+            4,
+            skeg_vector::QuantKind::F32,
+        )));
+        Vindex::new_with_governor(backend, 1, Arc::clone(governor))
+    }
+
+    /// A recovered index with `n` live rows and a matching payload blob per
+    /// id, ready for `ensure_payload_loaded`'s slow rebuild path: no
+    /// `payload.idx` on disk, so `allow_cache` never finds a cache to trust.
+    /// `name` becomes both the map key and the `SearchFailpoint` gate key a
+    /// rebuild fires under: every caller of this helper must pass a name
+    /// unique to ITS test, never the literal `"idx"` shared by several -
+    /// `cargo test` runs tests concurrently, and two tests arming the same
+    /// gate key at once panic (`KeyedGate::arm`'s own "give them different
+    /// keys" assertion), intermittently, exactly the flake this exists to
+    /// rule out.
+    async fn cold_vindex_with_blobs(
+        vlog: &VLog,
+        governor: &Arc<crate::memory::MemoryGovernor>,
+        n: u64,
+        name: &'static str,
+    ) -> (VectorEntry, BlobScope<'static>) {
+        let scope = BlobScope {
+            tenant: 0,
+            generation: IndexGeneration::LEGACY,
+            name,
+        };
+        let mut backend = skeg_vector::FlatIndex::new(4, skeg_vector::QuantKind::F32);
+        for id in 0..n {
+            backend.insert(id, &[1.0; 4]);
+            vlog.tenant(0)
+                .set(
+                    &scope.key(id, 0),
+                    format!("tag=v{id}").as_bytes(),
+                    Durability::Relaxed,
+                )
+                .await
+                .expect("a blob to seed the rebuild with");
+        }
+        let vindex = Vindex::recovered(
+            VectorBackend::Flat(Box::new(backend)),
+            1,
+            IndexGeneration::LEGACY,
+            Arc::clone(governor),
+        );
+        (Arc::new(index_lock::IndexLock::new(name, vindex)), scope)
+    }
+
+    /// A vindex ready for `ensure_payload_loaded`'s FAST path: `n` blobs
+    /// with a distinct, `value_len`-byte tag each (so the directory the
+    /// cache file ends up with is large and known), a `payload.idx` written
+    /// and stamped to match a real snapshot, and a fresh `VLog` reopened on
+    /// that same directory so `recovered_from()` answers for it - the fast
+    /// path's own precondition, not something a test may skip past.
+    async fn fast_path_vindex_with_valid_cache(
+        dir: &std::path::Path,
+        governor: &Arc<crate::memory::MemoryGovernor>,
+        n: u64,
+        value_len: usize,
+        name: &'static str,
+    ) -> (VectorEntry, VLog, std::path::PathBuf) {
+        use crate::payload::Value;
+
+        let scope = BlobScope {
+            tenant: 0,
+            generation: IndexGeneration::LEGACY,
+            name,
+        };
+        let tag = |id: u64| format!("{id:08x}-{}", "x".repeat(value_len));
+        let vlog = VLog::open(dir).await.unwrap();
+        let mut backend = skeg_vector::FlatIndex::new(4, skeg_vector::QuantKind::F32);
+        for id in 0..n {
+            backend.insert(id, &[1.0; 4]);
+            vlog.tenant(0)
+                .set(
+                    &scope.key(id, 0),
+                    format!("tag={}", tag(id)).as_bytes(),
+                    Durability::Relaxed,
+                )
+                .await
+                .expect("a blob to seed the cache with");
+        }
+        let stamp = vlog.write_snapshot().await.unwrap();
+        drop(vlog);
+        // Reopened: `recovered_from()` describes what THIS instance recovered
+        // from at open, not a snapshot a still-open instance wrote itself.
+        let vlog = VLog::open(dir).await.unwrap();
+
+        let mut payload = PayloadIndex::default();
+        for id in 0..n {
+            payload.upsert(id, vec![("tag".into(), Value::Keyword(tag(id)))]);
+        }
+        let vdir = dir.join(format!("vindex-{name}"));
+        std::fs::create_dir_all(&vdir).unwrap();
+        payload
+            .persist(&vdir, stamp, IndexGeneration::LEGACY.get())
+            .unwrap();
+
+        let vindex = Vindex::recovered(
+            VectorBackend::Flat(Box::new(backend)),
+            1,
+            IndexGeneration::LEGACY,
+            Arc::clone(governor),
+        );
+        (
+            Arc::new(index_lock::IndexLock::new(name, vindex)),
+            vlog,
+            vdir,
+        )
+    }
+
+    /// The fast path's directory is an ordinary heap `BTreeMap`, exactly like
+    /// a fold's, and a tail-refreshed row on top of it lands in the delta -
+    /// so the credit the fast path ends up holding must be the two summed,
+    /// not the delta alone (which used to be zero at this point).
+    #[tokio::test]
+    async fn fast_path_cache_load_admits_directory_and_delta_together() {
+        use crate::payload::{Filter, Value};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let (arc, vlog, vdir) =
+            fast_path_vindex_with_valid_cache(dir.path(), &governor, 512, 4_096, "idx").await;
+
+        // A write AFTER the snapshot the cache file is stamped with: recovery
+        // will report it in the tail, exercising the fast path's OWN delta
+        // growth on top of the directory it just admitted.
+        let scope = BlobScope {
+            tenant: 0,
+            generation: IndexGeneration::LEGACY,
+            name: "idx",
+        };
+        vlog.tenant(0)
+            .set(&scope.key(0, 0), b"tag=refreshed", Durability::Relaxed)
+            .await
+            .unwrap();
+        drop(vlog);
+        let vlog = VLog::open(dir.path()).await.unwrap();
+        assert!(
+            vlog.recovered_from()
+                .is_some_and(|rec| !rec.tail_keys.is_empty()),
+            "the fixture must actually exercise a tail refresh"
+        );
+
+        let loaded = ensure_payload_loaded(&vlog, &vdir, &arc, 0, "idx", true, &governor)
+            .await
+            .expect("a generous budget must admit the fast path");
+        assert!(!loaded, "the fast path never reports a rebuild");
+
+        // Computed from `memory_bytes()` directly, NOT from
+        // `payload_heap_bytes()`: the assertion must not ask the same
+        // function it is checking what the answer should be.
+        let (loaded_flag, directory_heap, delta_heap) = arc
+            .with_read(|g| {
+                let (directory_heap, _mapped, delta_heap) = g.payload.memory_bytes();
+                (g.payload_loaded, directory_heap, delta_heap)
+            })
+            .await;
+        assert!(loaded_flag);
+        assert!(delta_heap > 0, "the tail refresh must have grown the delta");
+        // The fixture must cross a reservation chunk on the directory ALONE,
+        // and stay comfortably under a second one on the delta ALONE: a
+        // directory this small would let "delta alone" and "directory plus
+        // delta" round to the same chunk count, passing whether or not the
+        // directory is actually included.
+        assert!(
+            directory_heap > MEMORY_CHUNK,
+            "fixture must cross a reservation chunk: directory={directory_heap}"
+        );
+        assert!(
+            delta_heap < MEMORY_CHUNK,
+            "fixture's delta alone must stay under one chunk: delta={delta_heap}"
+        );
+        assert_eq!(
+            governor.reserved_bytes(),
+            Vindex::chunked_memory(directory_heap.saturating_add(delta_heap)),
+            "the fast path's credit must cover directory and delta together"
+        );
+
+        let hits = arc
+            .with_read(|g| {
+                Filter::Eq("tag".into(), Value::Keyword("refreshed".into())).evaluate(&g.payload)
+            })
+            .await;
+        assert_eq!(hits, vec![0], "the tail refresh did not take effect");
+    }
+
+    /// A cache whose directory alone cannot be admitted must not be
+    /// published at all: `payload_loaded` stays false, and a filtered
+    /// search that follows fails closed rather than answering from a
+    /// corpus the fast path never actually finished loading.
+    #[tokio::test]
+    async fn fast_path_cache_load_is_refused_before_publishing_when_credit_runs_out() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        #[derive(Debug)]
+        struct FixedMemory(u64);
+        impl crate::memory::MemorySource for FixedMemory {
+            fn headroom(&self) -> crate::memory::Headroom {
+                crate::memory::Headroom::Known(self.0)
+            }
+        }
+        // Smaller than one chunk: even the directory alone, rounded up,
+        // cannot be admitted.
+        let governor = Arc::new(
+            crate::memory::MemoryGovernor::new(Arc::new(FixedMemory(100)), None, Some(0)).unwrap(),
+        );
+        let (arc, vlog, vdir) =
+            fast_path_vindex_with_valid_cache(dir.path(), &governor, 20, 2_000, "idx").await;
+
+        let result = ensure_payload_loaded(&vlog, &vdir, &arc, 0, "idx", true, &governor).await;
+        assert!(
+            result.is_err(),
+            "an exhausted budget must refuse the cache load"
+        );
+
+        let (loaded, delta) = arc
+            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2))
+            .await;
+        assert!(!loaded, "a refused fast-path load left payload_loaded set");
+        assert_eq!(
+            delta, 0,
+            "a refused fast-path load published a partial index"
+        );
+        assert_eq!(governor.reserved_bytes(), 0, "the refused credit leaked");
+    }
+
+    /// A rebuild that would out-grow the budget must be refused before ANY
+    /// of it is published: no partial index, `payload_loaded` stays false,
+    /// and a filtered search that follows still fails closed rather than
+    /// answering from a corpus that stopped partway through.
+    #[tokio::test]
+    async fn rebuild_from_log_is_refused_before_publishing_when_credit_runs_out() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vlog = VLog::open(dir.path()).await.unwrap();
+
+        #[derive(Debug)]
+        struct FixedMemory(u64);
+        impl crate::memory::MemorySource for FixedMemory {
+            fn headroom(&self) -> crate::memory::Headroom {
+                crate::memory::Headroom::Known(self.0)
+            }
+        }
+        // Smaller than one chunk: even the first row's estimate, rounded up,
+        // cannot be admitted.
+        let governor = Arc::new(
+            crate::memory::MemoryGovernor::new(Arc::new(FixedMemory(100)), None, Some(0)).unwrap(),
+        );
+        let (arc, scope) = cold_vindex_with_blobs(&vlog, &governor, 8, "idx").await;
+        let vdir = dir.path().join("vindex-idx");
+
+        let result =
+            ensure_payload_loaded(&vlog, &vdir, &arc, scope.tenant, "idx", false, &governor).await;
+        assert!(
+            result.is_err(),
+            "an exhausted budget must refuse the rebuild"
+        );
+
+        let (loaded, delta) = arc
+            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2))
+            .await;
+        assert!(!loaded, "a refused rebuild left payload_loaded set");
+        assert_eq!(delta, 0, "a refused rebuild published a partial index");
+        assert_eq!(governor.reserved_bytes(), 0, "the refused credit leaked");
+    }
+
+    /// The ordinary case: a generous budget rebuilds every row, publishes
+    /// once, and the promise it ends up holding is the TRUED-UP total, not
+    /// the wider running estimate the incremental admission used along the
+    /// way.
+    #[tokio::test]
+    async fn rebuild_from_log_publishes_once_and_trues_up_the_promise() {
+        use crate::payload::{Filter, Value};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let vlog = VLog::open(dir.path()).await.unwrap();
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let (arc, scope) = cold_vindex_with_blobs(&vlog, &governor, 32, "idx").await;
+        let vdir = dir.path().join("vindex-idx");
+
+        let rebuilt =
+            ensure_payload_loaded(&vlog, &vdir, &arc, scope.tenant, "idx", false, &governor)
+                .await
+                .expect("a generous budget must admit the whole rebuild");
+        assert!(rebuilt);
+
+        let (loaded, delta, hits) = arc
+            .with_read(|g| {
+                let hits =
+                    Filter::Eq("tag".into(), Value::Keyword("v7".into())).evaluate(&g.payload);
+                (g.payload_loaded, g.payload.memory_bytes().2, hits)
+            })
+            .await;
+        assert!(loaded, "a successful rebuild must mark the index loaded");
+        assert_eq!(hits, vec![7], "the rebuild lost or misfiled a row");
+        assert_eq!(
+            governor.reserved_bytes(),
+            Vindex::chunked_memory(delta),
+            "the promise was not trued up to the settled (chunked) delta after the rebuild"
+        );
+    }
+
+    /// Two rebuilds of the same cold vindex, genuinely overlapping rather
+    /// than one quietly finishing before the other is ever polled (which is
+    /// what a bare `tokio::join!` on two calls this cheap actually gives:
+    /// nothing here suspends unless the shared gate makes it). The first is
+    /// driven to the point where its private index is built and its own
+    /// credit is already reserved, then parked at the publish site; the
+    /// second is started only once that is confirmed, and the gate's entry
+    /// counter proves BOTH have reached the same site before either is
+    /// released. No conclusion is inferred from elapsed time.
+    /// Which of the two then wins the write lock is not something this test
+    /// controls or needs to: exactly one may publish, and the other must
+    /// discard its own private index and credit without a trace.
+    #[tokio::test]
+    async fn two_concurrent_rebuilds_of_the_same_vindex_publish_exactly_once() {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_entries_at,
+            wait_search_reached,
+        };
+        use crate::payload::{Filter, Value};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let vlog = VLog::open(dir.path()).await.unwrap();
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let (arc, scope) = cold_vindex_with_blobs(&vlog, &governor, 16, "idx-two-concurrent").await;
+        let vdir = dir.path().join("vindex-idx-two-concurrent");
+
+        arm_search_gate_at(
+            SearchFailpoint::PayloadRebuildBeforePublish,
+            "idx-two-concurrent",
+        );
+        let first = ensure_payload_loaded(
+            &vlog,
+            &vdir,
+            &arc,
+            scope.tenant,
+            "idx-two-concurrent",
+            false,
+            &governor,
+        );
+        tokio::pin!(first);
+        tokio::select! {
+            result = &mut first => panic!("the first rebuild published without parking: {result:?}"),
+            () = wait_search_reached(SearchFailpoint::PayloadRebuildBeforePublish, "idx-two-concurrent") => {}
+        }
+        assert!(
+            governor.reserved_bytes() > 0,
+            "the first rebuild must hold its own credit while parked"
+        );
+
+        let second = ensure_payload_loaded(
+            &vlog,
+            &vdir,
+            &arc,
+            scope.tenant,
+            "idx-two-concurrent",
+            false,
+            &governor,
+        );
+        tokio::pin!(second);
+        tokio::select! {
+            result = &mut second => panic!("the second rebuild completed before its gate: {result:?}"),
+            () = wait_search_entries_at(SearchFailpoint::PayloadRebuildBeforePublish, "idx-two-concurrent", 2) => {}
+        }
+
+        release_search_gate_at(
+            SearchFailpoint::PayloadRebuildBeforePublish,
+            "idx-two-concurrent",
+        );
+        let (r1, r2) = tokio::join!(first, second);
+        let results = [r1, r2];
+        assert_eq!(
+            results.iter().filter(|r| matches!(r, Ok(true))).count(),
+            1,
+            "exactly one of two concurrent rebuilds must publish: {results:?}"
+        );
+        assert_eq!(
+            results.iter().filter(|r| matches!(r, Ok(false))).count(),
+            1,
+            "the loser must be a clean no-op, not an error: {results:?}"
+        );
+
+        let (loaded, delta, hits) = arc
+            .with_read(|g| {
+                let hits =
+                    Filter::Eq("tag".into(), Value::Keyword("v9".into())).evaluate(&g.payload);
+                (g.payload_loaded, g.payload.memory_bytes().2, hits)
+            })
+            .await;
+        assert!(loaded);
+        assert_eq!(hits, vec![9], "the winning rebuild lost or misfiled a row");
+        assert_eq!(
+            governor.reserved_bytes(),
+            Vindex::chunked_memory(delta),
+            "the loser's credit leaked or double-booked against the winner's promise"
+        );
+    }
+
+    /// `VINDEX.DROP` does not check outstanding `Arc` clones the way
+    /// eviction does (`index_is_busy_for_eviction`): it removes the map
+    /// entry and proceeds regardless, so a rebuild that is still holding its
+    /// own clone keeps the `Vindex` alive - orphaned, reachable only through
+    /// that clone - until it finishes. There is no payload mutation in this
+    /// fixture, so the rebuild MUST publish into the orphan. Its credit stays
+    /// charged until that last clone drops; returning it when the rebuild
+    /// future returns would admit unaccounted heap beside a new index of the
+    /// same name.
+    #[tokio::test]
+    async fn dropping_a_vindex_while_its_rebuild_is_parked_leaks_no_credit() {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let vlog = VLog::open(dir.path()).await.unwrap();
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let (entry, scope) = cold_vindex_with_blobs(&vlog, &governor, 8, "idx-drop-leak").await;
+        let vindexes: RwLock<VindexSet> =
+            RwLock::new(HashMap::from([("idx-drop-leak".to_owned(), entry)]));
+        let vdir = dir.path().join("vindex-idx-drop-leak");
+        let catalogue: RwLock<IdentityCatalogue> = RwLock::new(HashMap::new());
+        let quota = Arc::new(crate::quota::TenantVectorQuota::new());
+
+        // Held the way a request holds it: a clone taken from the map, kept
+        // for the rebuild's whole span.
+        let arc = vindex_entry(&vindexes, "idx-drop-leak").unwrap();
+        {
+            arm_search_gate_at(
+                SearchFailpoint::PayloadRebuildBeforePublish,
+                "idx-drop-leak",
+            );
+            let rebuild = ensure_payload_loaded(
+                &vlog,
+                &vdir,
+                &arc,
+                scope.tenant,
+                "idx-drop-leak",
+                false,
+                &governor,
+            );
+            tokio::pin!(rebuild);
+            tokio::select! {
+                result = &mut rebuild => panic!("the rebuild published without parking: {result:?}"),
+                () = wait_search_reached(SearchFailpoint::PayloadRebuildBeforePublish, "idx-drop-leak") => {}
+            }
+            assert!(
+                governor.reserved_bytes() > 0,
+                "the rebuild must hold its own credit while parked"
+            );
+
+            // The drop that races it: the map still lists the entry (the
+            // rebuild holds a SEPARATE clone), so this succeeds exactly as
+            // it would with nothing racing.
+            let dropped = drop_vindex(
+                &vlog,
+                &vindexes,
+                &catalogue,
+                dir.path(),
+                &quota,
+                "idx-drop-leak",
+                scope.tenant,
+                DropCredit::Fragment,
+                skeg_vector::QuantKind::F32,
+                false,
+                false,
+                false,
+                &governor,
+            )
+            .await
+            .expect("a drop must succeed even while a rebuild holds a clone");
+            assert!(dropped);
+            assert!(
+                vindexes.read().get("idx-drop-leak").is_none(),
+                "the map must no longer list the dropped vindex"
+            );
+
+            release_search_gate_at(
+                SearchFailpoint::PayloadRebuildBeforePublish,
+                "idx-drop-leak",
+            );
+            assert!(
+                rebuild.await.expect("the orphaned rebuild must not fail"),
+                "drop removes the map entry, not the rebuild's private snapshot"
+            );
+            let payload_bytes = arc.with_read(|g| g.payload.memory_bytes().2).await;
+            assert_eq!(
+                governor.reserved_bytes(),
+                Vindex::chunked_memory(payload_bytes),
+                "the orphaned Vindex must still own the published rebuild credit"
+            );
+        }
+        drop(arc);
+        assert_eq!(
+            governor.reserved_bytes(),
+            0,
+            "the rebuild's credit was not released once the orphaned vindex's \
+             last clone dropped"
+        );
+    }
+
+    /// A rebuild owns the `Arc` it was started with, not the vindex name it
+    /// was started for. `VINDEX.DROP` deliberately permits an outstanding
+    /// clone, and a new `VINDEX.CREATE idx` may therefore put a DIFFERENT
+    /// entry under the same map key before the orphan completes. The old
+    /// rebuild may finish its private snapshot, but it must never publish it
+    /// into - or otherwise change - that new index.
+    ///
+    /// This is a characterisation test for the existing design, rather than
+    /// a presently-red bug: `ensure_payload_loaded` already publishes through
+    /// its captured `Arc`. It is deliberately kept next to the DROP race so a
+    /// future refactor that resolves the name again at publication has a
+    /// concrete counterexample.
+    #[tokio::test]
+    async fn an_orphaned_rebuild_cannot_publish_into_a_recreated_same_name_vindex() {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let vlog = VLog::open(dir.path()).await.unwrap();
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let (old, scope) = cold_vindex_with_blobs(&vlog, &governor, 8, "idx-drop-recreate").await;
+        let vindexes: RwLock<VindexSet> = RwLock::new(HashMap::from([(
+            "idx-drop-recreate".to_owned(),
+            old.clone(),
+        )]));
+        let catalogue: RwLock<IdentityCatalogue> = RwLock::new(HashMap::new());
+        let quota = Arc::new(crate::quota::TenantVectorQuota::new());
+        let vdir = dir.path().join("vindex-idx-drop-recreate");
+
+        let new = {
+            arm_search_gate_at(
+                SearchFailpoint::PayloadRebuildBeforePublish,
+                "idx-drop-recreate",
+            );
+            let rebuild = ensure_payload_loaded(
+                &vlog,
+                &vdir,
+                &old,
+                scope.tenant,
+                "idx-drop-recreate",
+                false,
+                &governor,
+            );
+            tokio::pin!(rebuild);
+            tokio::select! {
+                result = &mut rebuild => panic!("the old rebuild published without parking: {result:?}"),
+                () = wait_search_reached(SearchFailpoint::PayloadRebuildBeforePublish, "idx-drop-recreate") => {}
+            }
+
+            assert!(
+                drop_vindex(
+                    &vlog,
+                    &vindexes,
+                    &catalogue,
+                    dir.path(),
+                    &quota,
+                    "idx-drop-recreate",
+                    scope.tenant,
+                    DropCredit::Fragment,
+                    skeg_vector::QuantKind::F32,
+                    false,
+                    false,
+                    false,
+                    &governor,
+                )
+                .await
+                .unwrap(),
+                "DROP must remove the old map entry while its rebuild is parked"
+            );
+
+            let new = Arc::new(index_lock::IndexLock::new(
+                "idx-drop-recreate",
+                payload_vindex(&governor),
+            ));
+            vindexes
+                .write()
+                .insert("idx-drop-recreate".to_owned(), new.clone());
+
+            release_search_gate_at(
+                SearchFailpoint::PayloadRebuildBeforePublish,
+                "idx-drop-recreate",
+            );
+            assert!(
+                rebuild.await.unwrap(),
+                "the orphaned rebuild still completes against its own captured index"
+            );
+            new
+        };
+
+        let old_hits = old
+            .with_read(|g| {
+                crate::payload::Filter::Eq(
+                    "tag".into(),
+                    crate::payload::Value::Keyword("v7".into()),
+                )
+                .evaluate(&g.payload)
+            })
+            .await;
+        assert_eq!(
+            old_hits,
+            vec![7],
+            "the orphaned rebuild did not finish against its captured index"
+        );
+        let payload_bytes = new.with_read(|g| g.payload.memory_bytes().2).await;
+        assert_eq!(
+            payload_bytes, 0,
+            "the recreated index inherited payload fields from its dropped predecessor"
+        );
+
+        drop(old);
+        assert_eq!(
+            governor.reserved_bytes(),
+            0,
+            "the old index's payload credit outlived its final orphaned clone"
+        );
+    }
+
+    /// Eviction, unlike drop, IS gated on outstanding clones
+    /// (`index_is_busy_for_eviction`) - and a warm-time rebuild holds one for
+    /// its whole span, the same way `warm_payload_indexes` does. This is not
+    /// new protection A6a.3b adds; it is the pre-existing eviction gate,
+    /// proven to still compose correctly with the new rebuild path: busy
+    /// while a caller's clone is outstanding, free again the instant it is
+    /// not.
+    #[tokio::test]
+    async fn eviction_is_refused_while_a_rebuild_holds_its_clone_and_allowed_once_dropped() {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let vlog = VLog::open(dir.path()).await.unwrap();
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let (entry, scope) = cold_vindex_with_blobs(&vlog, &governor, 8, "idx-evict").await;
+        let vindexes: RwLock<VindexSet> =
+            RwLock::new(HashMap::from([("idx-evict".to_owned(), entry)]));
+        let catalogue: RwLock<IdentityCatalogue> = RwLock::new(HashMap::new());
+        let quota = Arc::new(crate::quota::TenantVectorQuota::new());
+        let vdir = dir.path().join("vindex-idx-evict");
+
+        let evict = || {
+            worker::vindex::on_evict(
+                worker::WorkerCx {
+                    vlog: &vlog,
+                    vindexes: &vindexes,
+                    catalogue: &catalogue,
+                    dir: dir.path(),
+                    vsearch_pool: None,
+                    quota: &quota,
+                    memory: &governor,
+                    tier: skeg_vector::QuantKind::F32,
+                    mmap_tier: false,
+                    mmap_graph: false,
+                    read_only: false,
+                },
+                "idx-evict".to_owned(),
+            )
+        };
+
+        // Held exactly the way `warm_payload_indexes` holds it: a clone taken
+        // from the map, kept for the rebuild's whole span.
+        let arc = vindex_entry(&vindexes, "idx-evict").unwrap();
+        {
+            arm_search_gate_at(SearchFailpoint::PayloadRebuildBeforePublish, "idx-evict");
+            let rebuild = ensure_payload_loaded(
+                &vlog,
+                &vdir,
+                &arc,
+                scope.tenant,
+                "idx-evict",
+                false,
+                &governor,
+            );
+            tokio::pin!(rebuild);
+            tokio::select! {
+                result = &mut rebuild => panic!("the rebuild published without parking: {result:?}"),
+                () = wait_search_reached(SearchFailpoint::PayloadRebuildBeforePublish, "idx-evict") => {}
+            }
+
+            assert!(
+                matches!(evict().await, ShardResp::Refused(ShardError::Busy)),
+                "the worker must refuse eviction while the rebuild's clone is outstanding"
+            );
+            assert!(
+                vindexes.read().contains_key("idx-evict"),
+                "a refused eviction must leave the resident entry in place"
+            );
+
+            release_search_gate_at(SearchFailpoint::PayloadRebuildBeforePublish, "idx-evict");
+            assert!(
+                rebuild
+                    .await
+                    .expect("a generous budget must admit the rebuild"),
+                "the cold rebuild must publish before the final eviction"
+            );
+        }
+        drop(arc);
+
+        assert!(matches!(evict().await, ShardResp::Evicted(true)));
+        assert!(
+            vindexes.read().get("idx-evict").is_none(),
+            "the free entry must be removed by the real eviction path"
+        );
+    }
+
+    /// The slow rebuild runs without the index lock. Its final publication
+    /// must therefore reject a payload mutation that committed while the
+    /// private index was being built, rather than overwriting that W3 delta.
+    #[tokio::test]
+    async fn a_payload_mutation_in_the_rebuild_publish_gap_is_not_overwritten() {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+        use crate::payload::{Filter, Value};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let vlog = VLog::open(dir.path()).await.unwrap();
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let (arc, scope) = cold_vindex_with_blobs(&vlog, &governor, 8, "idx-mutation-gap").await;
+        let vdir = dir.path().join("vindex-idx-mutation-gap");
+        arm_search_gate_at(
+            SearchFailpoint::PayloadRebuildBeforePublish,
+            "idx-mutation-gap",
+        );
+        let rebuild = ensure_payload_loaded(
+            &vlog,
+            &vdir,
+            &arc,
+            scope.tenant,
+            "idx-mutation-gap",
+            false,
+            &governor,
+        );
+        tokio::pin!(rebuild);
+        tokio::select! {
+            result = &mut rebuild => panic!("rebuild ended before publication gate: {result:?}"),
+            _ = wait_search_reached(SearchFailpoint::PayloadRebuildBeforePublish, "idx-mutation-gap") => {}
+        }
+
+        let fields = vec![("tag".into(), Value::Keyword("new".into()))];
+        arc.with_write(|g| {
+            // This is W1/W3's payload half: reserve before applying the
+            // mutation, then commit it while the rebuild is parked.
+            let want = g
+                .payload
+                .memory_bytes()
+                .2
+                .saturating_add(PayloadIndex::estimate_upsert_bytes(&fields));
+            let governor = g.governor.clone();
+            g.reserve_payload_memory(&governor, want).unwrap();
+            g.payload.upsert(99, fields);
+        })
+        .await;
+
+        release_search_gate_at(
+            SearchFailpoint::PayloadRebuildBeforePublish,
+            "idx-mutation-gap",
+        );
+        let error = rebuild
+            .as_mut()
+            .await
+            .expect_err("the rebuild must refuse its stale private snapshot");
+        assert!(
+            error.contains("raced a mutation"),
+            "wrong rejection: {error}"
+        );
+        let (loaded, hits, reserved, delta) = arc
+            .with_read(|g| {
+                let hits =
+                    Filter::Eq("tag".into(), Value::Keyword("new".into())).evaluate(&g.payload);
+                (
+                    g.payload_loaded,
+                    hits,
+                    Vindex::reservation_bytes(&g.payload_memory),
+                    g.payload.memory_bytes().2,
+                )
+            })
+            .await;
+        assert!(!loaded, "the stale rebuild marked the partial index loaded");
+        assert_eq!(hits, vec![99], "the committed W3 delta was overwritten");
+        assert_eq!(
+            reserved,
+            Vindex::chunked_memory(delta),
+            "the live W3 delta lost its reservation when the rebuild was refused"
+        );
+    }
+
+    /// The ordinary case: nothing raced, so the fold swaps the delta for the
+    /// mapped file, the delta heap clears, postings still answer correctly,
+    /// and the payload promise shrinks to match what actually remains.
+    #[test]
+    fn fold_swaps_to_the_mapped_file_and_clears_the_delta_when_nothing_raced() {
+        use crate::payload::Value;
+
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let mut idx = payload_vindex(&governor);
+        let generation = idx.generation.get();
+        idx.payload
+            .upsert(1, vec![("tag".into(), Value::Keyword("old".into()))]);
+        idx.reserve_payload_memory(&governor, idx.payload.memory_bytes().2)
+            .unwrap();
+        assert!(governor.reserved_bytes() > 0, "the delta must be reserved");
+        let epoch_before = idx.payload.epoch().unwrap();
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let disk = payload_disk_of(
+            tmp.path(),
+            (1, 0),
+            generation,
+            1,
+            "tag",
+            &Value::Keyword("old".into()),
+        );
+        let expected_directory = disk.directory_heap_bytes();
+
+        let credit = governor
+            .try_reserve(Vindex::chunked_memory(expected_directory))
+            .expect("the candidate's own credit");
+        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit));
+        let (_, mapped, delta) = idx.payload.memory_bytes();
+        assert_eq!(delta, 0, "the delta did not clear after a clean fold");
+        assert!(mapped > 0, "the fold did not adopt the mapped file");
+        assert_eq!(
+            crate::payload::Filter::Eq("tag".into(), Value::Keyword("old".into()))
+                .evaluate(&idx.payload),
+            vec![1],
+            "the fold changed what a filtered search sees"
+        );
+        assert_eq!(
+            governor.reserved_bytes(),
+            Vindex::chunked_memory(expected_directory),
+            "the payload promise was not trued up to the resident directory after the fold"
+        );
+    }
+
+    /// The postings themselves become a mapping after a fold, but their parsed
+    /// field/value directory remains an ordinary heap `BTreeMap`.  The payload
+    /// promise must follow that directory across the swap: releasing the whole
+    /// delta promise would otherwise make resident directory bytes invisible to
+    /// admission exactly when a large folded index is published.
+    #[test]
+    fn fold_keeps_the_mapped_payload_directory_admitted() {
+        use crate::payload::Value;
+
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let mut idx = payload_vindex(&governor);
+        let generation = idx.generation.get();
+
+        // Each value has its own directory entry.  Make the directory exceed
+        // one governor chunk, so this cannot accidentally pass because both
+        // the expected reservation and the old zero reservation round alike.
+        for id in 0..512_u64 {
+            idx.payload.upsert(
+                id,
+                vec![(
+                    "tag".into(),
+                    Value::Keyword(format!("{id:04x}-{}", "x".repeat(4096))),
+                )],
+            );
+        }
+        idx.reserve_payload_memory(&governor, idx.payload.memory_bytes().2)
+            .unwrap();
+        let epoch_before = idx.payload.epoch().unwrap();
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        idx.payload.persist(tmp.path(), (1, 0), generation).unwrap();
+        let disk = crate::payload_disk::DiskPostings::open(tmp.path(), (1, 0), generation)
+            .expect("the payload index just persisted must reopen");
+        let expected_directory = disk.directory_heap_bytes();
+        assert!(
+            expected_directory > MEMORY_CHUNK,
+            "fixture must cross a reservation chunk: directory={expected_directory}"
+        );
+
+        let credit = governor
+            .try_reserve(Vindex::chunked_memory(expected_directory))
+            .expect("the candidate's own credit");
+        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit));
+        assert_eq!(
+            governor.reserved_bytes(),
+            Vindex::chunked_memory(expected_directory),
+            "the folded directory remains resident and must remain admitted"
+        );
+    }
+
+    /// The directory's credit is exactly as RAII as the delta's: it lives in
+    /// the same `Option<MemoryReservation>`, so dropping (or evicting) the
+    /// folded `Vindex` must release it, not leak it as a promise nothing
+    /// will ever true up again.
+    #[test]
+    fn dropping_a_folded_vindex_releases_the_directory_credit() {
+        use crate::payload::Value;
+
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let mut idx = payload_vindex(&governor);
+        let generation = idx.generation.get();
+        for id in 0..512_u64 {
+            idx.payload.upsert(
+                id,
+                vec![(
+                    "tag".into(),
+                    Value::Keyword(format!("{id:04x}-{}", "x".repeat(4096))),
+                )],
+            );
+        }
+        idx.reserve_payload_memory(&governor, idx.payload.memory_bytes().2)
+            .unwrap();
+        let epoch_before = idx.payload.epoch().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        idx.payload.persist(tmp.path(), (1, 0), generation).unwrap();
+        let disk = crate::payload_disk::DiskPostings::open(tmp.path(), (1, 0), generation).unwrap();
+        let credit = governor
+            .try_reserve(Vindex::chunked_memory(disk.directory_heap_bytes()))
+            .expect("the candidate's own credit");
+        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit));
+        assert!(
+            governor.reserved_bytes() > 0,
+            "the fold must have admitted the directory"
+        );
+
+        drop(idx);
+        assert_eq!(
+            governor.reserved_bytes(),
+            0,
+            "dropping the folded vindex must release the directory's credit"
+        );
+    }
+
+    /// A write that committed after the fold observed its epoch must not be
+    /// silently discarded by the swap: the fold must recognise it changed
+    /// and leave the live, fully up to date index in place.
+    #[test]
+    fn fold_is_skipped_when_the_index_mutated_after_the_epoch_was_observed() {
+        use crate::payload::Value;
+
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let mut idx = payload_vindex(&governor);
+        let generation = idx.generation.get();
+        idx.payload
+            .upsert(1, vec![("tag".into(), Value::Keyword("old".into()))]);
+        let epoch_before = idx.payload.epoch().unwrap();
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let disk = payload_disk_of(
+            tmp.path(),
+            (1, 0),
+            generation,
+            1,
+            "tag",
+            &Value::Keyword("old".into()),
+        );
+
+        // Races the write the fold above would have persisted: this commits
+        // AFTER the epoch the fold observed, so the file being swapped in
+        // does not know about it.
+        idx.payload
+            .upsert(2, vec![("tag".into(), Value::Keyword("new".into()))]);
+
+        let credit = governor
+            .try_reserve(Vindex::chunked_memory(disk.directory_heap_bytes()))
+            .expect("the candidate's own credit");
+        assert!(!idx.try_fold_payload(generation, epoch_before, disk, credit));
+        assert_eq!(
+            crate::payload::Filter::Eq("tag".into(), Value::Keyword("new".into()))
+                .evaluate(&idx.payload),
+            vec![2],
+            "a skipped fold must not have dropped the racing write"
+        );
+        assert_eq!(
+            crate::payload::Filter::Eq("tag".into(), Value::Keyword("old".into()))
+                .evaluate(&idx.payload),
+            vec![1],
+            "a skipped fold must leave the pre-existing row untouched too"
+        );
+    }
+
+    /// A fold that started against one incarnation of an index must not land
+    /// on a different one that has since taken the same name: `generation`
+    /// is the check that stops it, independent of the epoch.
+    #[test]
+    fn fold_is_skipped_when_the_generation_changed() {
+        use super::*;
+        use crate::payload::Value;
+
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let mut idx = payload_vindex(&governor);
+        let generation = idx.generation.get();
+        idx.payload
+            .upsert(1, vec![("tag".into(), Value::Keyword("old".into()))]);
+        let epoch_before = idx.payload.epoch().unwrap();
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let disk = payload_disk_of(
+            tmp.path(),
+            (1, 0),
+            generation,
+            1,
+            "tag",
+            &Value::Keyword("old".into()),
+        );
+
+        idx.generation = IndexGeneration::new(generation.wrapping_add(1));
+        let credit = governor
+            .try_reserve(Vindex::chunked_memory(disk.directory_heap_bytes()))
+            .expect("the candidate's own credit");
+        assert!(!idx.try_fold_payload(generation, epoch_before, disk, credit));
+        assert_eq!(
+            crate::payload::Filter::Eq("tag".into(), Value::Keyword("old".into()))
+                .evaluate(&idx.payload),
+            vec![1],
+            "a generation mismatch must leave the live index exactly as it was"
+        );
+    }
+
+    /// `reserve_payload_memory` is `reserve_memory`'s shape, applied to the
+    /// SEPARATE payload promise: it grows on request, refuses when the
+    /// governor has no room, and a refusal leaves the vector-side promise
+    /// (and everything else about the index) untouched.
+    #[test]
+    fn payload_memory_reserves_and_refuses_independently_of_vector_memory() {
+        use super::*;
+
+        #[derive(Debug)]
+        struct FixedMemory(u64);
+        impl crate::memory::MemorySource for FixedMemory {
+            fn headroom(&self) -> crate::memory::Headroom {
+                crate::memory::Headroom::Known(self.0)
+            }
+        }
+
+        let governor = Arc::new(
+            crate::memory::MemoryGovernor::new(
+                Arc::new(FixedMemory(2 * MEMORY_CHUNK)),
+                None,
+                Some(0),
+            )
+            .unwrap(),
+        );
+        let backend = VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(
+            4,
+            skeg_vector::QuantKind::F32,
+        )));
+        let mut idx = Vindex::new_with_governor(backend, 1, Arc::clone(&governor));
+
+        // Grows, and the vector promise is untouched.
+        idx.reserve_payload_memory(&governor, MEMORY_CHUNK / 2)
+            .unwrap();
+        assert_eq!(governor.reserved_bytes(), MEMORY_CHUNK);
+        assert!(
+            idx.memory.is_none(),
+            "payload admission grew the vector promise"
+        );
+
+        // A vector reservation stacks with the payload one on the SAME
+        // governor: together they exceed the fixed 2-chunk budget.
+        let vector_err = idx.reserve_memory(&governor, 2 * MEMORY_CHUNK).unwrap_err();
+        assert!(matches!(
+            vector_err,
+            crate::memory::MemoryRejected::NoHeadroom { .. }
+        ));
+        assert_eq!(
+            governor.reserved_bytes(),
+            MEMORY_CHUNK,
+            "a refused vector reservation must not touch the payload promise \
+             or leak a partial one of its own"
+        );
+
+        // Shrinking back to zero releases the promise entirely.
+        idx.reserve_payload_memory(&governor, 0).unwrap();
+        assert_eq!(governor.reserved_bytes(), 0);
+    }
+
+    /// The two admission promises are one logical decision.  In particular,
+    /// a payload refusal after the vector half found room must not strand the
+    /// vector chunk: that chunk would make a later unrelated write fail even
+    /// though this write never staged nor committed anything.
+    #[test]
+    fn payload_refusal_rolls_back_the_vector_admission_candidate() {
+        use super::*;
+
+        #[derive(Debug)]
+        struct FixedMemory(u64);
+        impl crate::memory::MemorySource for FixedMemory {
+            fn headroom(&self) -> crate::memory::Headroom {
+                crate::memory::Headroom::Known(self.0)
+            }
+        }
+
+        let governor = Arc::new(
+            crate::memory::MemoryGovernor::new(Arc::new(FixedMemory(MEMORY_CHUNK)), None, Some(0))
+                .unwrap(),
+        );
+        let backend = VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(
+            4,
+            skeg_vector::QuantKind::F32,
+        )));
+        let mut idx = Vindex::new_with_governor(backend, 1, Arc::clone(&governor));
+
+        let refused = idx.reserve_write_memory(&governor, MEMORY_CHUNK / 2, Some(MEMORY_CHUNK / 2));
+        assert!(refused.is_err(), "the payload half must run out of room");
+        assert!(idx.memory.is_none());
+        assert!(idx.payload_memory.is_none());
+        assert_eq!(
+            governor.reserved_bytes(),
+            0,
+            "a rejected two-part admission left a vector reservation behind"
+        );
+
+        idx.reserve_memory(&governor, MEMORY_CHUNK / 2)
+            .expect("the rejected write must not poison the next admission");
+    }
+
+    /// Growing both promises must be judged against their final four chunks,
+    /// not against a six-chunk temporary made of both old and both new
+    /// promises.  The latter is a false refusal at an otherwise valid limit.
+    #[test]
+    fn paired_growth_does_not_require_a_double_reservation_peak() {
+        use super::*;
+
+        #[derive(Debug)]
+        struct FixedMemory(u64);
+        impl crate::memory::MemorySource for FixedMemory {
+            fn headroom(&self) -> crate::memory::Headroom {
+                crate::memory::Headroom::Known(self.0)
+            }
+        }
+
+        let governor = Arc::new(
+            crate::memory::MemoryGovernor::new(
+                Arc::new(FixedMemory(4 * MEMORY_CHUNK)),
+                None,
+                Some(0),
+            )
+            .unwrap(),
+        );
+        let backend = VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(
+            4,
+            skeg_vector::QuantKind::F32,
+        )));
+        let mut idx = Vindex::new_with_governor(backend, 1, Arc::clone(&governor));
+        idx.reserve_write_memory(&governor, MEMORY_CHUNK / 2, Some(MEMORY_CHUNK / 2))
+            .unwrap();
+
+        idx.reserve_write_memory(&governor, MEMORY_CHUNK + 1, Some(MEMORY_CHUNK + 1))
+            .expect("the final four chunks fit exactly and must be admitted");
+        assert_eq!(governor.reserved_bytes(), 4 * MEMORY_CHUNK);
+    }
+
     /// The answer follows the hits, not the reads.
     ///
     /// One read is parked while the rest finish, which is the only way the
@@ -5717,6 +7428,36 @@ mod tests {
             hit.2.as_deref(),
             Some(&b"colour=red"[..]),
             "a legacy index stopped finding the blobs it already had"
+        );
+    }
+
+    /// A flat vindex lives in the catalogue (so `SKEG.VINDEX.INFO` can see
+    /// it) but must never reach the ON-DISK registry: `persist_registry`
+    /// skips any entry whose `identity.disk` is false, which is the whole
+    /// reason a flat vindex does not survive a restart. This is the
+    /// Rust-internal path (`ShardSet::vindex_create` with `backend=0`
+    /// directly) - the wire refuses flat outright now, but that refusal
+    /// would say nothing about THIS invariant if the registry filter ever
+    /// broke.
+    #[tokio::test]
+    async fn a_flat_vindex_never_reaches_the_on_disk_registry() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        shards.vindex_create("flatty", 8, 0, 0).await.unwrap();
+        // A disk create is what actually triggers a registry write; it also
+        // rewrites the WHOLE catalogue, so if the filter above ever slipped,
+        // "flatty" would appear here alongside it.
+        shards.vindex_create("disky", 8, 0, 1).await.unwrap();
+        let sdir = dir.path().join("shard-0");
+        let names: Vec<String> = read_registry(&sdir)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["disky".to_string()],
+            "the on-disk registry must never name a flat vindex"
         );
     }
 
@@ -7711,6 +9452,295 @@ mod tests {
 
         drop(held_sender);
         second.await.unwrap().unwrap();
+    }
+
+    /// Shutdown must drain background persistence that has already started.
+    /// In particular, the payload fold below has written and validated its
+    /// candidate file but has not swapped it into the in-memory index yet.
+    /// Stopping the worker by cancelling that task, or joining it only after
+    /// the final VLog flush, leaves a lifecycle window that normal request
+    /// tests cannot see.
+    ///
+    /// The gate is reached by the actual open-time persistence pass: recovery
+    /// signals ready before that best-effort work starts, so `open` returns
+    /// and a public `shutdown` can race it. There is no elapsed-time premise:
+    /// the gate proves persistence is in flight, and the sender disappearing
+    /// proves the shutdown coordinator has closed the worker inbox.
+    #[tokio::test]
+    async fn shutdown_waits_for_an_inflight_payload_fold_and_leaves_a_reopenable_store() {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+
+        let dir = TempDir::new().unwrap();
+        {
+            let seed = ShardSet::open(dir.path(), 1).unwrap();
+            seed.vindex_create("shutdown-fold", 4, 1, 1).await.unwrap();
+            seed.vset(
+                "shutdown-fold",
+                7,
+                vec![1.0, 0.0, 0.0, 0.0],
+                0,
+                None,
+                Some(Bytes::from_static(b"tag=kept")),
+            )
+            .await
+            .unwrap();
+            seed.shutdown().await.unwrap();
+        }
+
+        arm_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "shutdown-fold");
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, "shutdown-fold").await;
+
+        let stopping = tokio::spawn({
+            let shards = shards.clone();
+            async move { shards.shutdown().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while shards.sender(0).is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown never closed the worker inbox");
+        tokio::task::yield_now().await;
+        assert!(
+            !stopping.is_finished(),
+            "shutdown completed while the worker still had a gated payload fold"
+        );
+
+        release_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "shutdown-fold");
+        stopping.await.unwrap().unwrap();
+        drop(shards);
+
+        let shard_dir = dir.path().join("shard-0");
+        assert!(
+            !shard_dir.join("index.snapshot.tmp").exists(),
+            "shutdown returned with a half-published VLog snapshot"
+        );
+        assert!(
+            !shard_dir
+                .join("vindex-shutdown-fold")
+                .join("payload.idx.tmp")
+                .exists(),
+            "shutdown returned with a half-published payload index"
+        );
+
+        let reopened = ShardSet::open(dir.path(), 1).unwrap();
+        assert!(
+            reopened.vget("shutdown-fold", 7).await.unwrap().is_some(),
+            "shutdown during the fold left the durable vector unreadable after reopen"
+        );
+        let hits = reopened
+            .vsearch(
+                "shutdown-fold",
+                vec![1.0, 0.0, 0.0, 0.0],
+                10,
+                0,
+                0,
+                false,
+                Some(crate::payload::Filter::Eq(
+                    "tag".into(),
+                    crate::payload::Value::Keyword("kept".into()),
+                )),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            vec![7],
+            "shutdown during the fold lost the persisted payload posting"
+        );
+        reopened.shutdown().await.unwrap();
+    }
+
+    /// The startup persistence pass is inline, before the `JoinSet` exists.
+    /// This is the complementary lifecycle case: a REAL periodic snapshot task
+    /// is already inside the `JoinSet`, blocked after its payload file has
+    /// been persisted and validated but before the fold swap. Shutdown must
+    /// drain it rather than aborting it or jumping to the final flush.
+    #[tokio::test]
+    async fn shutdown_drains_a_background_snapshot_fold_before_final_flush() {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        shards
+            .vindex_create("background-fold", 4, 1, 1)
+            .await
+            .unwrap();
+        shards
+            .vset(
+                "background-fold",
+                9,
+                vec![1.0, 0.0, 0.0, 0.0],
+                0,
+                None,
+                Some(Bytes::from_static(b"tag=background")),
+            )
+            .await
+            .unwrap();
+
+        arm_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "background-fold");
+        shards.trigger_snapshot_tick_for_test();
+        wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, "background-fold").await;
+        const SHUTDOWN_DRAIN: &str = "shutdown-background-drain";
+        arm_search_gate_at(
+            SearchFailpoint::ShutdownBeforeBackgroundDrain,
+            SHUTDOWN_DRAIN,
+        );
+
+        let mut stopping = tokio::spawn({
+            let shards = shards.clone();
+            async move { shards.shutdown().await }
+        });
+        wait_search_reached(
+            SearchFailpoint::ShutdownBeforeBackgroundDrain,
+            SHUTDOWN_DRAIN,
+        )
+        .await;
+        release_search_gate_at(
+            SearchFailpoint::ShutdownBeforeBackgroundDrain,
+            SHUTDOWN_DRAIN,
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut stopping)
+                .await
+                .is_err(),
+            "shutdown completed after background drain began while its fold was still gated"
+        );
+
+        release_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "background-fold");
+        stopping.await.unwrap().unwrap();
+        drop(shards);
+
+        let reopened = ShardSet::open(dir.path(), 1).unwrap();
+        let hits = reopened
+            .vsearch(
+                "background-fold",
+                vec![1.0, 0.0, 0.0, 0.0],
+                10,
+                0,
+                0,
+                false,
+                Some(crate::payload::Filter::Eq(
+                    "tag".into(),
+                    crate::payload::Value::Keyword("background".into()),
+                )),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            vec![9],
+            "the background fold was cancelled or lost its posting during shutdown"
+        );
+        reopened.shutdown().await.unwrap();
+    }
+
+    /// The real periodic tick, raced against a write on the same index -
+    /// component coverage of the reservation-settling logic itself lives in
+    /// `payload_memory_tests::skipped_fold_preserves_the_live_payload_
+    /// reservation`; this is that same defect's shape reached through the
+    /// production path a real epoch race actually takes.
+    ///
+    /// `PayloadFoldBeforeSwap` fires before the write lock is even taken, so
+    /// the write below lands on it freely, moving the epoch
+    /// `try_fold_payload` captured before the gate - the same race
+    /// `try_fold_payload`'s own generation/epoch check exists to catch. The
+    /// fold must then be a no-op, not a shrink of the live index's credit
+    /// down to the size of a candidate that never replaced anything.
+    #[tokio::test]
+    async fn a_background_fold_raced_by_a_write_settles_the_live_reservation() {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        shards.vindex_create("race-fold", 4, 1, 1).await.unwrap();
+        shards
+            .vset(
+                "race-fold",
+                1,
+                vec![1.0, 0.0, 0.0, 0.0],
+                0,
+                None,
+                Some(Bytes::from_static(b"tag=one")),
+            )
+            .await
+            .unwrap();
+
+        arm_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "race-fold");
+        shards.trigger_snapshot_tick_for_test();
+        wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, "race-fold").await;
+
+        // The background fold is paused before it takes the write lock,
+        // which this write is therefore free to take first - moving the
+        // epoch the paused fold captured before the persist it already did.
+        // Large enough that the live index's credit (rows 1+2) and the
+        // stale candidate's (row 1 alone, persisted before this write)
+        // land in DIFFERENT chunk counts: a discriminating fixture, not
+        // just a differently-worded one - `MEMORY_CHUNK` rounding would
+        // hide the gap this test exists to catch at a smaller size.
+        let big_tag = format!("tag=two{}", "x".repeat(3 * MEMORY_CHUNK as usize));
+        shards
+            .vset(
+                "race-fold",
+                2,
+                vec![0.0, 1.0, 0.0, 0.0],
+                0,
+                None,
+                Some(Bytes::from(big_tag)),
+            )
+            .await
+            .unwrap();
+        let after_second_write = shards.memory().reserved_bytes();
+
+        release_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, "race-fold");
+        // The background task runs off this test's own runtime; give it a
+        // moment past the gate to reach and finish the (refused) fold.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let after_raced_fold = shards.memory().reserved_bytes();
+
+        assert!(
+            after_raced_fold >= after_second_write,
+            "a raced fold shrank the live index's credit: after the second \
+             write reserved={after_second_write}, after the raced fold \
+             reserved={after_raced_fold}"
+        );
+
+        let hits = shards
+            .vsearch(
+                "race-fold",
+                vec![1.0, 0.0, 0.0, 0.0],
+                10,
+                0,
+                0,
+                false,
+                Some(crate::payload::Filter::Eq(
+                    "tag".into(),
+                    crate::payload::Value::Keyword("one".into()),
+                )),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|(hit_id, _, _)| *hit_id)
+                .collect::<Vec<_>>(),
+            vec![1u64],
+            "row 1 not found by its own tag after the raced fold"
+        );
+        assert_eq!(
+            shards.vget("race-fold", 2).await.unwrap(),
+            Some(vec![0.0, 1.0, 0.0, 0.0]),
+            "row 2 - the one the race landed on - lost its vector"
+        );
+        shards.shutdown().await.unwrap();
     }
 
     /// The on-disk vindex registry: magics, record layout, bounds.

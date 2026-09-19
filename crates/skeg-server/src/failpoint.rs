@@ -595,6 +595,18 @@ pub enum SearchFailpoint {
     /// log: keyed by the row's id, so a test can park one read while the
     /// others finish and see what order the answer comes back in.
     PayloadReadHolds,
+    /// The periodic payload fold has persisted and validated `payload.idx`,
+    /// but has not yet taken the write lock to decide whether its epoch still
+    /// matches.  This is the real race window a VSET/VDEL must survive.
+    PayloadFoldBeforeSwap,
+    /// A cold payload rebuild has its private index and reservation ready,
+    /// but has not yet taken the write lock to publish either. A concurrent
+    /// VSET/VDEL here must make the rebuild refuse rather than overwrite it.
+    PayloadRebuildBeforePublish,
+    /// Shutdown has drained accepted requests and is about to join the
+    /// background task set. A test holds an actual periodic snapshot here
+    /// to prove that shutdown drains it rather than aborting it.
+    ShutdownBeforeBackgroundDrain,
 }
 
 impl SearchFailpoint {
@@ -612,6 +624,9 @@ impl SearchFailpoint {
             SearchFailpoint::ReaderHoldsHalfTheMirror => 1 << 7,
             SearchFailpoint::InfoHoldsTheIndexLock => 1 << 8,
             SearchFailpoint::PayloadReadHolds => 1 << 9,
+            SearchFailpoint::PayloadFoldBeforeSwap => 1 << 10,
+            SearchFailpoint::PayloadRebuildBeforePublish => 1 << 11,
+            SearchFailpoint::ShutdownBeforeBackgroundDrain => 1 << 12,
         }
     }
 }
@@ -654,6 +669,10 @@ mod gate_state {
         /// Flipped true when the site is entered, so [`KeyedGate::wait_reached`]
         /// can await it without polling a boolean.
         reached: tokio::sync::watch::Sender<bool>,
+        /// Number of entries since the gate was armed. `fired` proves one
+        /// entrant; a concurrency test needs to prove the second task reached
+        /// the very same gate before releasing either task.
+        entries: tokio::sync::watch::Sender<u64>,
         /// Flipped true by [`KeyedGate::release`], which is what unparks the
         /// site.
         release: tokio::sync::watch::Sender<bool>,
@@ -715,6 +734,7 @@ mod gate_state {
                         e.armed = true;
                         e.fired = false;
                         e.reached.send_replace(false);
+                        e.entries.send_replace(0);
                         e.release.send_replace(false);
                     }
                     None => entries.push(Entry {
@@ -723,6 +743,7 @@ mod gate_state {
                         armed: true,
                         fired: false,
                         reached: tokio::sync::watch::Sender::new(false),
+                        entries: tokio::sync::watch::Sender::new(0),
                         release: tokio::sync::watch::Sender::new(false),
                     }),
                 }
@@ -748,6 +769,12 @@ mod gate_state {
                     .map(|e| {
                         e.fired = true;
                         e.reached.send_replace(true);
+                        // `borrow()` keeps watch's read lock until its Ref
+                        // drops.  Do not call `send_replace()` while that
+                        // Ref is still an argument expression: it needs the
+                        // same lock in write mode.
+                        let count = *e.entries.borrow();
+                        e.entries.send_replace(count + 1);
                         e.release.subscribe()
                     })
             });
@@ -830,6 +857,42 @@ mod gate_state {
                     Err(_) => assert!(
                         since.elapsed() < MAX_PARK,
                         "{what:?} at '{key}' was not reached in {:?}",
+                        since.elapsed()
+                    ),
+                }
+            }
+        }
+
+        /// Wait until at least `wanted` tasks have entered one armed gate.
+        /// This is stronger than [`Self::wait_reached`]: it distinguishes a
+        /// real two-future overlap from a first task merely staying parked
+        /// while the second was never polled.
+        pub async fn wait_entries(
+            &self,
+            bit: u64,
+            key: &str,
+            wanted: u64,
+            what: &(dyn std::fmt::Debug + Sync),
+        ) {
+            let waiter = self.with(|entries| {
+                entries
+                    .iter()
+                    .find(|e| e.bit == bit && e.key == key)
+                    .map(|e| e.entries.subscribe())
+            });
+            let Some(mut rx) = waiter else {
+                panic!("{what:?} was never armed for '{key}'")
+            };
+            let since = Instant::now();
+            loop {
+                if *rx.borrow_and_update() >= wanted {
+                    return;
+                }
+                match tokio::time::timeout(POLL, rx.changed()).await {
+                    Ok(Ok(()) | Err(_)) => {}
+                    Err(_) => assert!(
+                        since.elapsed() < MAX_PARK,
+                        "{what:?} at '{key}' did not receive {wanted} entries in {:?}",
                         since.elapsed()
                     ),
                 }
@@ -958,6 +1021,11 @@ mod search_gate_state {
         SEARCH.wait_reached(fp.bit(), key, &fp).await;
     }
 
+    /// Wait until `wanted` tasks have entered this keyed search gate.
+    pub async fn wait_search_entries_at(fp: SearchFailpoint, key: &str, wanted: u64) {
+        SEARCH.wait_entries(fp.bit(), key, wanted, &fp).await;
+    }
+
     /// [`wait_search_reached`] for a test with no runtime of its own:
     /// parks the calling thread until the site is entered.
     ///
@@ -990,7 +1058,8 @@ mod search_gate_state {
 #[cfg(any(test, feature = "failpoints"))]
 pub use search_gate_state::{
     arm_search_gate_at, fired_search_gate_at, release_search_gate_at, search_gate_at,
-    search_gate_blocking_at, wait_search_reached, wait_search_reached_blocking,
+    search_gate_blocking_at, wait_search_entries_at, wait_search_reached,
+    wait_search_reached_blocking,
 };
 
 /// PARK at `$fp` for `$key` while the gate is armed.
@@ -1357,6 +1426,37 @@ mod tests {
         );
         // Released is also disarmed: a second pass does not park again.
         crate::gate_at!(FP, mine);
+    }
+
+    /// The entry count is a synchronization fact for tests which must prove
+    /// two futures overlapped at one guarded site.  A single `fired` bit
+    /// cannot distinguish that from leaving the first future parked while
+    /// never polling the second one.
+    #[tokio::test]
+    async fn a_gate_counts_each_parked_task_before_release() {
+        use super::gate_state::KeyedGate;
+        use std::sync::Arc;
+
+        let gate = Arc::new(KeyedGate::new());
+        let bit = 1;
+        let key = "failpoint-unit-two-entries";
+        gate.arm(bit, key, &"two entries");
+
+        let first_gate = Arc::clone(&gate);
+        let first = tokio::spawn(async move {
+            first_gate.enter(bit, key, &"two entries").await;
+        });
+        gate.wait_reached(bit, key, &"two entries").await;
+
+        let second_gate = Arc::clone(&gate);
+        let second = tokio::spawn(async move {
+            second_gate.enter(bit, key, &"two entries").await;
+        });
+        gate.wait_entries(bit, key, 2, &"two entries").await;
+
+        gate.release(bit, key);
+        first.await.unwrap();
+        second.await.unwrap();
     }
 
     /// Two families, two registries. Bit 0 of the ingress enum and bit 0 of

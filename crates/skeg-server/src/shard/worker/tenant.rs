@@ -152,17 +152,28 @@ pub(in crate::shard) async fn on_stats(cx: WorkerCx<'_>) -> ShardResp {
     // Off each index's mirror, never through its lock: a search walk holds
     // that lock for its whole duration, and a STATS scrape that waited on
     // it here would park every request on the shard's runtime.
-    let (n_vec, sz_bytes) = {
+    let report = {
         let v = vindexes.read();
-        v.values().fold((0u64, 0u64), |(acc_n, acc_b), entry| {
+        crate::shard::memory_report::aggregate(v.values().map(|entry| {
             let snap = entry.snapshot();
-            (
-                acc_n + snap.vectors as u64,
-                acc_b + snap.resident_bytes as u64,
-            )
-        })
+            crate::shard::memory_report::VindexMemoryReport {
+                legacy_resident_bytes: snap.resident_bytes,
+                bytes_ram: snap.bytes_ram,
+                bytes_mapped: snap.bytes_mapped,
+                query_cache_bytes: snap.query_cache_bytes,
+                query_cache_budget: snap.query_cache_budget,
+                vectors: snap.vectors,
+            }
+        }))
     };
-    skeg_telemetry::set_gauge(Gauge::VindexVectors, n_vec);
-    skeg_telemetry::set_gauge(Gauge::VindexSizeBytes, sz_bytes);
+    skeg_telemetry::set_gauge(Gauge::VindexVectors, report.vectors as u64);
+    skeg_telemetry::set_gauge(Gauge::VindexSizeBytes, report.legacy_resident_bytes as u64);
+    skeg_telemetry::set_gauge(Gauge::VindexHeapBytes, report.bytes_ram);
+    skeg_telemetry::set_gauge(Gauge::VindexMappedBytes, report.bytes_mapped);
+    skeg_telemetry::set_gauge(Gauge::VindexQueryCacheBytes, report.query_cache_bytes);
+    skeg_telemetry::set_gauge(
+        Gauge::VindexQueryCacheBudgetBytes,
+        report.query_cache_budget,
+    );
     ShardResp::Stats(bytes, evictions, n_keys, budget)
 }
