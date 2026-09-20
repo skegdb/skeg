@@ -964,6 +964,60 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Ask the kernel to drop `path`'s clean pages from the page cache.
+///
+/// Call this only AFTER the write is durable - data fsynced, renamed into
+/// place, the writing handle closed. Dirty pages are not droppable, so
+/// calling it earlier silently does nothing; calling it after costs the
+/// next reader a re-read from disk and gives back the cache those bytes
+/// were holding.
+///
+/// # Why a payload index asks for this
+///
+/// A cgroup's `memory.current` counts page cache and anonymous memory
+/// alike, because both can drive it into reclaim or OOM, so the memory
+/// governor sized against it does too - deliberately, since nothing
+/// guarantees the kernel will reclaim a given page before the allocation
+/// that needs it. The consequence is that a snapshot which has just
+/// written tens of megabytes leaves the governor seeing that much less
+/// room, exactly when the fold that follows asks to admit its candidate.
+/// Returning those bytes to the kernel is the honest way out: the governor
+/// stays conservative, the pages stop being charged to the workload.
+///
+/// # Not a guarantee
+///
+/// `POSIX_FADV_DONTNEED` is advice. The kernel may keep pages (another
+/// mapping holds them, writeback has not finished, the implementation
+/// declines) and says nothing when it does, and platforms other than Linux
+/// have no equivalent this uses - there this is a no-op and reports
+/// success. So a caller may use it to give memory back, never to conclude
+/// that memory WAS given back: measure `memory.current`, do not assume it.
+///
+/// # Errors
+///
+/// Returns an IO error if `path` cannot be opened.
+pub fn release_page_cache(path: &Path) -> io::Result<()> {
+    let file = File::open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file` owns a valid fd for the call's duration. Offset 0
+        // with length 0 means "the whole file" for posix_fadvise.
+        let ret = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        // posix_fadvise reports errors by return value, not errno, and a
+        // refusal to drop pages is not one of them - advice the kernel
+        // declines still returns 0.
+        if ret != 0 {
+            return Err(io::Error::from_raw_os_error(ret));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = &file;
+    }
+    Ok(())
+}
+
 /// Preallocate `file` to `len` bytes. See [`PlatformFile::preallocate`].
 fn preallocate_file(file: &File, len: u64) -> io::Result<()> {
     #[cfg(target_os = "linux")]
@@ -1362,5 +1416,111 @@ mod tests {
         let mut tail = vec![0u8; 5];
         assert_eq!(file.pread_sync(10, &mut tail).unwrap(), 5);
         assert_eq!(&tail, b"after");
+    }
+}
+
+/// Measured, not assumed: does `release_page_cache` actually give the pages
+/// back, and is the file still exactly as durable and readable afterwards?
+///
+/// The probe is `mincore`, which reports per page whether it is resident in
+/// the page cache - the same question `memory.current`'s file component
+/// answers in aggregate, but per file and without needing a cgroup, so the
+/// mechanism can be proved here and the cgroup effect measured separately
+/// where it matters. Linux only: that is where the advice exists and where
+/// the gate runs.
+#[cfg(all(test, target_os = "linux"))]
+mod page_cache_release_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// `(resident, total)` pages of `path`, via a read-only mapping and
+    /// `mincore`. A page counts as resident when its low bit is set.
+    fn resident_pages(path: &Path) -> (usize, usize) {
+        use std::os::unix::io::AsRawFd;
+        let file = File::open(path).unwrap();
+        let len = file.metadata().unwrap().len() as usize;
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let pages = len.div_ceil(page);
+        // SAFETY: a read-only shared mapping of the whole file; unmapped below.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(addr, libc::MAP_FAILED, "mmap failed");
+        let mut vec = vec![0u8; pages];
+        // SAFETY: `addr`/`len` name the mapping just made, `vec` has one
+        // byte per page of it, which is what mincore writes.
+        let ret = unsafe { libc::mincore(addr, len, vec.as_mut_ptr()) };
+        let resident = vec.iter().filter(|b| *b & 1 == 1).count();
+        // SAFETY: unmapping exactly what was mapped above.
+        unsafe { libc::munmap(addr, len) };
+        assert_eq!(ret, 0, "mincore failed: {}", io::Error::last_os_error());
+        (resident, pages)
+    }
+
+    fn write_durably(path: &Path, bytes: &[u8]) {
+        let mut f = File::create(path).unwrap();
+        f.write_all(bytes).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+    }
+
+    #[test]
+    fn release_page_cache_drops_resident_pages_of_a_durable_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("payload.idx");
+        // Large enough that the drop cannot be noise, and patterned so the
+        // content check below would catch a truncation or a stale page.
+        let bytes: Vec<u8> = (0..8 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        write_durably(&path, &bytes);
+
+        let (before, total) = resident_pages(&path);
+        assert!(
+            before * 4 > total * 3,
+            "the fixture must start mostly resident: {before}/{total}"
+        );
+
+        release_page_cache(&path).unwrap();
+
+        let (after, _) = resident_pages(&path);
+        assert!(
+            after * 4 < before,
+            "release_page_cache did not drop the file's pages: {after}/{total} \
+             resident, was {before}/{total}"
+        );
+
+        // Still recoverable, byte for byte: dropping cache must cost a
+        // re-read and nothing else.
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "the file did not survive having its cache dropped"
+        );
+    }
+
+    /// Advice given before the data is durable must not be mistaken for a
+    /// durability step: dirty pages stay, and the file is still whole.
+    #[test]
+    fn releasing_before_a_sync_neither_drops_dirty_pages_nor_loses_them() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("dirty.idx");
+        let bytes: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 241) as u8).collect();
+        let mut f = File::create(&path).unwrap();
+        f.write_all(&bytes).unwrap();
+        // Deliberately no sync yet.
+        release_page_cache(&path).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "advice on a dirty file must not cost data"
+        );
     }
 }

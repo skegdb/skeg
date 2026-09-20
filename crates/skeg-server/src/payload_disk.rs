@@ -258,7 +258,15 @@ where
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
-    skeg_platform::sync_dir(dir)
+    skeg_platform::sync_dir(dir)?;
+    // Durable first - synced, renamed, the writing handle dropped above -
+    // and only then hand the pages back. A fold asks to admit its candidate
+    // moments after this returns, against a governor that counts page cache
+    // because the kernel guarantees nothing about reclaiming it; these bytes
+    // are the ones it has just finished needing. Advice, not a guarantee:
+    // nothing downstream may assume it worked (see `release_page_cache`),
+    // and a kernel that declines simply leaves the cache as it was.
+    skeg_platform::release_page_cache(&path)
 }
 
 /// The id lists of one vindex, read back.
