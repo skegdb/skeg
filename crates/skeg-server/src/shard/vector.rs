@@ -3448,6 +3448,7 @@ pub(in crate::shard) mod tests {
                     dim,
                     kind: skeg_vector::QuantKind::TurboQuant { bits: 2 },
                     disk: true,
+                    persistence: crate::shard::Persistence::Durable,
                     l_search: 100,
                     generation,
                 },

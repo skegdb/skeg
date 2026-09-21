@@ -7,7 +7,10 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::{Flags, Op, ParseError, frame::encode_frame};
+use crate::{
+    Flags, Op, ParseError, VERSION_V1, VERSION_V2,
+    frame::{encode_frame, encode_frame_versioned},
+};
 
 /// Stable vector-kind discriminants for native protocol v2.
 ///
@@ -135,18 +138,50 @@ fn read_u32(payload: &Bytes, pos: usize) -> Result<u32, ParseError> {
 
 // ── encoding (client side) ────────────────────────────────────────────────────
 
-/// Encode VINDEX CREATE. Payload: `[u16 nlen][name][u32 dim][u8 kind][u8 backend]`.
+/// Encode VINDEX CREATE for native v1. Payload:
+/// `[u16 nlen][name][u32 dim][u8 kind][u8 backend]`.
+///
+/// v1 has no persistence field, and the only pairing it can mean without
+/// negotiating one is disk + durable - which is what the server holds a v1
+/// create to. Use [`encode_vindex_create_v2`] to say anything else.
 ///
 /// `backend`: 0 = flat (in-RAM `FlatIndex`), 1 = disk Vamana graph.
 #[must_use]
 #[allow(clippy::cast_possible_truncation)]
-pub fn encode_vindex_create(req_id: u64, name: &str, dim: u32, kind: u8, backend: u8) -> Bytes {
+pub fn encode_vindex_create_v1(req_id: u64, name: &str, dim: u32, kind: u8, backend: u8) -> Bytes {
     let mut p = BytesMut::with_capacity(2 + name.len() + 6);
     put_name(&mut p, name);
     p.put_u32_le(dim);
     p.put_u8(kind);
     p.put_u8(backend);
-    encode_frame(Op::VindexCreate, Flags::empty(), req_id, &p)
+    encode_frame_versioned(VERSION_V1, Op::VindexCreate, Flags::empty(), req_id, &p)
+}
+
+/// Encode VINDEX CREATE for native v2. Payload: the v1 fields plus
+/// `[u8 persistence]`.
+///
+/// Versioned by construction, and separate from [`encode_vindex_create_v1`]
+/// on purpose: the persistence byte is a v2 payload field, and a v2 payload
+/// inside a v1 frame would offer a semantics v1 cannot negotiate - a server
+/// reading by length alone would then create an ephemeral index for a client
+/// that never had a way to ask for one. Choosing the version here makes that
+/// shape unconstructible rather than merely discouraged.
+#[must_use]
+pub fn encode_vindex_create_v2(
+    req_id: u64,
+    name: &str,
+    dim: u32,
+    kind: u8,
+    backend: u8,
+    persistence: u8,
+) -> Bytes {
+    let mut p = BytesMut::with_capacity(2 + name.len() + 7);
+    put_name(&mut p, name);
+    p.put_u32_le(dim);
+    p.put_u8(kind);
+    p.put_u8(backend);
+    p.put_u8(persistence);
+    encode_frame_versioned(VERSION_V2, Op::VindexCreate, Flags::empty(), req_id, &p)
 }
 
 /// Encode VINDEX DROP. Payload: `[u16 nlen][name]`.
@@ -221,7 +256,10 @@ pub fn encode_ok_vsearch(req_id: u64, hits: &[(u64, f32)]) -> Bytes {
 /// # Errors
 ///
 /// Returns `ParseError::InvalidPayload` if the payload is malformed.
-pub fn decode_vindex_create_payload(payload: &Bytes) -> Result<(Bytes, u32, u8, u8), ParseError> {
+pub fn decode_vindex_create_payload(
+    payload: &Bytes,
+    version: u8,
+) -> Result<(Bytes, u32, u8, u8, Option<u8>), ParseError> {
     let (name, pos) = read_name(payload, 0)?;
     let dim = read_u32(payload, pos)?;
     let kind = *payload.get(pos + 4).ok_or(ParseError::InvalidPayload {
@@ -230,7 +268,25 @@ pub fn decode_vindex_create_payload(payload: &Bytes) -> Result<(Bytes, u32, u8, 
     let backend = *payload.get(pos + 5).ok_or(ParseError::InvalidPayload {
         msg: "vindex backend byte missing",
     })?;
-    Ok((name, dim, kind, backend))
+    // Read by VERSION, never by length. A v1 frame carrying an extra byte
+    // is not a v2 request that arrived early: v1 has no way to advertise or
+    // negotiate what that byte means, so taking it would let a caller reach
+    // a semantics its own protocol version does not have. It is refused
+    // here, pointing at the version that does.
+    let persistence = match version {
+        VERSION_V1 => {
+            if payload.len() > pos + 6 {
+                return Err(ParseError::InvalidPayload {
+                    msg: "vindex persistence needs native v2",
+                });
+            }
+            None
+        }
+        _ => Some(*payload.get(pos + 6).ok_or(ParseError::InvalidPayload {
+            msg: "vindex persistence byte missing",
+        })?),
+    };
+    Ok((name, dim, kind, backend, persistence))
 }
 
 /// Decode a payload carrying only an index name (VINDEX DROP).
@@ -339,7 +395,7 @@ pub fn bytes_to_f32_vec(b: &[u8]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FrameParser;
+    use crate::{FrameParser, HEADER_LEN, VERSION_V1, VERSION_V2};
 
     #[test]
     fn v2_kind_codes_are_complete_and_unambiguous() {
@@ -357,13 +413,27 @@ mod tests {
 
     #[test]
     fn vindex_create_roundtrip() {
-        let frame = parse_one(encode_vindex_create(1, "embeddings", 1536, 1, 1));
+        let frame = parse_one(encode_vindex_create_v2(1, "embeddings", 1536, 1, 1, 1));
         assert_eq!(frame.header.op, Op::VindexCreate);
-        let (name, dim, kind, backend) = decode_vindex_create_payload(&frame.payload).unwrap();
+        assert_eq!(
+            frame.header.version, VERSION_V2,
+            "a v2 payload needs a v2 frame"
+        );
+        let (name, dim, kind, backend, persistence) =
+            decode_vindex_create_payload(&frame.payload, frame.header.version).unwrap();
         assert_eq!(name.as_ref(), b"embeddings");
         assert_eq!(dim, 1536);
         assert_eq!(kind, 1);
         assert_eq!(backend, 1);
+        assert_eq!(persistence, Some(1));
+
+        // v1 is the shipped four-field shape, in a v1 frame, and decodes
+        // with no persistence rather than reading one out of thin air.
+        let frame = parse_one(encode_vindex_create_v1(1, "embeddings", 1536, 1, 1));
+        assert_eq!(frame.header.version, VERSION_V1);
+        let (_, _, _, backend, persistence) =
+            decode_vindex_create_payload(&frame.payload, frame.header.version).unwrap();
+        assert_eq!((backend, persistence), (1, None));
     }
 
     #[test]
@@ -444,6 +514,42 @@ mod tests {
         assert!(decode_vset_payload(&Bytes::from_static(&[0, 0, 1, 2])).is_err());
         assert!(decode_vsearch_payload(&Bytes::from_static(&[0, 0])).is_err());
         // name says 3 bytes but only 1 follows
-        assert!(decode_vindex_create_payload(&Bytes::from_static(&[3, 0, b'x'])).is_err());
+        assert!(
+            decode_vindex_create_payload(&Bytes::from_static(&[3, 0, b'x']), VERSION_V2).is_err()
+        );
+    }
+
+    /// The persistence byte is required, not defaulted. The value a missing
+    /// byte would have to stand for is the one that loses data silently, so
+    /// a payload in the pre-persistence shape is an invalid request rather
+    /// than a durable - or ephemeral - guess. V2 is unreleased, which is
+    /// why the payload could grow in place at all.
+    #[test]
+    fn a_vindex_create_payload_without_a_persistence_byte_is_refused() {
+        let whole = encode_vindex_create_v2(1, "idx", 8, 2, 1, 1);
+        // The payload alone, without the frame header the parser checks.
+        let payload = whole.slice(HEADER_LEN..);
+        let (name, dim, kind, backend, persistence) =
+            decode_vindex_create_payload(&payload, VERSION_V2).expect("the whole payload decodes");
+        assert_eq!(&name[..], b"idx");
+        assert_eq!((dim, kind, backend, persistence), (8, 2, 1, Some(1)));
+
+        let short = payload.slice(..payload.len() - 1);
+        let err =
+            decode_vindex_create_payload(&short, VERSION_V2).expect_err("the byte is required");
+        assert!(
+            format!("{err}").contains("persistence"),
+            "the error must name the missing field, got: {err}"
+        );
+
+        // The same bytes read as v1: not a v2 request that arrived early,
+        // but a shape v1 cannot negotiate, refused pointing at the version
+        // that can.
+        let as_v1 = decode_vindex_create_payload(&payload, VERSION_V1)
+            .expect_err("a v1 payload has no persistence field");
+        assert!(
+            format!("{as_v1}").contains("native v2"),
+            "a v1 frame carrying the byte must name the version that has it, got: {as_v1}"
+        );
     }
 }

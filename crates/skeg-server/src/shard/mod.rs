@@ -221,6 +221,10 @@ struct Vindex {
     /// Maintenance reads it from the entry so every path through the shared
     /// scheduler is budgeted and a new call site cannot forget to pass it.
     governor: Arc<crate::memory::MemoryGovernor>,
+    /// Whether this copy is expected to survive a restart. See
+    /// [`Persistence`]: separate from the backend on purpose, which is the
+    /// whole point of the split.
+    persistence: Persistence,
     /// What this index has promised the process-wide governor for the heap its
     /// delta is holding. Resized as the delta grows, and released when the
     /// `Vindex` is dropped.
@@ -481,9 +485,20 @@ impl Vindex {
         generation: IndexGeneration,
         governor: Arc<crate::memory::MemoryGovernor>,
     ) -> Self {
+        // Derived from the backend, which is exactly what the two
+        // properties being one field always meant: a flat index nobody
+        // declared durable is ephemeral, a disk index is its files. The
+        // create path passes an explicit value once the wire carries one;
+        // until then this keeps behaviour identical while the TYPES stop
+        // conflating the two.
+        let persistence = match &backend {
+            VectorBackend::Flat(_) => Persistence::Ephemeral,
+            VectorBackend::Disk(_) => Persistence::Durable,
+        };
         Self {
             backend,
             governor,
+            persistence,
             memory: None,
             payload_memory: None,
             kind,
@@ -493,6 +508,14 @@ impl Vindex {
             heavy: Arc::new(tokio::sync::Semaphore::new(1)),
             flush_streak: AtomicU64::new(0),
         }
+    }
+
+    /// Say what this copy's persistence is, instead of taking the one
+    /// `new_at` derives from the backend. The create path uses this to
+    /// carry what the REQUEST said; nothing else should need it.
+    fn with_persistence(mut self, persistence: Persistence) -> Self {
+        self.persistence = persistence;
+        self
     }
 
     /// A vindex reopened from disk: its payload index is empty and must be
@@ -521,6 +544,7 @@ impl Vindex {
             dim: self.backend.dim() as u32,
             kind: self.kind,
             disk,
+            persistence: self.persistence,
             l_search,
             incarnation: Incarnation::from(self.generation),
         }
@@ -1704,9 +1728,61 @@ pub struct IndexIdentity {
     pub dim: u32,
     /// Effective wire kind.
     pub kind: u8,
+    /// The SEARCH backend: a disk/Vamana graph, or a flat scan. What the
+    /// query walks - not, on its own, whether the index is written down.
     pub disk: bool,
+    /// Whether the index survives a restart. Separate from `disk` on
+    /// purpose: they were one flag for as long as flat could only mean "in
+    /// RAM" and disk could only mean "written down", and that conflation is
+    /// what made a flat index silently non-durable. The registry keys on
+    /// THIS - an index is recorded because it is durable, not because of
+    /// the algorithm its searches use.
+    pub persistence: Persistence,
     pub l_search: u32,
     pub incarnation: Incarnation,
+}
+
+/// Whether an index is expected to be there after a restart.
+///
+/// `Ephemeral` is a promise about what is NOT kept: nothing is written to
+/// the registry, so the next open does not know the name, and a client that
+/// asked for it said so explicitly (`PERSISTENCE ephemeral`). `Durable`
+/// means the registry records it and recovery brings it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Persistence {
+    Ephemeral,
+    Durable,
+}
+
+impl Persistence {
+    /// The name the wire uses, both ways.
+    #[must_use]
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Ephemeral => "ephemeral",
+            Self::Durable => "durable",
+        }
+    }
+
+    /// The byte the native protocol carries. Values other than these are
+    /// refused rather than defaulted - see `resolve_persistence`.
+    #[must_use]
+    pub fn from_wire(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Ephemeral),
+            1 => Some(Self::Durable),
+            _ => None,
+        }
+    }
+
+    /// The inverse of [`Self::from_wire`].
+    #[must_use]
+    pub fn to_wire(self) -> u8 {
+        match self {
+            Self::Ephemeral => 0,
+            Self::Durable => 1,
+        }
+    }
 }
 
 /// Which incarnation of a name a copy belongs to. An index recorded before
@@ -1894,6 +1970,10 @@ enum ShardReq {
         dim: usize,
         kind: QuantKind,
         disk: bool,
+        /// Whether the index is meant to survive a restart. Carried beside
+        /// `disk` rather than derived from it: that derivation is what made
+        /// a flat index silently non-durable.
+        persistence: Persistence,
         /// The search list length written into the index's header; the
         /// default unless the create said `L`.
         l_search: usize,
@@ -2201,6 +2281,10 @@ pub struct VindexInfoRow {
     pub dim: u32,
     pub kind: u8,
     pub backend: u8,
+    /// Whether the index survives a restart, reported beside the backend
+    /// and not folded into it: the two are separate properties and INFO
+    /// says both, so a client never has to infer one from the other.
+    pub persistence: Persistence,
     /// Graph max out-degree and search list length; 0 for a flat index.
     pub r: u32,
     pub l: u32,
@@ -3255,12 +3339,15 @@ async fn snapshot_and_payload_indexes(
         if memo.is_some_and(|m| m.adopted) {
             continue;
         }
-        let vdir = dir.join(format!("vindex-{scoped}"));
-        let (persisted, generation, epoch_before) = {
+        let (vdir, persisted, generation, epoch_before) = {
             let g = arc.read_async().await;
             if !g.payload_loaded {
                 continue;
             }
+            // An ephemeral index writes to scratch: the file is a memory
+            // optimisation for the run it is warm in, and there is no next
+            // open that could read it.
+            let vdir = payload_dir(dir, &scoped, g.persistence);
             let generation = g.generation.get();
             let Some(epoch_before) = g.payload.epoch() else {
                 tracing::warn!(
@@ -3278,13 +3365,12 @@ async fn snapshot_and_payload_indexes(
             // of identical bytes every tick.
             match memo {
                 Some(m) if m.generation == generation && m.epoch == epoch_before => {
-                    (None, generation, epoch_before)
+                    (vdir, None, generation, epoch_before)
                 }
-                _ => (
-                    Some(g.payload.persist(&vdir, stamp, generation)),
-                    generation,
-                    epoch_before,
-                ),
+                _ => {
+                    let persisted = g.payload.persist(&vdir, stamp, generation);
+                    (vdir, Some(persisted), generation, epoch_before)
+                }
             }
         };
         match persisted.unwrap_or(Ok(())) {
@@ -3361,6 +3447,7 @@ async fn snapshot_and_payload_indexes(
                 }
             }
             Err(e) => {
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadIndexWriteFailures);
                 tracing::warn!(
                     "shard {shard_id}: writing payload index for '{scoped}' failed: {e}"
                 );
@@ -3402,7 +3489,10 @@ async fn warm_payload_indexes(
         let (tenant, _) = unscope_key(&scoped);
         let n = arc.with_read(|idx| idx.backend.live_ids().len()).await;
         let t0 = std::time::Instant::now();
-        let vdir = dir.join(format!("vindex-{scoped}"));
+        // Durable by construction: an ephemeral index does not survive the
+        // restart this warm-up is part of, so nothing here is ever asked to
+        // warm one, and its scratch is gone before this runs.
+        let vdir = payload_dir(dir, &scoped, Persistence::Durable);
         // `true` only here. This runs inside the readiness barrier, before the
         // shard has served anything, so the store is still exactly where
         // recovery left it and `tail_keys` describes every change since the
@@ -4197,15 +4287,19 @@ async fn drop_vindex(
         DropCredit::Fragment => quota.sub(tenant, fragment),
         DropCredit::Coordinator => {}
     }
-    if was_disk {
-        // Cleanup, after the fact. A failure here is NOT a failed drop - the
-        // commit record is already published, so the index will not come back
-        // at the next open, and telling the client otherwise invites a retry
-        // of an operation that has already happened. What is left is an
-        // orphan directory: reclaimable, protected from being overwritten by
-        // a same-named create, and owed an ORPHAN line in HEALTH.
-        remove_vindex_dir(dir, name);
-    }
+    // Cleanup, after the fact. A failure here is NOT a failed drop - the
+    // commit record is already published, so the index will not come back at
+    // the next open, and telling the client otherwise invites a retry of an
+    // operation that has already happened. What is left is an orphan
+    // directory: reclaimable, protected from being overwritten by a
+    // same-named create, and owed an ORPHAN line in HEALTH.
+    //
+    // Unconditional on the backend. "Only a disk index has files" stopped
+    // being true when an ephemeral index started writing its payload index
+    // to scratch, and a cleanup that asks what KIND of index this was can
+    // only be as right as that premise. It asks nothing: the name is dead,
+    // so what is named after it goes, and both roots are no-ops when empty.
+    remove_vindex_dir(dir, name);
     // Same rule as the directory removal above, and for the same reason: the
     // commit record is published, so this is cleanup after the fact. Returning
     // an error here told the caller a drop had failed when the catalogue had
@@ -4230,6 +4324,65 @@ enum DropTarget {
     Orphan,
 }
 
+/// The scratch root, one per shard: where an EPHEMERAL index's payload index
+/// file lives.
+///
+/// Not a `vindex-<name>/` directory, and that is the whole point. An
+/// unregistered `vindex-<name>/` is ambiguous - a dead ephemeral index, or a
+/// durable one whose registry entry was lost - and the second is data: a
+/// create over one is refused rather than allowed to overwrite it. Under this
+/// root the question does not arise. Nothing here outlives the process that
+/// wrote it, so a restart removes the root whole, without deciding anything.
+pub(crate) const SCRATCH: &str = "scratch";
+
+/// Where `scoped`'s payload index file lives, by what the index promised
+/// about surviving a restart.
+pub(crate) fn payload_dir(
+    dir: &Path,
+    scoped: &str,
+    persistence: Persistence,
+) -> std::path::PathBuf {
+    let vdir = format!("vindex-{scoped}");
+    match persistence {
+        Persistence::Durable => dir.join(vdir),
+        Persistence::Ephemeral => dir.join(SCRATCH).join(vdir),
+    }
+}
+
+/// Drop everything the previous process left in this shard's scratch root.
+///
+/// Called once at open, while the store lock is held: whatever is here
+/// belongs to a process that is gone, whether it exited cleanly or was
+/// killed.
+///
+/// A failure does NOT refuse the open. Scratch carries nothing by
+/// definition, and refusing would hold a store of healthy durable data shut
+/// over bytes no index will use - the same trade `remove_vindex_dir` makes,
+/// and here the case for it is stronger: what is left cannot be ADOPTED by
+/// the index that reuses the name, because the file is stamped with a log
+/// position and a generation no later incarnation has, so
+/// `DiskPostings::open` turns it down. (The bytes remain perfectly readable
+/// to anything else on the machine; this is about what skeg will serve, not
+/// about erasure.) What an operator is owed is the fact, not a dead process:
+/// the counter says there is disk to reclaim by hand, and until it is
+/// reclaimed every ephemeral payload snapshot on this shard keeps failing.
+fn clear_scratch(dir: &Path) {
+    let root = dir.join(SCRATCH);
+    match std::fs::remove_dir_all(&root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::ScratchNotRemovedAtOpen);
+            tracing::error!(
+                dir = %root.display(),
+                error = %e,
+                "scratch of a previous run could not be removed; the store opens \
+                 without it, and the disk it holds must be reclaimed by hand"
+            );
+        }
+    }
+}
+
 /// Remove a vindex's directory after its catalogue entry is already gone.
 ///
 /// A failure here is NOT a failed drop: the commit record is published, so the
@@ -4238,17 +4391,25 @@ enum DropTarget {
 /// an orphan directory - reclaimable, protected from being overwritten by a
 /// same-named create, and owed an ORPHAN line in HEALTH.
 fn remove_vindex_dir(dir: &Path, name: &str) {
-    let vdir = dir.join(format!("vindex-{name}"));
-    match std::fs::remove_dir_all(&vdir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            tracing::error!(
-                dir = %vdir.display(),
-                error = %e,
-                "vindex dropped from the registry but its directory could not \
-                 be removed: it is now an orphan and must be reclaimed by hand"
-            );
+    // Both roots, because a name dies in one place and its artifacts must
+    // not outlive it in the other. An index is durable or ephemeral, never
+    // both, so one of these two is always a no-op - and which one it is is
+    // not a question this has to answer correctly to be correct.
+    for vdir in [
+        payload_dir(dir, name, Persistence::Durable),
+        payload_dir(dir, name, Persistence::Ephemeral),
+    ] {
+        match std::fs::remove_dir_all(&vdir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::error!(
+                    dir = %vdir.display(),
+                    error = %e,
+                    "vindex dropped from the registry but its directory could not \
+                     be removed: it is now an orphan and must be reclaimed by hand"
+                );
+            }
         }
     }
 }
@@ -7056,7 +7217,11 @@ mod tests {
                     skeg_vector::QuantKind::F32,
                 ))),
                 0,
-            ),
+            )
+            // The subject is the persisted file and its retry, so the
+            // fixture says durable instead of taking flat's ephemeral
+            // default and its scratch root.
+            .with_persistence(Persistence::Durable),
         ));
         let indexes = RwLock::new(HashMap::from([("idx".to_owned(), entry)]));
         let vdir = dir.path().join("vindex-idx");
@@ -11228,6 +11393,7 @@ mod tests {
             dim,
             kind: 2,
             disk: true,
+            persistence: Persistence::Durable,
             l_search: 100,
             incarnation: Incarnation::from(IndexGeneration::new(generation)),
         }

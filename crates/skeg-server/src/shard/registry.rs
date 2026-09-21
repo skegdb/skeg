@@ -335,8 +335,12 @@ pub(super) fn persist_registry_removing(
     {
         let held = catalogue.read();
         for (name, identity) in held.iter() {
-            if !identity.disk {
-                continue; // a flat index lives in RAM only and is in no registry
+            if identity.persistence != super::Persistence::Durable {
+                // Keyed on PERSISTENCE, not on the backend: an index is
+                // recorded because it is meant to come back, not because
+                // of the algorithm its searches walk. These were the same
+                // test for as long as flat could only mean ephemeral.
+                continue;
             }
             by_name.insert(
                 name.clone(),

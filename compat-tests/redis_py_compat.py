@@ -168,7 +168,10 @@ def run_tests(port: int) -> int:
     )
 
     # ── SKEG vector ops ────────────────────────────────────────────
-    r.execute_command("SKEG.VINDEX.CREATE", "v", "8", "int8", "flat")
+    r.execute_command(
+        "SKEG.VINDEX.CREATE", "v", "8",
+        "KIND", "int8", "BACKEND", "flat", "PERSISTENCE", "ephemeral",
+    )
     listing = r.execute_command("SKEG.VINDEX.LIST")
     assert "name=v" in listing and "dim=8" in listing, f"LIST: {listing!r}"
 

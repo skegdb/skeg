@@ -40,6 +40,7 @@ use skeg_vector::QuantKind;
 const FEATURES: &[&str] = &[
     "vindex.info",
     "vindex.create.keywords",
+    "vindex.create.persistence",
     "vindex.create.l",
     "vindex.create.ifnotexists",
     "vsearch.withpayload",
@@ -114,12 +115,20 @@ pub(crate) fn capabilities(profile: ServerProfile<'_>) -> Frame {
             bulk_static("create_default_kind"),
             bulk_static(default_kind),
         ),
-        // Flat is not durable across a restart (never written to the
-        // on-disk registry), so `SKEG.VINDEX.CREATE` refuses it and it is
-        // not advertised here - it stays a Rust-internal backend.
+        // Two properties, advertised separately because that is how
+        // `SKEG.VINDEX.CREATE` takes them: `backends` is the search
+        // algorithm, `persistence` whether the index survives a restart.
+        // Not every pairing is accepted - a durable flat index is designed
+        // and not yet built, an ephemeral disk index is not offered - and
+        // the create's own refusals name which, rather than this map
+        // enumerating pairs a client would then have to parse.
         (
             bulk_static("backends"),
-            Frame::Array(vec![bulk_static("disk")]),
+            Frame::Array(vec![bulk_static("flat"), bulk_static("disk")]),
+        ),
+        (
+            bulk_static("persistence"),
+            Frame::Array(vec![bulk_static("ephemeral"), bulk_static("durable")]),
         ),
         (bulk_static("features"), Frame::Array(features)),
         (

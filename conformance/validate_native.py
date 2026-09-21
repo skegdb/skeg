@@ -52,7 +52,7 @@ def vector_field(values: list) -> bytes:
     return struct.pack("<I", len(values)) + struct.pack(f"<{len(values)}f", *[float(v) for v in values])
 
 
-def build_payload(op: str, a: dict) -> bytes:
+def build_payload(op: str, a: dict, version: int = 1) -> bytes:
     """Payload layouts come from skeg-proto's request.rs and vector.rs."""
     if op in ("ping", "stats", "shards", "flush", "native_hello", "vindex_list"):
         return b""
@@ -66,7 +66,16 @@ def build_payload(op: str, a: dict) -> bytes:
         keys = [as_bytes(k) for k in a["keys"]]
         return struct.pack("<I", len(keys)) + b"".join(struct.pack("<H", len(k)) + k for k in keys)
     if op == "vindex_create":
-        return name_field(a["name"]) + struct.pack("<IBB", a["dim"], a["kind"], a["backend"])
+        p = name_field(a["name"]) + struct.pack("<IBB", a["dim"], a["kind"], a["backend"])
+        # The persistence byte is a v2 field. A v1 frame that carried it
+        # would be offering a choice v1 cannot negotiate, so the builder
+        # refuses to construct that shape - a case that wants it sends
+        # raw_payload and says so.
+        if version >= 2:
+            p += struct.pack("<B", a["persistence"])
+        elif "persistence" in a:
+            raise ValueError("persistence is a native v2 field")
+        return p
     if op == "vindex_drop":
         return name_field(a["name"])
     if op in ("vget", "vdel"):
@@ -285,7 +294,7 @@ def main() -> int:
                 payload = (
                     as_bytes(case["raw_payload"])
                     if "raw_payload" in case
-                    else build_payload(case["op"], case.get("args", {}))
+                    else build_payload(case["op"], case.get("args", {}), case.get("version", 1))
                 )
                 frame = build_frame(
                     case["op"],

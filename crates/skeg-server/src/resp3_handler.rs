@@ -37,6 +37,7 @@ use skeg_vector::QuantKind;
 use crate::failpoint::IngressFailpoint;
 use crate::ingress::ConnectionBudget;
 use crate::payload::parse_filter;
+use crate::shard::Persistence;
 use crate::shard::ShardSet;
 use crate::tenant::{Admission, AnonymousPolicy, CommandKind, TenantBackend, TenantId};
 
@@ -1553,13 +1554,70 @@ fn parse_kind_arg(b: &Bytes) -> Result<u8, Frame> {
 fn parse_backend_arg(b: &Bytes) -> Result<u8, Frame> {
     let s = parse_utf8_arg(b, "backend")?;
     match s.to_ascii_lowercase().as_str() {
-        "flat" | "0" => Err(Frame::Error(
-            "ERR BACKEND flat is not durable across a restart; use disk".into(),
-        )),
+        "flat" | "0" => Ok(0),
         "disk" | "1" => Ok(1),
         other => Err(Frame::Error(format!(
             "ERR unknown backend '{other}'; expected flat | disk"
         ))),
+    }
+}
+
+/// `PERSISTENCE ephemeral|durable`: whether the index survives a restart,
+/// which is a property of the STORAGE and not of the search algorithm the
+/// backend names. The two were one field for as long as flat meant
+/// "in RAM only" and disk meant "written down"; separating them is what
+/// lets a flat index be either, and what stops "accept data, then
+/// disappear on restart" from being something a client reaches by
+/// accident rather than by saying so.
+fn parse_persistence_arg(b: &Bytes) -> Result<Persistence, Frame> {
+    let s = parse_utf8_arg(b, "persistence")?;
+    match s.to_ascii_lowercase().as_str() {
+        "ephemeral" => Ok(Persistence::Ephemeral),
+        "durable" => Ok(Persistence::Durable),
+        other => Err(Frame::Error(format!(
+            "ERR unknown persistence '{other}'; expected ephemeral | durable"
+        ))),
+    }
+}
+
+/// The combinations `SKEG.VINDEX.CREATE` accepts today, and the reason for
+/// each refusal - the refusals are part of the contract, not leftovers.
+///
+/// `backend` is the wire byte (`0` flat, `1` disk); `persistence` is
+/// `None` when the request did not name one.
+fn resolve_persistence(
+    backend: u8,
+    persistence: Option<Persistence>,
+) -> Result<Persistence, Frame> {
+    match (backend, persistence) {
+        // Unchanged, and the only shape the positional form can express.
+        (1, None | Some(Persistence::Durable)) => Ok(Persistence::Durable),
+        // A disk index IS its files; there is no ephemeral variant to ask
+        // for today. Refused rather than quietly treated as durable, so
+        // that offering one later is an addition and not a change of
+        // meaning.
+        (1, Some(Persistence::Ephemeral)) => Err(Frame::Error(
+            "ERR BACKEND disk PERSISTENCE ephemeral is not offered: a disk index is \
+             its files. Use PERSISTENCE durable, or BACKEND flat PERSISTENCE ephemeral"
+                .into(),
+        )),
+        (0, Some(Persistence::Ephemeral)) => Ok(Persistence::Ephemeral),
+        // The durable flat index is designed but not built; saying so is
+        // the honest answer, and distinct from "not offered".
+        (0, Some(Persistence::Durable)) => Err(Frame::Error(
+            "ERR BACKEND flat PERSISTENCE durable is not implemented yet; \
+             use BACKEND flat PERSISTENCE ephemeral or BACKEND disk"
+                .into(),
+        )),
+        // The whole point: a flat index never gets its persistence by
+        // default, because the default a client would assume is the one
+        // that loses data.
+        (0, None) => Err(Frame::Error(
+            "ERR BACKEND flat requires PERSISTENCE ephemeral|durable: a flat index \
+             does not survive a restart unless it says so"
+                .into(),
+        )),
+        _ => Err(Frame::Error("ERR unknown backend".into())),
     }
 }
 
@@ -1575,6 +1633,9 @@ struct VindexCreateSpec {
     dim: u32,
     kind: u8,
     backend: u8,
+    /// Resolved, never `None`: the request either named one or took the
+    /// only default that is not a guess (see `resolve_persistence`).
+    persistence: Persistence,
     /// `L`, the search list length; `None` takes the default.
     l_search: Option<u32>,
     if_not_exists: bool,
@@ -1626,16 +1687,32 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
             Some(b) => parse_kind_arg(b)?,
             None => DEFAULT_KIND_TQ2,
         };
+        let backend = parse_backend_arg(backend_arg)?;
+        // The positional form has no room for a third property, so it can
+        // only ever mean the one shape that needs no declaration. A flat
+        // index named here is refused pointing at the form that CAN say
+        // what it wants, rather than being given a default it did not ask
+        // for.
+        if backend == 0 {
+            return Err(Frame::Error(
+                "ERR BACKEND flat needs the keyword form to declare PERSISTENCE: \
+                 SKEG.VINDEX.CREATE <name> <dim> [KIND <kind>] BACKEND flat \
+                 PERSISTENCE ephemeral"
+                    .into(),
+            ));
+        }
         return Ok(VindexCreateSpec {
             raw_name,
             dim,
             kind,
-            backend: parse_backend_arg(backend_arg)?,
+            backend,
+            persistence: Persistence::Durable,
             l_search: None,
             if_not_exists: false,
         });
     }
-    let (mut kind, mut backend, mut l_search, mut if_not_exists) = (None, None, None, false);
+    let (mut kind, mut backend, mut persistence, mut l_search, mut if_not_exists) =
+        (None, None, None, None, false);
     let mut i = 2;
     while i < args.len() {
         let word = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
@@ -1660,6 +1737,15 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
                     ));
                 }
                 backend = Some(parse_backend_arg(value("BACKEND")?)?);
+                i += 2;
+            }
+            "PERSISTENCE" => {
+                if persistence.is_some() {
+                    return Err(Frame::Error(
+                        "ERR SKEG.VINDEX.CREATE PERSISTENCE given twice".into(),
+                    ));
+                }
+                persistence = Some(parse_persistence_arg(value("PERSISTENCE")?)?);
                 i += 2;
             }
             "L" => {
@@ -1687,7 +1773,7 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
             }
             other => {
                 return Err(Frame::Error(format!(
-                    "ERR SKEG.VINDEX.CREATE unknown keyword '{other}'; expected KIND, BACKEND, L or IFNOTEXISTS"
+                    "ERR SKEG.VINDEX.CREATE unknown keyword '{other}'; expected KIND, BACKEND, PERSISTENCE, L or IFNOTEXISTS"
                 )));
             }
         }
@@ -1697,6 +1783,7 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
             "ERR SKEG.VINDEX.CREATE needs BACKEND flat|disk".into(),
         ));
     };
+    let persistence = resolve_persistence(backend, persistence)?;
     if l_search.is_some() && backend == 0 {
         return Err(Frame::Error(
             "ERR SKEG.VINDEX.CREATE L applies to BACKEND disk: a flat index walks no graph".into(),
@@ -1707,6 +1794,7 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
         dim,
         kind: kind.unwrap_or(DEFAULT_KIND_TQ2),
         backend,
+        persistence,
         l_search,
         if_not_exists,
     })
@@ -1737,7 +1825,14 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
     // separator in the raw name and then wrote the prefix itself, so this is
     // the pre-scoped door rather than the raw one.
     match shards
-        .vindex_create_scoped_with_l(&scoped, spec.dim, spec.kind, spec.backend, spec.l_search)
+        .vindex_create_scoped_with_l(
+            &scoped,
+            spec.dim,
+            spec.kind,
+            spec.backend,
+            spec.persistence,
+            spec.l_search,
+        )
         .await
     {
         Ok(()) => Frame::ok(),
@@ -1760,13 +1855,23 @@ fn same_or_divergent(spec: &VindexCreateSpec, existing: &crate::shard::VindexInf
     let wanted_l = spec
         .l_search
         .unwrap_or(crate::shard::VAMANA_L_SEARCH as u32);
-    let checks: [(&str, u64, u64); 4] = [
+    let checks: [(&str, u64, u64); 5] = [
         ("dim", u64::from(spec.dim), u64::from(existing.dim)),
         ("kind", u64::from(spec.kind), u64::from(existing.kind)),
         (
             "backend",
             u64::from(spec.backend),
             u64::from(existing.backend),
+        ),
+        // Its own check, not one inferred from the backend. The two are
+        // equivalent only while the pairings that exist are flat+ephemeral
+        // and disk+durable, and a durable flat index ends that: an index
+        // that does not survive a restart must not answer "same index" to a
+        // caller who asked for one that does.
+        (
+            "persistence",
+            u64::from(spec.persistence.to_wire()),
+            u64::from(existing.persistence.to_wire()),
         ),
         // A flat index has no L; comparing it would refuse every flat
         // IFNOTEXISTS on a field that does not exist.
@@ -1792,6 +1897,9 @@ fn same_or_divergent(spec: &VindexCreateSpec, existing: &crate::shard::VindexInf
                     .unwrap_or("?")
                     .to_owned(),
                 "backend" => (if v == 0 { "flat" } else { "disk" }).to_owned(),
+                "persistence" => crate::shard::Persistence::from_wire(v as u8)
+                    .map_or("?", crate::shard::Persistence::wire_name)
+                    .to_owned(),
                 _ => v.to_string(),
             };
             return Frame::Error(format!(
@@ -3113,6 +3221,7 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
         (key("dim"), int(u64::from(row.dim))),
         (key("kind"), key(kind)),
         (key("backend"), key(backend)),
+        (key("persistence"), key(row.persistence.wire_name())),
         (key("r"), int(u64::from(row.r))),
         (key("l"), int(u64::from(row.l))),
         (key("count"), int(row.count)),
@@ -5441,9 +5550,65 @@ mod tests {
         assert_eq!(info["dirty"], Frame::Boolean(true), "the run is not folded");
     }
 
+    /// `IFNOTEXISTS` answers "same index" or "different, here is the field".
+    /// Persistence is one of those fields. Today backend implies it - the two
+    /// pairings that exist are flat+ephemeral and disk+durable - so a check
+    /// on backend alone happens to be equivalent, and that equivalence is
+    /// exactly what a durable flat index removes. Checked here directly,
+    /// because the wire cannot yet spell the pair that would catch it: the
+    /// day it can, this is already right instead of silently handing back an
+    /// ephemeral index to a caller who asked for a durable one.
+    #[test]
+    fn if_not_exists_refuses_an_index_whose_persistence_differs() {
+        let spec = VindexCreateSpec {
+            raw_name: "docs".into(),
+            dim: 8,
+            kind: 2,
+            backend: 0,
+            persistence: crate::shard::Persistence::Durable,
+            l_search: None,
+            if_not_exists: true,
+        };
+        let existing = crate::shard::VindexInfoRow {
+            persistence: crate::shard::Persistence::Ephemeral,
+            dim: 8,
+            kind: 2,
+            backend: 0,
+            r: 0,
+            l: 0,
+            generation: 1,
+            count: 0,
+            delta: 0,
+            runs: 0,
+            tombs: 0,
+            base: 0,
+            bytes_disk: None,
+            bytes_ram: 0,
+            bytes_mapped: 0,
+            query_cache_heap: 0,
+            query_cache_budget: 0,
+            created_ms: 5,
+            base_written_ms: 0,
+            dirty: false,
+            rows_considered: 0,
+            payload_rows: 0,
+            sample_incomplete: false,
+            fields: vec![],
+            fields_truncated: false,
+        };
+        let Frame::Error(msg) = same_or_divergent(&spec, &existing) else {
+            panic!("an index that does not survive a restart is not the durable one asked for");
+        };
+        assert!(
+            msg.contains("persistence") && msg.contains("durable") && msg.contains("ephemeral"),
+            "the refusal must name the field and both sides, got: {msg}"
+        );
+    }
+
     #[test]
     fn vindex_info_merge_refuses_a_divergent_configuration() {
         let row = |dim: u32, generation: u128| crate::shard::VindexInfoRow {
+            persistence: crate::shard::Persistence::Durable,
             dim,
             kind: 2,
             backend: 1,
@@ -6658,33 +6823,162 @@ mod tests {
         );
     }
 
-    /// Flat is never written to the on-disk registry, so it does not
-    /// survive a restart - `SKEG.VINDEX.CREATE` refuses it before any shard
-    /// is touched, in every form (`flat` or `0`, positional or keyword),
-    /// leaving it a Rust-internal backend for tests, benchmarks and exact
-    /// baselines.
+    /// The backend/persistence contract, in the form the wire states it:
+    /// which combinations are accepted, which are refused, and why each
+    /// refusal is a refusal rather than a default. A default here is the
+    /// dangerous kind - the one a client would assume is durable.
     #[tokio::test]
-    async fn vindex_create_refuses_the_flat_backend_in_every_form() {
+    async fn vindex_create_states_backend_and_persistence_separately() {
         let (_dir, shards) = fresh_shards().await;
         let tenant = TenantId::ZERO;
+
+        // Accepted: the ephemeral flat index, said out loud.
+        let created = skeg_vindex_create(
+            &args(&[
+                "eph",
+                "4",
+                "KIND",
+                "tq2",
+                "BACKEND",
+                "flat",
+                "PERSISTENCE",
+                "ephemeral",
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(
+            matches!(created, Frame::Simple(ref s) if s == "OK"),
+            "{created:?}"
+        );
+
+        // Accepted and unchanged: disk, with or without the new keyword.
         for form in [
-            vec!["flatty", "8", "flat"],
-            vec!["flatty", "8", "0"],
-            vec!["flatty", "8", "f32", "flat"],
-            vec!["flatty", "8", "BACKEND", "flat"],
-            vec!["flatty", "8", "BACKEND", "0"],
+            vec!["d1", "4", "KIND", "tq2", "BACKEND", "disk"],
+            vec![
+                "d2",
+                "4",
+                "KIND",
+                "tq2",
+                "BACKEND",
+                "disk",
+                "PERSISTENCE",
+                "durable",
+            ],
+            vec!["d3", "4", "tq2", "disk"],
         ] {
-            let reply = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
             assert!(
-                matches!(&reply, Frame::Error(e) if e.contains("flat") && e.contains("not durable")),
-                "{form:?}: {reply:?}"
+                matches!(created, Frame::Simple(ref s) if s == "OK"),
+                "{form:?}: {created:?}"
+            );
+        }
+
+        // Refused, each for its own stated reason.
+        let refused: Vec<(&str, Vec<&str>, &str)> = vec![
+            (
+                "flat without a persistence",
+                vec!["r1", "4", "BACKEND", "flat"],
+                "requires PERSISTENCE",
+            ),
+            (
+                "flat in the positional form, which cannot say it",
+                vec!["r2", "4", "tq2", "flat"],
+                "keyword form",
+            ),
+            (
+                "durable flat, designed but not built",
+                vec!["r3", "4", "BACKEND", "flat", "PERSISTENCE", "durable"],
+                "not implemented yet",
+            ),
+            (
+                "ephemeral disk, not offered",
+                vec!["r4", "4", "BACKEND", "disk", "PERSISTENCE", "ephemeral"],
+                "not offered",
+            ),
+            (
+                "unknown persistence",
+                vec!["r5", "4", "BACKEND", "flat", "PERSISTENCE", "maybe"],
+                "unknown persistence",
+            ),
+            (
+                "persistence twice",
+                vec![
+                    "r6",
+                    "4",
+                    "BACKEND",
+                    "flat",
+                    "PERSISTENCE",
+                    "ephemeral",
+                    "PERSISTENCE",
+                    "ephemeral",
+                ],
+                "twice",
+            ),
+        ];
+        for (case, form, names) in refused {
+            let reply = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            let Frame::Error(message) = reply else {
+                panic!("{case}: must be refused, got {reply:?}");
+            };
+            assert!(
+                message.contains(names),
+                "{case}: the refusal must name the problem, got: {message}"
             );
         }
         let rows = shards.vindex_list().await.unwrap();
-        assert!(
-            !rows.iter().any(|r| r.name == "flatty"),
-            "a refused create must not exist: {rows:?}"
-        );
+        for refused_name in ["r1", "r2", "r3", "r4", "r5", "r6"] {
+            assert!(
+                !rows.iter().any(|r| r.name == refused_name),
+                "{refused_name}: a refused create must leave no index"
+            );
+        }
+    }
+
+    /// No silent downgrade: what comes back describes what was asked for,
+    /// and an ephemeral index is not quietly made durable (nor the reverse)
+    /// to fit the old single flag.
+    #[tokio::test]
+    async fn an_ephemeral_flat_index_is_reported_as_what_it_is() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        for (name, form, backend, persistence) in [
+            (
+                "eph",
+                vec![
+                    "eph",
+                    "4",
+                    "KIND",
+                    "tq2",
+                    "BACKEND",
+                    "flat",
+                    "PERSISTENCE",
+                    "ephemeral",
+                ],
+                "flat",
+                "ephemeral",
+            ),
+            (
+                "dur",
+                vec!["dur", "4", "KIND", "tq2", "BACKEND", "disk"],
+                "disk",
+                "durable",
+            ),
+        ] {
+            let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            assert!(
+                matches!(created, Frame::Simple(ref s) if s == "OK"),
+                "{form:?}: {created:?}"
+            );
+            let info = info_map(&skeg_vindex_info(name.as_bytes(), &shards, tenant).await);
+            assert_eq!(text(&info["backend"]), backend, "{name}: backend");
+            assert_eq!(
+                text(&info["persistence"]),
+                persistence,
+                "{name}: persistence"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7722,6 +8016,7 @@ mod tests {
                 "kind_constraints",
                 "kinds",
                 "limits",
+                "persistence",
                 "resp_versions",
                 "server",
                 "version",
@@ -7746,12 +8041,12 @@ mod tests {
         // accepts; the default kind is the one CREATE uses without a KIND.
         let kinds = texts(&caps["kinds"]);
         assert_eq!(kinds, ["f32", "int8", "binary", "tq1", "tq2", "tq4"]);
+        // Two orthogonal properties, listed separately: which pairings
+        // CREATE accepts is stated by its own refusals, not enumerated here.
         let backends = texts(&caps["backends"]);
-        assert_eq!(
-            backends,
-            ["disk"],
-            "flat is not durable across a restart and is not a public backend"
-        );
+        assert_eq!(backends, ["flat", "disk"]);
+        let persistence = texts(&caps["persistence"]);
+        assert_eq!(persistence, ["ephemeral", "durable"]);
         // `kind_constraints` is the engine's own rule, from the function
         // `validate_dim` uses: `multiple` and `2 * multiple` create, `multiple
         // + 1` is refused where the multiple is above one, and the
@@ -7804,14 +8099,36 @@ mod tests {
             } else {
                 assert!(creates(3).await, "{kind}: any positive dimension");
             }
+            // Every advertised backend must be creatable in the pairing
+            // the create accepts for it - `backends` and `persistence` are
+            // orthogonal lists, not a cross product, so the pairing is
+            // named here rather than assumed.
             for backend in &backends {
                 let name = format!("k-{kind}-{backend}");
                 let dim = multiple.to_string();
-                let created =
-                    skeg_vindex_create(&args(&[&name, &dim, kind, backend]), &shards, tenant).await;
+                let persistence = if backend == "flat" {
+                    "ephemeral"
+                } else {
+                    "durable"
+                };
+                let created = skeg_vindex_create(
+                    &args(&[
+                        &name,
+                        &dim,
+                        "KIND",
+                        kind,
+                        "BACKEND",
+                        backend,
+                        "PERSISTENCE",
+                        persistence,
+                    ]),
+                    &shards,
+                    tenant,
+                )
+                .await;
                 assert!(
                     matches!(created, Frame::Simple(ref s) if s == "OK"),
-                    "{kind} {backend}: {created:?}"
+                    "{kind} {backend} {persistence}: {created:?}"
                 );
             }
         }

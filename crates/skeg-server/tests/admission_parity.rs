@@ -307,14 +307,19 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-/// A four-dimensional flat index, asserted created.
+/// A four-dimensional flat index, asserted created. Flat is ephemeral and
+/// says so: the positional form cannot declare persistence, so it cannot
+/// ask for flat at all.
 async fn create_index(conn: &mut TcpStream, name: &str) {
     let _ = conn
         .write_all(&resp3_command(&[
             b"SKEG.VINDEX.CREATE",
             name.as_bytes(),
             b"4",
+            b"BACKEND",
             b"flat",
+            b"PERSISTENCE",
+            b"ephemeral",
         ]))
         .await;
     let created = read_resp3_line(conn).await.expect("create replies");
@@ -608,7 +613,10 @@ async fn drive_resp3(cond: Condition) -> Outcome {
                     b"SKEG.VINDEX.CREATE",
                     name.as_bytes(),
                     b"4",
+                    b"BACKEND",
                     b"flat",
+                    b"PERSISTENCE",
+                    b"ephemeral",
                 ]))
                 .await;
             let created = read_resp3_line(&mut conn).await.expect("create replies");
@@ -691,7 +699,7 @@ async fn drive_native(cond: Condition) -> Outcome {
             let fp = admission_failpoint(cond);
             let mut conn = TcpStream::connect(server.addr).await.expect("connect");
             let _ = conn
-                .write_all(&skeg_proto::encode_vindex_create(1, &name, 4, 0, 0))
+                .write_all(&skeg_proto::encode_vindex_create_v2(1, &name, 4, 0, 0, 0))
                 .await;
             let created = read_native_frame(&mut conn).await.expect("create replies");
             assert_eq!(created.header.op, skeg_proto::Op::Ok, "create must succeed");
@@ -731,7 +739,7 @@ async fn drive_native(cond: Condition) -> Outcome {
             let name = format!("parity_nqueue_{}", server.addr.port());
             let mut conn = TcpStream::connect(server.addr).await.expect("connect");
             let _ = conn
-                .write_all(&skeg_proto::encode_vindex_create(1, &name, 4, 0, 0))
+                .write_all(&skeg_proto::encode_vindex_create_v2(1, &name, 4, 0, 0, 0))
                 .await;
             let created = read_native_frame(&mut conn).await.expect("create replies");
             assert_eq!(created.header.op, skeg_proto::Op::Ok, "create must succeed");
@@ -760,7 +768,7 @@ async fn drive_native(cond: Condition) -> Outcome {
             let name = format!("parity_ndim_{}", server.addr.port());
             let mut conn = TcpStream::connect(server.addr).await.expect("connect");
             let _ = conn
-                .write_all(&skeg_proto::encode_vindex_create(1, &name, 4, 0, 0))
+                .write_all(&skeg_proto::encode_vindex_create_v2(1, &name, 4, 0, 0, 0))
                 .await;
             let created = read_native_frame(&mut conn).await.expect("create replies");
             assert_eq!(created.header.op, skeg_proto::Op::Ok, "create must succeed");

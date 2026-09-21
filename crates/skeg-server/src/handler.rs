@@ -17,7 +17,7 @@ use skeg_core::Durability;
 use std::sync::Arc;
 
 use crate::ingress::ConnectionBudget;
-use crate::shard::{ShardError, ShardSet};
+use crate::shard::{Persistence, ShardError, ShardSet};
 
 /// Durability applied to writes that do not request one explicitly.
 /// `Kernel` survives a process crash and kernel panic without paying the
@@ -216,22 +216,52 @@ fn response_for_version(response: Bytes, version: u8) -> Bytes {
     response.freeze()
 }
 
+/// The same backend/persistence contract RESP3 states, on the native wire.
+///
+/// Both properties come off the payload as bytes, and the refusals are the
+/// same ones for the same reasons: a durable flat index is designed and not
+/// built, an ephemeral disk index is not offered, and an unknown byte is
+/// refused rather than read as the nearest known value. The one default this
+/// path allows is v1's own historical meaning; every other pairing has to be
+/// spelled by a version that can carry it.
+fn native_persistence(
+    version: u8,
+    backend: u8,
+    persistence: Option<u8>,
+) -> Result<Persistence, &'static str> {
+    // v1 carried four fields and could negotiate nothing beyond them, so
+    // the one pairing it can mean is the one it always meant: disk,
+    // durable. A v1 caller reaching for anything else is told which
+    // version has it, rather than being handed a durability it had no way
+    // to ask for - in either direction.
+    let Some(persistence) = persistence else {
+        return match backend {
+            1 => Ok(Persistence::Durable),
+            _ => Err("native v1 creates disk indexes only; use native v2 for BACKEND flat"),
+        };
+    };
+    if version == VERSION_V1 {
+        return Err("vindex persistence needs native v2");
+    }
+    let Some(persistence) = Persistence::from_wire(persistence) else {
+        return Err("vindex persistence must be 0 (ephemeral) or 1 (durable)");
+    };
+    match (backend, persistence) {
+        (1, Persistence::Durable) => Ok(Persistence::Durable),
+        (1, Persistence::Ephemeral) => {
+            Err("an ephemeral disk index is not offered: a disk index is its files")
+        }
+        (0, Persistence::Ephemeral) => Ok(Persistence::Ephemeral),
+        (0, Persistence::Durable) => Err("a durable flat index is not implemented yet"),
+        _ => Err("vindex backend must be 0 (flat) or 1 (disk)"),
+    }
+}
+
 /// Validate the raw `VINDEX.CREATE` kind byte against the frame version.
 ///
 /// Native v1 is deliberately limited to its original three kinds. Its code 3
 /// meant PQ in released Python clients, so accepting it as today's TQ1 would
 /// silently create a different index than the caller requested.
-/// Flat (`0`) is never written to the on-disk registry
-/// (`shard::registry::persist_registry_removing`), so it does not survive a
-/// restart - it stays a Rust-internal backend for tests, benchmarks and
-/// exact baselines, never a choice a client can make over the wire.
-fn native_vindex_backend_is_allowed(backend: u8) -> Result<(), &'static str> {
-    match backend {
-        0 => Err("flat is not durable across a restart; use disk"),
-        _ => Ok(()),
-    }
-}
-
 fn native_vindex_kind_is_allowed(version: u8, kind: u8) -> Result<(), &'static str> {
     match version {
         VERSION_V1 => match kind {
@@ -542,10 +572,13 @@ async fn dispatch(
         },
 
         skeg_proto::Op::VindexCreate => {
-            let (name, dim, kind, backend) = match decode_vindex_create_payload(payload) {
-                Ok(v) => v,
-                Err(e) => return Some(encode_err(req_id, ErrCode::InvalidRequest, &e.to_string())),
-            };
+            let (name, dim, kind, backend, persistence) =
+                match decode_vindex_create_payload(payload, frame.header.version) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Some(encode_err(req_id, ErrCode::InvalidRequest, &e.to_string()));
+                    }
+                };
             let name = match native_index_name(req_id, &name) {
                 Ok(n) => n,
                 Err(frame) => return Some(frame),
@@ -553,10 +586,16 @@ async fn dispatch(
             if let Err(message) = native_vindex_kind_is_allowed(frame.header.version, kind) {
                 return Some(encode_err(req_id, ErrCode::InvalidRequest, message));
             }
-            if let Err(message) = native_vindex_backend_is_allowed(backend) {
-                return Some(encode_err(req_id, ErrCode::InvalidRequest, message));
-            }
-            match shards.vindex_create(name, dim, kind, backend).await {
+            let persistence = match native_persistence(frame.header.version, backend, persistence) {
+                Ok(p) => p,
+                Err(message) => {
+                    return Some(encode_err(req_id, ErrCode::InvalidRequest, message));
+                }
+            };
+            match shards
+                .vindex_create_with_persistence(name, dim, kind, backend, persistence)
+                .await
+            {
                 Ok(()) => Some(encode_ok(req_id)),
                 Err(e) => Some(shard_err_to_response(req_id, &e)),
             }
@@ -800,7 +839,7 @@ mod tests {
 
         let frame = native_roundtrip(
             &shards,
-            skeg_proto::encode_vindex_create(7, &squat, 8, 0, 0),
+            skeg_proto::encode_vindex_create_v2(7, &squat, 8, 0, 0, 0),
         )
         .await;
         let msg = err_message(&frame);
@@ -816,29 +855,270 @@ mod tests {
         );
     }
 
-    /// Flat (`backend=0`) is never written to the on-disk registry, so it
-    /// does not survive a restart; the native door refuses it before any
-    /// shard is touched, same as `SKEG.VINDEX.CREATE` over RESP3.
+    /// The native wire states the same backend/persistence contract RESP3
+    /// does, refusal for refusal - the two protocols must not disagree
+    /// about which combinations exist.
     #[tokio::test]
-    async fn a_native_create_refuses_the_flat_backend() {
+    async fn a_native_create_states_backend_and_persistence_separately() {
         let dir = tempfile::TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 1).unwrap();
 
+        // flat + ephemeral: accepted, and the pairing a client says out loud.
         let frame = native_roundtrip(
             &shards,
-            skeg_proto::encode_vindex_create(7, "flatty", 8, 0, 0),
+            skeg_proto::encode_vindex_create_v2(7, "eph", 8, 0, 0, 0),
         )
         .await;
-        let msg = err_message(&frame);
-        assert!(
-            msg.contains("flat") && msg.contains("not durable"),
-            "the native door must name why flat is refused, got: {msg}"
+        assert_eq!(
+            frame.header.op,
+            skeg_proto::Op::Ok,
+            "flat+ephemeral must be accepted: {}",
+            err_message(&frame)
+        );
+        // The create is only half the contract: INFO must report back the
+        // pairing that was asked for, so a version branch that read the
+        // payload as the other shape would be visible here and not only in
+        // the decoder's own unit test.
+        let info = shards
+            .vindex_info_scoped("eph")
+            .await
+            .unwrap()
+            .expect("the accepted index exists");
+        assert_eq!(
+            (info.backend, info.persistence),
+            (0, crate::shard::Persistence::Ephemeral),
+            "INFO must report flat+ephemeral, got {:?}/{:?}",
+            info.backend,
+            info.persistence
         );
 
-        let rows = shards.vindex_list().await.unwrap();
+        // The other accepted pairing, through the same V2 path: if the two
+        // bytes were swapped or defaulted, one of these two reads is wrong.
+        let frame = native_roundtrip(
+            &shards,
+            skeg_proto::encode_vindex_create_v2(7, "dur", 8, 0, 1, 1),
+        )
+        .await;
+        assert_eq!(
+            frame.header.op,
+            skeg_proto::Op::Ok,
+            "disk+durable must be accepted: {}",
+            err_message(&frame)
+        );
+        let info = shards
+            .vindex_info_scoped("dur")
+            .await
+            .unwrap()
+            .expect("the accepted index exists");
+        assert_eq!(
+            (info.backend, info.persistence),
+            (1, crate::shard::Persistence::Durable),
+            "INFO must report disk+durable, got {:?}/{:?}",
+            info.backend,
+            info.persistence
+        );
+
+        for (case, name, backend, persistence, expect) in [
+            ("durable flat", "r1", 0u8, 1u8, "not implemented yet"),
+            ("ephemeral disk", "r2", 1, 0, "not offered"),
+            ("unknown persistence", "r3", 0, 9, "persistence must be"),
+        ] {
+            let frame = native_roundtrip(
+                &shards,
+                skeg_proto::encode_vindex_create_v2(7, name, 8, 0, backend, persistence),
+            )
+            .await;
+            let msg = err_message(&frame);
+            assert!(
+                msg.contains(expect),
+                "{case}: the refusal must name the reason, got: {msg}"
+            );
+            let rows = shards.vindex_list().await.unwrap();
+            assert!(
+                !rows.iter().any(|r| r.name == name),
+                "{case}: a refused create must leave no index"
+            );
+        }
+    }
+
+    /// V1 already shipped the four-field disk create.  `PERSISTENCE` is a
+    /// V2 payload extension, not a reason to make an existing durable create
+    /// unreadable; its only unambiguous V1 meaning is disk+durable.
+    #[tokio::test]
+    async fn a_native_v1_disk_create_keeps_its_durable_contract() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        let name = b"old-disk";
+        let mut payload = BytesMut::new();
+        payload.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        payload.extend_from_slice(name);
+        payload.extend_from_slice(&8_u32.to_le_bytes());
+        payload.extend_from_slice(&[0, 1]); // f32, disk: the shipped V1 shape
+        let request = skeg_proto::encode_frame_versioned(
+            VERSION_V1,
+            skeg_proto::Op::VindexCreate,
+            skeg_proto::Flags::empty(),
+            7,
+            &payload,
+        );
+        let reply = native_roundtrip(&shards, request).await;
+        assert_eq!(
+            reply.header.op,
+            skeg_proto::Op::Ok,
+            "a pre-persistence V1 disk create must remain durable, got: {}",
+            err_message(&reply)
+        );
+        drop(shards);
+        let reopened = ShardSet::open(dir.path(), 1).unwrap();
         assert!(
-            !rows.iter().any(|r| r.name == "flatty"),
-            "a refused create must not exist: {rows:?}"
+            reopened
+                .vindex_list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.name == "old-disk"),
+            "the accepted V1 create must have been registered as durable"
+        );
+        drop(reopened);
+
+        // The other half of the same contract: a V1 four-field create is
+        // disk+durable or nothing.  Read as "backend flat, persistence
+        // whatever the server prefers" it would hand a V1 client an index
+        // that vanishes on restart, through a version that has no way to
+        // say so.
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        let name = b"old-flat";
+        let mut payload = BytesMut::new();
+        payload.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        payload.extend_from_slice(name);
+        payload.extend_from_slice(&8_u32.to_le_bytes());
+        payload.extend_from_slice(&[0, 0]); // f32, flat
+        let request = skeg_proto::encode_frame_versioned(
+            VERSION_V1,
+            skeg_proto::Op::VindexCreate,
+            skeg_proto::Flags::empty(),
+            7,
+            &payload,
+        );
+        let reply = native_roundtrip(&shards, request).await;
+        assert_eq!(
+            reply.header.op,
+            skeg_proto::Op::Err,
+            "V1 has no flat create, got {reply:?}"
+        );
+        let message = err_message(&reply);
+        assert!(
+            message.contains("native v2"),
+            "the refusal must name the version that has flat, got: {message}"
+        );
+        assert!(
+            !shards
+                .vindex_list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.name == "old-flat"),
+            "a refused V1 flat create must leave no index"
+        );
+    }
+
+    /// V1 cannot opt into an index whose data deliberately disappears after
+    /// restart.  The explicit persistence byte belongs to the V2 payload;
+    /// accepting it in a V1 frame creates a new semantic through a protocol
+    /// version that cannot advertise or negotiate it.
+    #[tokio::test]
+    async fn a_native_v1_create_cannot_smuggle_in_ephemeral_flat() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        // The encoders are versioned, so this hostile shape has to be built
+        // by hand: a V2 payload, carrying the persistence byte, re-stamped
+        // into a V1 frame.  That is exactly what a version-insensitive
+        // decoder would accept, and what a truncated-frame parser error
+        // would not catch.
+        let v2 = skeg_proto::encode_vindex_create_v2(7, "v1-flat", 8, 0, 0, 0);
+        let smuggled = skeg_proto::encode_frame_versioned(
+            skeg_proto::VERSION_V1,
+            skeg_proto::Op::VindexCreate,
+            skeg_proto::Flags::empty(),
+            7,
+            &v2[skeg_proto::HEADER_LEN..],
+        );
+        let reply = native_roundtrip(&shards, smuggled).await;
+        assert_eq!(
+            reply.header.op,
+            skeg_proto::Op::Err,
+            "V1 must not create an ephemeral index, got {reply:?}"
+        );
+        let message = err_message(&reply);
+        assert!(
+            message.contains("native v2"),
+            "V1 must direct an ephemeral-flat caller to V2, got: {message}"
+        );
+        assert!(
+            !shards
+                .vindex_list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.name == "v1-flat"),
+            "a V1 request must not create an ephemeral index"
+        );
+
+        // The same smuggled shape over disk, where the byte's refusal is
+        // the only thing that can catch it: a decoder reading V1 by length
+        // would drop the persistence byte, and "disk with no byte" is a
+        // valid durable create - so an explicit disk+ephemeral request
+        // would come back Ok, having quietly created the opposite index.
+        let v2 = skeg_proto::encode_vindex_create_v2(7, "v1-disk-eph", 8, 0, 1, 0);
+        let smuggled = skeg_proto::encode_frame_versioned(
+            skeg_proto::VERSION_V1,
+            skeg_proto::Op::VindexCreate,
+            skeg_proto::Flags::empty(),
+            7,
+            &v2[skeg_proto::HEADER_LEN..],
+        );
+        let reply = native_roundtrip(&shards, smuggled).await;
+        assert_eq!(
+            reply.header.op,
+            skeg_proto::Op::Err,
+            "V1 must not answer a persistence request at all, got {reply:?}"
+        );
+        assert!(
+            !shards
+                .vindex_list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.name == "v1-disk-eph"),
+            "a refused V1 request must not leave the index it did not ask for"
+        );
+    }
+
+    /// `native_persistence` refuses a V1 frame carrying the byte on its own,
+    /// without relying on the decoder having refused it first. The two
+    /// checks are not redundant: the decoder guards the wire shape, this
+    /// guards the meaning, and either one alone would let a future caller
+    /// hand V1 a persistence it cannot negotiate.
+    #[test]
+    fn v1_cannot_carry_a_persistence_even_when_the_decoder_hands_one_over() {
+        for backend in [0u8, 1] {
+            for persistence in [0u8, 1] {
+                let err = native_persistence(VERSION_V1, backend, Some(persistence))
+                    .expect_err("V1 has no persistence field");
+                assert!(
+                    err.contains("native v2"),
+                    "backend {backend}, persistence {persistence}:                      the refusal must name the version that has it, got: {err}"
+                );
+            }
+        }
+        // V2 is where the same pairings are decided on their merits.
+        assert_eq!(
+            native_persistence(VERSION_V2, 0, Some(0)),
+            Ok(Persistence::Ephemeral)
+        );
+        assert_eq!(
+            native_persistence(VERSION_V2, 1, Some(1)),
+            Ok(Persistence::Durable)
         );
     }
 

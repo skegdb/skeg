@@ -547,10 +547,35 @@ pub enum Counter {
     /// nothing to move examine itself whole before answering; this is what
     /// proves the examine limit is real under it.
     ReshardIdsExamined = 72,
+    /// Scratch roots an open could not remove.
+    ///
+    /// An ephemeral index's payload file lives in scratch, and the open that
+    /// follows its process removes the lot. When the filesystem refuses -
+    /// permissions, a busy mount, a read-only volume - the open goes on
+    /// rather than holding a store of healthy durable data hostage to bytes
+    /// that by definition carry nothing. What is left cannot be adopted by
+    /// the index that reuses the name: the file is stamped with a log
+    /// position and a generation no later incarnation has. So a non-zero
+    /// value means an operator has disk to reclaim by hand, and that until
+    /// they do, the ephemeral payload snapshots on that shard keep failing -
+    /// the index still serves, but the heap its fold would release is held.
+    ScratchNotRemovedAtOpen = 73,
+    /// Payload index files a snapshot tick could not write.
+    ///
+    /// The file is an optimisation - the index serves every read and write
+    /// without it, rebuilding from the log at the next open - so a failure
+    /// here is not a lost write and not a refused request. What it costs is
+    /// memory: the fold that would have swapped a mutable delta for a mapped
+    /// file cannot run, so that heap stays held until the write succeeds.
+    ///
+    /// Paired with `ScratchNotRemovedAtOpen` on an ephemeral index: a scratch
+    /// root that could not be removed usually cannot be written to either, so
+    /// this is the counter that keeps climbing afterwards.
+    PayloadIndexWriteFailures = 74,
 }
 
 impl Counter {
-    pub const COUNT: usize = 73;
+    pub const COUNT: usize = 75;
     pub const ALL: [Counter; Self::COUNT] = [
         Counter::CacheHits,
         Counter::CacheMisses,
@@ -625,6 +650,8 @@ impl Counter {
         Counter::ReclaimSegments,
         Counter::ReshardPagesServed,
         Counter::ReshardIdsExamined,
+        Counter::ScratchNotRemovedAtOpen,
+        Counter::PayloadIndexWriteFailures,
     ];
 
     #[inline]
@@ -703,6 +730,8 @@ impl Counter {
             Counter::ReclaimSegments => "skeg_reclaim_segments_total",
             Counter::ReshardPagesServed => "skeg_reshard_pages_served_total",
             Counter::ReshardIdsExamined => "skeg_reshard_ids_examined_total",
+            Counter::ScratchNotRemovedAtOpen => "skeg_scratch_not_removed_at_open_total",
+            Counter::PayloadIndexWriteFailures => "skeg_payload_index_write_failures_total",
         }
     }
 }

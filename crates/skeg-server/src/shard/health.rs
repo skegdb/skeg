@@ -489,6 +489,7 @@ impl ShardSet {
 mod tests {
     use std::path::Path;
 
+    use super::super::Persistence;
     use super::super::vector::tests::write_legacy_registry_named;
     use super::super::{
         DropCredit, Incarnation, IndexGeneration, IndexIdentity, ShardError, ShardReady, ShardReq,
@@ -731,6 +732,7 @@ mod tests {
             dim,
             kind,
             disk: true,
+            persistence: Persistence::Durable,
             l_search: 100,
             incarnation: Incarnation::Known(IndexGeneration::new(generation)),
         };
@@ -764,6 +766,7 @@ mod tests {
             dim,
             kind: 4,
             disk: true,
+            persistence: Persistence::Durable,
             l_search: 100,
             incarnation: Incarnation::Known(IndexGeneration::new(u128::from(dim))),
         };
@@ -823,6 +826,7 @@ mod tests {
                     dim: 16,
                     kind: skeg_vector::QuantKind::TurboQuant { bits: 2 },
                     disk: true,
+                    persistence: Persistence::Durable,
                     l_search: 100,
                     generation: IndexGeneration::new(u128::MAX),
                 },

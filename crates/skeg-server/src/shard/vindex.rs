@@ -9,6 +9,7 @@
 use skeg_vector::QuantKind;
 use tracing::error;
 
+use super::Persistence;
 use super::{
     DropCredit, ShardError, ShardReq, ShardResp, ShardSet, VindexInfoAnswer, VindexInfoRow,
     VindexPresence, VindexRow, mint_generation, reject_scope_separator, unscope_key,
@@ -69,6 +70,27 @@ impl ShardSet {
         self.vindex_create_scoped(name, dim, kind, backend).await
     }
 
+    /// [`vindex_create`](Self::vindex_create) for a caller that KNOWS which
+    /// persistence it wants, rather than taking the one the backend implies.
+    /// The wire paths use this: what the request said must reach the index,
+    /// or the new property is decoration.
+    ///
+    /// # Errors
+    ///
+    /// As [`vindex_create`](Self::vindex_create).
+    pub async fn vindex_create_with_persistence(
+        &self,
+        name: &str,
+        dim: u32,
+        kind: u8,
+        backend: u8,
+        persistence: Persistence,
+    ) -> Result<(), ShardError> {
+        reject_scope_separator(name)?;
+        self.vindex_create_scoped_with_l(name, dim, kind, backend, persistence, None)
+            .await
+    }
+
     /// [`vindex_create`](Self::vindex_create) for a name the caller has
     /// ALREADY tenant-scoped.
     ///
@@ -90,7 +112,16 @@ impl ShardSet {
         kind: u8,
         backend: u8,
     ) -> Result<(), ShardError> {
-        self.vindex_create_scoped_with_l(name, dim, kind, backend, None)
+        // The wrappers without an explicit persistence are the in-process
+        // callers (tests, benchmarks, fixtures). They get the shape the two
+        // properties always meant together - flat ephemeral, disk durable -
+        // while the wire paths pass what the request actually said.
+        let persistence = if backend == 0 {
+            Persistence::Ephemeral
+        } else {
+            Persistence::Durable
+        };
+        self.vindex_create_scoped_with_l(name, dim, kind, backend, persistence, None)
             .await
     }
 
@@ -109,6 +140,7 @@ impl ShardSet {
         dim: u32,
         kind: u8,
         backend: u8,
+        persistence: Persistence,
         l_search: Option<u32>,
     ) -> Result<(), ShardError> {
         validate_vindex_name(name)?;
@@ -202,6 +234,7 @@ impl ShardSet {
                 dim,
                 kind,
                 disk,
+                persistence,
                 l_search,
                 generation,
             })

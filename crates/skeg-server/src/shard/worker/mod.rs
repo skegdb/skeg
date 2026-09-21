@@ -701,11 +701,19 @@ async fn process(
             dim,
             kind,
             disk,
+            persistence,
             l_search,
             generation,
         } => {
             crate::shard::worker::vindex::on_vindex_create(
-                cx, name, dim, kind, disk, l_search, generation,
+                cx,
+                name,
+                dim,
+                kind,
+                disk,
+                persistence,
+                l_search,
+                generation,
             )
             .await
         }

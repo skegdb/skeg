@@ -172,21 +172,36 @@ async fn run_case(cache: Cache) {
         "runner must name the real 256/512 MiB cgroup limit"
     );
     let dim = setting("SKEG_CGROUP_DIM", 16);
-    // Calibrated to land near, not past, the governor's USABLE room (the
-    // declared limit less its reserve - the floor is 64 MiB, so 256 MiB
-    // leaves about 192 MiB, 512 MiB leaves about 460 MiB). Each row's
-    // dominant cost is close to `2 * hex_chars` bytes (the value counted
-    // once in `by_field`, once in `by_id`'s canonical text), so
-    // `rows * hex_chars * 2` is the deliberately rough target this aims at:
-    // about 60% of usable room, leaving margin for the vector backend, the
-    // rebuild's OWN transient overhead, and the process baseline. This is a
-    // formula, not a measurement - a real run on Linux is what confirms it
-    // and is the reason to retune `SKEG_CGROUP_ROWS`/`SKEG_CGROUP_PAYLOAD_HEX`
-    // rather than the source, if it lands wrong.
+    // Calibrated by MEASUREMENT on the gate's own cgroup, not by formula.
+    //
+    // The previous numbers (3.600 at 256 MiB, 8.600 at 512) came from
+    // `rows * hex_chars * 2` against ~60% of usable room, and they were
+    // derived while the payload accounting under-counted what a `BTreeMap`
+    // really costs. With the accounting corrected the same rows need
+    // materially more admitted credit, and both cells failed for it: at 512
+    // the ingest itself was refused mid-phase, at 256 the FOLD was refused
+    // because it must now admit its candidate BESIDE the live payload
+    // rather than shrinking the live promise into it.
+    //
+    // What decides feasibility is therefore not the peak but whether the
+    // fold's candidate still fits beside everything already held. Measured
+    // on Linux at hex_chars 16.000, `memory.peak` against the declared
+    // limit, every phase passing: 1.200 rows at 256 MiB peaks at 67% for a
+    // valid cache, 77% for the corrupted rebuild - the most expensive of
+    // the three; 2.800 rows at 512 MiB peaks at 75%. 3.200 at 512 also
+    // passes but peaks at 85%, which leaves no room for the spread between
+    // cases, so it is not the number chosen.
+    //
+    // These leave room, in the order they are spent: the Disk/Vamana index
+    // and its re-rank cache, the live payload and its credit, the snapshot
+    // plus the page cache it leaves charged, the fold's candidate, and the
+    // margin above. Retune here AND in the runner script together - they
+    // are two copies of one decision - and retune by re-measuring, not by
+    // scaling the old formula.
     let hex_chars = setting("SKEG_CGROUP_PAYLOAD_HEX", 16_000);
     let rows = setting(
         "SKEG_CGROUP_ROWS",
-        if declared_limit == 256 { 3_600 } else { 8_600 },
+        if declared_limit == 256 { 1_200 } else { 2_800 },
     );
 
     let dir = tempfile::TempDir::new().unwrap();

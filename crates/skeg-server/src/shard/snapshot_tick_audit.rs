@@ -18,13 +18,19 @@ impl Fixture {
         let vlog = VLog::open(dir.path()).await.unwrap();
         let mut indexes = HashMap::new();
         for name in names {
+            // Flat is the cheapest backend to build, but what these audits
+            // are about is the PERSISTED payload index - the file, its
+            // stamp, the memo and the retry - so the fixture says durable
+            // rather than inheriting the ephemeral default flat implies and
+            // writing to a scratch root nothing here is asking about.
             let mut index = Vindex::new(
                 VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(
                     4,
                     skeg_vector::QuantKind::F32,
                 ))),
                 0,
-            );
+            )
+            .with_persistence(super::Persistence::Durable);
             index
                 .payload
                 .upsert(1, vec![("tag".into(), Value::Keyword("old".into()))]);

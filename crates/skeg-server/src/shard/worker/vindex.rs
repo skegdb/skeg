@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use skeg_vector::{DiskVamanaIndex, FlatIndex, QuantKind};
 
+use super::super::Persistence;
 use super::super::{
     BlobScope, DropCredit, IdentityAnswer, IndexGeneration, MaintenanceOutcome, ReopenFailure,
     ShardError, ShardIndexStats, ShardResp, VectorBackend, VectorEntry, Vindex, VindexInfoAnswer,
@@ -116,6 +117,7 @@ pub(in crate::shard) async fn on_vindex_info(
             dim: backend.dim() as u32,
             kind: idx.kind,
             backend: backend.backend_byte(),
+            persistence: idx.persistence,
             r,
             l,
             generation: idx.generation.get(),
@@ -269,6 +271,7 @@ pub(in crate::shard) async fn on_vindex_create(
     dim: usize,
     kind: QuantKind,
     disk: bool,
+    persistence: Persistence,
     l_search: usize,
     generation: IndexGeneration,
 ) -> ShardResp {
@@ -327,7 +330,8 @@ pub(in crate::shard) async fn on_vindex_create(
                                     kind,
                                     generation,
                                     Arc::clone(memory),
-                                ),
+                                )
+                                .with_persistence(persistence),
                             )));
                             Ok(true)
                         }
@@ -342,7 +346,8 @@ pub(in crate::shard) async fn on_vindex_create(
                         kind.to_wire().unwrap_or(0),
                         generation,
                         Arc::clone(memory),
-                    ),
+                    )
+                    .with_persistence(persistence),
                 )));
                 Ok(false)
             }

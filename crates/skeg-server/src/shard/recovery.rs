@@ -12,7 +12,7 @@ use parking_lot::RwLock;
 use skeg_vector::{DiskVamanaIndex, QuantKind};
 
 use super::{
-    IdentityCatalogue, ReopenFailure, VectorBackend, VectorEntry, Vindex, VindexSet,
+    IdentityCatalogue, ReopenFailure, VectorBackend, VectorEntry, Vindex, VindexSet, clear_scratch,
     persist_registry_removing, read_registry, remove_vindex_dir,
 };
 
@@ -32,6 +32,22 @@ pub(super) fn recover_vindexes(
     memory: &Arc<crate::memory::MemoryGovernor>,
 ) -> std::io::Result<(VindexSet, Vec<String>)> {
     let mut set = VindexSet::new();
+    // Whatever the previous process was holding in RAM is gone with it, and
+    // so is the scratch it wrote for that run.
+    //
+    // What has to be true is that this happens before the shard can SERVE:
+    // it is the point after which no ephemeral index has ever existed here,
+    // and an index created by a client must not have its scratch swept from
+    // under it. This function runs inside the readiness barrier, before the
+    // worker signals ready, which is what makes that hold - not its position
+    // among the steps here. Being first among them is only tidiness: nothing
+    // between here and the end of recovery reads or writes scratch, because
+    // a durable index uses the other root and no ephemeral index exists yet.
+    //
+    // A read-only open removes nothing - it does not own the store it reads.
+    if !read_only {
+        clear_scratch(dir);
+    }
     // Names this shard resolved. Their payload blobs are KV keys and can only
     // be reclaimed once the VLog is usable, which is the caller's scope.
     let mut resolved = Vec::new();

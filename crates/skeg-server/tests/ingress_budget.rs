@@ -1074,13 +1074,19 @@ fn f32_le(v: f32) -> [u8; 4] {
     v.to_le_bytes()
 }
 
-/// `SKEG.VINDEX.CREATE name dim 0` (flat, f32) as raw RESP3 bytes.
+/// A flat, f32 index as raw RESP3 bytes. Flat is ephemeral and the keyword
+/// form is the only one that can say so.
 fn vindex_create_flat(name: &str, dim: usize) -> Vec<u8> {
     resp_array(&[
         b"SKEG.VINDEX.CREATE",
         name.as_bytes(),
         dim.to_string().as_bytes(),
-        b"0",
+        b"KIND",
+        b"f32",
+        b"BACKEND",
+        b"flat",
+        b"PERSISTENCE",
+        b"ephemeral",
     ])
 }
 

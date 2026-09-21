@@ -133,7 +133,10 @@ def run(test, prefix, limit):
     # payload_memory_cgroup.rs`) when the env vars below are unset, so the
     # fixture digest actually names what ran rather than a guess at it.
     dim = int(os.environ.get("SKEG_CGROUP_DIM", 16))
-    rows = int(os.environ.get("SKEG_CGROUP_ROWS", 3_600 if limit == 256 else 8_600))
+    # Measured on Linux against this gate's own cgroup, not derived from a
+    # formula: see the calibration comment in the Rust test, which these
+    # defaults must match exactly.
+    rows = int(os.environ.get("SKEG_CGROUP_ROWS", 1_200 if limit == 256 else 2_800))
     hex_chars = int(os.environ.get("SKEG_CGROUP_PAYLOAD_HEX", 16_000))
     evidence = {
         "case": test, "limit_mib": limit, "status": "failed",

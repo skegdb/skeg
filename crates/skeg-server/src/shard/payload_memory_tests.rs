@@ -17,12 +17,17 @@ fn governor(bytes: u64) -> Arc<crate::memory::MemoryGovernor> {
     Arc::new(crate::memory::MemoryGovernor::new(Arc::new(FixedRoom(bytes)), None, Some(0)).unwrap())
 }
 
+/// Flat is the cheapest backend to build; these tests are about the memory
+/// the PERSISTED payload index costs and releases, so the fixture declares
+/// durable rather than inheriting flat's ephemeral default and writing to a
+/// scratch root none of them is asking about.
 fn flat(memory: &Arc<crate::memory::MemoryGovernor>) -> Vindex {
     Vindex::new_with_governor(
         VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(4, QuantKind::F32))),
         0,
         memory.clone(),
     )
+    .with_persistence(super::Persistence::Durable)
 }
 
 /// A skipped fold must remain pending independently of a successful file write.
@@ -576,5 +581,47 @@ async fn a_pending_fold_is_not_adopted_after_a_write_overtakes_its_file() {
         crate::payload::Filter::Eq("tag".into(), Value::Int(7)).evaluate(&g.payload),
         vec![1],
         "the row the candidate did describe must survive too"
+    );
+}
+
+/// The governor does not know what persistence is, and must not learn.
+///
+/// An ephemeral index holds its rows in the same RAM as a durable one, so
+/// admission is the same question with the same answer. Pinned here because
+/// the cheap mistake is the one this release has already made twice - a
+/// check that asks what KIND of index it is looking at - and memory is the
+/// worst place to make it: the way out would be "write to a flat index to
+/// escape the budget", which is an OOM with extra steps.
+#[tokio::test]
+async fn admission_does_not_care_whether_the_index_survives_a_restart() {
+    const CHUNK: u64 = 8 * 1024 * 1024;
+    let mut refusals = Vec::new();
+    for persistence in [super::Persistence::Durable, super::Persistence::Ephemeral] {
+        let memory = governor(CHUNK);
+        let mut idx = Vindex::new_with_governor(
+            VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(4, QuantKind::F32))),
+            0,
+            memory.clone(),
+        )
+        .with_persistence(persistence);
+        // The vectors take the budget; the payload then has nowhere to go,
+        // so the whole admission is refused and neither half is kept.
+        let refused = idx
+            .reserve_write_memory(&memory, CHUNK, Some(CHUNK))
+            .is_err();
+        refusals.push((persistence, refused, memory.reserved_bytes()));
+    }
+    assert_eq!(
+        refusals[0].1, refusals[1].1,
+        "admission answered differently for the same request: {refusals:?}"
+    );
+    assert!(
+        refusals[0].1,
+        "the fixture admitted the write, so it tested nothing: {refusals:?}"
+    );
+    assert_eq!(
+        (refusals[0].2, refusals[1].2),
+        (0, 0),
+        "a refused admission left a reservation behind: {refusals:?}"
     );
 }

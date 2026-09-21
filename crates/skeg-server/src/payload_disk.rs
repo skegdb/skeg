@@ -840,6 +840,46 @@ mod tests {
         assert!(vdir.join(super::FILE).is_file());
     }
 
+    /// The header's two gates are independent, and this is the stamp's.
+    ///
+    /// The generation says WHICH INDEX the file belongs to; the stamp says
+    /// which log position it describes. A file left over from the same
+    /// incarnation but an older position is the dangerous shape the
+    /// generation cannot catch: same index, postings that predate writes the
+    /// log already carries. Checked on its own, with the generation held
+    /// fixed, so removing the stamp comparison cannot hide behind the
+    /// generation one.
+    #[test]
+    fn a_file_is_refused_under_a_log_position_it_does_not_describe() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vdir = tmp.path().join("vindex-stamp");
+        let all_ids = [1u64, 2, 3];
+        let values = BTreeMap::from([(Value::Keyword("v".into()), vec![1u64, 2, 3])]);
+        write(
+            &vdir,
+            STAMP,
+            GEN,
+            &all_ids,
+            values.iter().map(|(v, ids)| ("tag", v, ids.as_slice())),
+        )
+        .expect("write");
+
+        assert!(
+            DiskPostings::open(&vdir, STAMP, GEN).is_some(),
+            "the file must open at the position it was written for, or a \
+             refusal below would prove nothing"
+        );
+        // Same index, same file, a log that has moved on. Both halves of the
+        // stamp are tried: a comparison of only one would pass the other.
+        let (hwm, offset) = STAMP;
+        for moved in [(hwm, offset + 1), (hwm + 1, offset)] {
+            assert!(
+                DiskPostings::open(&vdir, moved, GEN).is_none(),
+                "a file describing {STAMP:?} was accepted for {moved:?}"
+            );
+        }
+    }
+
     /// `mapped_len` is the whole file, and `directory_heap_bytes` grows with
     /// the field/value text, not with how many ids each posting holds - the
     /// directory's cost is what it NAMES, the postings' cost is mapped and

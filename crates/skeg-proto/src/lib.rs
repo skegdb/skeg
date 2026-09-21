@@ -35,8 +35,8 @@ pub use response::{
 pub use vector::{
     NativeVectorKindV2, bytes_to_f32_vec, decode_vindex_create_payload, decode_vname_id_payload,
     decode_vname_payload, decode_vsearch_payload, decode_vsearch_response, decode_vset_payload,
-    encode_ok_vsearch, encode_vdel, encode_vget, encode_vindex_create, encode_vindex_drop,
-    encode_vindex_list, encode_vsearch, encode_vset, f32_vec_to_bytes,
+    encode_ok_vsearch, encode_vdel, encode_vget, encode_vindex_create_v1, encode_vindex_create_v2,
+    encode_vindex_drop, encode_vindex_list, encode_vsearch, encode_vset, f32_vec_to_bytes,
 };
 
 /// Parse errors for frame decoding.
