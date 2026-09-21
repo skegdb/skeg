@@ -142,9 +142,9 @@ them green until a client started looping.
 
 | suite | result |
 |---|---|
-| `resp3-cases.jsonl`, profile `anon` | 151/151 pass (2026-09-20) |
+| `resp3-cases.jsonl`, profile `anon` | 161/161 pass (2026-09-21) |
 | `resp3-cases.jsonl`, profiles `tenant` / `admin` | 12 cases, **unvalidated** |
-| `native-cases.jsonl` | 66/66 pass (2026-09-20) |
+| `native-cases.jsonl` | 74/74 pass (2026-09-21) |
 
 **Unvalidated profiles**: `tenant` and `admin` need an `auth.kdb`, and nothing
 ships a CLI that creates one (users are added only through the Rust `AuthStore`

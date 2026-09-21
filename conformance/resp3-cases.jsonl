@@ -4,7 +4,7 @@
 {"id": "hello.v2", "cmd": ["HELLO", "2"], "want": {"array_len": 14}}
 {"id": "hello.setname", "cmd": ["HELLO", "3", "SETNAME", "cfconn"], "want": {"map_field": {"proto": 3}}}
 {"id": "hello.v3.skeg", "cmd": ["HELLO", "3"], "want": {"map_has": ["skeg"]}, "note": "the capabilities map rides in HELLO 3 under one namespaced key; RESP2 HELLO carries none (hello.v2 stays 14 elements)"}
-{"id": "capabilities.keys", "cmd": ["SKEG.CAPABILITIES"], "want": {"map_has": ["server", "version", "wire", "resp_versions", "kinds", "kind_constraints", "create_default_kind", "backends", "features", "limits", "access_mode", "auth"]}, "note": "a contract: keys never disappear or change type; the server only adds; a client ignores what it does not know"}
+{"id": "capabilities.keys", "cmd": ["SKEG.CAPABILITIES"], "want": {"map_has": ["server", "version", "wire", "resp_versions", "kinds", "kind_constraints", "create_default_kind", "backends", "persistence", "features", "limits", "access_mode", "auth"]}, "note": "a contract: keys never disappear or change type; the server only adds; a client ignores what it does not know"}
 {"id": "capabilities.kinds", "cmd": ["SKEG.CAPABILITIES"], "want": {"map_field": {"server": "skeg", "wire": "resp", "create_default_kind": "tq2", "access_mode": "read-write"}}}
 {"id": "hello.bad.protover", "cmd": ["HELLO", "5"], "want": {"error_contains": "invalid protover, expected 2 or 3"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "ping.msg", "cmd": ["PING", "cf-hi"], "want": {"bulk": "cf-hi"}}
@@ -100,6 +100,16 @@
 {"id": "vindex.create.ephemeral.disk.is.refused", "cmd": ["SKEG.VINDEX.CREATE", "cfkwed", "8", "BACKEND", "disk", "PERSISTENCE", "ephemeral"], "want": {"error_contains": "not offered"}}
 {"id": "vindex.create.unknown.persistence.is.refused", "cmd": ["SKEG.VINDEX.CREATE", "cfkwup", "8", "BACKEND", "flat", "PERSISTENCE", "sometimes"], "want": {"error_contains": "persistence"}}
 {"id": "vindex.info.reports.persistence.beside.the.backend", "cmd": ["SKEG.VINDEX.INFO", "cfidxdef"], "want": {"map_field": {"backend": "flat", "persistence": "ephemeral"}}, "note": "two properties, said separately: a client never has to infer durability from the search backend."}
+{"id": "lifecycle.ephemeral.create", "cmd": ["SKEG.VINDEX.CREATE", "cflife", "8", "BACKEND", "flat", "PERSISTENCE", "ephemeral"], "want": {"simple": "OK"}, "note": "the lifecycle a client can watch from outside: create, use, drop, reuse the name. What a restart does to it cannot be expressed here - one server serves the whole file - and is covered by the engine's own tests."}
+{"id": "lifecycle.ephemeral.is.listed.while.it.lives", "cmd": ["SKEG.VINDEX.LIST"], "want": {"bulk_contains": ["name=cflife"]}}
+{"id": "lifecycle.ephemeral.holds.rows", "cmd": ["SKEG.VSET", "cflife", "1", "b64:AACAPwAAAEAAAEBAAACAQAAAoEAAAMBAAADgQAAAAEE="], "want": {"simple": "OK"}}
+{"id": "lifecycle.ephemeral.reports.its.row", "cmd": ["SKEG.VINDEX.INFO", "cflife"], "want": {"map_field": {"count": 1, "persistence": "ephemeral"}}}
+{"id": "lifecycle.ephemeral.ifnotexists.is.a.noop", "cmd": ["SKEG.VINDEX.CREATE", "cflife", "8", "BACKEND", "flat", "PERSISTENCE", "ephemeral", "IFNOTEXISTS"], "want": {"simple": "OK"}, "note": "same index, same answer: IFNOTEXISTS compares persistence too, so this would be an error if the server read the existing index as durable."}
+{"id": "lifecycle.ephemeral.drop", "cmd": ["SKEG.VINDEX.DROP", "cflife"], "want": {"simple": "OK"}}
+{"id": "lifecycle.ephemeral.is.gone.after.drop", "cmd": ["SKEG.VINDEX.INFO", "cflife"], "want": {"error_contains": "not found"}}
+{"id": "lifecycle.ephemeral.name.is.reusable", "cmd": ["SKEG.VINDEX.CREATE", "cflife", "8", "BACKEND", "flat", "PERSISTENCE", "ephemeral"], "want": {"simple": "OK"}}
+{"id": "lifecycle.ephemeral.successor.inherits.no.rows", "cmd": ["SKEG.VINDEX.INFO", "cflife"], "want": {"map_field": {"count": 0}}, "note": "the successor is a new index that happens to share a name: a count of 1 here would mean it adopted the dead one's rows."}
+{"id": "lifecycle.ephemeral.cleanup", "cmd": ["SKEG.VINDEX.DROP", "cflife"], "want": {"simple": "OK"}}
 {"id": "vindex.name.rejects.tenant.separator", "cmd": ["SKEG.VINDEX.CREATE", "a::b", "8", "int8", "disk"], "want": {"error_contains": "must not contain '::'"}}
 {"id": "vindex.name.rejects.a.crafted.tenant.scope", "cmd": ["SKEG.VINDEX.CREATE", "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a::x", "8", "int8", "disk"], "want": {"error_contains": "must not contain '::'"}, "note": "the shape that matters: a name spelling another tenant's 32-hex scope key. The tenant is derived from the key by ERASE TENANT and by the payload warm-up, so a client must not be able to write one."}
 {"id": "vindex.name.rejects.traversal", "cmd": ["SKEG.VINDEX.CREATE", "../escape", "8", "int8", "disk"], "want": {"error_contains": "[A-Za-z0-9._-] only"}}
