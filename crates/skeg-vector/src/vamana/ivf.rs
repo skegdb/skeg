@@ -11,7 +11,7 @@ use std::io;
 use crate::ivf_router::IvfRouter;
 
 use super::format::{ATTR_FILE, IVF_FILE};
-use super::{DiskVamanaIndex, FinishOutcome, FinishResult, IvfBuilt, IvfJob};
+use super::{DiskVamanaIndex, FinishOutcome, FinishResult, IvfBuilt, IvfJob, Segment};
 
 impl DiskVamanaIndex {
     /// True if this index is large enough to benefit from a routed filtered
@@ -108,6 +108,27 @@ impl DiskVamanaIndex {
         })
     }
 
+    /// Take a rebuilt base, and with it everything that described the OLD
+    /// one.
+    ///
+    /// The IVF router holds one cell id per base row and the attribute column
+    /// one value per base row: both are indexed BY ROW, so a base whose rows
+    /// were rebuilt, reordered or removed leaves them describing positions
+    /// that now mean something else. The failure is not a crash, it is a
+    /// filtered search answering about other rows - `refresh_zonemap` only
+    /// compares LENGTHS, so a rebuild that happens to keep the row count
+    /// would pair the new base with the old column and look healthy.
+    ///
+    /// Every path that installs a base goes through here, which is the point:
+    /// a third one added later gets the invalidation by construction instead
+    /// of having to remember it. `a_base_swap_always_invalidates_what_indexes_it`
+    /// is the sentinel that says so.
+    pub(super) fn adopt_base(&mut self, base: Segment) {
+        self.base = base;
+        self.ivf = None;
+        self.attr = None;
+    }
+
     /// Load the persisted IVF router, if present + consistent with the base.
     /// Best-effort: a missing / stale sidecar just leaves the router unbuilt.
     pub(super) fn load_ivf(&mut self) {
@@ -174,5 +195,96 @@ impl DiskVamanaIndex {
         self.attr = Some(attr.to_vec());
         self.refresh_zonemap();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{DiskVamanaIndex, VamanaConfig, VamanaIndex};
+
+    /// A base and the two things that index it BY ROW, so a swap has
+    /// something to invalidate.
+    fn index_with_row_indexed_state(dir: &std::path::Path, n: usize) -> DiskVamanaIndex {
+        let dim = 8;
+        let vectors: Vec<f32> = (0..n * dim).map(|i| (i % 97) as f32 / 97.0).collect();
+        let ids: Vec<u64> = (0..n as u64).collect();
+        VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default())
+            .save(dir)
+            .unwrap();
+        let mut idx = DiskVamanaIndex::open(dir).unwrap();
+        let attr: Vec<u64> = (0..n as u64).collect();
+        idx.set_attr(&attr).unwrap();
+        idx.build_ivf(4, 2).unwrap().expect_clean();
+        assert!(
+            idx.ivf.is_some() && idx.attr.is_some(),
+            "the fixture built neither, so an invalidation would prove nothing"
+        );
+        idx
+    }
+
+    /// The invariant, stated where it can be checked: a base swap takes the
+    /// router and the attribute column with it.
+    ///
+    /// Both are indexed by base row. A rebuilt base means those positions
+    /// describe other rows, and the damage is a filtered search answering
+    /// about the wrong ones - not a crash. `refresh_zonemap` compares only
+    /// LENGTHS, so a rebuild that kept the row count would pair the new base
+    /// with the old column and look healthy.
+    #[test]
+    fn a_base_swap_always_invalidates_what_indexes_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = index_with_row_indexed_state(tmp.path(), 64);
+        // A second, independent read of the same base: what a rebuild hands
+        // over, without needing a rebuild to produce it.
+        let (base, _, _) =
+            super::super::open_segment(tmp.path(), crate::QuantKind::Int8, false, false, false)
+                .unwrap();
+        idx.adopt_base(base);
+        assert!(idx.ivf.is_none(), "the router survived a base swap");
+        assert!(
+            idx.attr.is_none(),
+            "the attribute column survived a base swap"
+        );
+    }
+
+    /// The textual half of the same guarantee: one assignment, inside the
+    /// helper. A sentinel over the source rather than over behaviour, because
+    /// what it guards is a path that does not exist yet - the third one
+    /// someone adds, which would compile and pass every test while leaving an
+    /// index describing rows it no longer has.
+    #[test]
+    fn nothing_else_installs_a_base() {
+        // Built at runtime: written out, the pattern would appear in this
+        // test's own source and the sentinel would count itself.
+        let needle = format!("self.{} = ", "base");
+        let mut found = Vec::new();
+        for file in ["lsm.rs", "ivf.rs", "mod.rs", "search.rs"] {
+            // `file!()` is workspace-relative and the test runs from the
+            // crate root, so the manifest directory is what resolves.
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/vamana")
+                .join(file);
+            let Ok(src) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for (n, line) in src.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains(&needle) {
+                    found.push(format!("{file}:{}", n + 1));
+                }
+            }
+        }
+        assert_eq!(
+            found.len(),
+            1,
+            "a base is installed in {} places; every one of them must invalidate \
+             the router and the attribute column, which is what `adopt_base` is \
+             for: {found:?}",
+            found.len()
+        );
+        assert!(
+            found[0].starts_with("ivf.rs"),
+            "the one assignment must be the helper's: {found:?}"
+        );
     }
 }

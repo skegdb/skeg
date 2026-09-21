@@ -616,7 +616,7 @@ impl DiskVamanaIndex {
         // handle and the previous WAL are both still the right ones. Reopening
         // the path by name afterwards was the version of this that could grab
         // a different inode than the one the rewrite had installed.
-        self.base = built.base;
+        self.adopt_base(built.base);
         self.delta.clear();
         self.delta_ver.clear();
         self.payload_refs.clear();
@@ -650,7 +650,6 @@ impl DiskVamanaIndex {
         // rewrites the file and it sets the format itself, on the only path
         // where the file really did change.
         *self.tq1 = Default::default();
-        self.ivf = None;
         self.replay_wal_ops(suffix_ops);
         Ok(match cleanup_error {
             Some(e) => FinishOutcome::CommittedCleanupFailed(e),
@@ -1326,8 +1325,7 @@ impl DiskVamanaIndex {
         // The patch reordered base rows: drop the stale router sidecar.
         let _ = std::fs::remove_file(dir.join(IVF_FILE));
         install_base_generation(&dir, &built.tmp)?;
-        self.base = new_base;
-        self.ivf = None;
+        self.adopt_base(new_base);
         // Drop tombstones that no longer cover anything (their only copy was a
         // base row we just removed); the WAL still carries them for a restart,
         // and the next consolidate clears them for good. Keeps the live filter

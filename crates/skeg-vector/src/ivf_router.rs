@@ -171,14 +171,36 @@ impl IvfRouter {
                 (cosine_f32(query, ce), c)
             })
             .collect();
-        cells.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        // Gather members from nearest S-cells until the budget is met.
-        let mut out: Vec<u64> = Vec::with_capacity(budget + s.len() / self.n_cells.max(1));
+        // Score descending, then cell id ascending. Without the second key
+        // two equidistant cells are ordered by whatever `sort_unstable`
+        // happened to do with rows a hash map happened to hand over in some
+        // order, and the shortlist - hence the answer - changes between runs
+        // on identical input. A tie has no right answer; it has to have a
+        // FIXED one.
+        cells.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Gather members from the nearest S-cells, up to the budget and no
+        // further. The budget is a CEILING, not a checkpoint: taking a whole
+        // cell and then testing the total lets one cell decide the answer's
+        // size, and a cell of ten thousand rows against a budget of a hundred
+        // hands the caller ten thousand to proxy-score and rerank. Every row
+        // past the ceiling is work the caller did not ask for, and a recall
+        // measured under it is a measure of some other budget.
+        //
+        // Within a cell the rows are not ranked - the ranking is over cells -
+        // so the cut keeps the order `s` ARRIVED IN. That is the caller's
+        // order, not a property this router imposes: the contract above asks
+        // for a sorted `s`, and a caller that passes one gets the lowest ids
+        // of the cell. Either way the function is deterministic in its
+        // inputs, which is what the shortlist has to be.
+        let mut out: Vec<u64> = Vec::with_capacity(budget);
         for (_, c) in cells {
-            out.extend_from_slice(&by_cell[&c]);
-            if out.len() >= budget {
+            let room = budget - out.len();
+            let members = &by_cell[&c];
+            if members.len() >= room {
+                out.extend_from_slice(&members[..room]);
                 break;
             }
+            out.extend_from_slice(members);
         }
         out
     }
@@ -261,13 +283,26 @@ impl IvfRouter {
             let ce = &self.centroids[c * self.dim..c * self.dim + self.dim];
             cells.push((cosine_f32(query, ce), c, covered));
         }
-        cells.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let mut out: Vec<u64> = Vec::with_capacity(budget + 64);
+        // Total order, as in `probe`: score, then cell id.
+        cells.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        // The same ceiling, and the same reason. A fully covered cell is
+        // where it was lost: its members were taken wholesale, so one cell
+        // could return far more rows than the caller budgeted for.
+        let mut out: Vec<u64> = Vec::with_capacity(budget);
         for (_, c, covered) in cells {
+            let room = budget - out.len();
             if covered {
-                out.extend_from_slice(&z.members[c]);
+                let members = &z.members[c];
+                if members.len() >= room {
+                    out.extend_from_slice(&members[..room]);
+                    break;
+                }
+                out.extend_from_slice(members);
             } else {
                 for &row in &z.members[c] {
+                    if out.len() == budget {
+                        break;
+                    }
                     if (lo..=hi).contains(&attr[row as usize]) {
                         out.push(row);
                     }
@@ -354,6 +389,18 @@ impl IvfRouter {
         // Reject a corrupt-but-right-length sidecar whose assignments point past
         // the centroid table (would OOB-panic in `probe`).
         if cell_of.iter().any(|&c| c as usize >= n_cells) {
+            return None;
+        }
+        // A centroid that is not a finite number degrades the probe in
+        // silence. `probe` ranks the cells holding the matches by cosine and
+        // sorts descending with `total_cmp`, which orders NaN ABOVE every
+        // real score: the poisoned cell is visited FIRST and spends the
+        // budget, so the cells actually nearest the query never get read and
+        // their rows fall out of the shortlist. The search answers with rows
+        // chosen by the damage instead of by the distance, and nothing
+        // reports it. Refused here, for the same reason the placement router
+        // refuses it: a file can be intact and still be unusable.
+        if !centroids.iter().all(|c| c.is_finite()) {
             return None;
         }
         Some(IvfRouter {
@@ -461,5 +508,237 @@ mod tests {
         assert!((est as i64 - 500).abs() <= 50, "estimate {est} ~ 500");
         // Empty on a range outside the domain.
         assert_eq!(ivf.probe_range(&query, 5000, 6000, &attr, 100).len(), 0);
+    }
+
+    /// A sidecar whose centroids are not numbers is refused, not adopted.
+    ///
+    /// Nothing here is corrupt in the usual sense: the length is right and
+    /// every id is in range. What is wrong is arithmetic. `probe` sorts the
+    /// candidate cells DESCENDING with `total_cmp`, which orders NaN above
+    /// every real score, so a poisoned cell is read first and spends the
+    /// budget while the cells nearest the query go unread - a filtered
+    /// search answering by the damage instead of by distance. Silent
+    /// degradation is the whole reason to check.
+    #[test]
+    fn a_router_with_non_finite_centroids_is_refused() {
+        let dim = 4;
+        let n = 32u32;
+        let data: Vec<f32> = (0..n as usize * dim).map(|i| (i % 13) as f32).collect();
+        let r = IvfRouter::build(&data, n, dim, 4, 2);
+        let good = r.to_bytes();
+        assert!(
+            IvfRouter::from_bytes(&good).is_some(),
+            "the fixture must load"
+        );
+
+        for (case, bad) in [
+            ("NaN", f32::NAN),
+            ("+inf", f32::INFINITY),
+            ("-inf", f32::NEG_INFINITY),
+        ] {
+            for at in [0usize, 7, 15] {
+                let mut bytes = good.clone();
+                let off = 12 + at * 4;
+                bytes[off..off + 4].copy_from_slice(&bad.to_le_bytes());
+                assert!(
+                    IvfRouter::from_bytes(&bytes).is_none(),
+                    "{case} at centroid word {at} was accepted"
+                );
+            }
+        }
+    }
+
+    /// What the refusal above prevents, on a router poisoned in memory: the
+    /// rows the query is actually near stop being returned.
+    ///
+    /// The cells are ranked by cosine and sorted descending with `total_cmp`,
+    /// which places NaN above every real score - so the damaged cell is read
+    /// first, spends the budget, and the nearest cells are never reached.
+    /// The answer is then chosen by the damage rather than by distance. The
+    /// loader cannot catch a router poisoned after it was built, so this says
+    /// what the file check is worth, as a fact about the probe.
+    #[test]
+    fn a_nan_centroid_hides_the_rows_it_holds() {
+        let dim = 4;
+        let n = 64u32;
+        let data: Vec<f32> = (0..n as usize * dim)
+            .map(|i| ((i * 7) % 29) as f32 / 29.0)
+            .collect();
+        let mut r = IvfRouter::build(&data, n, dim, 4, 3);
+        let s: Vec<u64> = (0..u64::from(n)).collect();
+        let q = vec![0.5f32; dim];
+        let before = r.probe(&q, &s, 8);
+        // Poison a cell the query is NOT nearest to: the one that wins today
+        // would win either way, and proves nothing.
+        let nearest = r.cell_of[before[0] as usize];
+        let victim = (0..r.n_cells)
+            .find(|&cell| cell as u32 != nearest && r.cell_of.iter().any(|&c| c as usize == cell))
+            .expect("a second populated cell");
+        for j in 0..dim {
+            r.centroids[victim * dim + j] = f32::NAN;
+        }
+        let after = r.probe(&q, &s, 8);
+        let lost: Vec<u64> = before
+            .iter()
+            .copied()
+            .filter(|id| !after.contains(id))
+            .collect();
+        assert!(
+            !lost.is_empty(),
+            "a cell ranked by NaN did not displace the nearest one: before \
+             {before:?}, after {after:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|&id| r.cell_of[id as usize] as usize == victim),
+            "the damaged cell was not the one that took the budget"
+        );
+    }
+
+    /// A router whose first cell is larger than any budget a caller would
+    /// pass: one cell holds every row, so "stop once the budget is met"
+    /// and "never exceed the budget" are two different rules and this tells
+    /// them apart.
+    fn one_big_cell(n: u32, dim: usize) -> IvfRouter {
+        let data: Vec<f32> = (0..n as usize * dim).map(|_| 1.0).collect();
+        IvfRouter::build(&data, n, dim, 1, 1)
+    }
+
+    /// The budget is a ceiling, not a checkpoint.
+    ///
+    /// Gathering a whole cell and THEN testing the total means one cell
+    /// decides the answer's size: a cell of ten thousand rows against a
+    /// budget of a hundred returned ten thousand candidates, every one of
+    /// which the caller then proxy-scores and reranks. The cost lands as
+    /// memory and latency in a caller that asked for a hundred, and any
+    /// recall measured that way is a measure of a budget that was not one.
+    #[test]
+    fn probe_never_returns_more_than_the_budget() {
+        let dim = 4;
+        let n = 500u32;
+        let r = one_big_cell(n, dim);
+        let s: Vec<u64> = (0..u64::from(n)).collect();
+        let q = vec![1.0f32; dim];
+        for budget in [1usize, 7, 100, 499] {
+            let got = r.probe(&q, &s, budget);
+            assert!(
+                got.len() <= budget,
+                "budget {budget} returned {} candidates",
+                got.len()
+            );
+            assert_eq!(
+                got.len(),
+                budget,
+                "a budget under |s| must be spent, not merely respected"
+            );
+        }
+        // A budget at or above |s| is the documented short circuit: all of s.
+        assert_eq!(r.probe(&q, &s, s.len()).len(), s.len());
+        assert_eq!(r.probe(&q, &s, s.len() + 1).len(), s.len());
+        // Zero asks for nothing and gets nothing, without panicking.
+        assert!(r.probe(&q, &s, 0).is_empty());
+    }
+
+    /// The cut inside a cell keeps the caller's order, and the shortlist is
+    /// a function of its inputs.
+    ///
+    /// Cells are ranked by distance; rows inside one are not ranked at all,
+    /// so the cut needs a rule that is arbitrary but FIXED. It is the order
+    /// `s` arrived in - the contract asks for a sorted `s`, and a caller who
+    /// honours it gets the cell's lowest ids. What this pins is the part
+    /// that is the router's to guarantee: same inputs, same answer, whatever
+    /// order they came in.
+    #[test]
+    fn the_cut_inside_a_cell_keeps_the_callers_order() {
+        let dim = 4;
+        let n = 64u32;
+        let r = one_big_cell(n, dim);
+        let q = vec![1.0f32; dim];
+
+        // The documented case: a sorted `s` yields the lowest ids.
+        let sorted: Vec<u64> = (0..u64::from(n)).collect();
+        let got = r.probe(&q, &sorted, 10);
+        assert_eq!(
+            got,
+            (0..10u64).collect::<Vec<_>>(),
+            "a sorted s must give the cell's lowest ids"
+        );
+        assert_eq!(got, r.probe(&q, &sorted, 10), "two calls, two answers");
+
+        // An unsorted `s` is outside the contract, and still deterministic:
+        // the first ten as given, not ten chosen by a hash map.
+        let backwards: Vec<u64> = (0..u64::from(n)).rev().collect();
+        let got = r.probe(&q, &backwards, 10);
+        assert_eq!(
+            got,
+            backwards[..10].to_vec(),
+            "the cut must keep the order it was given"
+        );
+        assert_eq!(got, r.probe(&q, &backwards, 10));
+    }
+
+    /// Two cells the query is exactly as far from must still be ranked by
+    /// something. Ties go to the lower cell id.
+    ///
+    /// Without a second key, equal scores are ordered by what
+    /// `sort_unstable` does with keys a hash map produced in its own order:
+    /// the same query on the same data can return a different shortlist
+    /// between runs, and every comparison built on it - recall, coverage, a
+    /// regression gate - measures the hash map as much as the engine.
+    #[test]
+    fn equidistant_cells_are_ranked_by_a_fixed_rule() {
+        let dim = 2;
+        // Mirror images about the query direction: both cells score alike.
+        let mut r = one_big_cell(4, dim);
+        r.n_cells = 2;
+        r.centroids = vec![1.0, 1.0, 1.0, -1.0];
+        r.cell_of = vec![0, 1, 0, 1];
+        let q = vec![1.0f32, 0.0];
+        let s: Vec<u64> = vec![3, 1, 2, 0]; // deliberately not sorted
+        let first = r.probe(&q, &s, 2);
+        assert_eq!(
+            first,
+            vec![2u64, 0],
+            "ties must go to the lower cell id, in the caller's order"
+        );
+        for _ in 0..8 {
+            assert_eq!(r.probe(&q, &s, 2), first, "a tie resolved differently");
+        }
+    }
+
+    /// The range path has the same ceiling, and a fully-covered cell is
+    /// where it used to be lost: its members were taken wholesale before
+    /// anything checked how many there were.
+    #[test]
+    fn probe_range_never_returns_more_than_the_budget() {
+        let dim = 4;
+        let n = 500u32;
+        let mut r = one_big_cell(n, dim);
+        let attr: Vec<u64> = (0..u64::from(n)).collect();
+        r.set_zonemap(&attr);
+        let q = vec![1.0f32; dim];
+        // [0, n) covers the only cell completely.
+        for budget in [1usize, 7, 100] {
+            let got = r.probe_range(&q, 0, u64::from(n), &attr, budget);
+            assert!(
+                got.len() <= budget,
+                "a fully covered cell returned {} rows for budget {budget}",
+                got.len()
+            );
+            assert_eq!(got.len(), budget, "the budget must be spent");
+        }
+        // A straddling range: only some rows qualify, and the ceiling holds.
+        let got = r.probe_range(&q, 0, 49, &attr, 10);
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|&row| attr[row as usize] <= 49));
+        // Nothing asked for, nothing returned; no zone-map, likewise.
+        assert!(r.probe_range(&q, 0, u64::from(n), &attr, 0).is_empty());
+        assert!(
+            one_big_cell(4, dim)
+                .probe_range(&q, 0, 4, &[0, 1, 2, 3], 10)
+                .is_empty(),
+            "without a zone-map the range path has nothing to answer with"
+        );
     }
 }

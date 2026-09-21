@@ -6077,7 +6077,9 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 1).unwrap();
         shards.vindex_create("docs", 8, 1, 1).await.unwrap();
-        let dead = registered_dims(dir.path(), 1).unwrap()["docs"].expect("the registries agree").1;
+        let dead = registered_dims(dir.path(), 1).unwrap()["docs"]
+            .expect("the registries agree")
+            .1;
         let sidecar = crate::router::router_path(dir.path(), "docs");
         crate::router::Router {
             k: 1,
@@ -6094,7 +6096,9 @@ mod tests {
         let survivor = std::fs::read(&sidecar).unwrap();
         shards.vindex_drop("docs", 0).await.unwrap();
         shards.vindex_create("docs", 8, 1, 1).await.unwrap();
-        let successor = registered_dims(dir.path(), 1).unwrap()["docs"].expect("the registries agree").1;
+        let successor = registered_dims(dir.path(), 1).unwrap()["docs"]
+            .expect("the registries agree")
+            .1;
         assert_ne!(successor, dead, "the fixture reused an incarnation");
         std::fs::write(&sidecar, &survivor).unwrap();
         shards.shutdown().await.unwrap();
@@ -6149,7 +6153,9 @@ mod tests {
         }
         shards.reshard("docs", 0.5, 4, 0).await.expect("reshard");
         let trained = shards.router("docs").expect("a router was trained");
-        let generation = registered_dims(dir.path(), 2).unwrap()["docs"].expect("the registries agree").1;
+        let generation = registered_dims(dir.path(), 2).unwrap()["docs"]
+            .expect("the registries agree")
+            .1;
         assert_eq!(
             trained.generation, generation,
             "the sidecar was trained for another incarnation than the index has"
@@ -6229,7 +6235,9 @@ mod tests {
             k: 2,
             dim: 8,
             epoch: 1,
-            generation: registered_dims(dir.path(), 2).unwrap()["docs"].expect("the registries agree").1,
+            generation: registered_dims(dir.path(), 2).unwrap()["docs"]
+                .expect("the registries agree")
+                .1,
             centroids: vec![0.25; 16],
         }
         .save(&crate::router::router_path(dir.path(), "docs"))
