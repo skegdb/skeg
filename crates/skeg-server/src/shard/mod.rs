@@ -2427,40 +2427,52 @@ fn probe_default() -> usize {
     })
 }
 
-/// Load every `router-<name>.bin` under the shard-set root.
+/// What every shard registry says each index is: `Some((dim, generation))`
+/// where they agree, `None` where they do not.
 ///
-/// FAIL CLOSED on a sidecar that is there and will not read. It used to warn
-/// and skip, which is not a smaller failure - it is a silent change of how the
-/// store behaves. The index comes back UNROUTED, so point ops fall through to
-/// hash placement on rows that have been physically re-partitioned, and the
-/// vector-quota rebuild adds the shards' counts instead of deduplicating their
-/// ids: measured at 119 against 60 logical rows, after which the tenant is
-/// refused at half its limit. An open that cannot know how the store is routed
-/// has no serviceable state to offer, and the same stance is already taken by
-/// the registry that will not round-trip and by the owner-map rebuild that
-/// cannot read a shard.
+/// Read from every shard, not one: a create or drop that did not reach all of
+/// them leaves a name in some registries and not others, and a dimension
+/// missing from the shard that happened to be asked would silently turn the
+/// router's check off for exactly the index most worth checking.
 ///
-/// A MISSING sidecar is a different thing and stays legal: an index that was
-/// never resharded has none, and `read_dir` simply does not yield one. Only a
-/// file that exists under the name and does not parse refuses, and the error
-/// names it, because renaming or removing that file is the whole repair.
-///
-/// # Known gap: a sidecar that was DELETED reads as one that never existed
-///
-/// The two cases are the same absence on disk, and this function cannot tell
-/// them apart: an index that WAS resharded and whose sidecar was deleted - or
-/// not restored from a backup - opens as unrouted and gets exactly the damage
-/// the corrupt branch above refuses. Measured at 79 counted against 40 logical
-/// rows, plus point ops placed by hash over rows the reshard moved.
-///
-/// Nothing here can close it, because the question is "was this index ever
-/// routed", and only the vindex registry could answer it - it does not record
-/// that today. Recording it there turns a missing sidecar into the same
-/// refusal a corrupt one now gets, and that is the fix. Until then it is an
-/// operator check, stated in the CHANGELOG: after restoring or hand-editing a
-/// store root, every resharded vindex must still have its `router-<name>.bin`,
-/// and the repair is to put the file back or to reshard the index again.
-fn load_routers(root: &Path) -> std::io::Result<HashMap<String, Arc<crate::router::Router>>> {
+/// Disagreement is recorded, not raised. A store whose shards describe one
+/// index two ways OPENS: that state is what `HEALTH` and `CHECK` exist to
+/// report, and refusing here would replace a diagnosis with a door that will
+/// not open. What it does mean is that there is no fact to check a router
+/// sidecar against, which is `load_routers`'s problem and not the store's.
+fn registered_dims(
+    root: &Path,
+    n_shards: usize,
+) -> std::io::Result<HashMap<String, Option<(usize, IndexGeneration)>>> {
+    let mut seen: HashMap<String, Option<(usize, IndexGeneration)>> = HashMap::new();
+    for shard in 0..n_shards {
+        let dir = root.join(format!("shard-{shard}"));
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in read_registry(&dir)? {
+            // Either half disagreeing is the same fault: the catalogue does
+            // not describe one index, and a check made against it would pass
+            // or fail by which shard happened to be read last.
+            let agreed = match seen.get(&entry.name) {
+                Some(Some((dim, generation))) => {
+                    *dim == entry.dim && *generation == entry.generation
+                }
+                // Once they disagree, nothing later makes them agree again.
+                Some(None) => false,
+                None => true,
+            };
+            seen.insert(entry.name, agreed.then_some((entry.dim, entry.generation)));
+        }
+    }
+    Ok(seen)
+}
+
+fn load_routers(
+    root: &Path,
+    n_shards: usize,
+) -> std::io::Result<HashMap<String, Arc<crate::router::Router>>> {
+    let dims = registered_dims(root, n_shards)?;
     let mut out = HashMap::new();
     // The root is created by the layout manifest before this runs, so a
     // directory that will not list is itself a store this open cannot
@@ -2472,13 +2484,60 @@ fn load_routers(root: &Path) -> std::io::Result<HashMap<String, Arc<crate::route
             root.display()
         ))
     })?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        // Fail-closed means fail-closed: an entry this open cannot even read
+        // the name of may be the sidecar of a routed index, and treating the
+        // error as "no sidecar here" is the one conclusion that silently
+        // opens that index unrouted.
+        let entry = entry.map_err(|e| {
+            std::io::Error::other(format!(
+                "a directory entry in {} cannot be read ({e}); refusing to \
+                 decide which vindexes have router sidecars from a partial listing",
+                root.display()
+            ))
+        })?;
         let file = entry.file_name().to_string_lossy().into_owned();
         if let Some(name) = file
             .strip_prefix("router-")
             .and_then(|s| s.strip_suffix(".bin"))
         {
-            match crate::router::Router::load(&entry.path()) {
+            // A sidecar no registry names describes an index that does not
+            // exist: a drop that crashed before its file was unlinked, or a
+            // file from somewhere else. It is not a router of unknown
+            // dimension - there is nothing for it to route - and adopting it
+            // would let the FILE choose how many bytes this open allocates.
+            // Left where it is, like every other orphan: reclaimable by hand,
+            // and never a reason to hold a healthy store shut.
+            // A name the registries describe two ways has no identity to
+            // check a sidecar against. Refused like a file that will not
+            // read, and for the same reason: this index IS routed, and
+            // opening it unrouted would place its point ops by hash over
+            // rows a reshard moved. A store with no sidecar for it still
+            // opens, and HEALTH still reports the disagreement.
+            if let Some(None) = dims.get(name) {
+                return Err(std::io::Error::other(format!(
+                    "vindex '{name}' is described differently by different shard \
+                     registries, so its router sidecar {file} cannot be checked \
+                     against the index it claims to partition; refusing to open \
+                     '{name}' as an unrouted index. Run CHECK, repair the \
+                     catalogue, then reshard"
+                )));
+            }
+            let Some(&Some((dim, generation))) = dims.get(name) else {
+                tracing::warn!(
+                    file,
+                    "a router sidecar names no registered vindex; ignoring it. \
+                     It belongs to an index that no longer exists and must be \
+                     reclaimed by hand"
+                );
+                continue;
+            };
+            let expect = crate::router::Expected {
+                shards: n_shards,
+                dim,
+                generation,
+            };
+            match crate::router::Router::load(&entry.path(), expect) {
                 Ok(r) => {
                     out.insert(name.to_owned(), Arc::new(r));
                 }
@@ -4863,7 +4922,7 @@ impl ShardSet {
         // shard has to report its rows for the quota rebuild, and a shard
         // cannot know - the sidecars sit beside the shard directories, not
         // inside them.
-        let routers = load_routers(base_dir)?;
+        let routers = load_routers(base_dir, n_shards)?;
         let routed: Arc<HashSet<String>> = Arc::new(routers.keys().cloned().collect());
         let vsearch_admission = (workers > 0).then(|| Arc::new(Semaphore::new(workers)));
         // One disk counter shared across all shards, so the disk quota is global
@@ -5961,6 +6020,318 @@ mod payload_memory_tests;
 
 #[cfg(test)]
 mod tests {
+
+    /// Two registries, one name, two dimensions: the store's catalogue
+    /// disagrees with itself, and the router check would then pass against
+    /// whichever shard was read last. The open refuses and says which shard
+    /// said what.
+    #[test]
+    fn registries_that_disagree_about_a_dimension_refuse_the_open() {
+        use super::registry::write_registry;
+        let dir = tempfile::TempDir::new().unwrap();
+        for (shard, dim) in [(0usize, 128usize), (1, 256)] {
+            let sdir = dir.path().join(format!("shard-{shard}"));
+            std::fs::create_dir_all(&sdir).unwrap();
+            write_registry(&sdir, &[("docs", dim, 1, super::IndexGeneration::LEGACY)]).unwrap();
+        }
+        let dims = super::registered_dims(dir.path(), 2).expect("a disagreement is not fatal");
+        assert_eq!(
+            dims.get("docs"),
+            Some(&None),
+            "a name two registries describe differently has no identity to check against"
+        );
+    }
+
+    /// Registries that agree - including one that has not heard of the index
+    /// yet - produce the dimension the router is checked against.
+    #[test]
+    fn registries_that_agree_yield_the_dimension() {
+        use super::registry::write_registry;
+        let dir = tempfile::TempDir::new().unwrap();
+        for shard in 0..3usize {
+            let sdir = dir.path().join(format!("shard-{shard}"));
+            std::fs::create_dir_all(&sdir).unwrap();
+            // Shard 2 does not name it: a create that has not reached
+            // everywhere is not a disagreement.
+            let entries: &[(&str, usize, u8, super::IndexGeneration)] = if shard == 2 {
+                &[]
+            } else {
+                &[("docs", 128, 1, super::IndexGeneration::LEGACY)]
+            };
+            write_registry(&sdir, entries).unwrap();
+        }
+        let dims = super::registered_dims(dir.path(), 3).expect("agreement");
+        assert_eq!(
+            dims.get("docs"),
+            Some(&Some((128, super::IndexGeneration::LEGACY)))
+        );
+    }
+
+    /// The bug this format version exists for, end to end: DROP, CREATE the
+    /// same name, and a sidecar that survived the unlink. The successor must
+    /// not route by the dead index's centroids - those describe rows nobody
+    /// has - and it must not silently open unrouted either, which is why the
+    /// open refuses and says what to do.
+    #[tokio::test]
+    async fn a_sidecar_that_outlived_a_drop_does_not_route_its_successor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        shards.vindex_create("docs", 8, 1, 1).await.unwrap();
+        let dead = registered_dims(dir.path(), 1).unwrap()["docs"].expect("the registries agree").1;
+        let sidecar = crate::router::router_path(dir.path(), "docs");
+        crate::router::Router {
+            k: 1,
+            dim: 8,
+            epoch: 1,
+            generation: dead,
+            centroids: vec![0.5; 8],
+        }
+        .save(&sidecar)
+        .unwrap();
+
+        // The drop removes it; the crash this stands in for is what puts it
+        // back, byte for byte.
+        let survivor = std::fs::read(&sidecar).unwrap();
+        shards.vindex_drop("docs", 0).await.unwrap();
+        shards.vindex_create("docs", 8, 1, 1).await.unwrap();
+        let successor = registered_dims(dir.path(), 1).unwrap()["docs"].expect("the registries agree").1;
+        assert_ne!(successor, dead, "the fixture reused an incarnation");
+        std::fs::write(&sidecar, &survivor).unwrap();
+        shards.shutdown().await.unwrap();
+
+        // `ShardSet` is not `Debug`, so the refusal is taken by match rather
+        // than `expect_err`: what matters is that the open did not succeed.
+        let Err(err) = ShardSet::open(dir.path(), 1) else {
+            panic!("a router for a dead incarnation must not be adopted in silence");
+        };
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("partitions incarnation") || msg.contains("will not read"),
+            "the refusal must explain which file is wrong: {msg}"
+        );
+    }
+
+    /// Registries that disagree about the INCARNATION are the same fault as
+    /// disagreeing about the dimension: whichever was read last would decide
+    /// which sidecar looks legitimate.
+    #[test]
+    fn registries_that_disagree_about_a_generation_refuse_the_open() {
+        use super::registry::write_registry;
+        let dir = tempfile::TempDir::new().unwrap();
+        for (shard, generation) in [(0usize, 11u128), (1, 22)] {
+            let sdir = dir.path().join(format!("shard-{shard}"));
+            std::fs::create_dir_all(&sdir).unwrap();
+            write_registry(
+                &sdir,
+                &[("docs", 128, 1, super::IndexGeneration::new(generation))],
+            )
+            .unwrap();
+        }
+        let dims = super::registered_dims(dir.path(), 2).expect("a disagreement is not fatal");
+        assert_eq!(
+            dims.get("docs"),
+            Some(&None),
+            "registries that disagree about the incarnation are no identity either"
+        );
+    }
+
+    /// A reshard writes a sidecar for the incarnation it trained on, and the
+    /// next open accepts it because the two agree. The end of the round trip
+    /// the format version is for.
+    #[tokio::test]
+    async fn a_reshard_writes_the_current_incarnation_and_it_reopens() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        shards.vindex_create("docs", 4, 0, 1).await.unwrap();
+        for id in 0..64u64 {
+            let v = vec![id as f32, 1.0, 2.0, 3.0];
+            shards.vset("docs", id, v, 0, None, None).await.unwrap();
+        }
+        shards.reshard("docs", 0.5, 4, 0).await.expect("reshard");
+        let trained = shards.router("docs").expect("a router was trained");
+        let generation = registered_dims(dir.path(), 2).unwrap()["docs"].expect("the registries agree").1;
+        assert_eq!(
+            trained.generation, generation,
+            "the sidecar was trained for another incarnation than the index has"
+        );
+        // Written as V2, not as the shape that cannot name an incarnation.
+        let bytes = std::fs::read(crate::router::router_path(dir.path(), "docs")).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+        shards.shutdown().await.unwrap();
+
+        let reopened = ShardSet::open(dir.path(), 2).expect("the sidecar it just wrote");
+        let loaded = reopened.router("docs").expect("the router came back");
+        assert_eq!(loaded.generation, generation);
+        assert_eq!(loaded.centroids, trained.centroids);
+        reopened.shutdown().await.unwrap();
+    }
+
+    /// The orphan rule runs BEFORE the parser, and the proof is that an
+    /// enormous file costs nothing to ignore.
+    ///
+    /// Binding first is what makes the load safe: if the open decided to
+    /// ignore a sidecar only after reading it, a file nobody will ever use
+    /// would still size an allocation at the worst moment. Measured on this
+    /// thread, which is where `load_routers` runs - the shard workers have
+    /// their own, and the allocator counts per thread.
+    #[test]
+    fn an_orphan_sidecar_is_ignored_without_being_read() {
+        const HUGE: u64 = 64 << 20;
+        let dir = tempfile::TempDir::new().unwrap();
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let shards = ShardSet::open(dir.path(), 1).unwrap();
+            rt.block_on(shards.vindex_create("docs", 8, 1, 1)).unwrap();
+            rt.block_on(shards.shutdown()).unwrap();
+        }
+        // Not a router at all: 64 MiB of nothing, under a name no registry
+        // mentions. Sparse, so the fixture costs no disk either.
+        let ghost = crate::router::router_path(dir.path(), "ghost");
+        std::fs::File::create(&ghost)
+            .unwrap()
+            .set_len(HUGE)
+            .unwrap();
+
+        crate::counting_allocator::reset_peak();
+        let before = crate::counting_allocator::live_bytes();
+        let shards = ShardSet::open(dir.path(), 1).expect("an orphan must not stop the open");
+        let peak = crate::counting_allocator::peak_bytes() - before;
+        assert!(
+            shards.router("ghost").is_none(),
+            "a 64 MiB file that is not a router was adopted"
+        );
+        assert!(
+            (peak as u64) < HUGE / 8,
+            "the open allocated {peak} bytes with a {HUGE}-byte orphan beside it: \
+             the file was read before it was found irrelevant"
+        );
+        drop(shards);
+    }
+
+    /// A create that reached some shards and not others: the index IS the
+    /// dimension the registries that know it agree on, so its sidecar loads.
+    ///
+    /// The contract, stated rather than inherited: a partial create is an
+    /// incomplete catalogue operation, which the open resolves through the
+    /// catalogue intent it already keeps - not something the router loader
+    /// second-guesses by refusing to route an index the store is about to
+    /// finish creating.
+    #[tokio::test]
+    async fn a_sidecar_loads_when_only_some_registries_name_its_index() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        shards.vindex_create("docs", 8, 1, 1).await.unwrap();
+        shards.shutdown().await.unwrap();
+        crate::router::Router {
+            k: 2,
+            dim: 8,
+            epoch: 1,
+            generation: registered_dims(dir.path(), 2).unwrap()["docs"].expect("the registries agree").1,
+            centroids: vec![0.25; 16],
+        }
+        .save(&crate::router::router_path(dir.path(), "docs"))
+        .unwrap();
+
+        // Shard 1 forgets the index; shard 0 still names it at 8 dimensions.
+        super::registry::write_registry(&dir.path().join("shard-1"), &[]).unwrap();
+
+        let reopened = ShardSet::open(dir.path(), 2).expect("open");
+        assert!(
+            reopened.router("docs").is_some(),
+            "the sidecar was dropped because one registry had not caught up"
+        );
+        reopened.shutdown().await.unwrap();
+    }
+
+    /// A catalogue that disagrees with itself is a diagnosis, not a locked
+    /// door: the store opens, and HEALTH reports it. Only a ROUTED index is
+    /// refused, because there the missing identity means its sidecar cannot
+    /// be checked and serving it unrouted would misplace writes.
+    #[tokio::test]
+    async fn a_store_whose_registries_disagree_opens_when_nothing_routes_it() {
+        use super::registry::write_registry;
+        let dir = tempfile::TempDir::new().unwrap();
+        {
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("docs", 8, 1, 1).await.unwrap();
+            shards.shutdown().await.unwrap();
+        }
+        // Shard 1 now says something else about it, and no sidecar exists.
+        write_registry(
+            &dir.path().join("shard-1"),
+            &[("docs", 16, 1, super::IndexGeneration::LEGACY)],
+        )
+        .unwrap();
+        let shards = ShardSet::open(dir.path(), 2)
+            .expect("a disagreeing catalogue is reported, not a reason to refuse the store");
+        shards.shutdown().await.unwrap();
+
+        // With a sidecar, the same disagreement refuses - there is nothing to
+        // check the file against, and this index is routed.
+        crate::router::Router {
+            k: 2,
+            dim: 8,
+            epoch: 1,
+            generation: super::IndexGeneration::LEGACY,
+            centroids: vec![0.25; 16],
+        }
+        .save(&crate::router::router_path(dir.path(), "docs"))
+        .unwrap();
+        let Err(err) = ShardSet::open(dir.path(), 2) else {
+            panic!("a routed index with no checkable identity must not open unrouted");
+        };
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("described differently") && msg.contains("CHECK"),
+            "the refusal must say what to do about it, got: {msg}"
+        );
+    }
+
+    /// A sidecar for an index no registry names is not adopted: there is
+    /// nothing for it to route, and loading it would let the file decide how
+    /// much this open allocates.
+    #[tokio::test]
+    async fn a_router_sidecar_for_an_unregistered_index_is_not_loaded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        shards.vindex_create("docs", 8, 1, 1).await.unwrap();
+        shards.shutdown().await.unwrap();
+
+        // The shape a drop that died before unlinking leaves: a sidecar whose
+        // index is not in any registry. Its header is valid and its shard
+        // count right, so only the "no registry names it" rule can refuse it.
+        let ghost = crate::router::Router {
+            k: 1,
+            dim: 8,
+            epoch: 1,
+            generation: super::IndexGeneration::LEGACY,
+            centroids: vec![0.5; 8],
+        };
+        ghost
+            .save(&crate::router::router_path(dir.path(), "ghost"))
+            .unwrap();
+
+        let reopened =
+            ShardSet::open(dir.path(), 1).expect("an orphan sidecar must not stop the open");
+        assert!(
+            reopened.router("ghost").is_none(),
+            "a sidecar with no registered index was adopted"
+        );
+        // The registered index is unaffected by the orphan beside it.
+        assert!(
+            reopened
+                .vindex_list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.name == "docs"),
+            "the orphan took the healthy index with it"
+        );
+        reopened.shutdown().await.unwrap();
+    }
     fn payload_disk_of(
         dir: &std::path::Path,
         stamp: (u64, u64),

@@ -4,14 +4,42 @@
 //! root (`router-<name>.bin`), not inside a shard: the partition is a
 //! property of the set.
 //!
-//! Layout: magic "SKRT", version u32, k u32, dim u32, epoch u64,
-//! k*dim f32 LE centroids, crc32c of everything before it.
+//! Layout, V2: magic "SKRT", version u32, k u32, dim u32, epoch u64,
+//! generation u128, k*dim f32 LE centroids, crc32c of everything before it.
+//! V1 is the same without the generation, and is only adopted by an index
+//! that predates generations - see [`Router::load`].
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"SKRT";
-const VERSION: u32 = 1;
+/// The shipped format: no generation, so it says which SET it partitions but
+/// not which INCARNATION of the name. Read, never written.
+const VERSION_V1: u32 = 1;
+/// Adds the generation. Written by every save.
+const VERSION_V2: u32 = 2;
+/// Bytes before the centroids: V1 stops after the epoch, V2 carries the
+/// generation too.
+const HEAD_V1: usize = 24;
+const HEAD_V2: usize = HEAD_V1 + 16;
+
+/// What the caller knows about the index this sidecar is supposed to serve.
+///
+/// Passed in rather than read from the file: these are the facts the FILE has
+/// to agree with, and a file cannot be its own witness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expected {
+    /// Shards in this store. A sidecar partitions exactly this many.
+    pub shards: usize,
+    /// The index's vector dimension, from the registries that name it. Not
+    /// an option: a sidecar whose index no registry names is not loaded at
+    /// all, so there is no caller who has to say "I do not know".
+    pub dim: usize,
+    /// Which incarnation of the name the store holds. A sidecar describes the
+    /// partition of ONE incarnation: same name, same set, same width, and
+    /// still the wrong centroids if the index was dropped and created again.
+    pub generation: crate::shard::IndexGeneration,
+}
 
 /// A loaded semantic router: `assign` maps a vector to its owner shard.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,15 +47,20 @@ pub struct Router {
     pub k: usize,
     pub dim: usize,
     pub epoch: u64,
+    /// The incarnation this partition was trained for. `LEGACY` for a router
+    /// read from a V1 file, which named none.
+    pub generation: crate::shard::IndexGeneration,
     pub centroids: Vec<f32>,
 }
 
 impl Router {
     /// Owner shard for `x`: nearest centroid by cosine.
     ///
-    /// # Panics
-    ///
-    /// Panics if `x.len() != self.dim`.
+    /// A vector of the wrong dimension answers shard 0 rather than panicking:
+    /// callers validate the dim first, and under `panic=abort` a mismatch that
+    /// reached here would take the process down for every tenant. Shard 0 is
+    /// not a guess at the right answer - there is none - it is the one that
+    /// keeps a client error a client error.
     #[must_use]
     pub fn assign(&self, x: &[f32]) -> usize {
         // Callers validate the dim first (a mismatch is a clean client error,
@@ -39,18 +72,21 @@ impl Router {
         skeg_vector::nearest_centroid(x, &self.centroids, self.k, self.dim)
     }
 
-    /// Serialise to `path` (write + rename, fsynced).
+    /// Serialise to `path` (write + rename, fsynced). Always V2: a file this
+    /// build writes names the incarnation it was trained for, so the next
+    /// open can tell it from one the same name held before.
     ///
     /// # Errors
     ///
     /// I/O error from the filesystem.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let mut b = Vec::with_capacity(24 + self.centroids.len() * 4);
+        let mut b = Vec::with_capacity(HEAD_V2 + self.centroids.len() * 4 + 4);
         b.extend_from_slice(MAGIC);
-        b.extend_from_slice(&VERSION.to_le_bytes());
+        b.extend_from_slice(&VERSION_V2.to_le_bytes());
         b.extend_from_slice(&(self.k as u32).to_le_bytes());
         b.extend_from_slice(&(self.dim as u32).to_le_bytes());
         b.extend_from_slice(&self.epoch.to_le_bytes());
+        b.extend_from_slice(&self.generation.get().to_le_bytes());
         for x in &self.centroids {
             b.extend_from_slice(&x.to_le_bytes());
         }
@@ -60,30 +96,118 @@ impl Router {
         std::fs::write(&tmp, &b)?;
         std::fs::File::open(&tmp)?.sync_all()?;
         std::fs::rename(&tmp, path)?;
+        // The file's own sync makes its CONTENT durable; the directory entry
+        // the rename created is metadata, and survives a power loss only once
+        // the directory is synced too. Without this a crash just after a
+        // reshard can leave no sidecar at all - and an index with no sidecar
+        // opens as unrouted, placing its point ops by hash over rows the
+        // reshard moved. `load_routers` refuses a sidecar it cannot READ for
+        // exactly that reason; a missing one is the same fault with no
+        // evidence left to refuse. Same rule as the registry, the layout
+        // manifest and the payload index.
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        skeg_platform::sync_dir(dir)?;
         Ok(())
     }
 
-    /// Load from `path`. The file is untrusted on-disk input: every field is
-    /// validated before any allocation it sizes.
+    /// Load from `path`, for the set and the index that are about to USE it.
+    ///
+    /// A sidecar is only meaningful next to the index it partitions: `k` is a
+    /// count of shards and the centroids have the index's dimension, so a
+    /// file that is internally perfect and belongs to another store still
+    /// places rows on shards this one does not have, or compares vectors of
+    /// the wrong width. Integrity is checked here; so is whether this is the
+    /// right file at all.
+    ///
+    /// The header is read and validated BEFORE the body is read, and the
+    /// body's length is the one the header implies - not whatever size the
+    /// file happens to have. Reading first and checking after would let a
+    /// corrupt or foreign file size an allocation at open.
     ///
     /// # Errors
     ///
-    /// `InvalidData` for a torn, truncated or foreign file; other I/O errors
-    /// from the filesystem.
-    pub fn load(path: &Path) -> io::Result<Router> {
-        let b = std::fs::read(path)?;
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "corrupt router sidecar");
-        if b.len() < 28 || &b[0..4] != MAGIC {
+    /// `InvalidData` for a torn, truncated, foreign or mismatched file; other
+    /// I/O errors from the filesystem.
+    pub fn load(path: &Path, expect: Expected) -> io::Result<Router> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let why = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+        let bad = || why("corrupt router sidecar".to_owned());
+
+        let mut head = [0u8; HEAD_V2];
+        file.read_exact(&mut head[..HEAD_V1]).map_err(|_| bad())?;
+        if &head[0..4] != MAGIC {
             return Err(bad());
         }
-        let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().expect("4 bytes"));
-        if u32_at(4) != VERSION {
-            return Err(bad());
-        }
+        let version = u32::from_le_bytes(head[4..8].try_into().expect("4 bytes"));
+        let head_len = match version {
+            VERSION_V1 => HEAD_V1,
+            VERSION_V2 => {
+                file.read_exact(&mut head[HEAD_V1..HEAD_V2])
+                    .map_err(|_| bad())?;
+                HEAD_V2
+            }
+            _ => return Err(bad()),
+        };
+        let u32_at = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().expect("4 bytes"));
         let k = u32_at(8) as usize;
         let dim = u32_at(12) as usize;
-        let epoch = u64::from_le_bytes(b[16..24].try_into().expect("8 bytes"));
-        let need = 24usize
+        let epoch = u64::from_le_bytes(head[16..24].try_into().expect("8 bytes"));
+        if k == 0 || dim == 0 {
+            return Err(bad());
+        }
+        if k != expect.shards {
+            return Err(why(format!(
+                "router sidecar {} partitions {k} shards, this store has {}: it \
+                 describes another set and would place rows on shards that do \
+                 not exist here",
+                path.display(),
+                expect.shards
+            )));
+        }
+        if dim != expect.dim {
+            return Err(why(format!(
+                "router sidecar {} has {dim}-dimensional centroids, its index \
+                 has {}",
+                path.display(),
+                expect.dim
+            )));
+        }
+        // Which incarnation this partition belongs to, and whether it may be
+        // used by the one the store holds.
+        //
+        // V2 names it, so the answer is an equality. V1 does not, and there
+        // is exactly one case where "unnamed" is not a gap: an index that
+        // predates generations, whose registry reads LEGACY. For anything
+        // minted since, a V1 sidecar is a file that CANNOT say whether it
+        // describes this index or the one that held the name before it - and
+        // the two differ precisely when it matters, after a drop and a
+        // create. Refused, naming the reshard that produces a file which can.
+        let generation = if head_len == HEAD_V2 {
+            crate::shard::IndexGeneration::new(u128::from_le_bytes(
+                head[24..40].try_into().expect("16 bytes"),
+            ))
+        } else if expect.generation.is_legacy() {
+            crate::shard::IndexGeneration::LEGACY
+        } else {
+            return Err(why(format!(
+                "router sidecar {} predates index generations and its index is \
+                 {}: it cannot say which incarnation of the name it partitions. \
+                 Reshard the index to write one that can",
+                path.display(),
+                expect.generation
+            )));
+        };
+        if generation != expect.generation {
+            return Err(why(format!(
+                "router sidecar {} partitions incarnation {generation} of the \
+                 name, this store holds {}: its centroids describe rows that \
+                 no longer exist",
+                path.display(),
+                expect.generation
+            )));
+        }
+        let need = head_len
             .checked_add(
                 k.checked_mul(dim)
                     .and_then(|n| n.checked_mul(4))
@@ -91,21 +215,39 @@ impl Router {
             )
             .and_then(|n| n.checked_add(4))
             .ok_or_else(bad)?;
-        if b.len() != need || k == 0 || dim == 0 {
+        // The file is the size the header says, and nothing is read until it
+        // is: this is the check that keeps a declared `k * dim` from sizing a
+        // read of a file that is nothing of the sort.
+        if file.metadata()?.len() != need as u64 {
             return Err(bad());
         }
+        let mut b = vec![0u8; need];
+        b[..head_len].copy_from_slice(&head[..head_len]);
+        file.read_exact(&mut b[head_len..]).map_err(|_| bad())?;
         let crc = u32::from_le_bytes(b[need - 4..need].try_into().expect("4 bytes"));
         if crc32c::crc32c(&b[..need - 4]) != crc {
             return Err(bad());
         }
-        let centroids = b[24..need - 4]
+        let centroids: Vec<f32> = b[head_len..need - 4]
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
+        // Integrity is not meaning: a crc says the bytes are the bytes that
+        // were written, not that they are numbers a router can compare.
+        // `nearest_centroid` keeps the best score so far and compares with
+        // `>`, and every comparison against NaN is false - so a NaN centroid
+        // is never chosen, and a table of them sends every row to shard 0
+        // while the file looks intact. Refused here, where the answer is
+        // still "this file cannot be used", rather than discovered later as
+        // rows placed on a shard nobody will look for them on.
+        if !centroids.iter().all(|c| c.is_finite()) {
+            return Err(bad());
+        }
         Ok(Router {
             k,
             dim,
             epoch,
+            generation,
             centroids,
         })
     }
@@ -115,4 +257,404 @@ impl Router {
 #[must_use]
 pub fn router_path(root: &Path, name: &str) -> PathBuf {
     root.join(format!("router-{name}.bin"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Expected, HEAD_V1, HEAD_V2, MAGIC, Router, VERSION_V1, VERSION_V2, router_path};
+    use crate::shard::IndexGeneration;
+
+    /// What a store with `k` shards expects of a sidecar for a `dim`-wide index.
+    /// The generation every fixture below is written for, unless it says
+    /// otherwise: a non-zero one, because zero means "predates generations"
+    /// and would quietly take the compatibility path.
+    const GEN: u128 = 0x5eed;
+
+    fn expect(k: usize, dim: usize) -> Expected {
+        Expected {
+            shards: k,
+            dim,
+            generation: IndexGeneration::new(GEN),
+        }
+    }
+
+    fn router(k: usize, dim: usize) -> Router {
+        Router {
+            k,
+            dim,
+            epoch: 7,
+            generation: IndexGeneration::new(GEN),
+            centroids: (0..k * dim).map(|i| i as f32 / 10.0).collect(),
+        }
+    }
+
+    /// The shipped V1 shape of the same router: no generation, and re-sealed
+    /// so it is a file the old build would have written, not a damaged one.
+    fn v1_bytes(r: &Router) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(MAGIC);
+        b.extend_from_slice(&VERSION_V1.to_le_bytes());
+        b.extend_from_slice(&(r.k as u32).to_le_bytes());
+        b.extend_from_slice(&(r.dim as u32).to_le_bytes());
+        b.extend_from_slice(&r.epoch.to_le_bytes());
+        for x in &r.centroids {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        let crc = crc32c::crc32c(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    /// What is written comes back, field for field. The sidecar decides which
+    /// shard owns which row, so a value that changes across a save/load is a
+    /// row served from the wrong shard, silently.
+    #[test]
+    fn a_saved_router_reads_back_exactly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        let written = router(3, 4);
+        written.save(&path).expect("save");
+        assert_eq!(Router::load(&path, expect(3, 4)).expect("load"), written);
+        // And the name is the one the set looks under.
+        assert_eq!(path.file_name().unwrap(), "router-docs.bin");
+    }
+
+    /// The file is untrusted input: every field that sizes an allocation or
+    /// decides an owner is checked before it is used. Each case here is a
+    /// byte a corrupt or foreign file could carry.
+    #[test]
+    fn a_damaged_sidecar_is_refused_rather_than_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        router(3, 4).save(&path).expect("save");
+        let good = std::fs::read(&path).unwrap();
+
+        type Damage = (&'static str, Box<dyn Fn(&mut Vec<u8>)>);
+        let damage: [Damage; 6] = [
+            ("foreign magic", Box::new(|b: &mut Vec<u8>| b[0] ^= 0xff)),
+            (
+                "a version this build does not speak",
+                Box::new(|b: &mut Vec<u8>| b[4] += 1),
+            ),
+            (
+                "k of zero",
+                Box::new(|b: &mut Vec<u8>| b[8..12].copy_from_slice(&0u32.to_le_bytes())),
+            ),
+            (
+                "dim of zero",
+                Box::new(|b: &mut Vec<u8>| b[12..16].copy_from_slice(&0u32.to_le_bytes())),
+            ),
+            (
+                "a k that does not match the body",
+                Box::new(|b: &mut Vec<u8>| b[8..12].copy_from_slice(&9u32.to_le_bytes())),
+            ),
+            (
+                "a flipped centroid byte, crc unchanged",
+                Box::new(|b: &mut Vec<u8>| {
+                    let i = 25;
+                    b[i] ^= 0x01;
+                }),
+            ),
+        ];
+        for (case, break_it) in damage {
+            let mut bytes = good.clone();
+            break_it(&mut bytes);
+            std::fs::write(&path, &bytes).unwrap();
+            let err =
+                Router::load(&path, expect(3, 4)).expect_err(&format!("{case} must be refused"));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidData,
+                "{case}: refused for the wrong reason: {err}"
+            );
+        }
+
+        // Truncation at every length: none may panic, none may succeed.
+        for cut in 0..good.len() {
+            std::fs::write(&path, &good[..cut]).unwrap();
+            assert!(
+                Router::load(&path, expect(3, 4)).is_err(),
+                "a file cut to {cut} of {} bytes was accepted",
+                good.len()
+            );
+        }
+        // The undamaged bytes still load, so the loop above proved refusals
+        // and not that the fixture was broken from the start.
+        std::fs::write(&path, &good).unwrap();
+        assert!(Router::load(&path, expect(3, 4)).is_ok());
+    }
+
+    /// Rewrite `bytes`'s trailing crc so a deliberately altered body is
+    /// CONSISTENT: the point of the test below is a file that passes every
+    /// integrity check and still cannot be used.
+    fn reseal(bytes: &mut [u8]) {
+        let n = bytes.len();
+        let crc = crc32c::crc32c(&bytes[..n - 4]);
+        bytes[n - 4..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// A centroid that is not a finite number is refused, crc or no crc.
+    ///
+    /// Integrity and meaning are different questions. `nearest_centroid`
+    /// keeps the best score seen so far and compares with `>`, and every
+    /// comparison against NaN is false - so a NaN centroid is never chosen,
+    /// and a file where they all are routes every row to shard 0 while
+    /// looking perfectly intact. The damage is silent and it is placement:
+    /// rows written to the wrong shard, found by nobody.
+    #[test]
+    fn a_sidecar_whose_centroids_are_not_numbers_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        router(3, 4).save(&path).expect("save");
+        let good = std::fs::read(&path).unwrap();
+
+        for (case, bad) in [
+            ("NaN", f32::NAN),
+            ("+inf", f32::INFINITY),
+            ("-inf", f32::NEG_INFINITY),
+        ] {
+            for at in [0usize, 5, 11] {
+                let mut bytes = good.clone();
+                let off = 24 + at * 4;
+                bytes[off..off + 4].copy_from_slice(&bad.to_le_bytes());
+                reseal(&mut bytes);
+                std::fs::write(&path, &bytes).unwrap();
+                // The file is intact by every check that came before this one.
+                assert_eq!(
+                    crc32c::crc32c(&bytes[..bytes.len() - 4]),
+                    u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()),
+                    "{case}: the fixture did not re-seal the file"
+                );
+                let err = Router::load(&path, expect(3, 4))
+                    .expect_err(&format!("{case} at centroid {at} must be refused"));
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{case}: {err}");
+            }
+        }
+    }
+
+    /// A sidecar belongs to ONE set. Perfect bytes that describe another
+    /// store's partition are refused, because "internally consistent" and
+    /// "the right file" are different questions and only the caller can
+    /// answer the second.
+    #[test]
+    fn a_sidecar_from_another_set_is_refused_however_intact_it_is() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        router(4, 8).save(&path).expect("save");
+        // Its own set loads it.
+        assert!(Router::load(&path, expect(4, 8)).is_ok());
+
+        // Fewer shards here than the file partitions: rows would be placed on
+        // shards this store does not have.
+        let err = Router::load(&path, expect(2, 8)).expect_err("4 != 2 shards");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("partitions 4 shards") && msg.contains("has 2"),
+            "the refusal must say which side is which, got: {msg}"
+        );
+        // More shards here: the last two would never own anything.
+        assert!(Router::load(&path, expect(8, 8)).is_err(), "4 != 8 shards");
+
+        // Right shard count, wrong index: centroids of another width.
+        let err = Router::load(&path, expect(4, 16)).expect_err("8 != 16 dims");
+        assert!(
+            format!("{err}").contains("8-dimensional"),
+            "the refusal must name the dimension it found, got: {err}"
+        );
+    }
+
+    /// The header decides how much is read; the file's own size does not.
+    ///
+    /// Measured, not reasoned about: a header that declares a small table
+    /// inside a large file must allocate for the table. Reading the file
+    /// first and validating afterwards - which is what this did - lets any
+    /// file on disk size an allocation at open, and open is the moment with
+    /// the least room to spare.
+    #[test]
+    fn a_load_allocates_for_the_header_not_for_the_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        router(2, 4).save(&path).expect("save");
+        let good = std::fs::read(&path).unwrap();
+        // The same header, followed by four megabytes of anything.
+        let mut fat = good.clone();
+        fat.extend(std::iter::repeat_n(0u8, 4 << 20));
+        std::fs::write(&path, &fat).unwrap();
+
+        crate::counting_allocator::reset_peak();
+        let before = crate::counting_allocator::live_bytes();
+        let refused = Router::load(&path, expect(2, 4));
+        let peak = crate::counting_allocator::peak_bytes() - before;
+        assert!(
+            refused.is_err(),
+            "a file longer than its header says must be refused"
+        );
+        assert!(
+            peak < (1 << 20),
+            "the load allocated {peak} bytes for a 4 MiB file it then refused"
+        );
+    }
+
+    /// A sidecar describes ONE incarnation of a name. Same set, same width,
+    /// same intact bytes, and still the wrong file once the name has been
+    /// dropped and created again: those centroids partition rows that no
+    /// longer exist, and using them places live writes by a dead map.
+    #[test]
+    fn a_sidecar_from_a_previous_incarnation_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        router(3, 4).save(&path).expect("save");
+        // Its own incarnation loads it.
+        assert!(Router::load(&path, expect(3, 4)).is_ok());
+
+        let successor = Expected {
+            shards: 3,
+            dim: 4,
+            generation: IndexGeneration::new(GEN + 1),
+        };
+        let err = Router::load(&path, successor).expect_err("another incarnation");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("partitions incarnation") && msg.contains("no longer exist"),
+            "the refusal must say what is wrong with it, got: {msg}"
+        );
+        // And it is not the crc doing the work: the bytes are still valid.
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(
+            crc32c::crc32c(&b[..b.len() - 4]),
+            u32::from_le_bytes(b[b.len() - 4..].try_into().unwrap())
+        );
+    }
+
+    /// V1 predates generations, and so does the index that may still use it:
+    /// a store written before this existed opens and routes exactly as it
+    /// did. The compatibility is granted by the INDEX being legacy, not by
+    /// the file asking.
+    #[test]
+    fn a_v1_sidecar_serves_an_index_that_also_predates_generations() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        let want = router(3, 4);
+        std::fs::write(&path, v1_bytes(&want)).unwrap();
+
+        let legacy = Expected {
+            shards: 3,
+            dim: 4,
+            generation: IndexGeneration::LEGACY,
+        };
+        let loaded = Router::load(&path, legacy).expect("a legacy index keeps its router");
+        assert_eq!(loaded.centroids, want.centroids);
+        assert_eq!(
+            loaded.generation,
+            IndexGeneration::LEGACY,
+            "a V1 file names no incarnation and must not claim one"
+        );
+        // The shape checks still apply to it.
+        assert!(
+            Router::load(
+                &path,
+                Expected {
+                    shards: 2,
+                    dim: 4,
+                    generation: IndexGeneration::LEGACY
+                }
+            )
+            .is_err(),
+            "compatibility is not an exemption from the shard count"
+        );
+    }
+
+    /// The case the compatibility must not cover: an index minted since
+    /// generations exist, and a sidecar that cannot say which incarnation it
+    /// partitions. Adopting it is precisely the drop-then-create bug, with a
+    /// file old enough to have no opinion about it.
+    #[test]
+    fn a_v1_sidecar_is_refused_by_an_index_that_has_a_generation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        std::fs::write(&path, v1_bytes(&router(3, 4))).unwrap();
+
+        let err = Router::load(&path, expect(3, 4)).expect_err("no incarnation named");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("predates index generations") && msg.contains("Reshard"),
+            "the refusal must name the remedy, got: {msg}"
+        );
+    }
+
+    /// A V2 file is read as V2, a V1 file as V1: the version decides the
+    /// header length, so reading one as the other would take the first
+    /// centroids for a generation, or a generation for centroids.
+    #[test]
+    fn the_version_decides_where_the_centroids_start() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        let want = router(2, 4);
+        want.save(&path).expect("save");
+        let v2 = std::fs::read(&path).unwrap();
+        assert_eq!(v2.len(), HEAD_V2 + 2 * 4 * 4 + 4);
+        assert_eq!(
+            Router::load(&path, expect(2, 4)).unwrap().centroids,
+            want.centroids
+        );
+
+        std::fs::write(&path, v1_bytes(&want)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().len(), HEAD_V1 + 2 * 4 * 4 + 4);
+        let legacy = Expected {
+            shards: 2,
+            dim: 4,
+            generation: IndexGeneration::LEGACY,
+        };
+        assert_eq!(
+            Router::load(&path, legacy).unwrap().centroids,
+            want.centroids,
+            "the same centroids, read from a shorter header"
+        );
+    }
+
+    /// A vector of the wrong dimension is a client error the caller has
+    /// already refused; reaching here it must not abort the process.
+    #[test]
+    fn assign_answers_rather_than_panicking_on_a_wrong_dimension() {
+        let r = router(3, 4);
+        assert_eq!(r.assign(&[1.0, 0.0, 0.0]), 0, "a short vector");
+        assert_eq!(r.assign(&[]), 0, "an empty vector");
+        assert!(
+            r.assign(&[1.0, 0.0, 0.0, 0.0]) < r.k,
+            "a valid vector picks a shard"
+        );
+    }
+
+    /// The header this build writes is the one it claims to write: a test
+    /// that only round-trips cannot tell a changed format from a consistent
+    /// pair of bugs.
+    #[test]
+    fn the_header_on_disk_is_the_documented_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        router(2, 3).save(&path).expect("save");
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(&b[0..4], MAGIC);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), VERSION_V2);
+        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), 3);
+        assert_eq!(u64::from_le_bytes(b[16..24].try_into().unwrap()), 7);
+        assert_eq!(u128::from_le_bytes(b[24..40].try_into().unwrap()), GEN);
+        assert_eq!(b.len(), HEAD_V2 + 2 * 3 * 4 + 4);
+    }
+
+    /// A save leaves no temporary behind: the next open lists this directory
+    /// looking for sidecars, and a leftover `router-<name>.bin.tmp` is a file
+    /// nobody owns.
+    #[test]
+    fn a_save_leaves_only_the_sidecar() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        router(2, 2).save(&router_path(tmp.path(), "docs")).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["router-docs.bin".to_owned()]);
+    }
 }

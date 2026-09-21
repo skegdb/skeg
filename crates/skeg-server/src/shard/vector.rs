@@ -3731,6 +3731,31 @@ pub(in crate::shard) mod tests {
         write_legacy_registry_named(shard_dir, "rs", dim);
     }
 
+    /// Put a store's router sidecar in the shape a pre-generation build would
+    /// have written: the registry saying LEGACY and the sidecar naming an
+    /// incarnation is a pairing no version of skeg produces, and a fixture
+    /// that builds one is testing a state that cannot happen.
+    pub(crate) fn make_sidecar_legacy(root: &std::path::Path, name: &str) {
+        let path = crate::router::router_path(root, name);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let mut bytes = bytes;
+        // V2 only: a V1 file already names no incarnation, and zeroing bytes
+        // 24..40 of one would be overwriting its first four centroids.
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            2,
+            "this fixture rewrites a V2 sidecar"
+        );
+        // The generation is the 16 bytes after the epoch; zero it and re-seal.
+        bytes[24..40].copy_from_slice(&0u128.to_le_bytes());
+        let n = bytes.len();
+        let crc = crc32c::crc32c(&bytes[..n - 4]);
+        bytes[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+    }
+
     /// [`write_legacy_registry`] for a name of the caller's choosing.
     pub(crate) fn write_legacy_registry_named(shard_dir: &std::path::Path, name: &str, dim: u32) {
         let mut bytes = Vec::new();
@@ -3759,6 +3784,7 @@ pub(in crate::shard) mod tests {
         for shard in 0..2 {
             write_legacy_registry(&dir.path().join(format!("shard-{shard}")), 8);
         }
+        make_sidecar_legacy(dir.path(), "rs");
         let shards = ShardSet::open_mode_with_workers(
             dir.path(),
             2,
@@ -3877,6 +3903,7 @@ pub(in crate::shard) mod tests {
         for shard in 0..2 {
             write_legacy_registry(&dir.path().join(format!("shard-{shard}")), 8);
         }
+        make_sidecar_legacy(dir.path(), "rs");
         let shards = ShardSet::open_mode_with_workers(
             dir.path(),
             2,

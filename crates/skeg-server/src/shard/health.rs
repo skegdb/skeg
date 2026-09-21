@@ -525,6 +525,10 @@ mod tests {
         for shard in 0..shards {
             write_legacy_registry_named(&dir.join(format!("shard-{shard}")), "lg", 8);
         }
+        // The sidecar too, if there is one: a registry that predates
+        // generations beside a sidecar that names one is a pairing no build
+        // of skeg ever wrote.
+        crate::shard::vector::tests::make_sidecar_legacy(dir, "lg");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

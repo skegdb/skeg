@@ -18,6 +18,7 @@ const DIM: usize = 4;
 /// is the shape that used to walk the whole population in one page.
 fn router_to_zero() -> Arc<Router> {
     Arc::new(Router {
+        generation: super::IndexGeneration::LEGACY,
         k: 1,
         dim: DIM,
         epoch: 1,

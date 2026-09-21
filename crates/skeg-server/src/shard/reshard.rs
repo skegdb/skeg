@@ -48,7 +48,18 @@ impl ShardSet {
         self.inner.versions.write().remove(name);
         let path = crate::router::router_path(&self.inner.root, name);
         match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
+            // An unlink is a change to the directory, the same as the rename
+            // that created the file, and it is durable under the same rule.
+            // Without this a crash can bring the sidecar back after a DROP
+            // that already committed: the index is gone from the registry and
+            // a file describing its partition is not, which is the state the
+            // whole commit-then-delete order exists to avoid.
+            Ok(()) => skeg_platform::sync_dir(&self.inner.root).map_err(|e| {
+                ShardError::Storage(format!(
+                    "router sidecar {} removed but the directory was not synced: {e}",
+                    path.display()
+                ))
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(ShardError::Storage(format!(
                 "router sidecar {} not removed: {e}",
@@ -107,10 +118,19 @@ impl ShardSet {
         let k = self.inner.n;
         let centroids = skeg_vector::balanced_kmeans(&data, n, dim, k, lambda, iters, 0x5eed_5eed);
         let epoch = self.inner.routers.read().get(name).map_or(0, |r| r.epoch) + 1;
+        // The incarnation this partition is trained for, read from the index
+        // itself: a sidecar that does not name one cannot be told from the
+        // sidecar of the index that held this name before.
+        let generation = self
+            .vindex_info_scoped(name)
+            .await?
+            .map(|row| crate::shard::IndexGeneration::new(row.generation))
+            .ok_or_else(|| ShardError::InvalidRequest(format!("vindex '{name}' not found")))?;
         let router = crate::router::Router {
             k,
             dim,
             epoch,
+            generation,
             centroids,
         };
         router
