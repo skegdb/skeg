@@ -555,11 +555,21 @@ impl ShardSet {
 
     /// [`vsearch`](Self::vsearch) with an explicit probe width. With a
     /// semantic router and `probe > 0`, an UNFILTERED search asks only the
-    /// `probe` shards whose centroids are nearest the query - the measured
-    /// coverage ceiling at probe 2 on the real corpus is 0,9965. A
-    /// filtered search always fans out to every shard: the filter's matches
-    /// are orthogonal to semantics and can live anywhere. `probe = 0` (or no
-    /// router) keeps the full fan-out.
+    /// `probe` shards whose centroids are nearest the query. A filtered
+    /// search always fans out to every shard: the filter's matches are
+    /// orthogonal to semantics and can live anywhere. `probe = 0` (or no
+    /// router) keeps the full fan-out, and is the default.
+    ///
+    /// EXPERIMENTAL, and the default says so. A partial fan-out was measured
+    /// on the real corpus in 2026-08 and did not pass its bars: probe 2
+    /// without overlap recalled 0,9235 on the hard set and 0,956 on the
+    /// probe set, against bars of 0,955 and 0,98; adding 24% overlap gave
+    /// 0,927/0,972 and probe 3 gave 0,9445/0,981. The 0,9965 figure this
+    /// comment used to quote is the M2 model CEILING, which assumed perfect
+    /// local recall and held only with two-way overlap - not a measurement
+    /// of this path. The work was parked, not finished, and reopening it
+    /// needs the original corpus, queries and ground truth, not a fresh
+    /// number from whatever data is at hand.
     #[allow(clippy::too_many_arguments)] // vsearch's params plus the probe
     pub async fn vsearch_with_probe(
         &self,
