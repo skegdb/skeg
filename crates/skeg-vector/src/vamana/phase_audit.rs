@@ -2385,7 +2385,14 @@ fn cell_access_identity() {
         members.rows.len(), n_cells, members.resident_bytes() / 1024, members.resident_bytes() as f64 / n as f64,
         t0.elapsed().as_secs_f64() * 1e3
     );
-    let budgets = [4096usize, 8192, 12288];
+    // `SKEG_AUDIT_BUDGETS` so a new budget can be licensed without a code
+    // change: B's recall at a budget IS production's, but only where the
+    // identity has been checked at that budget.
+    let budgets: Vec<usize> = std::env::var("SKEG_AUDIT_BUDGETS")
+        .unwrap_or_else(|_| "4096,8192,12288".into())
+        .split(',')
+        .map(|s| s.trim().parse().expect("SKEG_AUDIT_BUDGETS"))
+        .collect();
     for filter in filters(&corpus, n, dim) {
         for &budget in &budgets {
             let (mut w, mut wb) = (CellWork::default(), CellWork::default());
