@@ -157,6 +157,37 @@ impl IvfRouter {
         if s.len() <= budget {
             return s.to_vec();
         }
+        let (by_cell, cells) = self.ranked_cells(query, s);
+        // Gather members from the nearest S-cells, up to the budget and no
+        // further. The budget is a CEILING, not a checkpoint: taking a whole
+        // cell and then testing the total lets one cell decide the answer's
+        // size, and a cell of ten thousand rows against a budget of a hundred
+        // hands the caller ten thousand to proxy-score and rerank. Every row
+        // past the ceiling is work the caller did not ask for, and a recall
+        // measured under it is a measure of some other budget.
+        //
+        // Within a cell the rows are not ranked - the ranking is over cells -
+        // so the cut keeps the order `s` ARRIVED IN. That is the caller's
+        // order, not a property this router imposes: the contract above asks
+        // for a sorted `s`, and a caller that passes one gets the lowest ids
+        // of the cell. Either way the function is deterministic in its
+        // inputs, which is what the shortlist has to be.
+        let mut out: Vec<u64> = Vec::with_capacity(budget);
+        for c in cells {
+            let room = budget - out.len();
+            let members = &by_cell[&c];
+            if members.len() >= room {
+                out.extend_from_slice(&members[..room]);
+                break;
+            }
+            out.extend_from_slice(members);
+        }
+        out
+    }
+
+    /// The members of `s` bucketed by cell, and those cells nearest-first:
+    /// the order [`probe`](Self::probe) gathers in.
+    pub(crate) fn ranked_cells(&self, query: &[f32], s: &[u64]) -> (AHashMap<u32, Vec<u64>>, Vec<u32>) {
         // Bucket s into the cells that hold it (O(|s|) cheap lookups).
         let mut by_cell: AHashMap<u32, Vec<u64>> = AHashMap::new();
         for &id in s {
@@ -178,31 +209,21 @@ impl IvfRouter {
         // on identical input. A tie has no right answer; it has to have a
         // FIXED one.
         cells.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        // Gather members from the nearest S-cells, up to the budget and no
-        // further. The budget is a CEILING, not a checkpoint: taking a whole
-        // cell and then testing the total lets one cell decide the answer's
-        // size, and a cell of ten thousand rows against a budget of a hundred
-        // hands the caller ten thousand to proxy-score and rerank. Every row
-        // past the ceiling is work the caller did not ask for, and a recall
-        // measured under it is a measure of some other budget.
-        //
-        // Within a cell the rows are not ranked - the ranking is over cells -
-        // so the cut keeps the order `s` ARRIVED IN. That is the caller's
-        // order, not a property this router imposes: the contract above asks
-        // for a sorted `s`, and a caller that passes one gets the lowest ids
-        // of the cell. Either way the function is deterministic in its
-        // inputs, which is what the shortlist has to be.
-        let mut out: Vec<u64> = Vec::with_capacity(budget);
-        for (_, c) in cells {
-            let room = budget - out.len();
-            let members = &by_cell[&c];
-            if members.len() >= room {
-                out.extend_from_slice(&members[..room]);
-                break;
-            }
-            out.extend_from_slice(members);
-        }
-        out
+        (by_cell, cells.into_iter().map(|(_, c)| c).collect())
+    }
+
+    /// The centroids, `n_cells * dim` row-major, as k-means left them (not
+    /// normalised). Test-only: the second-assignment bench derives its own
+    /// memberships from them and never writes back.
+    #[cfg(test)]
+    pub(crate) fn centroids(&self) -> &[f32] {
+        &self.centroids
+    }
+
+    /// The cell base row `row` belongs to.
+    #[cfg(test)]
+    pub(crate) fn cell_of_row(&self, row: u64) -> u32 {
+        self.cell_of[row as usize]
     }
 
     /// Attach a zone-map over a u64 attribute: per-cell `[min,max]` plus a

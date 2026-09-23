@@ -18,8 +18,12 @@ avx512 = ["skeg-simd/avx512"]
 # Off in a normal build; on for this crate's tests through the dev-dependency
 # on itself below.
 failpoints = []
+# The production allocator, for benches that measure RSS: the test binary
+# otherwise links the system allocator, which is not what the server runs.
+bench-jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
 skeg-simd = { path = "../skeg-simd", version = "0.1.5" }
 skeg-platform = { path = "../skeg-platform", version = "0.1.6" }
 skeg-telemetry = { path = "../skeg-telemetry", version = "0.3" }

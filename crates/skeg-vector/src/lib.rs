@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+
 // Quantizer hot loops use explicit indexing because the inner kernels
 // stride multiple buffers in lockstep; rewriting with enumerate hurts
 // codegen for the NEON path.
@@ -19,6 +20,21 @@
 //! a candidate set, then re-ranks survivors with exact f32 cosine.
 //!
 //! The Vamana graph is layered on top of the same vector storage.
+
+// RSS benches only (`--features bench-jemalloc`): the server's allocator, so a
+// bench that measures resident memory measures the same allocator production
+// runs. Never on in a normal build of this library.
+#[cfg(all(test, feature = "bench-jemalloc"))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// The server's jemalloc tuning, so an RSS bench measures the configuration
+/// production runs and not jemalloc's defaults (`skeg-server/src/main.rs`).
+#[cfg(all(test, feature = "bench-jemalloc"))]
+#[allow(non_upper_case_globals, unsafe_code)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static malloc_conf: Option<&'static core::ffi::c_char> =
+    Some(unsafe { &*c"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0".as_ptr() });
 
 mod balance;
 pub mod failpoint;
@@ -238,6 +254,6 @@ pub(crate) mod counting_allocator {
     }
 }
 
-#[cfg(all(test, not(skeg_rerank_bench)))]
+#[cfg(all(test, not(skeg_rerank_bench), not(feature = "bench-jemalloc")))]
 #[global_allocator]
 static COUNTING: counting_allocator::Counting = counting_allocator::Counting;

@@ -1742,6 +1742,9 @@ mod cache_bench;
 #[cfg(test)]
 mod row_cache_audit;
 
+#[cfg(test)]
+mod phase_audit;
+
 /// Per-segment re-rank cache budget. `SKEG_RERANK_CACHE_MB` (default 8) is
 /// mebibytes per open segment; at dim 1024 the default holds ~2k rows per
 /// shard segment. `0` disables.
@@ -2642,6 +2645,18 @@ impl IndexMemory {
     }
 }
 
+/// Keeps the `take` best candidates by proxy score (higher is closer), the
+/// lower key winning a tie. The proxy is a small integer, so ties at the
+/// cut are common; without the key the survivors would depend on the
+/// order the candidates arrived in, and two paths gathering the same rows
+/// differently would re-rank different sets.
+fn keep_best<T: Ord>(cand: &mut Vec<(i32, T)>, take: usize) {
+    if cand.len() > take {
+        cand.select_nth_unstable_by(take, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        cand.truncate(take);
+    }
+}
+
 impl DiskVamanaIndex {
     /// L0 (delta) size that triggers a flush into a navigable run. Small, so a
     /// flush is a cheap few-thousand-vector bulk build and the brute-forced
@@ -3422,11 +3437,7 @@ impl DiskVamanaIndex {
         }
         stats.score_ns = phase_t0.elapsed().as_nanos() as u64;
         let phase_t0 = Instant::now();
-        let take = rerank.max(k);
-        if cand.len() > take {
-            cand.select_nth_unstable_by(take, |a, b| b.0.cmp(&a.0));
-            cand.truncate(take);
-        }
+        keep_best(&mut cand, rerank.max(k));
         stats.rerank_reads = cand.len() as u64;
         let mut scored: Vec<(f32, u64)> = Vec::with_capacity(cand.len());
         for (_p, row) in cand {
@@ -3434,7 +3445,7 @@ impl DiskVamanaIndex {
             scored.push((cosine_f32(query, &v), self.base.ids[row as usize]));
         }
         stats.rerank_ns = phase_t0.elapsed().as_nanos() as u64;
-        scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         scored.truncate(k);
         Ok((scored.into_iter().map(|(s, id)| (id, s)).collect(), stats))
     }
@@ -3484,7 +3495,7 @@ impl DiskVamanaIndex {
             .collect();
         // (proxy score, seg_idx: 0=base / 1.. = run, row). Delta ids are f32 in
         // RAM already, so they go straight to the finalist list.
-        let mut cand: Vec<(i32, usize, VecId)> = Vec::new();
+        let mut cand: Vec<(i32, (usize, VecId))> = Vec::new();
         let mut scored: Vec<(f32, u64)> = Vec::new();
         // Fast path for the folded steady state (no tombstones, no delta, no
         // runs - exactly where a big filtered scan lands after consolidate):
@@ -3497,7 +3508,7 @@ impl DiskVamanaIndex {
             for &id in ids {
                 if let Some(&row) = self.base.id_to_main_row.get(&id) {
                     let p = self.base.quant.proxy_rescore(row as usize, &base_code);
-                    cand.push((p, 0, row));
+                    cand.push((p, (0, row)));
                 }
             }
         } else {
@@ -3521,10 +3532,10 @@ impl DiskVamanaIndex {
                     let p = self.runs[ri]
                         .quant
                         .proxy_rescore(row as usize, &run_codes[ri]);
-                    cand.push((p, ri + 1, row));
+                    cand.push((p, (ri + 1, row)));
                 } else if let Some(&row) = self.base.id_to_main_row.get(&id) {
                     let p = self.base.quant.proxy_rescore(row as usize, &base_code);
-                    cand.push((p, 0, row));
+                    cand.push((p, (0, row)));
                 }
             }
         }
@@ -3535,13 +3546,9 @@ impl DiskVamanaIndex {
         stats.candidates = (cand.len() + scored.len()) as u64;
         let phase_t0 = Instant::now();
         // Keep the top `rerank` by proxy (higher = closer), then f32-rerank them.
-        let take = rerank.max(k);
-        if cand.len() > take {
-            cand.select_nth_unstable_by(take, |a, b| b.0.cmp(&a.0));
-            cand.truncate(take);
-        }
+        keep_best(&mut cand, rerank.max(k));
         stats.rerank_reads = cand.len() as u64;
-        for (_p, seg_idx, row) in cand {
+        for (_p, (seg_idx, row)) in cand {
             let seg = if seg_idx == 0 {
                 &self.base
             } else {
@@ -3551,7 +3558,7 @@ impl DiskVamanaIndex {
             scored.push((cosine_f32(query, &v), seg.ids[row as usize]));
         }
         stats.rerank_ns = phase_t0.elapsed().as_nanos() as u64;
-        scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         scored.truncate(k);
         Ok((
             scored.into_iter().map(|(s, id)| (id, s)).collect(),
@@ -3974,11 +3981,22 @@ impl DiskVamanaIndex {
     /// Read one f32 vector from `vectors.bin` by positioned read, through the
     /// segment's row cache when one is configured.
     fn read_vector(&self, seg: &Segment, id: VecId) -> io::Result<Arc<Vec<f32>>> {
-        if let Some(cache) = &seg.row_cache
-            && let Some(v) = cache.lock().expect("row cache poisoned").get(id)
-        {
-            skeg_telemetry::tick_counter(skeg_telemetry::Counter::RerankCacheHits);
-            return Ok(v);
+        if let Some(cache) = &seg.row_cache {
+            // The guard lives for the `get` only, as before; the probe lines
+            // exist in the test binary alone.
+            #[cfg(test)]
+            let t0 = Instant::now();
+            let guard = cache.lock().expect("row cache poisoned");
+            #[cfg(test)]
+            let t1 = Instant::now();
+            let hit = guard.get(id);
+            drop(guard);
+            #[cfg(test)]
+            row_cache_probe::record(t0, t1, hit.is_some(), false);
+            if let Some(v) = hit {
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::RerankCacheHits);
+                return Ok(v);
+            }
         }
         let offset = HEADER_LEN as u64 + u64::from(id) * self.dim as u64 * 4;
         let mut buf = vec![0u8; self.dim * 4];
@@ -3990,12 +4008,86 @@ impl DiskVamanaIndex {
         let v = Arc::new(v);
         if let Some(cache) = &seg.row_cache {
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::RerankCacheMisses);
-            cache
-                .lock()
-                .expect("row cache poisoned")
-                .put(id, Arc::clone(&v));
+            #[cfg(test)]
+            let t0 = Instant::now();
+            let mut guard = cache.lock().expect("row cache poisoned");
+            #[cfg(test)]
+            let t1 = Instant::now();
+            #[cfg(test)]
+            let evicts = guard.slots[id as usize % guard.slots.len()]
+                .as_ref()
+                .is_some_and(|(r, _)| *r != id);
+            guard.put(id, Arc::clone(&v));
+            drop(guard);
+            #[cfg(test)]
+            row_cache_probe::record_put(t0, t1, evicts);
         }
         Ok(v)
+    }
+}
+
+/// Test-only probe of the re-rank row cache lock: per thread, so the probe
+/// adds no contended counter to the phenomenon it measures; switched on
+/// only by the diagnostic bench (one relaxed load per read otherwise).
+#[cfg(test)]
+pub(super) mod row_cache_probe {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    pub static ON: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Probe {
+        pub acquisitions: u64,
+        pub wait_ns: u64,
+        pub hold_ns: u64,
+        pub hits: u64,
+        pub misses: u64,
+        pub evictions: u64,
+    }
+
+    thread_local! {
+        static THREAD: Cell<Probe> = const { Cell::new(Probe { acquisitions: 0, wait_ns: 0, hold_ns: 0, hits: 0, misses: 0, evictions: 0 }) };
+    }
+
+    fn add(f: impl FnOnce(&mut Probe)) {
+        if ON.load(Ordering::Relaxed) {
+            THREAD.with(|c| {
+                let mut p = c.get();
+                f(&mut p);
+                c.set(p);
+            });
+        }
+    }
+
+    /// A `get` under the lock: `t0` before `lock()`, `t1` after it.
+    pub fn record(t0: Instant, t1: Instant, hit: bool, _put: bool) {
+        add(|p| {
+            p.acquisitions += 1;
+            p.wait_ns += (t1 - t0).as_nanos() as u64;
+            p.hold_ns += t1.elapsed().as_nanos() as u64;
+            if hit {
+                p.hits += 1;
+            } else {
+                p.misses += 1;
+            }
+        });
+    }
+
+    /// A `put` under the lock, after the disk read.
+    pub fn record_put(t0: Instant, t1: Instant, evicts: bool) {
+        add(|p| {
+            p.acquisitions += 1;
+            p.wait_ns += (t1 - t0).as_nanos() as u64;
+            p.hold_ns += t1.elapsed().as_nanos() as u64;
+            p.evictions += u64::from(evicts);
+        });
+    }
+
+    /// This thread's totals, reset.
+    pub fn take() -> Probe {
+        THREAD.with(|c| c.replace(Probe::default()))
     }
 }
 
@@ -4217,6 +4309,69 @@ mod tests {
             .collect();
         scored.sort_unstable();
         scored.into_iter().take(k).map(|(_, id)| id).collect()
+    }
+
+    /// The kept set is decided by score and, on a tie, by the lower key -
+    /// never by the order the candidates arrive in. A replay of the cut
+    /// (the phase audit) must reach the same set as production from rows
+    /// gathered in a different order.
+    #[test]
+    fn keep_best_ignores_arrival_order_on_ties() {
+        use rand::seq::SliceRandom;
+        let base: Vec<(i32, u32)> = vec![(5, 7), (5, 2), (5, 9), (5, 4), (3, 1), (8, 6)];
+        let mut rng = StdRng::seed_from_u64(1);
+        for take in 0..=base.len() + 1 {
+            let mut want = base.clone();
+            want.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            want.truncate(take);
+            want.sort_unstable();
+            for _ in 0..200 {
+                let mut cand = base.clone();
+                cand.shuffle(&mut rng);
+                keep_best(&mut cand, take);
+                cand.sort_unstable();
+                assert_eq!(cand, want, "take {take}");
+            }
+        }
+    }
+
+    /// End to end on an index where every row is the same vector: all proxy
+    /// scores and all exact cosines tie, so both cuts fall inside a tie.
+    /// The answer is the lowest ids, whatever order the filter's ids or the
+    /// router's rows arrive in.
+    #[test]
+    fn scorers_break_ties_by_id_not_by_arrival_order() {
+        use rand::seq::SliceRandom;
+        let (n, dim, k, rerank) = (64usize, 16usize, 3usize, 5usize);
+        let one = random_vectors(1, dim, 3);
+        let vectors: Vec<f32> = one.iter().copied().cycle().take(n * dim).collect();
+        let index = VamanaIndex::build(vectors, (0..n as u64).collect(), dim, &VamanaConfig::default());
+        let tmp = tempfile::TempDir::new().unwrap();
+        index.save(tmp.path()).unwrap();
+        drop(index);
+        let disk = DiskVamanaIndex::open_with_tier(tmp.path(), QuantKind::TurboQuant { bits: 2 })
+            .expect("open");
+        let mut rng = StdRng::seed_from_u64(2);
+        let mut ids: Vec<u64> = (0..n as u64).collect();
+        let mut rows: Vec<VecId> = ids.iter().map(|id| disk.base.id_to_main_row[id]).collect();
+        let want: Vec<u64> = (0..k as u64).collect();
+        for _ in 0..50 {
+            ids.shuffle(&mut rng);
+            let mut got: Vec<u64> =
+                disk.score_ids_quantized(&one, &ids, k, rerank).unwrap().into_iter().map(|h| h.0).collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "id path");
+            rows.shuffle(&mut rng);
+            let mut got: Vec<u64> = disk
+                .score_base_rows_quantized(&one, &rows, k, rerank)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|h| h.0)
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "row path");
+        }
     }
 
     #[test]

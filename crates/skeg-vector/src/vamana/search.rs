@@ -24,6 +24,32 @@ use super::{
     normalized, query_sketch, rerank_floor, rerank_mult, speed_enabled, speed_window,
 };
 
+/// Candidate budget the router narrows `s` down to before scoring.
+///
+/// A count of CANDIDATES, deliberately not scaled by the embedding
+/// dimension: how many candidates a given recall needs is a property
+/// of the corpus and of how correlated the filter is, while `d` only
+/// decides what each candidate costs to score. A budget on the work
+/// would be a different quantity and would belong beside this one,
+/// not folded into it.
+///
+/// 4.096 was chosen while the budget was not enforced - the probe
+/// took a whole cell past it - so the value in force was this plus a
+/// cell. Overridable while it is re-measured against a corpus, the
+/// same way `scan_max` is: on 100k mxbai vectors with held-out
+/// queries, enforcing it cost 0,011 recall on a correlated filter
+/// and 0,001 on an uncorrelated one.
+pub(super) fn shortlist() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("SKEG_HYBRID_SHORTLIST")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(4_096)
+    })
+}
+
 impl DiskVamanaIndex {
     /// Approximate top-`k` `(id, cosine)` for `query`. A `k` above the live row
     /// count is clamped before any beam or re-rank budget is sized. A graph walk over the
@@ -227,6 +253,25 @@ impl DiskVamanaIndex {
             None,
         )
         .map(|(h, _)| h)
+    }
+
+    /// The filtered walk with its [`SearchStats`] and an explicit re-rank
+    /// budget, so a comparison against the routed path can hold the budget
+    /// equal instead of letting the walk's planner pick its own. Test-only:
+    /// nothing in the shipped crate calls it.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn search_filtered_stats(
+        &self,
+        query: &[f32],
+        k: usize,
+        l_search: usize,
+        matches: &dyn Fn(u64) -> bool,
+        seeds: &[u64],
+        selectivity: f32,
+        rerank: usize,
+    ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
+        self.search_inner(query, k, l_search, Some(matches), seeds, selectivity, Some(rerank), None)
     }
 
     /// Shared search core. `matches == None` is the plain ANN search; `Some`
@@ -848,8 +893,7 @@ impl DiskVamanaIndex {
                     .unwrap_or(12_288)
             })
         }
-        /// Candidate budget the router narrows `s` down to before scoring.
-        const SHORTLIST: usize = 4_096;
+        let shortlist = shortlist();
         if k == 0 || s.is_empty() || self.live_count == 0 {
             return Ok((Vec::new(), None));
         }
@@ -900,7 +944,7 @@ impl DiskVamanaIndex {
                 // folds runs/delta and rebuilds the router.
                 let q = normalized(query);
                 let t_route = Instant::now();
-                let short_rows = router.probe(&q, &s_rows, SHORTLIST.max(rerank));
+                let short_rows = router.probe(&q, &s_rows, shortlist.max(rerank));
                 let route_ns = t_route.elapsed().as_nanos() as u64;
                 let routed = |r: io::Result<(Vec<(u64, f32)>, Option<SearchStats>)>| {
                     published(r.map(|(h, st)| {
@@ -972,7 +1016,7 @@ impl DiskVamanaIndex {
         /// wins; below it, the filtered path's small-set scan is cheaper
         /// (measured ~= SHORTLIST, the router's candidate budget).
         const RANGE_MIN: usize = 4_096;
-        const SHORTLIST: usize = 4_096;
+        let shortlist = shortlist();
         if k == 0 {
             return Ok(Vec::new());
         }
@@ -984,7 +1028,7 @@ impl DiskVamanaIndex {
         if router.estimate_range_count(lo, hi) >= RANGE_MIN {
             // Wide: zone-map path, no id set built.
             let q = normalized(query);
-            let short_rows = router.probe_range(&q, lo, hi, attr, SHORTLIST.max(rerank));
+            let short_rows = router.probe_range(&q, lo, hi, attr, shortlist.max(rerank));
             let ids: Vec<u64> = short_rows
                 .iter()
                 .map(|&r| self.base.ids[r as usize])
