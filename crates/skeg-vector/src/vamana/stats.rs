@@ -93,6 +93,20 @@ pub struct SearchStats {
     /// the proxy pass on a quantized tier (whose survivors `rerank_ns`
     /// then re-scores), the whole exact pass on f32.
     pub score_ns: u64,
+    /// Scan and route, per matching id resolved: the current copy found in
+    /// memory (the delta, or the rows of an in-flight flush), in a run, in
+    /// the base, or nowhere.
+    pub resolved_mem: u64,
+    pub resolved_run: u64,
+    pub resolved_base: u64,
+    pub resolved_none: u64,
+    /// Scan and route: run maps probed while resolving, newest first until
+    /// one holds the id; the run that holds it counts.
+    pub run_lookups: u64,
+    /// Scan and route: exact cosines on copies already in memory, which
+    /// skip the proxy and the re-rank. `candidates` minus these is the
+    /// proxy scoring.
+    pub mem_scored: u64,
     /// One-time preparation this search happened to pay, outside the
     /// scan's own time: a flat index quantising its rows or laying out its
     /// blocks after an insert. Zero for every search after that one.

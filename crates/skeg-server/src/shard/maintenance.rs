@@ -66,6 +66,9 @@ pub(super) struct LsmState {
     pub(super) base: usize,
     /// Consecutive ticks a due merge has lost to the flush.
     pub(super) flush_streak: u64,
+    /// No write since the previous sweep: the WAL's record count, which
+    /// every insert, overwrite and delete moves, did not change.
+    pub(super) quiet: bool,
 }
 
 /// One rung of the maintenance ladder.
@@ -134,7 +137,16 @@ pub(super) fn ladder_plan(s: &LsmState, flush_rows: usize) -> Vec<Rung> {
     // Cardinality bounds query cost; WAL record count bounds recovery and
     // disk cost. Repeatedly overwriting fewer than `flush_rows` ids grows the
     // latter without changing the former, so either kind of debt must flush.
-    let flush_due = s.delta >= flush_rows || (s.delta > 0 && s.wal_records >= flush_rows);
+    //
+    // And a delta under both, once the writes stop: nothing else would ever
+    // take it in. No run means no merge, and the fold waits for runs the size
+    // of the base, so the rows written after the last maintenance that took
+    // any stayed in the flat delta for good, scanned by every query - the
+    // slow states after ingest. Only when quiet: a store still being written
+    // flushes at the threshold, not a few rows per tick.
+    let flush_due = s.delta >= flush_rows
+        || (s.delta > 0 && s.wal_records >= flush_rows)
+        || (s.delta > 0 && s.quiet);
     let merge_due = s.merge_due();
 
     // Flush and merge ALTERNATE when both are due.
@@ -211,6 +223,7 @@ pub(super) async fn maintenance_tick_at(
             tombs: g.backend.tombstone_count(),
             base: g.backend.main_len(),
             flush_streak: g.flush_streak.load(Ordering::Relaxed),
+            quiet: idle,
         }
     };
     let merge_due = state.merge_due();
@@ -245,18 +258,16 @@ pub(super) async fn maintenance_tick_at(
                 }
             }
             Rung::Flush => {
-                // WITH the abort: a flush that fails before its commit has
-                // already moved the delta into the `flushing` staging buffer,
-                // and without giving it back the rows are searched but never
-                // re-flushed. The other rungs have nothing to hand back.
-                let outcome = off_thread_maintenance_with_abort(
+                // No abort: the engine gives a failed flush's rows back itself
+                // - from its finish before the commit, or at the next begin
+                // when the job was dropped (failed build, cancelled caller).
+                let outcome = off_thread_maintenance(
                     arc,
                     "flush",
                     shard_id,
                     |b| b.flush_begin(),
                     move |job| job.build(&d),
                     |b, built| b.flush_finish(built),
-                    VectorBackend::flush_abort,
                 )
                 .await;
                 if merge_due {
@@ -469,6 +480,7 @@ where
     B: Send + 'static,
 {
     let mut abort = Some(abort);
+    let mut trace = crate::diag_timing::JobTrace::start(crate::diag_timing::job_kind(label));
     // The PER-VINDEX heavy gate comes FIRST, the global budget second.
     //
     // The other order wastes the scarcer resource: a second job on the same
@@ -496,6 +508,7 @@ where
                 // Another heavy job owns this vindex. Same contract as a busy
                 // global budget: do not consume the tick, let the flush run.
                 skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+                trace.end("refused: index busy");
                 return Ok(MaintenanceOutcome::BudgetBusy);
             }
         },
@@ -519,6 +532,7 @@ where
                 Ok(p) => Some(p),
                 Err(_) => {
                     skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+                    trace.end("refused: fold budget");
                     return Ok(MaintenanceOutcome::BudgetBusy);
                 }
             }
@@ -526,11 +540,17 @@ where
     } else {
         None
     };
+    trace.admitted();
     // Reserve bytes while the state used for the estimate is still protected,
     // BEFORE `begin`: begin itself copies the adjacency/survivor maps and can
     // be the first large allocation. There is no await under this lock.
     let (job, memory_permit) = {
         let mut g = arc.write_async().await;
+        trace.begin_lock();
+        if g.dropped {
+            trace.end("failed");
+            return Err(format!("{label}: the index was dropped"));
+        }
         let bytes = g.backend.maintenance_working_set_bytes(label);
         let memory_permit = if bytes == 0 {
             None
@@ -540,15 +560,31 @@ where
                 Err(e) => {
                     skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
                     tracing::warn!(job = label, bytes, error = %e, "maintenance byte budget busy");
+                    trace.end("refused: memory");
                     return Ok(MaintenanceOutcome::BudgetBusy);
                 }
             }
         };
-        match begin(&mut g.backend) {
+        let begun = match begin(&mut g.backend) {
             Ok(Some(j)) => (j, memory_permit),
-            Ok(None) => return Ok(MaintenanceOutcome::NotNeeded),
-            Err(e) => return Err(format!("{label} begin failed: {e}")),
-        }
+            Ok(None) => {
+                trace.end("not needed");
+                return Ok(MaintenanceOutcome::NotNeeded);
+            }
+            // Another heavy job of this index is in flight: not done, not
+            // failed - the next tick tries again.
+            Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+                trace.end("refused: resource busy");
+                return Ok(MaintenanceOutcome::BudgetBusy);
+            }
+            Err(e) => {
+                trace.end("failed");
+                return Err(format!("{label} begin failed: {e}"));
+            }
+        };
+        trace.begun();
+        begun
     };
     // NO lock is held here: this is what lets reads proceed while the graph
     // is rebuilt. Heavy kinds also respect the process-wide budget, and HOW
@@ -572,8 +608,12 @@ where
     })
     .await
     {
-        Ok((Ok(b), guards)) => (b, guards),
+        Ok((Ok(b), guards)) => {
+            trace.built();
+            (b, guards)
+        }
         result => {
+            trace.end("failed");
             arc.with_write(|idx| {
                 abort
                     .take()
@@ -591,8 +631,19 @@ where
     };
     let cleanup = {
         let mut g = arc.write_async().await;
+        trace.finish_lock();
+        // Checked under the lock the drop commits under: the drop either
+        // came after this publish, or this publish sees it. What was built
+        // is dropped here, and its staging with it.
+        if g.dropped {
+            trace.end("failed");
+            return Err(format!("{label}: the index was dropped while it was built"));
+        }
         match finish(&mut g.backend, built) {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                trace.finished();
+                outcome
+            }
             // BEFORE the commit point: nothing took effect, so undoing is
             // both safe and required.
             Err(e) => {
@@ -601,6 +652,7 @@ where
                     .expect("abort callback is consumed only on failure")(
                     &mut g.backend
                 );
+                trace.end("failed");
                 return Err(format!("{label} finish failed: {e}"));
             }
         }
@@ -619,6 +671,7 @@ where
         );
     }
     drop(guards);
+    trace.end("ran");
     Ok(MaintenanceOutcome::Ran)
 }
 
@@ -673,8 +726,11 @@ where
     T: Send + 'static,
     B: Send + 'static,
 {
-    match try_off_thread_maintenance_with_abort(arc, label, false, begin, build, finish, abort)
-        .await
+    match crate::diag_timing::with_shard(
+        shard_id,
+        try_off_thread_maintenance_with_abort(arc, label, false, begin, build, finish, abort),
+    )
+    .await
     {
         Ok(outcome) => {
             if outcome == MaintenanceOutcome::Ran

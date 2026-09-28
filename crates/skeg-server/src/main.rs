@@ -311,6 +311,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Protocol::Resp3 => server.run_resp3_until(skeg_server::shutdown_signal()).await,
         Protocol::Native => server.run_until(skeg_server::shutdown_signal()).await,
     };
+    // After the connections drained and the shards stopped: every search
+    // trace has ended by now, or is counted open.
+    if let Err(e) = skeg_server::diag_timing::dump_from_env() {
+        tracing::warn!("diag-timing: writing the timings failed: {e}");
+    }
     #[cfg(feature = "tracing-otlp")]
     skeg_server::tracing_otlp::shutdown();
     run_result?;

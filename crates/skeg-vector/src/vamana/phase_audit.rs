@@ -41,7 +41,7 @@ const K: usize = 10;
 /// The re-rank budget the audit passes to the production path.
 const RERANK: usize = 80;
 
-fn load_npy(path: &Path) -> (Vec<f32>, usize, usize) {
+pub(super) fn load_npy(path: &Path) -> (Vec<f32>, usize, usize) {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     assert_eq!(&bytes[0..6], b"\x93NUMPY", "not a npy file");
     let hlen = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
@@ -644,7 +644,7 @@ fn cover_line(mut v: Vec<f64>) -> String {
 }
 
 /// FNV-1a over the corpus bytes: identity of a fixture, not a security hash.
-fn fnv64(v: &[f32]) -> u64 {
+pub(super) fn fnv64(v: &[f32]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for x in v {
         for b in x.to_le_bytes() {
@@ -2467,6 +2467,7 @@ fn cell_access_latency() {
     assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
     let router = disk.ivf.as_ref().expect("a router");
     let members = CellMembers::build(router.n_cells(), |r| router.cell_of_row(u64::from(r)), &disk.base.ids);
+    println!("{}", crate::allocator_identity());
     println!("variant={variant} budget={budget} passes={passes} warmup=1 threads=1 members resident {} KiB\n", members.resident_bytes() / 1024);
     for filter in filters(&corpus, n, dim) {
         let sets: Vec<&[u64]> = (0..q_used).map(|qi| filter.matches(&queries[qi * dim..(qi + 1) * dim])).collect();
@@ -2658,6 +2659,7 @@ fn cell_access_concurrency() {
     }
     let members = (variant == "b").then(|| CellMembers::build(router.n_cells(), |r| router.cell_of_row(u64::from(r)), &disk.base.ids));
     let resident_extra = members.as_ref().map_or(0, CellMembers::resident_bytes);
+    println!("{}", crate::allocator_identity());
     println!(
         "variant={variant} threads={threads} passes={passes} budget={budget} items={} (routed) | baseline RSS {:.1} MiB (index + inputs; sets {:.1} MiB shared) | resident extra {} KiB",
         items.len(), baseline as f64 / 1048576.0, s_bytes as f64 / 1048576.0, resident_extra / 1024
@@ -2756,6 +2758,20 @@ fn cell_access_concurrency() {
         peak_inflight.load(Ordering::Relaxed),
         peak_temp.load(Ordering::Relaxed) as f64 / 1048576.0, peak_temp.load(Ordering::Relaxed) as f64 / 1024.0 / peak_inflight.load(Ordering::Relaxed).max(1) as f64,
         all.len(), pct(0.5), pct(0.95), pct(0.99), pct(1.0), all.len() as f64 / wall
+    );
+    // What stays once the load stops: the allocator's decay and what the row
+    // cache kept. Live heap of the whole process is not counted: the counting
+    // allocator is per thread, and jemalloc's statistics are off in the
+    // server's build.
+    let mut quiet = Vec::new();
+    for wait_ms in [0, 1000, 2000] {
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        quiet.push(skeg_platform::rss_bytes() as f64 / 1048576.0);
+    }
+    let cache_held = disk.base.row_cache.as_ref().map_or(0, |c| c.lock().unwrap().occupied_bytes(dim));
+    println!(
+        "  quiet RSS 0s {:.1} 1s {:.1} 3s {:.1} MiB | row cache held {:.2} MiB | process live heap not measured",
+        quiet[0], quiet[1], quiet[2], cache_held as f64 / 1048576.0
     );
 }
 
@@ -3259,7 +3275,14 @@ fn row_cache_rss() {
 /// `t0`, seeded so two runs of the same (rate, repetition) get the same
 /// stream: prod and B must face one flow, not two samples of one law.
 fn schedule(t0: std::time::Instant, n: usize, rate: f64, seed: u64) -> Vec<std::time::Instant> {
-    let mut s = seed | 1;
+    // xorshift needs a non-zero state. The seed goes through a splitmix64
+    // finaliser first, so forcing a bit cannot fold two seeds into one.
+    let mut s = {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) | 1
+    };
     let mut next = || -> f64 {
         // xorshift64*, then the exponential inverse transform.
         s ^= s << 13;
@@ -3424,6 +3447,11 @@ fn schedule_is_reproducible_and_paced() {
     let b = schedule(t0, 10_000, 500.0, 7);
     assert_eq!(schedule_digest(t0, &a), schedule_digest(t0, &b), "same seed, same flow");
     assert_ne!(schedule_digest(t0, &a), schedule_digest(t0, &schedule(t0, 10_000, 500.0, 8)));
+    // Seeds that differ only in the lowest bit are distinct streams: the
+    // arrival benches build seeds as `rate << 8 | repetition`.
+    let rep = |r: u64| schedule_digest(t0, &schedule(t0, 1_000, 3000.0, 3000 << 8 | r));
+    assert_ne!(rep(0), rep(1), "repetitions 0 and 1 got the same stream");
+    assert_ne!(rep(2), rep(3), "repetitions 2 and 3 got the same stream");
     assert!(a.windows(2).all(|w| w[1] >= w[0]), "instants are non-decreasing");
     // Mean rate within 5 % of the asked one, and no drift: the last instant
     // is ~n/rate, not the accumulation of a relative sleep.
@@ -3811,6 +3839,7 @@ fn arrival_rate() {
 
     let pct = pct_ms;
     let mib = |b: u64| b as f64 / 1048576.0;
+    println!("{}", crate::allocator_identity());
     println!(
         "variant={variant} workers={workers} queue={cap} burst={burst} deadline={}ms warmup={}s window={}s rep={rep} budget={budget} dim={dim} items={} cache={} MiB\n",
         max_age.as_millis(), warm.as_secs(), window.as_secs(), items.len(),
@@ -3929,4 +3958,375 @@ fn burst_fingerprint(shapes: &[(usize, u64)]) -> u64 {
         }
     }
     h
+}
+
+/// One request taken apart (ns): what the wall clock saw, what the thread
+/// spent on a core, and what it spent waiting on the row cache lock.
+#[derive(Debug, Clone, Copy, Default)]
+struct Decomp {
+    wall: u64,
+    cpu: u64,
+    lock: u64,
+    hold: u64,
+    hits: u64,
+    misses: u64,
+}
+
+/// Mean of each component over a population. `off = wall - cpu` is time off
+/// the core; `rest = off - lock` is what neither the core nor the lock
+/// explains - scheduler and I/O. A contended lock can spin before it parks,
+/// so part of `lock` may sit inside `cpu`: `rest` is clamped at zero and
+/// `off` and `lock` are reported next to it, never folded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DecompMean {
+    n: usize,
+    wall: f64,
+    cpu: f64,
+    off: f64,
+    lock: f64,
+    rest: f64,
+    hold: f64,
+    hits: f64,
+    misses: f64,
+}
+
+/// Summary of the whole population and of its slowest 1 % by wall (at least
+/// one request), which is the population the p99 is about.
+fn decomp_summary(recs: &[Decomp]) -> (DecompMean, DecompMean) {
+    let mean = |rs: &[Decomp]| {
+        let n = rs.len().max(1) as f64;
+        let s = |f: &dyn Fn(&Decomp) -> u64| rs.iter().map(f).sum::<u64>() as f64 / n;
+        DecompMean {
+            n: rs.len(),
+            wall: s(&|r| r.wall),
+            cpu: s(&|r| r.cpu),
+            off: s(&|r| r.wall.saturating_sub(r.cpu)),
+            lock: s(&|r| r.lock),
+            rest: s(&|r| r.wall.saturating_sub(r.cpu).saturating_sub(r.lock)),
+            hold: s(&|r| r.hold),
+            hits: s(&|r| r.hits),
+            misses: s(&|r| r.misses),
+        }
+    };
+    let mut by_wall = recs.to_vec();
+    by_wall.sort_unstable_by_key(|r| std::cmp::Reverse(r.wall));
+    let top = recs.len().div_ceil(100).max(1).min(recs.len());
+    (mean(recs), mean(&by_wall[..top]))
+}
+
+#[test]
+fn the_slowest_percent_is_chosen_by_wall_and_rest_never_goes_negative() {
+    let ms = 1_000_000u64;
+    // 198 fast requests all on the core, two slow ones: one stalled on the
+    // lock, one off the core for something else.
+    let mut recs = vec![Decomp { wall: ms, cpu: ms, lock: 0, hold: 10, hits: 3, misses: 1 }; 198];
+    recs.push(Decomp { wall: 40 * ms, cpu: 2 * ms, lock: 30 * ms, hold: 10, hits: 3, misses: 1 });
+    recs.push(Decomp { wall: 30 * ms, cpu: 2 * ms, lock: 0, hold: 10, hits: 3, misses: 1 });
+    // A spinning lock: wait counted inside cpu, so off < lock.
+    recs.push(Decomp { wall: 2 * ms, cpu: 2 * ms, lock: ms, hold: 10, hits: 3, misses: 1 });
+    let (all, top) = decomp_summary(&recs);
+    assert_eq!(all.n, 201);
+    // 1 % of 201 rounds up to 3: the two slow ones and the spinning one.
+    assert_eq!(top.n, 3);
+    let f = |x: f64| x / ms as f64;
+    assert!((f(top.wall) - 24.0).abs() < 1e-9, "{top:?}");
+    assert!((f(top.cpu) - 2.0).abs() < 1e-9, "{top:?}");
+    assert!((f(top.off) - 22.0).abs() < 1e-9, "{top:?}");
+    assert!((f(top.lock) - 31.0 / 3.0).abs() < 1e-9, "{top:?}");
+    // Per request: 38-30=8, 28-0=28, max(0, 0-1)=0 -> mean 12, not (22 - 31/3).
+    assert!((f(top.rest) - 12.0).abs() < 1e-9, "rest is clamped per request: {top:?}");
+    assert!(all.rest >= 0.0 && (all.hits - 3.0).abs() < 1e-9 && (all.misses - 1.0).abs() < 1e-9);
+    // A single request is its own slowest percent.
+    let (_, one) = decomp_summary(&recs[..1]);
+    assert_eq!(one.n, 1);
+}
+
+/// The final measurement of the integrated path: the engine's own filtered
+/// search against the probe it replaced, in one binary, one variant per
+/// process (`SKEG_CELL_VARIANT=b|prod|identity`, `SKEG_BENCH_THREADS`).
+///
+/// `b` calls `search_filtered_hybrid`, which is the production path now.
+/// `prod` calls `search_filtered_routed_reference`, which is the old probe
+/// through the same scoring tail: the comparison is the selection, not the
+/// scorer. `identity` checks that the two answer the same thing on every
+/// exported item and prints the first disagreement - what the replay proved
+/// about a reconstruction, asked of the code that ships.
+///
+/// Inputs come from `cell_access_export`, so no corpus sits in the process
+/// and the RSS numbers are the index, the inputs and the router.
+#[test]
+#[ignore = "needs SKEG_AUDIT_EXPORT"]
+#[allow(clippy::too_many_lines)]
+fn integrated_final() {
+    let (k, rerank) = campaign_k();
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+
+    let envu = |k: &str, d: usize| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+    let variant = std::env::var("SKEG_CELL_VARIANT").unwrap_or_else(|_| "b".into());
+    let threads = envu("SKEG_BENCH_THREADS", 1).max(1);
+    // Per request: wall, thread CPU and row cache lock wait. Off by default:
+    // the extra clock reads and the probe would add work to every request.
+    let decompose = std::env::var("SKEG_DECOMPOSE").is_ok_and(|v| v == "1");
+    let passes = envu("SKEG_BENCH_PASSES", 3);
+    let export = std::path::PathBuf::from(std::env::var("SKEG_AUDIT_EXPORT").expect("SKEG_AUDIT_EXPORT"));
+    let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
+    let digest = manifest.lines().find_map(|l| l.strip_prefix("index_digest ")).expect("manifest digest");
+    let (queries, _nq, dim, disk) = index_only(digest);
+    assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
+    let raw = read_u64s(&export.join("sets.bin"));
+    let mut sets: Vec<Vec<u64>> = Vec::new();
+    let (mut p, count) = (1usize, raw[0] as usize);
+    for _ in 0..count {
+        let len = raw[p] as usize;
+        sets.push(raw[p + 1..p + 1 + len].to_vec());
+        p += 1 + len;
+    }
+    let raw = read_u64s(&export.join("items.bin"));
+    let items: Vec<(usize, usize)> = raw[1..].chunks_exact(3).filter(|c| c[2] == 1).map(|c| (c[0] as usize, c[1] as usize)).collect();
+    let budget = super::search::shortlist().max(rerank);
+
+    if variant == "identity" {
+        let mut checked = 0usize;
+        for &(si, qi) in &items {
+            let q = &queries[qi * dim..(qi + 1) * dim];
+            let got = disk.search_filtered_hybrid(q, &sets[si], k, rerank).expect("search");
+            let want = disk.search_filtered_routed_reference(q, &sets[si], k, rerank).expect("reference");
+            assert_eq!(got, want, "set {si} query {qi}: the integrated path and the probe it replaced disagree");
+            checked += 1;
+        }
+        println!("identity: {checked} routed items, k={k} rerank={rerank} budget={budget}, all equal");
+        return;
+    }
+
+    let mut baseline = u64::MAX;
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        baseline = baseline.min(skeg_platform::rss_bytes());
+    }
+    let resident_extra = disk.ivf.as_ref().map_or(0, |r| r.heap_bytes());
+    println!(
+        "variant={variant} threads={threads} passes={passes} budget={budget} k={k} rerank={rerank} items={} | baseline RSS {:.1} MiB | router resident {} KiB ({:.1} B/row)",
+        items.len(), baseline as f64 / 1048576.0, resident_extra / 1024,
+        resident_extra as f64 / disk.live_count as f64
+    );
+
+    let stop = AtomicBool::new(false);
+    let peak_rss = AtomicU64::new(0);
+    let inflight = AtomicU64::new(0);
+    let peak_inflight = AtomicU64::new(0);
+    let monitor_on = AtomicBool::new(false);
+    let t_wall = std::sync::Mutex::new(None::<Instant>);
+    let barrier = std::sync::Barrier::new(threads);
+    super::row_cache_probe::ON.store(decompose, Ordering::Relaxed);
+    let lat: Vec<(Vec<u64>, Vec<Decomp>)> = std::thread::scope(|sc| {
+        let monitor = sc.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                if monitor_on.load(Ordering::Relaxed) {
+                    peak_rss.fetch_max(skeg_platform::rss_bytes(), Ordering::Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                let (disk, sets, queries, items, variant, barrier) = (&disk, &sets, &queries, &items, &variant, &barrier);
+                let (inflight, peak_inflight, monitor_on, t_wall) = (&inflight, &peak_inflight, &monitor_on, &t_wall);
+                sc.spawn(move || {
+                    let mut ns = Vec::new();
+                    let mut parts = Vec::new();
+                    for pass in 0..=passes {
+                        if pass == 1 {
+                            barrier.wait();
+                            if t == 0 {
+                                monitor_on.store(true, Ordering::Relaxed);
+                                *t_wall.lock().unwrap() = Some(Instant::now());
+                            }
+                            barrier.wait();
+                        }
+                        for &(si, qi) in items.iter().skip(t).step_by(threads) {
+                            let q = &queries[qi * dim..(qi + 1) * dim];
+                            let s = &sets[si];
+                            let now = inflight.fetch_add(1, Ordering::Relaxed) + 1;
+                            peak_inflight.fetch_max(now, Ordering::Relaxed);
+                            if decompose {
+                                super::row_cache_probe::take();
+                            }
+                            let c0 = if decompose { skeg_platform::thread_cpu_ns() } else { 0 };
+                            let t0 = Instant::now();
+                            let hits = if variant == "prod" {
+                                disk.search_filtered_routed_reference(q, s, k, rerank).expect("reference")
+                            } else {
+                                disk.search_filtered_hybrid(q, s, k, rerank).expect("search")
+                            };
+                            std::hint::black_box(hits);
+                            let wall = t0.elapsed().as_nanos() as u64;
+                            inflight.fetch_sub(1, Ordering::Relaxed);
+                            if pass > 0 {
+                                ns.push(wall);
+                                if decompose {
+                                    let cpu = skeg_platform::thread_cpu_ns() - c0;
+                                    let p = super::row_cache_probe::take();
+                                    parts.push(Decomp { wall, cpu, lock: p.wait_ns, hold: p.hold_ns, hits: p.hits, misses: p.misses });
+                                }
+                            }
+                        }
+                    }
+                    (ns, parts)
+                })
+            })
+            .collect();
+        let out: Vec<(Vec<u64>, Vec<Decomp>)> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        stop.store(true, Ordering::Relaxed);
+        monitor.join().unwrap();
+        out
+    });
+    let wall = t_wall.lock().unwrap().unwrap().elapsed().as_secs_f64();
+    super::row_cache_probe::ON.store(false, Ordering::Relaxed);
+    let mut all: Vec<u64> = lat.iter().flat_map(|(ns, _)| ns.iter().copied()).collect();
+    all.sort_unstable();
+    let pct = |p: f64| all[((all.len() - 1) as f64 * p).round() as usize] as f64 / 1e6;
+    let peak = peak_rss.load(Ordering::Relaxed);
+    println!(
+        "  RSS peak {:.1} MiB, delta vs baseline {:.2} MiB | in flight peak {} | calls {} p50 {:.3} p95 {:.3} p99 {:.3} max {:.3} ms | {:.0} qps",
+        peak as f64 / 1048576.0, (peak as f64 - baseline as f64) / 1048576.0,
+        peak_inflight.load(Ordering::Relaxed),
+        all.len(), pct(0.5), pct(0.95), pct(0.99), pct(1.0), all.len() as f64 / wall
+    );
+    if decompose {
+        let parts: Vec<Decomp> = lat.into_iter().flat_map(|(_, p)| p).collect();
+        let (whole, top) = decomp_summary(&parts);
+        for (name, m) in [("all", whole), ("top1%", top)] {
+            let ms = |x: f64| x / 1e6;
+            println!(
+                "  decomp {name:<5} n {:>6} | wall {:>7.3} cpu {:>7.3} off {:>7.3} lock {:>7.3} rest {:>7.3} ms | lock hold {:>6.3} ms | hits {:>6.1} misses {:>6.1}",
+                m.n, ms(m.wall), ms(m.cpu), ms(m.off), ms(m.lock), ms(m.rest), ms(m.hold), m.hits, m.misses
+            );
+        }
+    }
+}
+
+/// The integrated arms at the SAME arrival rate. At fixed concurrency B completes
+/// ~20 % more queries, so it also offers ~20 % more traffic to the re-rank and
+/// its cache; here both arms receive the same Poisson schedule (digest
+/// printed) through the unchanged `run_cell`, and only what the worker runs
+/// differs. Latency is from the due instant.
+///
+/// ```sh
+/// SKEG_ENTRY_CACHE=0 SKEG_AUDIT_INDEX=.. SKEG_QUERIES=.. SKEG_AUDIT_EXPORT=.. SKEG_HYBRID_SHORTLIST=4096 \
+/// SKEG_CELL_VARIANT=b SKEG_BENCH_WORKERS=24 SKEG_ARRIVAL_RATES=3000 SKEG_ARRIVAL_REP=0 \
+///   <test binary> --ignored --exact --nocapture vamana::phase_audit::integrated_arrival
+/// ```
+#[test]
+#[ignore = "needs SKEG_AUDIT_EXPORT"]
+fn integrated_arrival() {
+    use std::time::Duration;
+
+    let (k, rerank) = campaign_k();
+    let envu = |k: &str, d: usize| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+    let variant = std::env::var("SKEG_CELL_VARIANT").unwrap_or_else(|_| "b".into());
+    assert!(variant == "b" || variant == "prod", "SKEG_CELL_VARIANT=b|prod");
+    let workers = envu("SKEG_BENCH_WORKERS", 24).max(1);
+    let rep = envu("SKEG_ARRIVAL_REP", 0);
+    let warm = Duration::from_secs(envu("SKEG_ARRIVAL_WARMUP_S", 10) as u64);
+    let window = Duration::from_secs(envu("SKEG_ARRIVAL_WINDOW_S", 30) as u64);
+    let max_age = Duration::from_millis(envu("SKEG_ARRIVAL_DEADLINE_MS", 1000) as u64);
+    let cap = workers * envu("SKEG_ARRIVAL_QUEUE_MULT", 4);
+    let export = std::path::PathBuf::from(std::env::var("SKEG_AUDIT_EXPORT").expect("SKEG_AUDIT_EXPORT"));
+    let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
+    let digest = manifest.lines().find_map(|l| l.strip_prefix("index_digest ")).expect("manifest digest");
+    let (queries, _nq, dim, disk) = index_only(digest);
+    assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
+    let raw = read_u64s(&export.join("sets.bin"));
+    let mut sets: Vec<Vec<u64>> = Vec::new();
+    let (mut p, count) = (1usize, raw[0] as usize);
+    for _ in 0..count {
+        let len = raw[p] as usize;
+        sets.push(raw[p + 1..p + 1 + len].to_vec());
+        p += 1 + len;
+    }
+    let raw = read_u64s(&export.join("items.bin"));
+    let items: Vec<(usize, usize)> = raw[1..].chunks_exact(3).filter(|c| c[2] == 1).map(|c| (c[0] as usize, c[1] as usize)).collect();
+    let serve = |ticket: usize| {
+        let (si, qi) = items[ticket % items.len()];
+        let q = &queries[qi * dim..(qi + 1) * dim];
+        let hits = if variant == "prod" {
+            disk.search_filtered_routed_reference(q, &sets[si], k, rerank).expect("reference")
+        } else {
+            disk.search_filtered_hybrid(q, &sets[si], k, rerank).expect("search")
+        };
+        std::hint::black_box(hits);
+    };
+    println!(
+        "variant={variant} workers={workers} queue={cap} deadline={}ms warmup={}s window={}s rep={rep} k={k} rerank={rerank} dim={dim} items={} cache={} MiB",
+        max_age.as_millis(), warm.as_secs(), window.as_secs(), items.len(),
+        std::env::var("SKEG_RERANK_CACHE_MB").unwrap_or_else(|_| "8 (default)".into())
+    );
+    let rates: Vec<f64> = std::env::var("SKEG_ARRIVAL_RATES").expect("SKEG_ARRIVAL_RATES").split(',').map(|s| s.trim().parse().expect("rate")).collect();
+    let pct = pct_ms;
+    for (nth, &rate) in rates.iter().enumerate() {
+        if nth > 0 {
+            std::thread::sleep(Duration::from_secs(envu("SKEG_ARRIVAL_QUIET_S", 10) as u64));
+        }
+        // The seed depends on the rate only: both arms of a repetition get
+        // the same schedule, and the digest says whether they did.
+        let c = run_cell(rate, 1, (rate as u64) << 8 | rep as u64, workers, cap, warm, window, max_age, &serve);
+        println!(
+            "  rate {rate:>7.0}/s digest {:016x} | offered {:>7.0}/s completed {:>7.0}/s rejected {:>5} expired {:>5} balanced {} | latency p50 {:>7.3} p95 {:>7.3} p99 {:>8.3} max {:>8.3} | wait p99 {:>7.3} service p50 {:>6.3} p99 {:>7.3} | gen lag p99 {:>6.4} ms {} | CPU {:.2} ms/req",
+            c.digest,
+            c.out.offered as f64 / c.wall, c.out.completed as f64 / c.wall, c.out.rejected, c.out.expired,
+            if c.out.offered == c.out.completed + c.out.rejected + c.out.expired { "yes" } else { "NO" },
+            pct(&c.lat, 0.5), pct(&c.lat, 0.95), pct(&c.lat, 0.99), pct(&c.lat, 1.0),
+            pct(&c.wait, 0.99), pct(&c.svc, 0.5), pct(&c.svc, 0.99),
+            pct(&c.lag, 0.99), if lag_within_rule(pct(&c.lag, 0.99), rate, 1) { "ok" } else { "CELL INVALID" },
+            c.cpu_s * 1e3 / c.out.completed.max(1) as f64,
+        );
+    }
+}
+
+/// What preparing the member lists costs where it is paid: inside the
+/// exclusive stretch that publishes a router.
+///
+/// Reports the share of the router build and the cost of an open, which
+/// rebuilds the lists every time. Reported separately from the warm resident, because
+/// a number measured once at startup and a number paid on every query are
+/// not the same kind of cost.
+#[test]
+#[ignore = "needs SKEG_AUDIT_INDEX"]
+fn integrated_install() {
+    use std::time::Instant;
+    let dir = std::path::PathBuf::from(std::env::var("SKEG_AUDIT_INDEX").expect("SKEG_AUDIT_INDEX"));
+
+    // A cold open: reading the sidecar and preparing the members is part of
+    // it, and the process has just started.
+    let t = Instant::now();
+    let disk = DiskVamanaIndex::open_with_tier(&dir, QuantKind::TurboQuant { bits: 2 }).expect("open");
+    let open_ms = t.elapsed().as_secs_f64() * 1e3;
+    let router = disk.ivf.as_ref().expect("the index must carry its router");
+    let n = disk.live_count;
+    let with_members = router.heap_bytes();
+
+    // The same preparation, timed on its own: from the sidecar as the open
+    // does it, so the measurement is the work and not a copy of it.
+    let bytes = std::fs::read(dir.join(super::format::IVF_FILE)).expect("sidecar");
+    let mut bare = crate::ivf_router::IvfRouter::from_bytes(&bytes).expect("sidecar parses");
+    let without_members = bare.heap_bytes();
+    let t = Instant::now();
+    bare.attach_members(&disk.base.ids);
+    let attach_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    // And the build it is a share of.
+    let mut fresh = disk;
+    let t = Instant::now();
+    fresh.build_ivf(0, 8).unwrap().expect_clean();
+    let build_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    println!(
+        "rows {n} | open (cold, includes members) {open_ms:.1} ms | members {attach_ms:.1} ms | router build {build_ms:.1} ms | members {:.2} % of build\n\
+         router resident {} KiB total, {} KiB without members ({:.1} B/row for the lists, {:.1} B/row all in)",
+        100.0 * attach_ms / build_ms,
+        with_members / 1024, without_members / 1024,
+        (with_members - without_members) as f64 / n as f64,
+        with_members as f64 / n as f64,
+    );
 }

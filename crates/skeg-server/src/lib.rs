@@ -15,6 +15,9 @@ mod auth_admission;
 pub mod bind_policy;
 mod capabilities;
 pub mod catalog_intent;
+pub mod diag_timing;
+#[cfg(all(test, feature = "diag-timing"))]
+mod diag_timing_tests;
 pub mod failpoint;
 pub mod handler;
 pub mod ingress;

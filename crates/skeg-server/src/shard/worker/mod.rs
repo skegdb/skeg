@@ -40,7 +40,7 @@ use tokio::sync::mpsc::Receiver;
 use tracing::error;
 
 use super::{
-    COMPACTION_INTERVAL, IdentityCatalogue, MAX_INFLIGHT_PER_SHARD, Rung, SNAPSHOT_INTERVAL,
+    COMPACTION_INTERVAL, IdentityCatalogue, MAX_INFLIGHT_PER_SHARD, SNAPSHOT_INTERVAL,
     ShardMsg, ShardReady, ShardReq, ShardResp, VectorEntry, VindexSet, VsearchPool,
     collect_live_rows, idle_maint_interval, maintenance_tick, reclaim_orphan_blobs,
     recover_vindexes, snapshot_and_payload_indexes, sweep_payload_blobs, unscope_key,
@@ -90,7 +90,7 @@ pub(in crate::shard) async fn idle_maintenance_sweep(
     vindexes: &RwLock<VindexSet>,
     dir: &Path,
     shard_id: usize,
-    prev: &mut HashMap<String, usize>,
+    prev: &mut HashMap<String, u64>,
 ) {
     let names: Vec<String> = vindexes.read().keys().cloned().collect();
     for name in names {
@@ -98,19 +98,20 @@ pub(in crate::shard) async fn idle_maintenance_sweep(
             continue; // dropped or evicted since the sweep listed it
         };
         crate::search_gate_at!(crate::failpoint::SearchFailpoint::SweepHoldsTheEntry, &name);
-        let delta = arc.with_read(|idx| idx.backend.delta_len()).await;
-        // A test parks the sweep here, delta in hand, and starts a walk on
+        // Not the delta's length, which overwrites of the same ids leave
+        // where it was, nor the WAL's record count, which maintenance lowers
+        // and writes raise back: the index's write stamp.
+        let writes = arc.with_read(|idx| idx.backend.write_stamp()).await;
+        // A test parks the sweep here, write count in hand, and starts a walk on
         // this index before the tick: the tick must wait for that walk
         // without stalling the shard.
         crate::search_gate_at!(crate::failpoint::SearchFailpoint::SweepBeforeTheTick, &name);
-        // Idle == delta unchanged since the previous tick.
-        let idle = prev.insert(name.clone(), delta) == Some(delta);
+        // Idle == no write since the previous tick.
+        let idle = prev.insert(name.clone(), writes) == Some(writes);
         let vdir = dir.join(format!("vindex-{name}"));
-        // Only a fold resets the idle tracking: a flush or a patch leaves
-        // the delta accounting as it was.
-        if maintenance_tick(&arc, &vdir, shard_id, idle).await == Some(Rung::Consolidate) {
-            prev.insert(name, 0); // folded
-        }
+        // A fold reopens the index: the new object has a stamp of its own,
+        // so the next sweep does not take it for quiet.
+        maintenance_tick(&arc, &vdir, shard_id, idle).await;
     }
 }
 
@@ -429,7 +430,7 @@ pub(super) fn run_shard(
                                 return;
                             }
                         }
-                        let mut prev: HashMap<String, usize> = HashMap::new();
+                        let mut prev: HashMap<String, u64> = HashMap::new();
                         loop {
                             tokio::select! {
                                 _ = tokio::time::sleep(idle_maint_interval()) => {}
@@ -842,7 +843,11 @@ async fn process(
             want_payload,
             filter,
             explain,
+            #[cfg(feature = "diag-timing")]
+            diag,
         } => {
+            #[cfg(not(feature = "diag-timing"))]
+            let diag = (0, 0);
             crate::shard::worker::vector::on_vsearch(
                 cx,
                 name,
@@ -853,6 +858,7 @@ async fn process(
                 want_payload,
                 filter,
                 explain,
+                diag,
                 reply,
             )
             .await

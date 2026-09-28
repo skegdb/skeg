@@ -27,6 +27,62 @@ pub struct IvfRouter {
     /// Optional zone-map over a u64 attribute (see [`set_zonemap`]). RAM-only,
     /// not serialised: rebuilt from the attribute column on load.
     zone: Option<ZoneMap>,
+    /// The rows of each cell, ordered within a cell by external id. RAM-only,
+    /// not serialised: attached from the base ids when the router is
+    /// installed, and gone with the router when the base is replaced.
+    members: Option<CellMembers>,
+}
+
+/// The rows of each cell in CSR layout, ordered WITHIN a cell by external id.
+///
+/// [`IvfRouter::probe`] re-derives this per query by bucketing `s`: a hash
+/// lookup per match and a `Vec` per touched cell, every query, over a
+/// grouping that does not change between them. This is that grouping, paid
+/// once per base.
+///
+/// The order within a cell is not decoration. `probe` keeps the order `s`
+/// arrived in, and `s` arrives sorted by external id; a member list in the
+/// same order is what makes the two produce the same candidate sequence
+/// rather than the same candidate SET.
+struct CellMembers {
+    /// `n_cells + 1` prefix offsets into `rows`.
+    offsets: Vec<u32>,
+    /// Base rows grouped by cell, ascending external id within a cell.
+    rows: Vec<u32>,
+}
+
+impl CellMembers {
+    /// Counting sort into cells, then each cell by external id. O(n) plus
+    /// the per-cell sorts; one pass over the base, not one per query.
+    #[allow(clippy::cast_possible_truncation)] // rows are u32 by construction
+    fn build(cell_of: &[u32], n_cells: usize, ids: &[u64]) -> CellMembers {
+        let mut offsets = vec![0u32; n_cells + 1];
+        for &c in cell_of {
+            offsets[c as usize + 1] += 1;
+        }
+        for c in 0..n_cells {
+            offsets[c + 1] += offsets[c];
+        }
+        let mut fill = offsets.clone();
+        let mut rows = vec![0u32; cell_of.len()];
+        for (r, &c) in cell_of.iter().enumerate() {
+            rows[fill[c as usize] as usize] = r as u32;
+            fill[c as usize] += 1;
+        }
+        for c in 0..n_cells {
+            rows[offsets[c] as usize..offsets[c + 1] as usize]
+                .sort_unstable_by_key(|&r| ids[r as usize]);
+        }
+        CellMembers { offsets, rows }
+    }
+
+    fn cell(&self, c: usize) -> &[u32] {
+        &self.rows[self.offsets[c] as usize..self.offsets[c + 1] as usize]
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.rows.capacity() * 4 + self.offsets.capacity() * 4
+    }
 }
 
 /// Per-cell min/max of a u64 attribute plus a cell->rows inverted index. Lets a
@@ -37,6 +93,30 @@ struct ZoneMap {
     min: Vec<u64>,          // per cell; u64::MAX for an empty cell
     max: Vec<u64>,          // per cell; u64::MIN for an empty cell
     members: Vec<Vec<u64>>, // per cell, the rows it holds
+}
+
+impl ZoneMap {
+    fn heap_bytes(&self) -> usize {
+        self.min.capacity() * 8
+            + self.max.capacity() * 8
+            + self.members.capacity() * std::mem::size_of::<Vec<u64>>()
+            + self.members.iter().map(|m| m.capacity() * 8).sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bits tested by [`IvfRouter::probe_marked`] on this thread since the
+    /// last read. The budget is a ceiling on the OUTPUT; this is what says
+    /// the walk stopped when the output was full, instead of reading the
+    /// rest of a cell to find out there was nothing more in it.
+    static BIT_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bits tested since the last call, and reset.
+#[cfg(test)]
+pub(crate) fn bit_tests_taken() -> u64 {
+    BIT_TESTS.with(|n| n.replace(0))
 }
 
 impl IvfRouter {
@@ -120,6 +200,7 @@ impl IvfRouter {
             n_cells,
             cell_of,
             zone: None,
+            members: None,
         }
     }
 
@@ -210,6 +291,103 @@ impl IvfRouter {
         // FIXED one.
         cells.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         (by_cell, cells.into_iter().map(|(_, c)| c).collect())
+    }
+
+    /// Attach the per-cell member lists for the base this router describes.
+    /// `ids` are the base external ids in row order. Called once, before the
+    /// router is published, by the engine's single install helper.
+    ///
+    /// # Panics
+    /// Panics if `ids` does not have one entry per routed row: a router and a
+    /// base of different lengths describe different data, and the lists would
+    /// order rows by another base's ids.
+    pub(crate) fn attach_members(&mut self, ids: &[u64]) {
+        assert_eq!(ids.len(), self.cell_of.len(), "router/base rows mismatch");
+        self.members = Some(CellMembers::build(&self.cell_of, self.n_cells, ids));
+    }
+
+    /// [`probe`](Self::probe) without the per-query bucketing: `marked` holds
+    /// one bit per base row, set for the rows of the match set, and every cell
+    /// is walked in its stored order testing bits. Same candidate SEQUENCE,
+    /// for a match set the caller marked in ascending external-id order with
+    /// no duplicates - the contract `probe` already asks of `s`, checked by
+    /// the caller in the pass that fills the bitmap.
+    ///
+    /// `None` if no member lists are attached: the caller falls back to
+    /// [`probe`](Self::probe).
+    ///
+    /// The cost moves rather than disappearing: `probe` pays a hash lookup
+    /// and a push per match and ranks only the cells that hold one, this
+    /// ranks every cell and pays a bit test per member of the cells it
+    /// reaches. It wins where the budget is spent long before the cells run
+    /// out, which is the regime the shortlist ceiling puts every large
+    /// filtered query in.
+    pub(crate) fn probe_marked(
+        &self,
+        query: &[f32],
+        marked: &[u64],
+        budget: usize,
+    ) -> Option<Vec<u64>> {
+        let members = self.members.as_ref()?;
+        if budget == 0 {
+            return Some(Vec::new());
+        }
+        #[allow(clippy::cast_possible_truncation)] // n_cells is a u32 count
+        let mut cells: Vec<(f32, u32)> = (0..self.n_cells)
+            .map(|c| {
+                let ce = &self.centroids[c * self.dim..c * self.dim + self.dim];
+                (cosine_f32(query, ce), c as u32)
+            })
+            .collect();
+        // The same total order `ranked_cells` imposes, for the same reason:
+        // a tie has to have a FIXED answer. Cells holding no match rank here
+        // too and contribute nothing, so the order among the ones that do is
+        // unchanged.
+        cells.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut out: Vec<u64> = Vec::with_capacity(budget);
+        'cells: for (_, c) in cells {
+            for &r in members.cell(c as usize) {
+                #[cfg(test)]
+                BIT_TESTS.with(|n| n.set(n.get() + 1));
+                if marked[r as usize / 64] >> (r % 64) & 1 == 1 {
+                    out.push(u64::from(r));
+                    // Out the moment the budget is met, not at the next match:
+                    // the shortlist is already complete, and a cell whose tail
+                    // holds no further match would be read to its end to learn
+                    // nothing.
+                    if out.len() == budget {
+                        break 'cells;
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// The rows of one cell, in the order the marked probe walks them.
+    #[cfg(test)]
+    pub(crate) fn members_of_cell(&self, c: usize) -> &[u32] {
+        self.members.as_ref().expect("no member lists").cell(c)
+    }
+
+    /// The vector dimension the centroids were built for. A persisted router
+    /// is only about a base of the same width - the row count alone does not
+    /// say so.
+    #[must_use]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Heap this router holds and does not give back: centroids, the
+    /// row -> cell column, the member lists and the zone map, at CAPACITY.
+    /// A `Vec` charges the allocator for what it reserved, and an index
+    /// budget that counted logical elements would under-admit every one.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        self.centroids.capacity() * std::mem::size_of::<f32>()
+            + self.cell_of.capacity() * std::mem::size_of::<u32>()
+            + self.members.as_ref().map_or(0, CellMembers::heap_bytes)
+            + self.zone.as_ref().map_or(0, ZoneMap::heap_bytes)
     }
 
     /// The centroids, `n_cells * dim` row-major, as k-means left them (not
@@ -430,6 +608,7 @@ impl IvfRouter {
             n_cells,
             cell_of,
             zone: None,
+            members: None,
         })
     }
 }
@@ -761,5 +940,92 @@ mod tests {
                 .is_empty(),
             "without a zone-map the range path has nothing to answer with"
         );
+    }
+
+    /// One bit per base row, set for the rows of the match set: what the
+    /// engine's membership pass leaves behind.
+    fn marks(rows: &[u64], n: usize) -> Vec<u64> {
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        for &r in rows {
+            bits[r as usize / 64] |= 1u64 << (r % 64);
+        }
+        bits
+    }
+
+    /// The same candidates in the same ORDER, not merely the same set.
+    ///
+    /// The external ids here are deliberately not the row numbers. `probe`
+    /// keeps the order `s` arrived in, which is ascending external id; the
+    /// marked probe walks a stored list. The two agree only if that list is
+    /// ordered by external id too, and a set comparison would pass with any
+    /// order at all - while the budget cuts the sequence, so a different
+    /// order is a different shortlist.
+    #[test]
+    fn marked_probe_returns_the_same_candidates_in_the_same_order_as_probe() {
+        let dim = 16;
+        let n = 4000u32;
+        let data: Vec<f32> = (0..n).flat_map(|r| spread(r, dim)).collect();
+        let mut ivf = IvfRouter::build(&data, n, dim, IvfRouter::cells_for(n as usize), 6);
+        // Distinct ids in an order unrelated to the rows.
+        let ids: Vec<u64> = (0..u64::from(n)).map(|r| (r * 7919) % 100_003).collect();
+        ivf.attach_members(&ids);
+        let row_of: AHashMap<u64, u64> = ids.iter().enumerate().map(|(r, &id)| (id, r as u64)).collect();
+
+        let mut s_ids: Vec<u64> = ids.iter().copied().filter(|id| id % 4 == 0).collect();
+        s_ids.sort_unstable();
+        let s_rows: Vec<u64> = s_ids.iter().map(|id| row_of[id]).collect();
+        let bits = marks(&s_rows, n as usize);
+        let query = spread(123_456, dim);
+
+        for budget in [1usize, 2, 17, 120, 999, s_rows.len() - 1] {
+            let want = ivf.probe(&query, &s_rows, budget);
+            let got = ivf
+                .probe_marked(&query, &bits, budget)
+                .expect("members attached");
+            assert_eq!(got, want, "budget {budget}");
+            assert!(got.len() <= budget, "budget {budget} exceeded");
+        }
+    }
+
+    /// The walk ends with the shortlist, not with the cell.
+    ///
+    /// Reading on to the next match to discover the budget is full costs the
+    /// whole matchless tail of a cell - the candidates are right either way,
+    /// so nothing but a count of the bits tested can tell the two apart.
+    #[test]
+    fn marked_probe_stops_on_the_candidate_that_fills_the_budget() {
+        let dim = 4;
+        let n = 1000u32;
+        let ivf = {
+            let mut r = one_big_cell(n, dim);
+            r.attach_members(&(0..u64::from(n)).collect::<Vec<_>>());
+            r
+        };
+        // Five matches at the head of the single cell, 995 rows of tail with
+        // no match at all after them.
+        let bits = marks(&[0, 1, 2, 3, 4], n as usize);
+        let _ = bit_tests_taken();
+        let got = ivf
+            .probe_marked(&spread(7, dim), &bits, 5)
+            .expect("members attached");
+        assert_eq!(got, vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            bit_tests_taken(),
+            5,
+            "the tail past the budget was walked for nothing"
+        );
+        // A budget of zero has nothing to walk and nothing to allocate.
+        assert!(ivf.probe_marked(&spread(7, dim), &bits, 0).unwrap().is_empty());
+        assert_eq!(bit_tests_taken(), 0);
+    }
+
+    /// Without member lists there is nothing to walk: the caller is told so
+    /// and falls back, rather than being handed an empty shortlist that looks
+    /// like "no matches".
+    #[test]
+    fn marked_probe_without_members_declines() {
+        let dim = 4;
+        let ivf = one_big_cell(64, dim);
+        assert!(ivf.probe_marked(&spread(1, dim), &marks(&[0, 1], 64), 4).is_none());
     }
 }

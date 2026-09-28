@@ -9,19 +9,21 @@
 
 use std::fs::File;
 use std::io;
+use std::path::Path;
 
 use ahash::{AHashMap, AHashSet};
 
 use crate::VectorVersion;
 
 use super::build::{build_disk_graph, disk_build_config};
-use super::format::{GRAPH_FILE, HEADER_LEN, IVF_FILE, save_segment};
+use super::reclaim::{Pending, TombstoneKeep, may_drop_folded_wal, tombstone_keep};
+use super::format::{GRAPH_FILE, HEADER_LEN, save_segment};
 use super::wal::{
     DELTA_LOG_FILE, DeltaWalFormat, DeltaWalOp, decode_wal, decode_wal_payload, write_framed_wal,
 };
 use super::{
     BuildDirGuard, ConsolidateBuilt, ConsolidateJob, DeletePatchBuilt, DeletePatchJob,
-    DiskVamanaIndex, FinishOutcome, FinishResult, FlushBuilt, FlushJob, Node, PatchBase,
+    DiskVamanaIndex, FinishOutcome, FinishResult, FlushBuilt, FlushJob, Installed, Node, PatchBase,
     RUN_OK_FILE, RunMergeBuilt, RunMergeJob, Segment, VACUUM_MIN_ROWS, current_slot,
     install_base_generation, patch_fold_route, run_vacuum_debt,
 };
@@ -47,6 +49,7 @@ impl DiskVamanaIndex {
             ids.push(id);
             versions.push(self.delta_ver.get(&id).copied().unwrap_or(0));
         }
+        let staging = BuildDirGuard::create(&self.dir, "flushing")?;
         let seq = self.run_seq;
         let run_dir = self.dir.join(format!("run-{seq}"));
         self.run_seq += 1;
@@ -57,7 +60,9 @@ impl DiskVamanaIndex {
             self.dim,
             &disk_build_config(self.l_search),
         );
-        save_segment(&rebuilt, &run_dir, &versions)?;
+        save_segment(&rebuilt, &staging.path, &versions)?;
+        self.check_incarnation()?;
+        self.publish_run(&staging.path, seq)?;
         // Open the run with this index's tier and keep only its base segment; the
         // rest of the opened index (an empty delta/WAL over the run dir) is dropped.
         let run = DiskVamanaIndex::open_with_tier(&run_dir, self.tier)?;
@@ -69,83 +74,156 @@ impl DiskVamanaIndex {
         Ok(())
     }
 
-    /// Delete every flushed run directory and drop the in-RAM runs. Called once
-    /// `consolidate` has folded them into a fresh base.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if a run directory cannot be removed.
-    /// Drop every run: the directories on disk, and the in-memory lists that
-    /// name them.
-    ///
-    /// The MEMORY half always completes, even when an unlink fails. Returning
-    /// early on the first error left the runs still listed beside a base that
-    /// had just folded them in - the same rows in two layers, with run
-    /// precedence putting the pre-fold copies on top of the post-fold base.
-    /// A directory that will not unlink is garbage; a layer set that disagrees
-    /// with the base is a correctness problem, and only one of the two is
-    /// worth stopping for.
-    /// Drop every run: retire the markers, remove the directories, and clear
-    /// the in-memory lists.
-    ///
-    /// Two different failures, reported separately, because only one of them
-    /// affects correctness. `Err` means a MARKER survived, so a reopen would
-    /// bring that run back as a live layer; the caller must then leave the WAL
-    /// alone, since it is what still masks the folded rows. `Ok(Some(e))`
-    /// means the markers are gone and only directories are left: garbage, and
-    /// a reopen deletes them.
-    ///
-    /// The MEMORY half always completes. Returning early on the first failure
-    /// left runs listed beside a base that had just folded them in - the same
-    /// rows in two layers, with run precedence putting the pre-fold copies on
-    /// top.
-    /// Drop the runs numbered below `upto`.
+    /// Take the runs numbered below `upto` out of the served set, and return
+    /// them with any run directory below `upto` known neither as served nor
+    /// as pending, for [`Self::settle_retirements`]. Memory only.
     ///
     /// Bounded, not "everything": a fold folds the runs that existed at
-    /// `begin`, and a flush completing during its build creates a NEWER one
-    /// whose rows the fold never saw. Discarding to `self.run_seq` deleted
-    /// that run too, and its rows were then in no layer at all - not the new
-    /// base, not a run, not the WAL the fold was about to rewrite.
-    fn discard_runs_upto(&mut self, upto: u64) -> io::Result<Option<io::Error>> {
-        let seqs: Vec<u64> = (0..upto).collect();
-        // Markers first, and all of them, before anything is unlinked.
-        let mut marker_error = None;
-        for &seq in &seqs {
-            if let Err(e) = self.retire_run(seq)
-                && marker_error.is_none()
-            {
-                marker_error = Some(e);
+    /// `begin`, and a run flushed during its build holds rows the fold never
+    /// saw.
+    ///
+    /// The runs leave the served set whatever their retirement then does, or
+    /// the pre-fold copies would sit on top of the base that folded them.
+    fn take_out_runs_upto(&mut self, upto: u64) -> Vec<Pending> {
+        // `runs` and `run_dirs` are parallel, so they are split TOGETHER.
+        let mut out: Vec<Pending> = Vec::new();
+        for (run, seq) in std::mem::take(&mut self.runs).into_iter().zip(std::mem::take(&mut self.run_dirs)) {
+            if seq >= upto {
+                self.runs.push(run);
+                self.run_dirs.push(seq);
+            } else {
+                out.push((seq, Some(run.ids.clone())));
             }
         }
-        // Only the discarded ones leave the layer set. `runs` and `run_dirs`
-        // are parallel, so they are filtered TOGETHER - written as a zip
-        // rather than two `retain`s driven by a shared external iterator,
-        // which worked but relied on `retain` visiting in order to keep the
-        // two vectors aligned. A run paired with another run's sequence
-        // number is not a bug anyone would find quickly.
-        let kept: Vec<(Segment, u64)> = std::mem::take(&mut self.runs)
-            .into_iter()
-            .zip(std::mem::take(&mut self.run_dirs))
-            .filter(|(_, seq)| *seq >= upto)
+        // A crash's leftovers. Their ids are unknown - not empty - so while
+        // they are pending every tombstone stays.
+        for seq in 0..upto {
+            if !out.iter().any(|(s, _)| *s == seq)
+                && !self.retiring.iter().any(|(s, _)| *s == seq)
+                && self.dir.join(format!("run-{seq}")).exists()
+            {
+                out.push((seq, None));
+            }
+        }
+        out
+    }
+
+    /// The finish of a merge in which no row survives: the first `n` runs
+    /// leave the served set and are retired, or stay pending with their ids.
+    fn take_out_dead_runs(&mut self, n: usize, vacuum_of: Option<u64>) -> FinishOutcome {
+        let old: Vec<Pending> = self.runs[..n]
+            .iter()
+            .zip(&self.run_dirs)
+            .map(|(run, &seq)| (seq, Some(run.ids.clone())))
             .collect();
-        for (run, seq) in kept {
-            self.runs.push(run);
-            self.run_dirs.push(seq);
+        let keep_runs = self.runs.split_off(n);
+        let keep_dirs = self.run_dirs.split_off(n);
+        self.runs = keep_runs;
+        self.run_dirs = keep_dirs;
+        let error = self.settle_retirements(old);
+        // The runs are out of the served set whatever the retirement did: the
+        // vacuum is done, a pending retirement is the retry's business.
+        if let Some(seq) = vacuum_of {
+            self.last_vacuum_seq = seq;
         }
-        if let Some(e) = marker_error {
-            return Err(e);
+        match error {
+            None => FinishOutcome::Committed,
+            Some(e) => FinishOutcome::CommittedCleanupFailed(e),
         }
-        let mut dir_error = None;
-        for seq in seqs {
-            let d = self.dir.join(format!("run-{seq}"));
-            if d.exists()
-                && let Err(e) = std::fs::remove_dir_all(&d)
-                && dir_error.is_none()
-            {
-                dir_error = Some(e);
+    }
+
+    /// Retire each run: its marker first (unlink and directory sync), and
+    /// only once that is certified its directory. A run whose retirement is
+    /// not certified joins `retiring`, with its ids, and is retried later.
+    /// Returns the first error; a failed directory removal after a certified
+    /// retirement is reported but leaves nothing pending (an unmarked
+    /// directory is not a layer).
+    fn retire_runs(&mut self, runs: Vec<Pending>) -> Option<io::Error> {
+        let mut first = None;
+        for (seq, ids) in runs {
+            match self.retire_run(seq) {
+                Ok(()) => {
+                    let d = self.dir.join(format!("run-{seq}"));
+                    if let Err(e) = std::fs::remove_dir_all(&d)
+                        && e.kind() != io::ErrorKind::NotFound
+                        && first.is_none()
+                    {
+                        first = Some(e);
+                    }
+                }
+                Err(e) => {
+                    if first.is_none() {
+                        first = Some(e);
+                    }
+                    self.retiring.push((seq, ids));
+                }
             }
         }
-        Ok(dir_error)
+        first
+    }
+
+    /// The one step that does the retirement I/O: retry every retirement
+    /// still pending, then retire `new`. Afterwards `retiring` holds exactly
+    /// the runs a recovery could still bring back, whichever operation left
+    /// them - which is the state [`super::reclaim`] decides on. Returns the
+    /// first error, for the outcome; it grants and forbids nothing.
+    ///
+    /// Nothing is retired while the base is not certified: a crash may come
+    /// back to the previous base, and the runs it needs must still be there.
+    /// The certification is tried first; if it fails, `new` joins the
+    /// pending runs untouched.
+    fn settle_retirements(&mut self, new: Vec<Pending>) -> Option<io::Error> {
+        if let Err(e) = self.certify_base() {
+            self.retiring.extend(new);
+            return Some(e);
+        }
+        let pending = std::mem::take(&mut self.retiring);
+        let retry_error = self.retire_runs(pending);
+        self.retire_runs(new).or(retry_error)
+    }
+
+    /// Certify a `CURRENT` an install renamed without making durable: a sync
+    /// of the index directory, which holds it. No-op when nothing is owed.
+    fn certify_base(&mut self) -> io::Result<()> {
+        if !self.base_uncertified {
+            return Ok(());
+        }
+        crate::fp!(
+            crate::failpoint::WriteFailpoint::BaseCurrentDirSync,
+            Err(io::Error::other("failpoint: directory sync after CURRENT refused"))
+        );
+        File::open(&self.dir)?.sync_all()?;
+        self.base_uncertified = false;
+        Ok(())
+    }
+
+    /// Drop the tombstones that mask nothing a recovery could bring back or
+    /// a finish could still publish, decided on the layers as they are now:
+    /// call it after the base, the runs and the pending retirements it must
+    /// see are in place, and before anything else changes them.
+    ///
+    /// Covering is answered per tombstone from the membership maps the
+    /// segments already hold, O(tombstones x (1 + runs)), plus one set of the
+    /// pending runs' ids when there are any. No copy of the base's ids.
+    fn prune_tombstones(&mut self) {
+        match tombstone_keep(&self.retiring, self.flush_slot.is_some(), !self.base_uncertified) {
+            TombstoneKeep::All => {}
+            TombstoneKeep::Covering => {
+                let pending: AHashSet<u64> = self
+                    .retiring
+                    .iter()
+                    .filter_map(|(_, ids)| ids.as_deref())
+                    .flatten()
+                    .copied()
+                    .collect();
+                let (base, runs) = (&self.base, &self.runs);
+                self.tombstones.retain(|id, _| {
+                    base.id_to_main_row.contains_key(id)
+                        || runs.iter().any(|run| run.id_to_main_row.contains_key(id))
+                        || pending.contains(id)
+                });
+            }
+        }
     }
 
     /// Survivor locations that are not a segment index: the in-RAM layers.
@@ -166,11 +244,9 @@ impl DiskVamanaIndex {
     /// newer layer has already claimed through `seen`.
     ///
     /// This is the LSM precedence rule for the on-disk layers, and it exists
-    /// once. It used to be written out identically in both `consolidate` and
-    /// `consolidate_begin` - the same fifteen lines, byte for byte. Every P0
-    /// this engine has had was a rule stated twice with one copy wrong, twice
-    /// over this exact rule, so the fold paths do not get to keep their own
-    /// copies of it.
+    /// once: `consolidate` and `consolidate_begin` both call it. A rule
+    /// stated twice drifts into two rules, so the fold paths do not keep
+    /// their own copies of it.
     ///
     /// `seen` is threaded in rather than created here because the caller has
     /// already claimed the newer layers (delta, and any in-flight flush
@@ -239,6 +315,9 @@ impl DiskVamanaIndex {
     }
 
     pub fn consolidate(&mut self) -> FinishResult {
+        // Not while a heavy job of this index is in flight: this fold would
+        // replace what that job read.
+        self.heavy_slot_free()?;
         let dim = self.dim;
         // Collect the surviving (id, location) refs only - ~24 B each, not the
         // full 2 GB of vectors. Precedence (newest wins): delta > runs (newest
@@ -292,17 +371,12 @@ impl DiskVamanaIndex {
         }
         let dir = self.dir.clone();
         let tier = self.tier;
-        // Drop the persisted router FIRST: this consolidate reorders the base
-        // rows, so the old sidecar's cell_of is about to be invalid. Removing it
-        // before save() means a crash anywhere below leaves NO sidecar (open
-        // rebuilds none, the idle task builds a fresh one) rather than a stale
-        // one that a length-only load guard could accept against reordered rows.
-        // We do NOT rebuild the IVF here - consolidate runs INLINE on the ingest
-        // path (shard auto-consolidates when delta >= main); an inline IVF build
-        // (re-read all vectors + k-means) stalls ingest. The background
-        // idle-consolidate rebuilds it off the request path; until then filtered
-        // search falls back to the exact scan (correct, just O(|s|)).
-        let _ = std::fs::remove_file(dir.join(IVF_FILE));
+        // The router is not rebuilt here: consolidate runs INLINE on the
+        // ingest path, and a router build (every vector re-read, k-means)
+        // would stall ingest. The new base has no sidecar - its router lives
+        // in the old slot - and the maintenance task rebuilds one off the
+        // request path. Until then a filtered search above the scan threshold
+        // does a quantised scan of the matches with a bounded re-rank.
         // Env-gated phase timing to find the real consolidate cost
         // before optimizing it. Off unless SKEG_CONSOLIDATE_TIMING is set.
         let timing = std::env::var("SKEG_CONSOLIDATE_TIMING").is_ok();
@@ -313,13 +387,10 @@ impl DiskVamanaIndex {
         // single rename - the same protocol the background fold uses, and the
         // reason the generation slots exist.
         //
-        // This used to be `rebuilt.save(&dir)`, which resolves to the slot
-        // CURRENT names and overwrites it in place: graph.vmn first, then
-        // vectors.bin. A failure between the two left a base whose graph was
-        // the new one and whose vectors were the old, with no earlier
-        // generation to fall back to - and the index then refused to open at
-        // all, with "graph.vmn and vectors.bin disagree on n/dim". Everything
-        // in the store, gone until someone repaired it by hand.
+        // Never into the slot CURRENT names: overwriting it in place (graph
+        // first, then vectors) can fail between the two and leave a graph and
+        // vectors that disagree on n/dim, with no earlier generation to fall
+        // back to - an index that no longer opens.
         // Through the SAME guard the background build uses, not a raw
         // remove-then-create pair. Two reasons, both found by attacking this
         // change rather than the code it replaced: an earlier commit
@@ -328,8 +399,8 @@ impl DiskVamanaIndex {
         // reintroduced that in a second place; and both paths name the same
         // `consolidating` directory, so the raw `remove_dir_all` could have
         // deleted a directory a background build was writing into.
-        let staging = BuildDirGuard::prepare(dir.join("consolidating"))?;
-        let staging_path = dir.join("consolidating");
+        let staging = BuildDirGuard::create(&dir, "consolidating")?;
+        let staging_path = staging.start(&dir)?.to_path_buf();
         // `save` resolves through `base_dir`, and a staging directory has no
         // CURRENT of its own, so this writes straight into it.
         save_segment(&rebuilt, &staging_path, &versions)?;
@@ -346,17 +417,16 @@ impl DiskVamanaIndex {
         // `consolidate_finish` may not: the in-memory state has to be brought
         // in line with what was published, or the process serves a base the
         // store no longer has.
-        install_base_generation(&dir, &staging_path)?;
+        self.check_incarnation()?;
+        let committed = install_base_generation(&dir, &staging_path)?;
         drop(staging);
         let save_ms = t.elapsed().as_millis();
 
-        // Post-commit, and the same three rules as the background path.
-        //
-        // This used to be three `?` in a row, which was wrong in a way the
-        // background path had already been fixed for: `discard_runs` clears
-        // `runs` and `run_dirs` BEFORE it can fail, so returning here left the
-        // old base in memory with no runs beside it - the live process serving
-        // fewer rows than it holds, until a restart.
+        // Post-commit, and the same rules as the background path: nothing
+        // below returns early. Taking the runs out clears `runs` and
+        // `run_dirs` before any retirement can fail, so an early return would
+        // leave the old base in memory with no runs beside it - the live
+        // process serving fewer rows than it holds, until a restart.
         let mut cleanup_error: Option<io::Error> = None;
         // Takes either shape: a plain `io::Result` from a cleanup step, and a
         // `FinishResult` from one that has its own commit boundary. Both end
@@ -368,32 +438,51 @@ impl DiskVamanaIndex {
                 cleanup_error = Some(e);
             }
         };
-        let runs_retired = match self.discard_runs_upto(self.run_seq) {
-            Ok(dir_error) => {
-                if let Some(e) = dir_error {
-                    note(Err(e));
-                }
-                true
-            }
-            Err(e) => {
-                note(Err(e));
-                false
-            }
-        };
+        self.base_uncertified = matches!(committed, Installed::Uncertified(_));
+        if let Some(e) = committed.error() {
+            note(Err(e));
+        }
+        let folded = self.take_out_runs_upto(self.run_seq);
+        if let Some(e) = self.settle_retirements(folded) {
+            note(Err(e));
+        }
         // The delta and runs are folded into the graph, so the WAL must start
-        // empty or the reopen replays stale records - but ONLY once every run
-        // is durably retired. A surviving marker means a reopen brings that
+        // empty or the reopen replays stale records - but ONLY once no
+        // retirement is pending. A surviving marker means a reopen brings that
         // run back, and the WAL is the only thing still masking what this fold
         // deleted. Through `replace_wal`, so a failure leaves the previous WAL
         // whole instead of truncating it in place.
-        if runs_retired {
+        if may_drop_folded_wal(&self.retiring, !self.base_uncertified) {
             note(match self.replace_wal(&[]) {
                 Ok(FinishOutcome::Committed) => Ok(()),
                 Ok(FinishOutcome::CommittedCleanupFailed(e)) | Err(e) => Err(e),
             });
         }
         // ALWAYS: this is what realigns memory with the published base.
+        // Pending retirements are not on disk as such: carried across the
+        // reopen, or their protection would end with this object.
+        let retiring = std::mem::take(&mut self.retiring);
+        let base_uncertified = self.base_uncertified;
         *self = DiskVamanaIndex::open_with_tier(&dir, tier)?;
+        self.retiring = retiring;
+        self.base_uncertified = base_uncertified;
+        // The reopen served every marked run again, pending ones included.
+        // They are folded into the base just adopted and stay on disk only
+        // for a crash that falls back to the old base. Served as well, they
+        // would shadow the base copies of their rows: a delete patch drops
+        // those, and the retirement that follows leaves the rows in no layer.
+        // Their rows are all in the base or deleted, so the live count the
+        // reopen computed does not change.
+        if !self.retiring.is_empty() {
+            let pending: AHashSet<u64> = self.retiring.iter().map(|(seq, _)| *seq).collect();
+            let (runs, run_dirs) = std::mem::take(&mut self.runs)
+                .into_iter()
+                .zip(std::mem::take(&mut self.run_dirs))
+                .filter(|(_, seq)| !pending.contains(seq))
+                .unzip();
+            self.runs = runs;
+            self.run_dirs = run_dirs;
+        }
         if timing {
             let reopen_ms = t.elapsed().as_millis() - save_ms;
             eprintln!(
@@ -424,6 +513,7 @@ impl DiskVamanaIndex {
     ///
     /// Returns an I/O error if the flush or a vector read fails.
     pub fn consolidate_begin(&mut self) -> io::Result<Option<ConsolidateJob>> {
+        self.heavy_slot_free()?;
         // Cheap snapshot: NO flush (which would build a graph from the delta) and
         // NO O(live) vector reads. The delta is the newest layer, captured in
         // RAM; base/run survivors are recorded as (seg, row) locations and read
@@ -472,7 +562,13 @@ impl DiskVamanaIndex {
         } else {
             None
         };
+        let staging = BuildDirGuard::create(&self.dir, "consolidating")?;
         Ok(Some(ConsolidateJob {
+            lease: self.claim_heavy_slot(),
+            // The fold's snapshot takes `flushing` whole: the reservation
+            // holding it is the one this fold covers.
+            covered_flush: self.flush_slot.as_ref().map(|(id, _)| *id),
+            staging,
             delta_vectors,
             delta_ids,
             delta_versions,
@@ -506,12 +602,13 @@ impl DiskVamanaIndex {
             if built.patched { "patched" } else { "rebuilt" },
             built.base.main_n,
         );
+        // Before reading the WAL or touching a file: the job must hold this
+        // index's heavy slot, and belong to it as it is now.
+        self.release_heavy_slot(&built.lease)?;
+        self.check_incarnation()?;
+        self.check_job_base(&built.base_file)?;
         let dir = self.dir.clone();
         let tier = self.tier;
-        // The rebuild reorders base rows: drop the router sidecar first, exactly
-        // like the inline consolidate (crash below leaves no sidecar, not a
-        // stale one).
-        let _ = std::fs::remove_file(dir.join(IVF_FILE));
         // WAL suffix = everything appended after begin. Copy it out before the
         // reopen truncates.
         let wal_path = dir.join(DELTA_LOG_FILE);
@@ -544,7 +641,11 @@ impl DiskVamanaIndex {
         // THE COMMIT. One atomic CURRENT flip publishes the whole new
         // generation. Everything above may fail freely; from here the new base
         // IS the base, on disk and for any reopen.
-        install_base_generation(&dir, &built.tmp)?;
+        let committed = install_base_generation(&dir, &built.staging.path)?;
+        // Committed - certified or not, the new base is the base from here -
+        // so the flush this fold covered is revoked: its rows are in the new
+        // base, and the WAL suffix replayed below carries every write since.
+        self.revoke_flush(built.covered_flush);
 
         // POST-COMMIT. Nothing below may abandon the function with `?`: the
         // in-memory state must be brought in line with the disk whatever else
@@ -561,6 +662,10 @@ impl DiskVamanaIndex {
                 cleanup_error = Some(e);
             }
         };
+        self.base_uncertified = matches!(committed, Installed::Uncertified(_));
+        if let Some(e) = committed.error() {
+            note(Err(e));
+        }
 
         self.run_seq = built.run_seq_high.max(self.run_seq);
         // The runs are folded into the new base, so they must stop being
@@ -568,20 +673,12 @@ impl DiskVamanaIndex {
         // reopen: `open` reopens exactly the run directories carrying one.
         // A directory left behind is garbage; a marker left behind is a live
         // layer holding pre-fold rows.
-        let runs_retired = match self.discard_runs_upto(built.run_seq_high) {
-            Ok(dir_error) => {
-                if let Some(e) = dir_error {
-                    note(Err(e));
-                }
-                true
-            }
-            Err(e) => {
-                note(Err(e));
-                false
-            }
-        };
-        // Re-encode the post-begin suffix as V2 - but ONLY if the runs are
-        // durably retired.
+        let folded = self.take_out_runs_upto(built.run_seq_high);
+        if let Some(e) = self.settle_retirements(folded) {
+            note(Err(e));
+        }
+        // Re-encode the post-begin suffix as V2 - but ONLY if no retirement is
+        // pending.
         //
         // This rewrite is what drops the folded operations, tombstones
         // included. If a marker survived, a reopen brings that run back with
@@ -594,7 +691,7 @@ impl DiskVamanaIndex {
         // documents: a reopen replays operations already folded in, their
         // values identical to the base's, and the cost is RAM until the next
         // flush.
-        if runs_retired {
+        if may_drop_folded_wal(&self.retiring, !self.base_uncertified) {
             // Atomically, through the one path that rewrites this file. A
             // truncate-in-place here failed straight into the gap this whole
             // ordering exists to close: the old WAL was the only remaining
@@ -620,35 +717,59 @@ impl DiskVamanaIndex {
         self.delta.clear();
         self.delta_ver.clear();
         self.payload_refs.clear();
-        self.tombstones.clear();
-        // Base PLUS whatever runs survived the bounded discard. It used to be
-        // the base alone, which was right only while every run was thrown
-        // away: a run minted after `begin` now stays, and counting the base
-        // alone reported a live set thousands of rows short of what the index
-        // actually held.
+        // Decided here: after the new base is adopted and the folded runs
+        // are settled, before the suffix replay below. A tombstone in memory
+        // is an id whose latest operation is a delete; the replay re-applies
+        // the suffix's deletes and inserts in order, so nothing it does can
+        // need a tombstone this dropped.
+        self.prune_tombstones();
+        // The live count the replay below starts from, by the same rule as
+        // `is_live`: the ids the base and the surviving runs hold, minus the
+        // ones a kept tombstone masks. The replay then moves it one operation
+        // at a time. Kept tombstones may cover base rows - a row deleted after
+        // `begin` is still in the new base, its tombstone still in memory -
+        // so they are subtracted here, whatever the pruning kept.
         //
-        // The union is only computed when a run actually survived. `finish`
-        // holds the write lock and is documented as SHORT, so an O(live) hash
-        // build here is a stall every reader pays - and in the ordinary case,
-        // where the fold took every run, the answer is just the base.
-        self.live_count = if self.runs.is_empty() {
-            self.base.main_n as usize
+        // The union is only computed when a run survived. `finish` holds the
+        // write lock and is documented as SHORT, so an O(live) hash build here
+        // is a stall every reader pays - and in the ordinary case, where the
+        // fold took every run, the ids are just the base's. The masked count
+        // is O(tombstones x (1 + runs)) lookups.
+        let (base, runs) = (&self.base, &self.runs);
+        let held = if runs.is_empty() {
+            base.main_n as usize
         } else {
             // Union, not sum: a run row can shadow a base row and it is still
             // one live id.
-            let mut live: AHashSet<u64> = self.base.id_to_main_row.keys().copied().collect();
-            for run in &self.runs {
+            let mut live: AHashSet<u64> = base.id_to_main_row.keys().copied().collect();
+            for run in runs {
                 live.extend(run.id_to_main_row.keys().copied());
             }
             live.len()
         };
-        // The WAL format is NOT set here. It used to be pinned to V2
-        // unconditionally, after the `if runs_retired` above - so a fold that
-        // could not retire its runs, and therefore deliberately left the WAL
-        // alone, still declared the file to be V2 and went on appending
-        // CRC-framed records to a headerless V1 one. `replace_wal` is what
-        // rewrites the file and it sets the format itself, on the only path
-        // where the file really did change.
+        let masked = self
+            .tombstones
+            .keys()
+            .filter(|id| base.id_to_main_row.contains_key(id) || runs.iter().any(|run| run.id_to_main_row.contains_key(id)))
+            .count();
+        // A flush begun after `begin` survives the fold: its rows are live
+        // and `is_live` sees them, so the replay will not count them again.
+        // Those neither layer holds are counted here, once. O(staged x (1 +
+        // runs)).
+        let staged = self
+            .flushing
+            .keys()
+            .filter(|id| {
+                !self.tombstones.contains_key(id)
+                    && !base.id_to_main_row.contains_key(id)
+                    && !runs.iter().any(|run| run.id_to_main_row.contains_key(id))
+            })
+            .count();
+        self.live_count = held - masked + staged;
+        // The WAL format is NOT set here: a fold that left the WAL alone must
+        // not declare a V1 file to be V2 and append CRC-framed records to it.
+        // `replace_wal` sets the format itself, on the only path where the
+        // file really did change.
         *self.tq1 = Default::default();
         self.replay_wal_ops(suffix_ops);
         Ok(match cleanup_error {
@@ -822,6 +943,7 @@ impl DiskVamanaIndex {
     ///
     /// Returns an I/O error if a run vector read fails.
     pub fn merge_runs_begin(&mut self) -> io::Result<Option<RunMergeJob>> {
+        self.heavy_slot_free()?;
         let n_merged = self.runs.len();
         if n_merged == 0 {
             return Ok(None);
@@ -875,6 +997,7 @@ impl DiskVamanaIndex {
         } else {
             garbage as f32 / physical as f32
         };
+        let mut vacuum_of = None;
         if n_merged < 2 {
             // Vacuum: only for a run that is actually dirty, and only once
             // per generation of runs. Without the second guard a metric that
@@ -888,22 +1011,37 @@ impl DiskVamanaIndex {
                 skeg_telemetry::tick_counter(skeg_telemetry::Counter::VacuumSkipped);
                 return Ok(None);
             }
-            self.last_vacuum_seq = self.run_seq;
+            // Recorded by the finish that commits it, not here: a vacuum whose
+            // begin or build fails must still be due.
+            vacuum_of = Some(self.run_seq);
         }
         if survivors.is_empty() {
-            // Every folded run entry is tombstoned or shadowed: just drop them.
-            let old_dirs = self.run_dirs[..n_merged].to_vec();
-            let keep_runs = self.runs.split_off(n_merged);
-            let keep_dirs = self.run_dirs.split_off(n_merged);
-            self.runs = keep_runs;
-            self.run_dirs = keep_dirs;
-            for seq in old_dirs {
-                let d = self.dir.join(format!("run-{seq}"));
-                if d.exists() {
-                    std::fs::remove_dir_all(&d)?;
-                }
-            }
-            return Ok(None);
+            // Every folded run entry is tombstoned or shadowed. A job all the
+            // same: nothing to build, and the finish takes the runs out and
+            // retires them - this begin changes nothing.
+            let staging = BuildDirGuard::create(&self.dir, "merging")?;
+            let sources = self.runs[..n_merged]
+                .iter()
+                .zip(&self.run_dirs)
+                .map(|(run, &seq)| Ok((seq, super::ivf::base_file_id(&run.vectors_file)?)))
+                .collect::<io::Result<Vec<_>>>()?;
+            return Ok(Some(RunMergeJob {
+                lease: self.claim_heavy_slot(),
+                vacuum_of,
+                sources,
+                staging,
+                survivors,
+                ids: Vec::new(),
+                versions: Vec::new(),
+                seg_files: Vec::new(),
+                dim: self.dim,
+                l_search: self.l_search,
+                tier: self.tier,
+                merged_seq: self.run_seq,
+                n_merged,
+                patch: None,
+                donor_seg: 0,
+            }));
         }
         // id order for re-rank cache locality, same rule as consolidate. It is
         // also what makes the hash-ordered `best` above deterministic again.
@@ -948,10 +1086,20 @@ impl DiskVamanaIndex {
             donor_seg = usize::MAX;
             None
         };
-        let old_dirs = self.run_dirs[..n_merged].to_vec();
         let merged_seq = self.run_seq;
+        // Fallible, so before the sequence number is consumed.
+        let staging = BuildDirGuard::create(&self.dir, "merging")?;
+        let sources = self.runs[..n_merged]
+            .iter()
+            .zip(&self.run_dirs)
+            .map(|(run, &seq)| Ok((seq, super::ivf::base_file_id(&run.vectors_file)?)))
+            .collect::<io::Result<Vec<_>>>()?;
         self.run_seq += 1;
         Ok(Some(RunMergeJob {
+            lease: self.claim_heavy_slot(),
+            vacuum_of,
+            sources,
+            staging,
             survivors,
             ids,
             versions,
@@ -961,7 +1109,6 @@ impl DiskVamanaIndex {
             tier: self.tier,
             merged_seq,
             n_merged,
-            old_dirs,
             patch,
             donor_seg,
         }))
@@ -980,51 +1127,40 @@ impl DiskVamanaIndex {
         // PRE-COMMIT. The merged run replaces marked runs; it must be marked
         // itself or a reopen would drop it AND find no WAL rows to rebuild it
         // from. A failure here means nothing has changed yet.
-        self.mark_run_durable(built.merged_seq)?;
+        self.release_heavy_slot(&built.lease)?;
+        self.check_incarnation()?;
+        self.check_merge_sources(&built.sources)?;
+        let Some(merged) = built.merged else {
+            return Ok(self.take_out_dead_runs(built.n_merged, built.vacuum_of));
+        };
+        self.publish_run(&built.staging.path, built.merged_seq)?;
+        if let Err(e) = self.mark_run_durable(built.merged_seq) {
+            // Named under this index and possibly marked: recognisable at
+            // recovery though never served. Its ids guard their tombstones
+            // until a retry retires it.
+            self.retiring.push((built.merged_seq, Some(merged.ids.clone())));
+            return Err(e);
+        }
         // THE COMMIT: the merged run is durable on disk and now live in
         // memory. Infallible by construction, which is what makes the line
         // between the two halves of this function a real one.
+        let old: Vec<Pending> = self.runs[..built.n_merged]
+            .iter()
+            .zip(&self.run_dirs)
+            .map(|(run, &seq)| (seq, Some(run.ids.clone())))
+            .collect();
+        if let Some(seq) = built.vacuum_of {
+            self.last_vacuum_seq = seq;
+        }
         let keep_runs = self.runs.split_off(built.n_merged);
         let keep_dirs = self.run_dirs.split_off(built.n_merged);
-        self.runs = std::iter::once(built.merged).chain(keep_runs).collect();
+        self.runs = std::iter::once(merged).chain(keep_runs).collect();
         self.run_dirs = std::iter::once(built.merged_seq).chain(keep_dirs).collect();
-        // POST-COMMIT cleanup. The old run directories are superseded, and
-        // nothing reads them any more: `runs` no longer lists them and a
-        // reopen loads what `run_dirs` names. Failing to unlink one leaves
-        // disk garbage, not an unfinished merge - so it is REPORTED, not
-        // returned as an error, which would have had the caller roll back a
-        // merge that is already serving queries.
-        //
-        // Every directory is attempted: stopping at the first failure would
-        // leave more garbage for no reason.
-        // MARKERS FIRST, then the directories - the same order the fold uses,
-        // and for the same reason. `open` rebuilds the layer set from the
-        // directories that carry a `run.ok`, so a directory that will not
-        // unlink is only garbage if its marker is gone. Left marked, it comes
-        // back as a live layer holding rows the merged run already contains,
-        // and a later compaction can drop the tombstone that was masking the
-        // ones it dropped.
-        let mut cleanup_error = None;
-        let mut marker_error = None;
-        for &seq in &built.old_dirs {
-            if let Err(e) = self.retire_run(seq)
-                && marker_error.is_none()
-            {
-                marker_error = Some(e);
-            }
-        }
-        for seq in built.old_dirs {
-            let d = self.dir.join(format!("run-{seq}"));
-            if d.exists()
-                && let Err(e) = std::fs::remove_dir_all(&d)
-                && cleanup_error.is_none()
-            {
-                cleanup_error = Some(e);
-            }
-        }
-        // A surviving MARKER is the one worth reporting first: a leftover
-        // directory is reclaimable, a leftover layer is not.
-        let cleanup_error = marker_error.or(cleanup_error);
+        // POST-COMMIT. The sources leave the served set now; each is retired
+        // (marker, then directory) or stays pending, its ids still guarding
+        // the tombstones, until a retry certifies it. Reported, never an
+        // error: the merge is already serving queries.
+        let cleanup_error = self.settle_retirements(old);
         Ok(match cleanup_error {
             Some(e) => FinishOutcome::CommittedCleanupFailed(e),
             None => FinishOutcome::Committed,
@@ -1040,12 +1176,25 @@ impl DiskVamanaIndex {
     ///
     /// # Errors
     ///
-    /// Infallible today; returns `io::Result` for symmetry with the other
-    /// begin/finish pairs.
+    /// Creating the job's staging directory can fail; the delta is then left
+    /// where it was and the flush can be retried.
     pub fn flush_begin(&mut self) -> io::Result<Option<FlushJob>> {
-        if self.delta.is_empty() || !self.flushing.is_empty() {
+        if self.flush_in_flight() {
             return Ok(None);
         }
+        // A reservation whose job was dropped - a failed build, a panic, a
+        // cancelled caller - gives its rows back first, once.
+        if self.flush_slot.take().is_some() {
+            self.return_flushing();
+        }
+        if self.delta.is_empty() {
+            return Ok(None);
+        }
+        // The one fallible step, before any state moves: a begin that fails
+        // leaves the delta where it was and the flush free to be retried.
+        let staging = BuildDirGuard::create(&self.dir, "flushing")?;
+        let lease = super::JobLease::new();
+        self.flush_slot = Some((lease.id, std::sync::Arc::downgrade(&lease)));
         self.flushing = std::mem::take(&mut self.delta);
         self.flushing_ver = std::mem::take(&mut self.delta_ver);
         let mut vectors: Vec<f32> = Vec::with_capacity(self.flushing.len() * self.dim);
@@ -1059,6 +1208,8 @@ impl DiskVamanaIndex {
         let seq = self.run_seq;
         self.run_seq += 1;
         Ok(Some(FlushJob {
+            lease,
+            staging,
             vectors,
             ids,
             versions,
@@ -1076,44 +1227,73 @@ impl DiskVamanaIndex {
     ///
     /// # Errors
     ///
-    /// Infallible today; `io::Result` for symmetry.
+    /// Before the commit: the index directory no longer holds this index, the
+    /// run cannot be named (a `run-{seq}` already exists) or made durable, or
+    /// the WAL cannot be compacted. Nothing is spliced in, and the rows go
+    /// back to the delta from here: the caller has nothing to undo.
     pub fn flush_finish(&mut self, built: FlushBuilt) -> FinishResult {
-        // Durability order matters. 1) fsync the run's files; 2) write and
-        // fsync `run.ok` - from here a reopen loads this run instead of
-        // replaying its rows; 3) install; 4) compact the WAL down to the
-        // current delta plus the live tombstones. A crash between 2 and 4
-        // leaves the run marked AND its rows still in the WAL: the replayed
-        // delta copies shadow the identical run copies, which costs RAM until
-        // the next flush and nothing else.
+        // Only the job holding the reservation may publish it or give its rows
+        // back. Anything else - a result from before a reopen, from another
+        // index - is refused without touching the buffer.
+        if !matches!(&self.flush_slot, Some((id, _)) if *id == built.lease.id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "flush result does not hold this index's flush reservation",
+            ));
+        }
         let seq = built.seq;
-        self.mark_run_durable(seq)?;
-        // Compact before changing the in-memory layer set. If it fails, the
-        // caller can abort the job and return `flushing` to `delta`; the
-        // durable run marker makes the same rows recoverable even if the WAL
-        // rename reached disk before reporting a later sync error. Once this
-        // succeeds, the remaining splice is infallible and is the commit.
-        // `Err` here is pre-commit and aborts the flush; a cleanup outcome is
-        // NOT - the WAL was replaced, only its directory entry is not durable
-        // yet - so it is carried through to this function's own outcome rather
-        // than discarded by a `?`.
-        let wal = self.compact_wal()?;
+        // The WAL compaction below keeps only the tombstones and the delta:
+        // everything else must be durable in a base or a run. A base whose
+        // CURRENT is not certified is not, so the flush waits for it.
+        if let Err(e) = self.certify_base() {
+            return self.flush_failed(e);
+        }
+        if let Err(e) = self.check_incarnation().and_then(|()| self.publish_run(&built.staging.path, seq)) {
+            return self.flush_failed(e);
+        }
+        // From here `run-{seq}` is named under this index: once marked, a
+        // recovery recognises it. If what follows fails, the run is never
+        // served - and is not forgotten either: pending, its ids guarding
+        // their tombstones until a retry retires it.
+        let wal = match self.mark_run_durable(seq).and_then(|()| self.compact_wal()) {
+            Ok(wal) => wal,
+            Err(e) => {
+                self.retiring.push((seq, Some(built.run.ids.clone())));
+                return self.flush_failed(e);
+            }
+        };
         self.runs.push(built.run);
         self.run_dirs.push(seq);
         self.flushing.clear();
         self.flushing_ver.clear();
+        self.flush_slot = None;
         // The splice above is the commit and cannot fail, so the only thing
         // left to report is whatever the WAL replacement left behind.
         Ok(wal)
     }
 
-    /// Abort an off-thread flush whose build never produced an installable
-    /// run. Returns the staged rows to the mutable delta without overwriting
-    /// writes that arrived after [`flush_begin`](Self::flush_begin).
+    /// A flush that failed before its commit: the rows go back, from here,
+    /// to the owner's index. Nothing else is needed from the caller.
+    fn flush_failed(&mut self, e: io::Error) -> FinishResult {
+        self.flush_slot = None;
+        self.return_flushing();
+        Err(e)
+    }
+
+    /// Whether a flush job still holds the reservation.
+    pub(super) fn flush_in_flight(&self) -> bool {
+        self.flush_slot.as_ref().is_some_and(|(_, lease)| lease.strong_count() > 0)
+    }
+
+    /// Give a reservation's rows back to the mutable delta, without
+    /// overwriting writes that arrived after [`flush_begin`](Self::flush_begin):
+    /// the owner's finish does it when it fails before its commit, the next
+    /// begin when the job was dropped.
     ///
     /// Deletes remove an id from `flushing` as they happen; the tombstone
     /// check is retained as a fail-closed guard. Moving rows between the two
     /// maps does not change logical cardinality.
-    pub fn flush_abort(&mut self) {
+    fn return_flushing(&mut self) {
         let mut staged_ver = std::mem::take(&mut self.flushing_ver);
         for (id, vector) in std::mem::take(&mut self.flushing) {
             if !self.tombstones.contains_key(&id) {
@@ -1140,16 +1320,140 @@ impl DiskVamanaIndex {
     /// between a leftover directory and a leftover LAYER.
     fn retire_run(&self, seq: u64) -> io::Result<()> {
         let d = self.dir.join(format!("run-{seq}"));
+        if !d.exists() {
+            // Nothing left under that name for a recovery to recognise - as
+            // long as the name is still in this index's directory. A run is
+            // not gone because the whole directory is somewhere else.
+            return self.check_incarnation();
+        }
+        crate::fp!(
+            crate::failpoint::WriteFailpoint::DroppedRunRemove,
+            Err(io::Error::other("failpoint: run retirement refused"))
+        );
         let marker = d.join(RUN_OK_FILE);
         match std::fs::remove_file(&marker) {
+            // Already gone does not mean certified: an earlier attempt may
+            // have unlinked it and failed to sync. The sync below is what
+            // retires it.
             Ok(()) => {}
-            // Already gone: retired, or never marked.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
         // The unlink has to reach the disk, or a crash brings the marker - and
         // the run - back.
+        crate::fp!(
+            crate::failpoint::WriteFailpoint::RetireDirSync,
+            Err(io::Error::other("failpoint: run directory sync after its marker was unlinked refused"))
+        );
         File::open(&d)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Give a run built in `staging` its name, `run-{seq}`, durably. Never
+    /// over an existing directory: a run of that number is someone else's.
+    fn publish_run(&self, staging: &Path, seq: u64) -> io::Result<()> {
+        let target = self.dir.join(format!("run-{seq}"));
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", target.display()),
+            ));
+        }
+        std::fs::rename(staging, &target)?;
+        File::open(&self.dir)?.sync_all()
+    }
+
+    /// Refuse to publish unless the index directory is still the one this
+    /// index opened. After a DROP and a CREATE on the same path the path names
+    /// another index, and nothing this object built belongs there.
+    ///
+    /// This narrows the window, it does not close it: the path can still be
+    /// replaced between this check and the publish. Excluding that is the
+    /// caller's job: the server marks a dropped index under the same lock its
+    /// maintenance publishes under.
+    pub(super) fn check_incarnation(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let mine = self.dir_handle.metadata()?;
+        match std::fs::metadata(&self.dir) {
+            Ok(now) if (now.dev(), now.ino()) == (mine.dev(), mine.ino()) => Ok(()),
+            _ => Err(io::Error::other(format!(
+                "{} no longer holds this index: nothing it built is published there",
+                self.dir.display()
+            ))),
+        }
+    }
+
+    /// Refuse a job begun on another base than the live one: after another
+    /// consolidate or delete patch, its snapshot misses what that one folded.
+    /// Writes and flushes after `begin` do not change the base, and stay
+    /// recoverable through the WAL suffix.
+    fn check_job_base(&self, job_base: &File) -> io::Result<()> {
+        if super::ivf::base_file_id(job_base)? != super::ivf::base_file_id(&self.base.vectors_file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "maintenance job built from a base this index has replaced",
+            ));
+        }
+        Ok(())
+    }
+
+    /// `Err(ResourceBusy)` while a heavy job holds the slot. A slot whose job
+    /// was dropped is free again: these jobs reserve no rows to give back.
+    fn heavy_slot_free(&mut self) -> io::Result<()> {
+        if let Some((_, lease)) = &self.heavy_slot {
+            if lease.strong_count() > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "a consolidate, delete patch or runs-merge of this index is in flight",
+                ));
+            }
+            self.heavy_slot = None;
+        }
+        Ok(())
+    }
+
+    fn claim_heavy_slot(&mut self) -> std::sync::Arc<super::JobLease> {
+        let lease = super::JobLease::new();
+        self.heavy_slot = Some((lease.id, std::sync::Arc::downgrade(&lease)));
+        lease
+    }
+
+    /// The finish of a heavy job: refused unless the job holds the slot,
+    /// which it then gives up - whatever the finish does next, the job is over
+    /// and nothing else can begin until this `&mut self` is released.
+    fn release_heavy_slot(&mut self, lease: &super::JobLease) -> io::Result<()> {
+        if !matches!(&self.heavy_slot, Some((id, _)) if *id == lease.id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "maintenance result does not hold this index's heavy slot",
+            ));
+        }
+        self.heavy_slot = None;
+        Ok(())
+    }
+
+    /// Revoke the flush reservation `covered`, if it still holds the slot:
+    /// its rows were folded into the base that just committed.
+    fn revoke_flush(&mut self, covered: Option<u64>) {
+        if covered.is_some() && self.flush_slot.as_ref().map(|(id, _)| *id) == covered {
+            self.flush_slot = None;
+            self.flushing.clear();
+            self.flushing_ver.clear();
+        }
+    }
+
+    /// The runs a merge read must still be the first runs of this index, in
+    /// order, by file identity: checked before anything is published.
+    fn check_merge_sources(&self, sources: &[(u64, (u64, u64))]) -> io::Result<()> {
+        let stale = || io::Error::new(io::ErrorKind::InvalidInput, "runs-merge built from runs this index has replaced");
+        if self.runs.len() < sources.len() {
+            return Err(stale());
+        }
+        for ((run, &seq), &(want_seq, want_id)) in self.runs.iter().zip(&self.run_dirs).zip(sources) {
+            if seq != want_seq || super::ivf::base_file_id(&run.vectors_file)? != want_id {
+                return Err(stale());
+            }
+        }
         Ok(())
     }
 
@@ -1171,6 +1475,10 @@ impl DiskVamanaIndex {
         File::open(&d)?.sync_all()?;
         let marker = d.join(RUN_OK_FILE);
         std::fs::write(&marker, b"ok")?;
+        crate::fp!(
+            crate::failpoint::WriteFailpoint::RunMarkerSync,
+            Err(io::Error::other("failpoint: run marker written, not certified"))
+        );
         File::open(&marker)?.sync_all()?;
         File::open(&d)?.sync_all()?;
         Ok(())
@@ -1204,9 +1512,9 @@ impl DiskVamanaIndex {
     /// The only way this file is ever rewritten. `std::fs::write` truncates in
     /// place, so a failure part-way leaves a WAL that is neither the old
     /// content nor the new one - and the process carries on appending to it.
-    /// The fold used to rewrite its suffix that way, right after publishing a
-    /// new base generation, which is the worst possible moment: the old
-    /// content was the only remaining record of what the fold had deleted.
+    /// After a fold publishes a new base generation that is the worst possible
+    /// moment: the old content can be the only remaining record of what the
+    /// fold deleted.
     ///
     /// Write the temp, open the append handle on the TEMP inode, fsync, then
     /// rename: the handle follows the inode to its new name, so there is no
@@ -1220,16 +1528,19 @@ impl DiskVamanaIndex {
         write_framed_wal(&tmp, ops)?;
         let new_log = std::fs::OpenOptions::new().append(true).open(&tmp)?;
         new_log.sync_all()?;
+        crate::fp!(
+            crate::failpoint::WriteFailpoint::WalReplaceBeforeRename,
+            Err(io::Error::other("failpoint: WAL replacement refused before its rename"))
+        );
         // THE COMMIT: from here `delta.log` names the new inode.
         std::fs::rename(&tmp, &path)?;
         // The handle goes in IMMEDIATELY, before anything else that can fail.
         //
-        // The directory fsync used to come first, with a `?`. A failure there
-        // returned an error after the rename had already happened, so the path
-        // named the new inode while this process kept appending to the old one
-        // - now unlinked. Those writes were acknowledged and invisible to every
-        // reopen. And the epoch did not move, so a fold building at that moment
-        // compared its offset against a file that had been replaced under it.
+        // Before the directory fsync: once the rename has happened the path
+        // names the new inode, and an error returned before this line would
+        // leave the process appending to the old, unlinked one - writes
+        // acknowledged and invisible to every reopen - with an epoch that did
+        // not move under a fold building at that moment.
         self.delta_log = new_log;
         self.wal_records = ops.len();
         // THE PROMOTION POINT. `write_framed_wal` above produced a V3 file, so
@@ -1261,6 +1572,7 @@ impl DiskVamanaIndex {
     ///
     /// I/O error if the flush or a base-vector read fails.
     pub fn delete_patch_begin(&mut self) -> io::Result<Option<DeletePatchJob>> {
+        self.heavy_slot_free()?;
         // NO flush (that would build a run graph on the caller). A base row is
         // dead if tombstoned OR shadowed by a newer copy anywhere - run, delta,
         // or flush staging; the newer copy wins in search, so dropping the stale
@@ -1293,7 +1605,10 @@ impl DiskVamanaIndex {
         // O(live) vector reads to build via a duped fd.
         let adj: Vec<Node> = (0..n).map(|r| self.base.nodes[r]).collect();
         let seg_file = self.base.vectors_file.try_clone()?;
+        let staging = BuildDirGuard::create(&self.dir, "patching")?;
         Ok(Some(DeletePatchJob {
+            lease: self.claim_heavy_slot(),
+            staging,
             seg_file,
             n_rows: n,
             ids: self.base.ids.clone(),
@@ -1319,26 +1634,27 @@ impl DiskVamanaIndex {
     ///
     /// I/O error if the sidecar open or the file renames fail.
     pub fn delete_patch_finish(&mut self, built: DeletePatchBuilt) -> FinishResult {
+        self.release_heavy_slot(&built.lease)?;
+        self.check_incarnation()?;
+        self.check_job_base(&built.base_file)?;
         let dir = self.dir.clone();
         // The patched base was already opened off-thread in build; swap it in.
         let new_base = built.base;
-        // The patch reordered base rows: drop the stale router sidecar.
-        let _ = std::fs::remove_file(dir.join(IVF_FILE));
-        install_base_generation(&dir, &built.tmp)?;
+        let committed = install_base_generation(&dir, &built.staging.path)?;
+        self.base_uncertified = matches!(committed, Installed::Uncertified(_));
         self.adopt_base(new_base);
         // Drop tombstones that no longer cover anything (their only copy was a
-        // base row we just removed); the WAL still carries them for a restart,
+        // base row just removed); the WAL still carries them for a restart,
         // and the next consolidate clears them for good. Keeps the live filter
         // from growing without bound under sustained delete-patching.
-        let mut present: AHashSet<u64> = AHashSet::with_capacity(self.base.ids.len());
-        present.extend(self.base.ids.iter().copied());
-        for run in &self.runs {
-            present.extend(run.ids.iter().copied());
-        }
-        self.tombstones.retain(|id, _| present.contains(id));
-        // Everything after `install_base_generation` here is in-memory and
-        // infallible, so this job has no post-commit failure to report.
-        Ok(FinishOutcome::Committed)
+        let retry_error = self.settle_retirements(Vec::new());
+        self.prune_tombstones();
+        // Post-commit, both: the install's own certification and a retry
+        // that left a retirement pending are cleanup to report.
+        Ok(match committed.error().or(retry_error) {
+            None => FinishOutcome::Committed,
+            Some(e) => FinishOutcome::CommittedCleanupFailed(e),
+        })
     }
 }
 
@@ -1354,6 +1670,54 @@ mod tests {
     use crate::vamana::tests::{fill_past_flush, folded_fixture, random_vectors, row};
     use crate::vamana::wal::DELTA_WAL_V3_MAGIC;
     use crate::vamana::{VamanaConfig, VamanaIndex, cosine_f32, dist};
+
+    /// Runs whose retirement failed leave the served set but keep their ids
+    /// in `retiring`: memory the index holds and must report. A retry that
+    /// certifies them gives it back.
+    #[test]
+    fn pending_retirements_are_counted_in_memory_until_retired() {
+        use crate::failpoint::{self, WriteFailpoint};
+        let dir = tempfile::TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-pending-memory");
+        let dim = 16;
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(&vdir, dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        idx.set_auto_flush(false);
+        let vec_for = |id: u64| -> Vec<f32> { (0..dim).map(|d| (id as f32 + d as f32) / 100.0).collect() };
+        for id in 0u64..200 {
+            idx.insert(id, &vec_for(id)).unwrap();
+        }
+        idx.consolidate().unwrap().expect_clean();
+        let mut pending_ids = 0;
+        for batch in 0..2u64 {
+            for id in 0..500u64 {
+                idx.insert(1000 + batch * 1000 + id, &vec_for(id)).unwrap();
+                pending_ids += 1;
+            }
+            let job = idx.flush_begin().unwrap().unwrap();
+            idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+        }
+        let job = idx.merge_runs_begin().unwrap().expect("two runs to merge");
+        let built = job.build(&vdir).unwrap();
+        failpoint::arm(WriteFailpoint::DroppedRunRemove);
+        let out = idx.merge_runs_finish(built).unwrap();
+        failpoint::disarm_all();
+        assert!(out.cleanup_error().is_some(), "the fixture needs the sources left pending");
+        assert_eq!(idx.retiring.len(), 2);
+        let (resident, ids_heap) = (idx.resident_bytes(), idx.memory_breakdown().ids_versions_maps_heap);
+        let patch_set = idx.maintenance_working_set_bytes(crate::vamana::MaintenanceKind::DeletePatch);
+        assert!(idx.settle_retirements(Vec::new()).is_none(), "the retry did not certify the retirements");
+        assert!(idx.retiring.is_empty());
+        let held = pending_ids * std::mem::size_of::<u64>();
+        assert!(resident - idx.resident_bytes() >= held, "resident bytes did not count the pending ids");
+        assert!(
+            ids_heap - idx.memory_breakdown().ids_versions_maps_heap >= held as u64,
+            "the memory breakdown did not count the pending ids"
+        );
+        assert!(
+            patch_set > idx.maintenance_working_set_bytes(crate::vamana::MaintenanceKind::DeletePatch),
+            "the delete patch estimate did not cover the set its pruning builds from the pending ids"
+        );
+    }
 
     /// The documented precedence is `delta > flushing > runs > base`. The
     /// synchronous `consolidate` collected survivors from `delta`, `runs` and
@@ -1861,6 +2225,29 @@ mod tests {
     /// `flush_finish`. An operator watching for a memory problem saw the
     /// number go down as the memory went up, and a budget derived from it
     /// would admit against memory already committed.
+    /// An inline flush whose staging cannot be created changes nothing: the
+    /// delta keeps its rows and the next flush takes them.
+    #[test]
+    fn a_failed_inline_flush_keeps_the_delta() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("v");
+        let parked = tmp.path().join("parked");
+        let mut idx = DiskVamanaIndex::create_empty(&dir, 8, 32).unwrap();
+        idx.set_auto_flush(false);
+        for i in 0..10u64 {
+            idx.insert(i, &[i as f32 + 1.0; 8]).unwrap();
+        }
+        std::fs::rename(&dir, &parked).unwrap();
+        let first = idx.flush();
+        std::fs::rename(&parked, &dir).unwrap();
+        assert!(first.is_err());
+        assert_eq!(idx.delta_len(), 10, "a failed flush moved the delta");
+        let runs = idx.runs.len();
+        idx.flush().unwrap();
+        assert_eq!(idx.delta_len(), 0);
+        assert_eq!(idx.runs.len(), runs + 1);
+    }
+
     #[test]
     fn resident_bytes_counts_the_flush_staging_buffer() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1969,12 +2356,11 @@ mod tests {
 
     /// The INLINE fold must obey the same rules as the background one.
     ///
-    /// `consolidate()` and `consolidate_finish()` publish the same thing and
-    /// were fixed apart: the background path got the post-commit ordering
-    /// while the inline path kept three `?` in a row. `discard_runs` clears
-    /// `runs` and `run_dirs` before it can fail, so returning early left the
-    /// OLD base in memory with no runs beside it - a live process serving
-    /// fewer rows than it holds, until a restart.
+    /// `consolidate()` and `consolidate_finish()` publish the same thing.
+    /// Taking the runs out clears `runs` and `run_dirs` before any retirement
+    /// can fail, so an early return would leave the OLD base in memory with no
+    /// runs beside it - a live process serving fewer rows than it holds,
+    /// until a restart.
     #[test]
     fn the_inline_fold_realigns_memory_even_when_cleanup_fails() {
         use std::os::unix::fs::PermissionsExt;
@@ -2015,10 +2401,10 @@ mod tests {
     /// a layer after a restart.
     ///
     /// `open` rebuilds the layer set by enumerating `run-*` directories that
-    /// carry a `run.ok` marker, so a directory that would not unlink used to
-    /// come back as an ACTIVE run - on top of a base that had already folded
-    /// its rows in, and after the fold cleared the tombstones out of memory
-    /// and out of the rewritten WAL. Deleted data returned.
+    /// carry a `run.ok` marker, so a marked directory left behind comes back
+    /// as an ACTIVE run - on top of a base that already folded its rows in,
+    /// after the fold cleared the tombstones out of memory and out of the
+    /// rewritten WAL. Deleted data would return.
     ///
     /// The marker IS the durable membership, so retiring it is what the fold
     /// must do; unlinking the directory is only reclaiming space. Here the
@@ -2400,13 +2786,11 @@ mod tests {
     /// A reopen must keep the flushed runs as runs, not replay them into the
     /// delta.
     ///
-    /// `clean_stale_runs` used to delete every run directory at open and
-    /// recover the whole WAL into RAM: correct, and O(everything-since-last-
-    /// fold). The demo restarted with 218k rows in the delta - 900 MB of RAM
-    /// and a flat scan on every search - because a growth's worth of runs
-    /// was thrown away and re-read. Runs are durable graphs on disk; a
-    /// reopen re-opens them and replays only the WAL suffix (the current
-    /// delta).
+    /// Runs are durable graphs on disk; a reopen re-opens them and replays
+    /// only the WAL suffix (the current delta). Deleting every run at open
+    /// and recovering the whole WAL into RAM is correct but
+    /// O(everything-since-last-fold): a restart can put hundreds of
+    /// thousands of rows into a flat-scanned delta.
     #[test]
     fn reopen_keeps_flushed_runs_out_of_the_delta() {
         let dim = 16;

@@ -572,10 +572,14 @@ pub enum Counter {
     /// root that could not be removed usually cannot be written to either, so
     /// this is the counter that keeps climbing afterwards.
     PayloadIndexWriteFailures = 74,
+    /// Persisted IVF routers an open refused (damaged, legacy, or belonging to
+    /// another base). The index serves without the router until maintenance
+    /// rebuilds it; the reason is in the log line and in the index's verdict.
+    IvfSidecarRejected = 75,
 }
 
 impl Counter {
-    pub const COUNT: usize = 75;
+    pub const COUNT: usize = 76;
     pub const ALL: [Counter; Self::COUNT] = [
         Counter::CacheHits,
         Counter::CacheMisses,
@@ -652,6 +656,7 @@ impl Counter {
         Counter::ReshardIdsExamined,
         Counter::ScratchNotRemovedAtOpen,
         Counter::PayloadIndexWriteFailures,
+        Counter::IvfSidecarRejected,
     ];
 
     #[inline]
@@ -732,6 +737,7 @@ impl Counter {
             Counter::ReshardIdsExamined => "skeg_reshard_ids_examined_total",
             Counter::ScratchNotRemovedAtOpen => "skeg_scratch_not_removed_at_open_total",
             Counter::PayloadIndexWriteFailures => "skeg_payload_index_write_failures_total",
+            Counter::IvfSidecarRejected => "skeg_vindex_ivf_sidecar_rejected_total",
         }
     }
 }

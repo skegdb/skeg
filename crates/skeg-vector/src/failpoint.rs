@@ -20,6 +20,31 @@ pub enum WriteFailpoint {
     DeltaWalAppend,
     /// Synchronising the delta WAL at a process shutdown barrier.
     DeltaWalSync,
+    /// Syncing the IVF sidecar's temporary file, written but not yet renamed.
+    IvfSidecarWrite,
+    /// Syncing the base directory after the IVF sidecar's rename.
+    IvfSidecarDirSync,
+    /// Syncing the index directory after `CURRENT` was renamed to name a new
+    /// base: the base is published, its durability is not yet certified.
+    BaseCurrentDirSync,
+    /// Replacing the delta WAL with its compacted copy: the copy is written
+    /// and synced, the rename has not happened.
+    WalReplaceBeforeRename,
+    /// Retiring a run the served layer set no longer holds (unlinking its
+    /// marker): a runs-merge whose rows all died, a merge's sources, a fold.
+    DroppedRunRemove,
+    /// Syncing a run directory after its `run.ok` marker was unlinked: the
+    /// retirement happened and is not yet certified.
+    RetireDirSync,
+    /// Certifying a run's `run.ok`: the marker is written, its syncs have not
+    /// run.
+    RunMarkerSync,
+    /// Reading an entry of the index directory while a reopen discovers its
+    /// runs. A read, not a write: the one point here where the environment
+    /// cannot make a single entry fail.
+    ReopenRunEntry,
+    /// Listing the index directory while a reopen discovers its runs.
+    ReopenRunListing,
 }
 
 impl WriteFailpoint {
@@ -31,6 +56,15 @@ impl WriteFailpoint {
             WriteFailpoint::VersionsSidecarWrite => 1 << 0,
             WriteFailpoint::DeltaWalAppend => 1 << 1,
             WriteFailpoint::DeltaWalSync => 1 << 2,
+            WriteFailpoint::IvfSidecarWrite => 1 << 3,
+            WriteFailpoint::IvfSidecarDirSync => 1 << 4,
+            WriteFailpoint::BaseCurrentDirSync => 1 << 5,
+            WriteFailpoint::WalReplaceBeforeRename => 1 << 6,
+            WriteFailpoint::DroppedRunRemove => 1 << 7,
+            WriteFailpoint::RetireDirSync => 1 << 8,
+            WriteFailpoint::RunMarkerSync => 1 << 9,
+            WriteFailpoint::ReopenRunEntry => 1 << 10,
+            WriteFailpoint::ReopenRunListing => 1 << 11,
         }
     }
 }
@@ -105,6 +139,72 @@ mod armed_state {
 
 #[cfg(any(test, feature = "failpoints"))]
 pub use armed_state::{arm, armed, disarm, disarm_all, fired};
+
+/// A point in a maintenance build where a test can hold the building thread,
+/// to put another operation between two of its steps deterministically.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildStage {
+    /// The staging directory was just prepared, still empty.
+    StagingPrepared,
+    /// The base files were written into the staging directory; its version
+    /// column is next.
+    BaseWritten,
+}
+
+/// Hooks on [`BuildStage`]s, by path: process-wide, because a build runs on
+/// whatever thread the caller chose, and scoped to paths under a prefix so
+/// tests running side by side do not hold each other's builds.
+#[cfg(any(test, feature = "failpoints"))]
+pub mod stages {
+    use super::BuildStage;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    type Hook = Arc<dyn Fn(BuildStage, &Path) + Send + Sync>;
+    static HOOKS: Mutex<Vec<(u64, PathBuf, Hook)>> = Mutex::new(Vec::new());
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Call `hook` at every stage reached under `prefix` until the returned
+    /// guard is dropped.
+    pub fn on(prefix: &Path, hook: impl Fn(BuildStage, &Path) + Send + Sync + 'static) -> Registered {
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        HOOKS.lock().unwrap().push((id, prefix.to_path_buf(), Arc::new(hook)));
+        Registered(id)
+    }
+
+    pub struct Registered(u64);
+
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            HOOKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(id, ..)| *id != self.0);
+        }
+    }
+
+    /// Run the hooks registered for `path`, outside the registry lock.
+    pub fn reached(stage: BuildStage, path: &Path) {
+        let hooks: Vec<Hook> = HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, p, _)| path.starts_with(p))
+            .map(|(_, _, h)| Arc::clone(h))
+            .collect();
+        for h in hooks {
+            h(stage, path);
+        }
+    }
+}
+
+/// Mark that a build reached `$stage` for `$path`; nothing without the feature.
+#[macro_export]
+macro_rules! build_stage {
+    ($stage:expr, $path:expr) => {
+        #[cfg(any(test, feature = "failpoints"))]
+        $crate::failpoint::stages::reached($stage, $path);
+        #[cfg(not(any(test, feature = "failpoints")))]
+        let _: ($crate::failpoint::BuildStage, &std::path::Path) = ($stage, $path);
+    };
+}
 
 /// Fail at `$fp` with `$err` when the point is armed.
 #[macro_export]

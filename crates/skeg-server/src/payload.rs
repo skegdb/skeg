@@ -368,6 +368,22 @@ impl PayloadIndex {
     }
 
     /// Drop all of `id`'s postings. No-op if `id` was never indexed.
+    /// Withdraw every id the on-disk postings list that `live` does not hold,
+    /// and return how many. What a cache read back from disk needs for the
+    /// rows deleted after it was stamped: they are no longer live, so nothing
+    /// that walks the live rows ever meets them, and the file still lists
+    /// them.
+    pub fn withdraw_disk_ids_not_in(&mut self, live: &std::collections::HashSet<u64>) -> usize {
+        let Some(disk) = &self.disk else {
+            return 0;
+        };
+        let gone: Vec<u64> = disk.all_ids().filter(|id| !live.contains(id) && !self.shadowed.contains(id)).collect();
+        for &id in &gone {
+            self.remove(id);
+        }
+        gone.len()
+    }
+
     pub fn remove(&mut self, id: u64) {
         self.epoch = self.epoch.saturating_add(1);
         if self.disk.is_some() {
@@ -641,7 +657,9 @@ pub enum Filter {
 impl Filter {
     /// The set of vector ids matching this filter against `idx`. An unknown
     /// field or value contributes the empty set; `NOT` complements against the
-    /// indexed universe.
+    /// indexed universe: the ids with at least one field. A row stored without
+    /// a payload, or with one that holds no `key=value` token, is in no `NOT`
+    /// (`tests/filter_not_contract.rs`).
     #[must_use]
     pub fn evaluate(&self, idx: &PayloadIndex) -> Vec<u64> {
         match self {

@@ -635,6 +635,31 @@ pub(in crate::shard) async fn on_vsearch(
     want_payload: bool,
     filter: Option<Filter>,
     explain: bool,
+    diag: crate::diag_timing::Tag,
+    wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>,
+) -> ShardResp {
+    let mut trace = crate::diag_timing::TaskTrace::start(diag);
+    let resp = vsearch_on_shard(cx, name, query, k, l_search, tenant, want_payload, filter, explain, &mut trace, wanted).await;
+    trace.finish(match resp {
+        ShardResp::Vsearch(..) => "ok",
+        ShardResp::VsearchRefused(..) | ShardResp::Refused(_) => "refused",
+        _ => "err",
+    });
+    resp
+}
+
+#[allow(clippy::too_many_arguments)] // on_vsearch's, plus the trace
+async fn vsearch_on_shard(
+    cx: WorkerCx<'_>,
+    name: String,
+    query: Vec<f32>,
+    k: usize,
+    l_search: u32,
+    tenant: u128,
+    want_payload: bool,
+    filter: Option<Filter>,
+    explain: bool,
+    trace: &mut crate::diag_timing::TaskTrace,
     wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>,
 ) -> ShardResp {
     let WorkerCx {
@@ -681,8 +706,10 @@ pub(in crate::shard) async fn on_vsearch(
     // payload-index load below (every live id, every blob after a reopen).
     // Same message as the check that stays in `search_vindex`, so the wire
     // sees one refusal wherever it is raised.
+    trace.reading();
     let (dim, identity) = {
         let idx = arc.read_async().await;
+        trace.read();
         (idx.backend.dim(), idx.identity())
     };
     if dim != query.len() {
@@ -725,11 +752,15 @@ pub(in crate::shard) async fn on_vsearch(
     // closure, and the versions have to be read from the same entry
     // after the walk.
     let versioned = arc.clone();
+    let tag = trace.tag();
+    trace.waiting();
     let hits = match vsearch_pool {
         Some(pool) => {
             let walk_name = name.clone();
             let reply = match pool.submit(move || {
+                let dequeued = crate::diag_timing::now();
                 let mut idx = arc.write();
+                let lock_acquired = crate::diag_timing::now();
                 // A test parks the walk here, with the index's write lock
                 // held, to prove the shard's runtime does not wait on it:
                 // eviction, index stats and KV must answer meanwhile.
@@ -737,7 +768,9 @@ pub(in crate::shard) async fn on_vsearch(
                     crate::failpoint::SearchFailpoint::WalkHoldsTheIndexLock,
                     &walk_name
                 );
-                search_vindex(&mut idx, &walk_name, &query, k, l_search, &filter)
+                let out = search_vindex(&mut idx, &walk_name, &query, k, l_search, &filter);
+                walked(tag, dequeued, lock_acquired);
+                out
             }) {
                 Ok(reply) => reply,
                 Err(e) => return ShardResp::Err(e.to_owned()),
@@ -750,8 +783,13 @@ pub(in crate::shard) async fn on_vsearch(
         // Inline mode (no pool): the walk itself runs on the runtime, which
         // is what inline mode means; the acquisition still does not block.
         None => {
-            arc.with_write(|idx| search_vindex(idx, &name, &query, k, l_search, &filter))
-                .await
+            arc.with_write(|idx| {
+                let lock_acquired = crate::diag_timing::now();
+                let out = search_vindex(idx, &name, &query, k, l_search, &filter);
+                walked(tag, 0, lock_acquired);
+                out
+            })
+            .await
         }
     };
     match hits {
@@ -1187,4 +1225,15 @@ pub(in crate::shard) async fn on_collect_boundary(
             ShardResp::Moves(batch, cursor)
         }
     }
+}
+
+/// The walk's record: `dequeued` is 0 inline, where no pool hands it over.
+fn walked(tag: crate::diag_timing::Tag, dequeued: u64, lock_acquired: u64) {
+    crate::diag_timing::record(crate::diag_timing::Record::Walk {
+        req: tag.0,
+        shard: tag.1,
+        dequeued,
+        lock_acquired,
+        search_end: crate::diag_timing::now(),
+    });
 }

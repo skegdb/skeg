@@ -52,7 +52,12 @@
 mod build;
 mod format;
 mod ivf;
+mod fsx;
 mod lsm;
+#[cfg(test)]
+mod base_protocol_trace;
+mod precedence;
+mod reclaim;
 mod search;
 pub mod stats;
 mod wal;
@@ -66,7 +71,7 @@ use build::{
 };
 
 use format::{
-    FORMAT_VERSION, GRAPH_FILE, GRAPH_MAGIC, HEADER_LEN, TIER_CACHE_FILE, TIER_CACHE_HEADER,
+    BASE_ID_FILE, FORMAT_VERSION, GRAPH_FILE, GRAPH_MAGIC, HEADER_LEN, TIER_CACHE_FILE, TIER_CACHE_HEADER,
     TIER_CHUNK_ROWS, TIER_FILE, VEC_MAGIC, VECTOR_WRITE_BUFFER_BYTES, VECTORS_FILE,
     read_f32_rows_sequential, read_tier, read_tier_cache, read_versions, save_segment, write_tier,
     write_tier_cache,
@@ -891,11 +896,20 @@ impl VamanaIndex {
         // value outlives the process, so the writer checks it too, before
         // it creates anything.
         check_l_search(self.l_search, false)?;
-        std::fs::create_dir_all(dir)?;
+        fsx::create_dir_all(dir)?;
         // Write into the live base slot (or dir itself for the legacy flat
         // layout), so `save` and `open` agree on where the base lives.
         let dir = &base_dir(dir)?;
-        std::fs::create_dir_all(dir)?;
+        fsx::create_dir_all(dir)?;
+        self.write_segment(dir)
+    }
+
+    /// Write this segment's files into `dir`, which must already exist: a
+    /// maintenance build writes into the staging directory its job owns, and
+    /// if that directory is gone - the index was dropped - the build fails
+    /// instead of recreating it wherever the path now points.
+    pub(super) fn write_segment(&self, dir: &Path) -> io::Result<()> {
+        check_l_search(self.l_search, false)?;
         write_graph_vmn(
             &dir.join(GRAPH_FILE),
             self.n,
@@ -907,6 +921,7 @@ impl VamanaIndex {
             &self.nodes,
         )?;
         write_vectors_bin(&dir.join(VECTORS_FILE), &*self.vectors)?;
+        fsx::write(&dir.join(BASE_ID_FILE), &rand::random::<[u8; 16]>())?;
         Ok(())
     }
 }
@@ -932,7 +947,7 @@ fn write_graph_vmn(
     ids: &[u64],
     nodes: &[Node],
 ) -> io::Result<()> {
-    let mut f = BufWriter::new(File::create(path)?);
+    let mut f = BufWriter::new(fsx::create(path)?);
     let mut hdr = [0u8; HEADER_LEN];
     hdr[0..4].copy_from_slice(&GRAPH_MAGIC.to_le_bytes());
     hdr[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -958,7 +973,7 @@ fn write_graph_vmn(
 fn write_vectors_bin(path: &Path, source: &dyn VectorSource) -> io::Result<()> {
     let n = source.len() as u32;
     let dim = source.dim() as u32;
-    let mut f = BufWriter::with_capacity(VECTOR_WRITE_BUFFER_BYTES, File::create(path)?);
+    let mut f = BufWriter::with_capacity(VECTOR_WRITE_BUFFER_BYTES, fsx::create(path)?);
     let mut hdr = [0u8; HEADER_LEN];
     hdr[0..4].copy_from_slice(&VEC_MAGIC.to_le_bytes());
     hdr[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -1061,6 +1076,20 @@ struct Segment {
     /// and the cache dies with its segment, so a fold can never leave a
     /// stale row behind. `None` under `SKEG_ENTRY_CACHE=0`.
     entry_cache: Option<std::sync::Mutex<EntrySlotCache>>,
+    /// The generation id this segment was opened with. A router built from
+    /// this segment is bound to this id, never to whatever the directory
+    /// holds when the router is published.
+    id: BaseId,
+}
+
+/// A base generation's id as the segment was opened with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseId {
+    Known([u8; 16]),
+    /// Written before generation ids existed: minted on first need.
+    Absent,
+    /// Present but not a valid id. Never minted over, never bound to.
+    Unreadable,
 }
 
 /// Direct-mapped sketch -> seed-rows cache, 4096 slots, overwrite eviction.
@@ -1310,12 +1339,52 @@ fn base_dir(dir: &Path) -> io::Result<std::path::PathBuf> {
 /// Atomically point `CURRENT` at `slot`: write a temp file, fsync it, rename
 /// over `CURRENT`, fsync the directory so the rename is durable.
 fn set_current_slot(dir: &Path, slot: Slot) -> io::Result<()> {
+    match publish_current(dir, slot)? {
+        None => Ok(()),
+        Some(e) => Err(e),
+    }
+}
+
+/// [`set_current_slot`] with its commit point made explicit. `Err` means
+/// `CURRENT` still names the old slot; `Ok(Some(e))` means the rename landed
+/// (the new slot IS the live base for any reader and any reopen) and a
+/// later step failed, so the flip is not certified durable.
+fn publish_current(dir: &Path, slot: Slot) -> io::Result<Option<io::Error>> {
     let tmp = dir.join("CURRENT.tmp");
-    std::fs::write(&tmp, slot.as_str())?;
-    File::open(&tmp)?.sync_all()?;
-    std::fs::rename(&tmp, dir.join(CURRENT_FILE))?;
-    File::open(dir)?.sync_all()?;
-    Ok(())
+    fsx::write(&tmp, slot.as_str().as_bytes())?;
+    fsx::sync_file(&tmp)?;
+    fsx::rename(&tmp, &dir.join(CURRENT_FILE))?;
+    let synced = (|| {
+        crate::fp!(
+            crate::failpoint::WriteFailpoint::BaseCurrentDirSync,
+            Err(io::Error::other("failpoint: directory sync after CURRENT refused"))
+        );
+        fsx::sync_dir(dir)
+    })();
+    Ok(synced.err())
+}
+
+/// How far an install got once `CURRENT` names the new base.
+#[derive(Debug)]
+pub(super) enum Installed {
+    /// `CURRENT` is durable: the new base replaces the old one for a crash
+    /// too. `cleanup` is a failure reclaiming what it superseded.
+    Certified { cleanup: Option<io::Error> },
+    /// `CURRENT` names the new base but its directory sync failed: a crash
+    /// may still come back to the old base. Nothing the old base needs may
+    /// be retired, and no operation it needs may leave the WAL, until the
+    /// base is certified.
+    Uncertified(io::Error),
+}
+
+impl Installed {
+    /// The error to report, of either kind.
+    pub(super) fn error(self) -> Option<io::Error> {
+        match self {
+            Self::Certified { cleanup } => cleanup,
+            Self::Uncertified(e) => Some(e),
+        }
+    }
 }
 
 /// Install `built_tmp` (a directory holding the new base files) as the live
@@ -1323,38 +1392,94 @@ fn set_current_slot(dir: &Path, slot: Slot) -> io::Result<()> {
 /// slot, flip `CURRENT`, then remove the old slot (or the legacy flat files).
 /// The caller's already-open fds into `built_tmp` follow the inode across the
 /// rename.
-fn install_base_generation(dir: &Path, built_tmp: &Path) -> io::Result<()> {
-    // Durability: every file in the new base must be on disk before it can
-    // become live.
+fn install_base_generation(dir: &Path, built_tmp: &Path) -> io::Result<Installed> {
+    // Durability: every file in the new base, and the directory entries that
+    // name them, must be on disk before the directory can become live.
     for entry in std::fs::read_dir(built_tmp)? {
         let path = entry?.path();
         if path.is_file() {
-            File::open(&path)?.sync_all()?;
+            fsx::sync_file(&path)?;
         }
     }
+    fsx::sync_dir(built_tmp)?;
+    // Certify the CURRENT in place before touching the other slot: after an
+    // install whose CURRENT was not certified, that other slot is the
+    // generation a crash would still fall back to.
+    fsx::sync_dir(dir)?;
     let old = current_slot(dir)?;
     // Never the live slot: `other()` is the only way to name the target, so an
     // install cannot overwrite the base that is being served.
     let next = old.map_or(Slot::G0, Slot::other);
     let slot_dir = dir.join(next.dir_name());
-    let _ = std::fs::remove_dir_all(&slot_dir); // a torn prior attempt, if any
-    std::fs::rename(built_tmp, &slot_dir)?;
-    File::open(dir)?.sync_all()?;
-    set_current_slot(dir, next)?;
-    // Reclaim the superseded generation. A crash before this leaves a dead
-    // slot the next install overwrites; never the live one.
-    match old {
-        Some(s) => {
-            let _ = std::fs::remove_dir_all(dir.join(s.dir_name()));
-        }
-        None => {
-            // Legacy flat files are now dead - the pointer names g{next}.
-            let _ = std::fs::remove_file(dir.join(GRAPH_FILE));
-            let _ = std::fs::remove_file(dir.join(VECTORS_FILE));
-            let _ = std::fs::remove_file(dir.join(TIER_CACHE_FILE));
-        }
+    gone(fsx::remove_dir_all(&slot_dir))?; // a torn prior attempt, if any
+    fsx::rename(built_tmp, &slot_dir)?;
+    fsx::sync_dir(dir)?;
+    // THE COMMIT. Before it the old base is live and an error is a plain
+    // failure; from it on the new base is live, and every later failure is
+    // reported to a caller that must adopt the new base regardless.
+    if let Some(e) = publish_current(dir, next)? {
+        // CURRENT names the new base but may not survive a crash, and the old
+        // generation is what a crash falls back to: it stays, and the next
+        // install reclaims it once a CURRENT is certified.
+        return Ok(Installed::Uncertified(e));
     }
-    Ok(())
+    let mut post: Option<io::Error> = None;
+    let mut note = |r: io::Result<()>| {
+        if let Err(e) = r
+            && post.is_none()
+        {
+            post = Some(e);
+        }
+    };
+    // Reclaim what the new base supersedes, now that CURRENT is certified. A
+    // crash before this leaves a dead slot the next install overwrites; never
+    // the live one.
+    if let Some(s) = old {
+        note(gone(fsx::remove_dir_all(&dir.join(s.dir_name()))));
+    }
+    // Flat base files are dead once there is a CURRENT. Checked on every
+    // install, not only the first: an install that could not certify its
+    // CURRENT leaves them in place.
+    for f in [GRAPH_FILE, VECTORS_FILE, TIER_CACHE_FILE, BASE_ID_FILE] {
+        note(gone(fsx::remove_file(&dir.join(f))));
+    }
+    // A router sidecar at the index level is dead once there is a CURRENT:
+    // it describes the flat base, or is a legacy file beside the slots that
+    // an open only reports.
+    note(gone(fsx::remove_file(&ivf::sidecar_path(dir))));
+    note(fsx::sync_dir(dir));
+    Ok(Installed::Certified { cleanup: post })
+}
+
+/// How many times [`DiskVamanaIndex::current`] asked the runs, on this
+/// thread: the layers below the answer must not be asked at all.
+#[cfg(all(test, not(feature = "bench-jemalloc")))]
+mod run_probes {
+    use std::cell::Cell;
+    thread_local!(static N: Cell<u64> = const { Cell::new(0) });
+    pub(super) fn hit() {
+        N.with(|n| n.set(n.get() + 1));
+    }
+    pub(super) fn take() -> u64 {
+        N.with(|n| n.replace(0))
+    }
+}
+
+/// Where the current copy of an id is, as [`DiskVamanaIndex::current`]
+/// resolves it.
+enum Current<'a> {
+    /// The delta, or the rows an in-flight flush holds.
+    Mem(&'a [f32]),
+    /// `(segment, row)`: 0 = base, 1.. = runs.
+    Row(usize, VecId),
+}
+
+/// A removal whose target is already absent has done its job.
+fn gone(r: io::Result<()>) -> io::Result<()> {
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
 }
 
 /// Marker written (and fsynced) inside a run directory once every file of
@@ -1365,6 +1490,46 @@ const RUN_OK_FILE: &str = "run.ok";
 /// `graph.vmn`, open `vectors.bin`, build or reload the quantised tier.
 /// Returns the segment plus the `(dim, l_search)` its header declares.
 #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+/// `r`, or a failure in its place when a test armed `fp`: the failure then
+/// takes the same path a real one would.
+fn injected<T>(fp: crate::failpoint::WriteFailpoint, r: io::Result<T>) -> io::Result<T> {
+    #[cfg(any(test, feature = "failpoints"))]
+    if crate::failpoint::armed(fp) {
+        return Err(io::Error::other(format!("failpoint: {fp:?}")));
+    }
+    #[cfg(not(any(test, feature = "failpoints")))]
+    let _ = fp;
+    r
+}
+
+/// The runs a reopen serves: `run-N` directories with their `run.ok`. One
+/// without the marker predates its `flush_finish`, the WAL still covers its
+/// rows, and a writable open removes it. Every read here that fails fails the
+/// open: a run that cannot be seen is not a run that is absent, and its rows
+/// may already be gone from the WAL.
+fn reopen_runs(dir: &Path, read_only: bool) -> io::Result<Vec<u64>> {
+    use crate::failpoint::WriteFailpoint::{ReopenRunEntry, ReopenRunListing};
+    let listing = |e: io::Error| io::Error::new(e.kind(), format!("listing runs of {}: {e}", dir.display()));
+    let mut seqs = Vec::new();
+    for entry in injected(ReopenRunListing, std::fs::read_dir(dir)).map_err(listing)? {
+        let entry = injected(ReopenRunEntry, entry).map_err(listing)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(seq) = name.strip_prefix("run-").and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let marker = entry.path().join(RUN_OK_FILE);
+        let certified = marker
+            .try_exists()
+            .map_err(|e| io::Error::new(e.kind(), format!("checking {}: {e}", marker.display())))?;
+        if certified {
+            seqs.push(seq);
+        } else if !read_only {
+            let _ = std::fs::remove_dir_all(entry.path()); // WAL-covered
+        }
+    }
+    Ok(seqs)
+}
+
 fn open_segment(
     dir: &Path,
     tier: QuantKind,
@@ -1676,6 +1841,11 @@ fn open_segment(
             vectors_file,
             row_cache: new_row_cache(dim, n as usize, rerank_cache_budget()),
             entry_cache: new_entry_cache(),
+            id: match ivf::base_generation_id(&bdir) {
+                Ok(Some(id)) => BaseId::Known(id),
+                Ok(None) => BaseId::Absent,
+                Err(_) => BaseId::Unreadable,
+            },
         },
         dim,
         l_search,
@@ -1735,6 +1905,13 @@ impl RowSlotCache {
         let n = self.slots.len();
         self.slots[row as usize % n] = Some((row, v));
     }
+
+    /// The bytes of the rows held now, at the admission formula's per-row
+    /// cost. Rows a reader still holds after their eviction are not here.
+    #[cfg(test)]
+    fn occupied_bytes(&self, dim: usize) -> u64 {
+        (self.slots.iter().filter(|s| s.is_some()).count() * row_cache_admission::per_row(dim)) as u64
+    }
 }
 
 #[cfg(test)]
@@ -1744,6 +1921,19 @@ mod row_cache_audit;
 
 #[cfg(test)]
 mod phase_audit;
+
+#[cfg(test)]
+mod crash_model;
+// The filtered-search probe and its diagnosis are left out of the cost
+// bench's build (`bench-jemalloc`): their hooks sit on the timed path.
+#[cfg(all(test, not(feature = "bench-jemalloc")))]
+mod filtered_trace;
+#[cfg(all(test, not(feature = "bench-jemalloc")))]
+mod na6_campaign;
+#[cfg(test)]
+mod ref_model;
+#[cfg(all(test, feature = "bench-jemalloc"))]
+mod cost_bench;
 
 /// Per-segment re-rank cache budget. `SKEG_RERANK_CACHE_MB` (default 8) is
 /// mebibytes per open segment; at dim 1024 the default holds ~2k rows per
@@ -1787,32 +1977,49 @@ fn new_row_cache(dim: usize, rows: usize, budget: usize) -> Option<std::sync::Mu
     RowSlotCache::new(budget.min(all_rows), dim).map(std::sync::Mutex::new)
 }
 
-/// Removes a partially-built maintenance directory on every early return or
-/// panic. A successful build explicitly preserves it for the finish phase.
+/// A maintenance job's staging directory, removed when the guard goes: on a
+/// failed or abandoned build, on a refused finish, or - finding it already
+/// renamed into place - after a successful one. Travels with the job and its
+/// built result, so the directory is owned exactly as long as the work is.
 struct BuildDirGuard {
     path: PathBuf,
-    preserve: bool,
 }
 
 impl BuildDirGuard {
-    fn prepare(path: PathBuf) -> io::Result<Self> {
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path)?;
-        Ok(Self {
-            path,
-            preserve: false,
-        })
+    /// A staging directory for one job: a fresh, uniquely named directory
+    /// under `index_dir`, created exclusively. It belongs to the job that
+    /// holds this guard and to nothing else: no other build names it, no
+    /// cleanup but this guard's removes it, and a build that finds it gone
+    /// fails instead of recreating it.
+    fn create(index_dir: &Path, kind: &str) -> io::Result<Self> {
+        loop {
+            let path = index_dir.join(format!("{kind}-{:016x}", rand::random::<u64>()));
+            match fsx::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
-    fn preserve(mut self) {
-        self.preserve = true;
+    /// Check that `index_dir` is the directory this job's staging was
+    /// created in, and mark the start of the build.
+    fn start(&self, index_dir: &Path) -> io::Result<&Path> {
+        if self.path.parent() != Some(index_dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("job staged in {} built for {}", self.path.display(), index_dir.display()),
+            ));
+        }
+        crate::build_stage!(crate::failpoint::BuildStage::StagingPrepared, &self.path);
+        Ok(&self.path)
     }
+
 }
 
 impl Drop for BuildDirGuard {
     fn drop(&mut self) {
-        if !self.preserve
-            && let Err(e) = std::fs::remove_dir_all(&self.path)
+        if let Err(e) = fsx::remove_dir_all(&self.path)
             && e.kind() != io::ErrorKind::NotFound
         {
             tracing::warn!(
@@ -1879,6 +2086,11 @@ fn route_from_shape(new_rows: usize, base_live: usize, base_rows: usize) -> bool
 }
 
 pub struct ConsolidateJob {
+    lease: Arc<JobLease>,
+    /// The flush reservation whose rows this fold's snapshot holds, if any:
+    /// revoked when the fold commits.
+    covered_flush: Option<u64>,
+    staging: BuildDirGuard,
     /// Newest layer: the delta captured directly at `begin` (no flush, no graph
     /// build on the caller). Row-major, paired with `delta_ids`.
     delta_vectors: Vec<f32>,
@@ -1911,8 +2123,13 @@ pub struct ConsolidateJob {
 /// segment in without a reopen, so the O(live) tier rebuild never lands on the
 /// shard thread.
 pub struct ConsolidateBuilt {
+    lease: Arc<JobLease>,
+    covered_flush: Option<u64>,
     base: Segment,
-    tmp: PathBuf,
+    staging: BuildDirGuard,
+    /// The base file the job read, kept open: the identity `finish` checks
+    /// the live base against before touching anything.
+    base_file: File,
     run_seq_high: u64,
     wal_epoch: u64,
     wal_offset: u64,
@@ -1965,9 +2182,10 @@ impl ConsolidateJob {
         pace: ConsolidatePace,
     ) -> io::Result<ConsolidateBuilt> {
         let phase_start = std::time::Instant::now();
-        let tmp = index_dir.join("consolidating");
-        let build_dir = BuildDirGuard::prepare(tmp.clone())?;
         let ConsolidateJob {
+            lease,
+            covered_flush,
+            staging,
             delta_vectors,
             delta_ids,
             delta_versions,
@@ -1981,6 +2199,8 @@ impl ConsolidateJob {
             wal_offset,
             patch,
         } = self;
+        let tmp = staging.start(index_dir)?.to_path_buf();
+        let base_file = seg_files[0].try_clone()?;
         // Assemble the survivor set in id order (near-neighbours land at nearby
         // rows so the re-rank stays cache-local). Reads happen HERE, off-thread:
         // delta from RAM, base/run survivors from the duped `vectors.bin` fds.
@@ -2052,8 +2272,10 @@ impl ConsolidateJob {
         // Open the freshly-saved base HERE (still off-thread): this is where the
         // O(live) quant-tier build happens now - not on the shard thread in
         // finish. The vectors.bin fd survives the finish rename (inode), so the
-        // returned segment stays valid after the file moves into place.
-        let base = DiskVamanaIndex::open_with_tier(&tmp, tier)?.base;
+        // returned segment stays valid after the file moves into place. The
+        // segment only: opening the staging as a whole index would start a WAL
+        // in it, and the install would publish that file with the base.
+        let (base, _, _) = open_segment(&tmp, tier, false, false, true)?;
         // Where a fold's seconds actually go. Without this the only lever anyone
         // can reason about is the graph build, which may not be the biggest part.
         tracing::info!(
@@ -2064,16 +2286,17 @@ impl ConsolidateJob {
             phase_start.elapsed() - t_graph,
             phase_start.elapsed(),
         );
-        let built = ConsolidateBuilt {
+        Ok(ConsolidateBuilt {
+            lease,
+            covered_flush,
             base,
-            tmp,
+            staging,
+            base_file,
             run_seq_high,
             wal_epoch,
             wal_offset,
             patched: was_patched,
-        };
-        build_dir.preserve();
-        Ok(built)
+        })
     }
 }
 
@@ -2126,6 +2349,14 @@ fn consolidate_thread_cap(pace: ConsolidatePace) -> Option<usize> {
 /// correctly. Cheap (O(runs), not O(live-set)), so it can run often enough to
 /// keep the run count bounded under fast churn.
 pub struct RunMergeJob {
+    lease: Arc<JobLease>,
+    /// Set for a vacuum: the run generation it cleans, recorded when the
+    /// vacuum commits so a failed one can be retried.
+    vacuum_of: Option<u64>,
+    /// The runs being merged, as `(seq, identity of the vectors file)`: the
+    /// finish checks they are still the first runs of the index.
+    sources: Vec<(u64, (u64, u64))>,
+    staging: BuildDirGuard,
     /// (seg_index, row) survivor locations, id-sorted; read OFF-THREAD in build
     /// from the duped fds. seg_index parallels `seg_files`.
     survivors: Vec<(usize, u32)>,
@@ -2140,7 +2371,6 @@ pub struct RunMergeJob {
     tier: QuantKind,
     merged_seq: u64,
     n_merged: usize,
-    old_dirs: Vec<u64>,
     /// Reuse route: the largest non-flat run donates its graph (adjacency
     /// copy + medoid); only the other runs' rows get inserted. `None` falls
     /// back to the from-scratch build (no worthy donor).
@@ -2153,10 +2383,16 @@ pub struct RunMergeJob {
 /// (graph + quant tier built), ready for [`DiskVamanaIndex::merge_runs_finish`]
 /// to splice in without a reopen on the shard thread.
 pub struct RunMergeBuilt {
-    merged: Segment,
+    lease: Arc<JobLease>,
+    vacuum_of: Option<u64>,
+    sources: Vec<(u64, (u64, u64))>,
+    /// Where the merged run was built; `finish` renames it.
+    staging: BuildDirGuard,
+    /// `None` when no row of the merged runs survives: the finish only
+    /// retires them.
+    merged: Option<Segment>,
     merged_seq: u64,
     n_merged: usize,
-    old_dirs: Vec<u64>,
 }
 
 impl RunMergeJob {
@@ -2169,6 +2405,10 @@ impl RunMergeJob {
     /// Returns an I/O error if writing the run fails.
     pub fn build(self, index_dir: &Path) -> io::Result<RunMergeBuilt> {
         let RunMergeJob {
+            lease,
+            vacuum_of,
+            sources,
+            staging,
             survivors,
             ids,
             versions,
@@ -2178,12 +2418,13 @@ impl RunMergeJob {
             tier,
             merged_seq,
             n_merged,
-            old_dirs,
             patch,
             donor_seg,
         } = self;
-        let dir = index_dir.join(format!("run-{merged_seq}"));
-        let build_dir = BuildDirGuard::prepare(dir.clone())?;
+        let dir = staging.start(index_dir)?.to_path_buf();
+        if survivors.is_empty() {
+            return Ok(RunMergeBuilt { lease, vacuum_of, sources, staging, merged: None, merged_seq, n_merged });
+        }
         // Read survivor vectors OFF-THREAD from the duped run fds.
         let mut vectors: Vec<f32> = Vec::with_capacity(survivors.len() * dim);
         // Per merged row: the donor-run row it came from (keeps its edges), or
@@ -2218,14 +2459,15 @@ impl RunMergeJob {
         // Open the merged run HERE (off-thread): the quant-tier build for the
         // merged run happens now, not on the shard thread in finish.
         let merged = DiskVamanaIndex::open_with_tier(&dir, tier)?.base;
-        let built = RunMergeBuilt {
-            merged,
+        Ok(RunMergeBuilt {
+            lease,
+            vacuum_of,
+            sources,
+            staging,
+            merged: Some(merged),
             merged_seq,
             n_merged,
-            old_dirs,
-        };
-        build_dir.preserve();
-        Ok(built)
+        })
     }
 }
 
@@ -2285,7 +2527,29 @@ impl FinishOutcome {
 /// may be rolled back.
 pub type FinishResult = io::Result<FinishOutcome>;
 
+/// The reservation of a slot of an index by one maintenance job: the flush
+/// buffer, or the heavy slot (consolidate, delete patch, runs-merge).
+///
+/// The job, and then its built result, hold the only strong reference; the
+/// index keeps a weak one with the id. A live reference means the job is in
+/// flight, whatever the buffers hold; a dead one means it was dropped without
+/// finishing. Ids come from one process-wide counter, so a result from
+/// before a reopen never matches a reservation made after it.
+struct JobLease {
+    id: u64,
+}
+
+static NEXT_JOB_LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl JobLease {
+    fn new() -> Arc<Self> {
+        Arc::new(JobLease { id: NEXT_JOB_LEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
+    }
+}
+
 pub struct FlushJob {
+    lease: Arc<JobLease>,
+    staging: BuildDirGuard,
     vectors: Vec<f32>,
     ids: Vec<u64>,
     /// Version per row of `ids`, carried into the run's version column.
@@ -2300,8 +2564,11 @@ pub struct FlushJob {
 /// Output of [`FlushJob::build`]: the run already opened off-thread, ready for
 /// [`DiskVamanaIndex::flush_finish`] to splice in.
 pub struct FlushBuilt {
+    lease: Arc<JobLease>,
     run: Segment,
     seq: u64,
+    /// Where the run was built; `finish` renames it to `run-{seq}`.
+    staging: BuildDirGuard,
 }
 
 /// Snapshot for an OFF-THREAD IVF-router rebuild. `ivf_begin` dups the base
@@ -2320,6 +2587,19 @@ pub struct IvfJob {
 /// [`DiskVamanaIndex::ivf_finish`] to install.
 pub struct IvfBuilt {
     router: IvfRouter,
+    /// The base file the rows were read from, HELD until this is consumed or
+    /// dropped. `ivf_finish` refuses a router built from a base the index no
+    /// longer has, and identifies that base by `(device, inode)`.
+    ///
+    /// Not a counter: a consolidate replaces the whole index in place
+    /// (`*self = open(..)`), so anything kept in memory starts again from
+    /// whatever an open sets it to. Not a length either: a rebuilt base can
+    /// have the same row count and different rows underneath it. And not a
+    /// remembered pair of numbers: an inode names a file only while someone
+    /// keeps it open, so a job that let its handle go could be compared
+    /// against a number the kernel had already handed to a new file. This is
+    /// the handle that keeps the comparison meaningful.
+    base_file: File,
 }
 
 impl IvfJob {
@@ -2343,7 +2623,10 @@ impl IvfJob {
             n_cells
         };
         let router = IvfRouter::build(&all, n, dim, n_cells, iters);
-        Ok(IvfBuilt { router })
+        Ok(IvfBuilt {
+            router,
+            base_file: seg_file,
+        })
     }
 }
 
@@ -2355,6 +2638,8 @@ impl FlushJob {
     /// I/O error if writing or opening the run fails.
     pub fn build(self, index_dir: &Path) -> io::Result<FlushBuilt> {
         let FlushJob {
+            lease,
+            staging,
             vectors,
             ids,
             versions,
@@ -2363,8 +2648,7 @@ impl FlushJob {
             tier,
             seq,
         } = self;
-        let dir = index_dir.join(format!("run-{seq}"));
-        let build_dir = BuildDirGuard::prepare(dir.clone())?;
+        let dir = staging.start(index_dir)?.to_path_buf();
         let cfg = disk_build_config(l_search);
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
@@ -2376,9 +2660,7 @@ impl FlushJob {
         };
         save_segment(&rebuilt, &dir, &versions)?;
         let run = DiskVamanaIndex::open_with_tier(&dir, tier)?.base;
-        let built = FlushBuilt { run, seq };
-        build_dir.preserve();
-        Ok(built)
+        Ok(FlushBuilt { lease, run, seq, staging })
     }
 }
 
@@ -2390,6 +2672,8 @@ impl FlushJob {
 /// it reclaims dead base rows far cheaper than a full consolidate. Runs are left
 /// intact: the insert side is handled by a run-merge / flush, not here.
 pub struct DeletePatchJob {
+    lease: Arc<JobLease>,
+    staging: BuildDirGuard,
     /// Duped base `vectors.bin` fd: the O(live) row reads happen OFF-THREAD in
     /// `build`, not on the caller. `n_rows` rows, row-major.
     seg_file: File,
@@ -2412,8 +2696,11 @@ pub struct DeletePatchJob {
 /// Output of [`DeletePatchJob::build`]: the patched base graph in a sidecar
 /// dir, ready for [`DiskVamanaIndex::delete_patch_finish`] to swap in.
 pub struct DeletePatchBuilt {
+    lease: Arc<JobLease>,
     base: Segment,
-    tmp: PathBuf,
+    staging: BuildDirGuard,
+    /// The base file the job read, kept open (see [`ConsolidateBuilt`]).
+    base_file: File,
 }
 
 impl DeletePatchJob {
@@ -2425,9 +2712,9 @@ impl DeletePatchJob {
     ///
     /// Returns an I/O error if writing the sidecar files fails.
     pub fn build(self, index_dir: &Path) -> io::Result<DeletePatchBuilt> {
-        let tmp = index_dir.join("patching");
-        let build_dir = BuildDirGuard::prepare(tmp.clone())?;
         let DeletePatchJob {
+            lease,
+            staging,
             seg_file,
             n_rows,
             ids,
@@ -2439,6 +2726,8 @@ impl DeletePatchJob {
             l_search,
             tier,
         } = self;
+        let tmp = staging.start(index_dir)?.to_path_buf();
+        let base_file = seg_file.try_clone()?;
         // O(live) vector read, OFF-THREAD (was on the shard thread in begin).
         let vectors = read_f32_rows_sequential(&seg_file, 0, n_rows, dim)?;
         let cfg = disk_build_config(l_search);
@@ -2462,11 +2751,10 @@ impl DeletePatchJob {
             .collect();
         save_segment(&patched, &tmp, &kept)?;
         // Open the patched base HERE (off-thread): the O(live) tier rebuild
-        // happens off the shard thread, not in finish.
-        let base = DiskVamanaIndex::open_with_tier(&tmp, tier)?.base;
-        let built = DeletePatchBuilt { base, tmp };
-        build_dir.preserve();
-        Ok(built)
+        // happens off the shard thread, not in finish. The segment only, as
+        // the consolidate build does: no WAL in the staging.
+        let (base, _, _) = open_segment(&tmp, tier, false, false, true)?;
+        Ok(DeletePatchBuilt { lease, base, staging, base_file })
     }
 }
 
@@ -2476,6 +2764,14 @@ impl DeletePatchJob {
 pub struct LiveSample {
     pub ids: Vec<(u64, VectorVersion)>,
     pub visited: usize,
+}
+
+/// Where [`DiskVamanaIndex::write_stamp`] values come from: one sequence
+/// for the process, so no value is ever handed out twice.
+static WRITE_STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_write_stamp() -> u64 {
+    WRITE_STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub struct DiskVamanaIndex {
@@ -2562,6 +2858,13 @@ pub struct DiskVamanaIndex {
     /// updates to the same id. Delta cardinality alone cannot measure this:
     /// a bounded key set can keep appending forever without growing `delta`.
     wal_records: usize,
+    /// When this object last changed logically: a value from
+    /// [`next_write_stamp`], taken at open and at every insert and delete.
+    /// Values never repeat in a process, so two equal readings mean the same
+    /// object with no write between them - which the record count cannot
+    /// say, since maintenance lowers it and writes raise it again, nor
+    /// across a reopen, which starts it from what the files hold.
+    write_stamp: u64,
     /// Encoding used by `delta_log`.
     wal_format: DeltaWalFormat,
     /// Online tq1 proxy controller, `None` unless enabled via
@@ -2575,6 +2878,30 @@ pub struct DiskVamanaIndex {
     /// medium filters). `None` until built via [`build_ivf`](Self::build_ivf).
     /// Boxed to keep DiskVamanaIndex small (VectorBackend large_enum_variant).
     ivf: Option<Box<IvfRouter>>,
+    /// What the last open did with the persisted router, and why.
+    ivf_verdict: ivf::IvfSidecarVerdict,
+    /// The index directory as it was opened, kept open so its identity
+    /// cannot be reused: a publish checks the path still names it.
+    dir_handle: File,
+    /// The flush job holding `flushing`, if any: its reservation's id and a
+    /// weak reference that dies when the job and its result are dropped.
+    flush_slot: Option<(u64, std::sync::Weak<JobLease>)>,
+    /// The heavy maintenance job in flight (consolidate, delete patch or
+    /// runs-merge), if any. One at a time: each replaces what the others
+    /// read.
+    heavy_slot: Option<(u64, std::sync::Weak<JobLease>)>,
+    /// Runs a recovery could bring back although they are not served: out
+    /// of the served set with their retirement not certified, or published
+    /// by a finish that failed before adopting them. Their ids keep the
+    /// tombstones that mask them. Retried until certified. `None` for a run
+    /// whose ids are not known (found on disk, never loaded): it keeps every
+    /// tombstone. With `runs`, the one record of the layers; the reclamation
+    /// decisions in [`reclaim`] read it and nothing else.
+    retiring: Vec<reclaim::Pending>,
+    /// The last install renamed `CURRENT` without certifying it: a crash may
+    /// still come back to the previous base. Until a directory sync
+    /// certifies it, retirements, WAL rewrites and tombstone pruning wait.
+    base_uncertified: bool,
     /// Optional u64 attribute per BASE row (index = base row), for range-filtered
     /// search ([`search_range`](Self::search_range)). `None` unless
     /// [`set_attr`](Self::set_attr) was called. Covers base rows only; streaming
@@ -2622,6 +2949,12 @@ pub struct IndexMemory {
     pub ids_versions_maps_heap: u64,
     pub mutable_heap: u64,
     pub query_cache_heap: u64,
+    /// The IVF router and everything attached to it: centroids, the
+    /// row -> cell column, the per-cell member lists, the zone map. Not a
+    /// query cache: nothing evicts it, it lives as long as the base it
+    /// describes, and an admission decision that did not see it would admit
+    /// against memory already committed.
+    pub router_heap: u64,
 }
 
 impl IndexMemory {
@@ -2633,7 +2966,11 @@ impl IndexMemory {
     /// here would double-count against that budget.
     #[must_use]
     pub fn estimated_heap_bytes(&self) -> u64 {
-        self.graph_heap + self.quant_heap + self.ids_versions_maps_heap + self.mutable_heap
+        self.graph_heap
+            + self.quant_heap
+            + self.ids_versions_maps_heap
+            + self.mutable_heap
+            + self.router_heap
     }
 
     /// Mapped bytes: not owned RAM, reclaimable by the kernel, reported
@@ -2702,21 +3039,24 @@ impl DiskVamanaIndex {
         };
 
         match kind {
-            MaintenanceKind::Flush => {
-                if self.flushing.is_empty() {
-                    rewrite(self.delta.len())
-                } else {
-                    0
-                }
-            }
+            // Counted whether or not a flush is in flight: the job holding
+            // the reservation can be dropped on another thread with no lock
+            // of this index, and the next begin then flushes its rows with
+            // the delta. The estimate is taken before that begin, so it has to
+            // cover them; while the flush really is in flight the begin
+            // returns nothing and the credit goes back unused.
+            MaintenanceKind::Flush => rewrite(self.delta.len() + self.flushing.len()),
             MaintenanceKind::RunsMerge => rewrite(self.run_rows()),
-            MaintenanceKind::DeletePatch => rewrite(self.main_len()),
+            // Both prune tombstones at their finish, against a set of the
+            // pending runs' ids built for it: ~32 bytes per id of hash table.
+            MaintenanceKind::DeletePatch => rewrite(self.main_len()).saturating_add(self.pending_prune_bytes()),
             MaintenanceKind::Consolidate => rewrite(
                 self.main_len()
                     .saturating_add(self.run_rows())
                     .saturating_add(self.delta.len())
                     .saturating_add(self.flushing.len()),
-            ),
+            )
+            .saturating_add(self.pending_prune_bytes()),
             MaintenanceKind::Ivf => {
                 let rows = self.main_len();
                 if rows == 0 {
@@ -2860,24 +3200,7 @@ impl DiskVamanaIndex {
         // deleting EVERY run and replaying everything-since-the-last-fold
         // into the delta: measured on the demo, a restart put 218k rows
         // (900 MB) back into RAM as a flat-scanned delta.
-        let mut run_seqs: Vec<u64> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(seq) = name
-                    .strip_prefix("run-")
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    if entry.path().join(RUN_OK_FILE).exists() {
-                        run_seqs.push(seq);
-                    } else {
-                        if !read_only {
-                            let _ = std::fs::remove_dir_all(entry.path()); // WAL-covered
-                        }
-                    }
-                }
-            }
-        }
+        let mut run_seqs = reopen_runs(dir, read_only)?;
         run_seqs.sort_unstable();
         let mut runs: Vec<Segment> = Vec::with_capacity(run_seqs.len());
         for &seq in &run_seqs {
@@ -2909,10 +3232,13 @@ impl DiskVamanaIndex {
         // Replay the delta WAL: streaming inserts/deletes since the last
         // consolidation that have not yet been folded into the graph.
         let log_path = dir.join(DELTA_LOG_FILE);
-        let wal = if read_only {
-            std::fs::read(&log_path)?
-        } else {
-            std::fs::read(&log_path).unwrap_or_default()
+        // Only an absent WAL is an empty one, and only where an index may
+        // have none (a base saved without ever being opened for writing). A
+        // WAL that exists and cannot be read holds rows nobody else has.
+        let wal = match std::fs::read(&log_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !read_only => Vec::new(),
+            Err(e) => return Err(e),
         };
         let (wal_format, wal_ops) = decode_wal(&wal, dim)?;
         let wal_records = wal_ops.len();
@@ -2946,9 +3272,16 @@ impl DiskVamanaIndex {
             live_count,
             delta_log,
             wal_records,
+            write_stamp: next_write_stamp(),
             wal_format,
             tq1: Box::default(),
             ivf: None,
+            ivf_verdict: ivf::IvfSidecarVerdict::Absent,
+            dir_handle: File::open(dir)?,
+            flush_slot: None,
+            heavy_slot: None,
+            retiring: Vec::new(),
+            base_uncertified: false,
             attr: None,
         };
         index.replay_wal_ops(wal_ops);
@@ -3210,6 +3543,13 @@ impl DiskVamanaIndex {
         self.wal_records
     }
 
+    /// When this object last changed logically; see the field. Equal across
+    /// two readings = no insert or delete in between, on the same object.
+    #[must_use]
+    pub fn write_stamp(&self) -> u64 {
+        self.write_stamp
+    }
+
     /// Number of vectors in the consolidated main graph.
     #[must_use]
     pub fn main_len(&self) -> usize {
@@ -3289,6 +3629,9 @@ impl DiskVamanaIndex {
             + self.runs.iter().map(seg_bytes).sum::<usize>()
             + delta_bytes
             + self.tombstones.len() * 8
+            + self.retiring_heap_bytes()
+            + self.ivf.as_ref().map_or(0, |r| r.heap_bytes())
+            + self.attr.as_ref().map_or(0, |a| a.capacity() * 8)
     }
 
     /// [`resident_bytes`](Self::resident_bytes), truthfully split by where
@@ -3306,7 +3649,14 @@ impl DiskVamanaIndex {
 
         let mut mem = IndexMemory {
             mutable_heap,
-            ids_versions_maps_heap: (self.tombstones.len() * 8) as u64,
+            // The router owns its member lists, so it is counted once here
+            // whoever else holds a reference to them. The attribute column is
+            // a per-row column like the id and version ones, and is counted
+            // with those.
+            router_heap: self.ivf.as_ref().map_or(0, |r| r.heap_bytes()) as u64,
+            ids_versions_maps_heap: (self.tombstones.len() * 8) as u64
+                + self.retiring_heap_bytes() as u64
+                + self.attr.as_ref().map_or(0, |a| a.capacity() * 8) as u64,
             ..IndexMemory::default()
         };
         for seg in std::iter::once(&self.base).chain(self.runs.iter()) {
@@ -3330,6 +3680,26 @@ impl DiskVamanaIndex {
             }
         }
         mem
+    }
+
+    /// The temporary set a pruning builds from the pending runs' ids.
+    fn pending_prune_bytes(&self) -> u64 {
+        const PER_ID: u64 = 32;
+        let ids: usize = self.retiring.iter().map(|(_, ids)| ids.as_ref().map_or(0, Vec::len)).sum();
+        (ids as u64).saturating_mul(PER_ID)
+    }
+
+    /// Heap owned by the pending retirements: the list and the id copies of
+    /// runs that left the served set. Not counted with the runs they came
+    /// from: those are dropped, and a run still served that is also pending
+    /// really is held twice.
+    fn retiring_heap_bytes(&self) -> usize {
+        self.retiring.capacity() * std::mem::size_of::<reclaim::Pending>()
+            + self
+                .retiring
+                .iter()
+                .map(|(_, ids)| ids.as_ref().map_or(0, |v| v.capacity() * std::mem::size_of::<u64>()))
+                .sum::<usize>()
     }
 
     /// True if `id` currently resolves to a live vector.
@@ -3435,18 +3805,47 @@ impl DiskVamanaIndex {
             let p = self.base.quant.proxy_rescore(row as usize, &base_code);
             cand.push((p, row));
         }
+        stats.resolved_base = rows.len() as u64;
+        #[cfg(all(test, not(feature = "bench-jemalloc")))]
+        if filtered_trace::active() {
+            for &row in rows {
+                let seen = self.trace_row(0, row)?;
+                filtered_trace::record(|t| t.resolved.push(seen));
+            }
+            let ids: Vec<u64> = cand.iter().map(|&(_, row)| self.base.ids[row as usize]).collect();
+            filtered_trace::record(|t| {
+                t.events.push(filtered_trace::Event::Resolve);
+                t.disk_before = ids;
+            });
+        }
         stats.score_ns = phase_t0.elapsed().as_nanos() as u64;
         let phase_t0 = Instant::now();
         keep_best(&mut cand, rerank.max(k));
         stats.rerank_reads = cand.len() as u64;
+        #[cfg(all(test, not(feature = "bench-jemalloc")))]
+        filtered_trace::record(|t| {
+            t.events.push(filtered_trace::Event::KeepBest);
+            t.keep = rerank.max(k);
+            t.disk_after = cand.iter().map(|&(_, row)| self.base.ids[row as usize]).collect();
+        });
         let mut scored: Vec<(f32, u64)> = Vec::with_capacity(cand.len());
         for (_p, row) in cand {
             let v = self.read_vector(&self.base, row)?;
             scored.push((cosine_f32(query, &v), self.base.ids[row as usize]));
         }
         stats.rerank_ns = phase_t0.elapsed().as_nanos() as u64;
+        #[cfg(all(test, not(feature = "bench-jemalloc")))]
+        filtered_trace::record(|t| {
+            t.events.push(filtered_trace::Event::Finalists);
+            t.f32_scored = scored.iter().map(|&(s, id)| (id, s)).collect();
+        });
         scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         scored.truncate(k);
+        #[cfg(all(test, not(feature = "bench-jemalloc")))]
+        filtered_trace::record(|t| {
+            t.events.push(filtered_trace::Event::Output);
+            t.output = scored.iter().map(|&(s, id)| (id, s)).collect();
+        });
         Ok((scored.into_iter().map(|(s, id)| (id, s)).collect(), stats))
     }
 
@@ -3503,51 +3902,89 @@ impl DiskVamanaIndex {
         // Filter::evaluate sorted and unique, so the dedup set is only needed
         // when newer locations could shadow (measured 212ns/id on the demo
         // storm against a 40ns scoring kernel - the loop, not the math).
-        if self.tombstones.is_empty() && self.delta.is_empty() && self.runs.is_empty() {
+        if self.folded() {
             cand.reserve(ids.len());
             for &id in ids {
                 if let Some(&row) = self.base.id_to_main_row.get(&id) {
                     let p = self.base.quant.proxy_rescore(row as usize, &base_code);
                     cand.push((p, (0, row)));
+                    stats.resolved_base += 1;
+                } else {
+                    stats.resolved_none += 1;
+                }
+                #[cfg(all(test, not(feature = "bench-jemalloc")))]
+                if filtered_trace::active() {
+                    let seen = match self.base.id_to_main_row.get(&id) {
+                        Some(&row) => self.trace_row(0, row)?,
+                        None => filtered_trace::CopySeen { id, layer: "none", segment: 0, row: 0, version: 0, fingerprint: 0 },
+                    };
+                    filtered_trace::record(|t| t.resolved.push(seen));
                 }
             }
         } else {
             let mut seen: AHashSet<u64> = AHashSet::new();
             for &id in ids {
-                if self.tombstones.contains_key(&id) || !seen.insert(id) {
+                if !seen.insert(id) {
                     continue;
                 }
-                if let Some(v) = self.delta.get(&id) {
-                    scored.push((cosine_f32(query, v), id));
-                    continue;
+                let copy = self.current(id);
+                #[cfg(all(test, not(feature = "bench-jemalloc")))]
+                if filtered_trace::active() {
+                    let seen = self.trace_copy(id, copy.as_ref())?;
+                    filtered_trace::record(|t| t.resolved.push(seen));
                 }
-                // Newest run wins, then base (consolidate precedence).
-                if let Some((ri, &row)) = self
-                    .runs
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(ri, r)| r.id_to_main_row.get(&id).map(|row| (ri, row)))
-                {
-                    let p = self.runs[ri]
-                        .quant
-                        .proxy_rescore(row as usize, &run_codes[ri]);
-                    cand.push((p, (ri + 1, row)));
-                } else if let Some(&row) = self.base.id_to_main_row.get(&id) {
-                    let p = self.base.quant.proxy_rescore(row as usize, &base_code);
-                    cand.push((p, (0, row)));
+                // The runs `current` probed, newest first: none when memory
+                // answered, down to the holding run, or all of them.
+                let runs = self.runs.len() as u64;
+                match copy {
+                    // In memory, f32 already: straight to the finalists.
+                    Some(Current::Mem(v)) => {
+                        scored.push((cosine_f32(query, v), id));
+                        stats.resolved_mem += 1;
+                    }
+                    Some(Current::Row(0, row)) => {
+                        cand.push((self.base.quant.proxy_rescore(row as usize, &base_code), (0, row)));
+                        stats.resolved_base += 1;
+                        stats.run_lookups += runs;
+                    }
+                    Some(Current::Row(seg, row)) => {
+                        let p = self.runs[seg - 1].quant.proxy_rescore(row as usize, &run_codes[seg - 1]);
+                        cand.push((p, (seg, row)));
+                        stats.resolved_run += 1;
+                        stats.run_lookups += runs - seg as u64 + 1;
+                    }
+                    None => {
+                        stats.resolved_none += 1;
+                        // A tombstone answers before any run is asked.
+                        if !self.tombstones.contains_key(&id) {
+                            stats.run_lookups += runs;
+                        }
+                    }
                 }
             }
         }
         stats.score_ns = phase_t0.elapsed().as_nanos() as u64;
+        #[cfg(all(test, not(feature = "bench-jemalloc")))]
+        filtered_trace::record(|t| {
+            t.events.push(filtered_trace::Event::Resolve);
+            t.disk_before = cand.iter().map(|&(_, (seg, row))| self.segment(seg).ids[row as usize]).collect();
+            t.mem_finalists = scored.iter().map(|&(_, id)| id).collect();
+        });
         // Rows actually scored: on the proxy (base and runs) or exactly
         // (delta). An id the index does not hold costs a lookup and counts
         // for nothing: the scan ran, with zero candidates.
         stats.candidates = (cand.len() + scored.len()) as u64;
+        stats.mem_scored = scored.len() as u64;
         let phase_t0 = Instant::now();
         // Keep the top `rerank` by proxy (higher = closer), then f32-rerank them.
         keep_best(&mut cand, rerank.max(k));
         stats.rerank_reads = cand.len() as u64;
+        #[cfg(all(test, not(feature = "bench-jemalloc")))]
+        filtered_trace::record(|t| {
+            t.events.push(filtered_trace::Event::KeepBest);
+            t.keep = rerank.max(k);
+            t.disk_after = cand.iter().map(|&(_, (seg, row))| self.segment(seg).ids[row as usize]).collect();
+        });
         for (_p, (seg_idx, row)) in cand {
             let seg = if seg_idx == 0 {
                 &self.base
@@ -3558,8 +3995,18 @@ impl DiskVamanaIndex {
             scored.push((cosine_f32(query, &v), seg.ids[row as usize]));
         }
         stats.rerank_ns = phase_t0.elapsed().as_nanos() as u64;
+        #[cfg(all(test, not(feature = "bench-jemalloc")))]
+        filtered_trace::record(|t| {
+            t.events.push(filtered_trace::Event::Finalists);
+            t.f32_scored = scored.iter().map(|&(s, id)| (id, s)).collect();
+        });
         scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         scored.truncate(k);
+        #[cfg(all(test, not(feature = "bench-jemalloc")))]
+        filtered_trace::record(|t| {
+            t.events.push(filtered_trace::Event::Output);
+            t.output = scored.iter().map(|&(s, id)| (id, s)).collect();
+        });
         Ok((
             scored.into_iter().map(|(s, id)| (id, s)).collect(),
             Some(stats),
@@ -3629,6 +4076,7 @@ impl DiskVamanaIndex {
         );
         self.delta_log.write_all(&rec)?;
         self.wal_records = self.wal_records.saturating_add(1);
+        self.write_stamp = next_write_stamp();
         self.replay_wal_ops(vec![op]);
         // Keep the brute-forced L0 small: once it fills, fold it into a navigable
         // run so search stays sub-linear. INLINE (synchronous) - fine for direct
@@ -3721,6 +4169,7 @@ impl DiskVamanaIndex {
         let rec = encode_wal_record(self.wal_format, &op);
         self.delta_log.write_all(&rec)?;
         self.wal_records = self.wal_records.saturating_add(1);
+        self.write_stamp = next_write_stamp();
         Ok(self.apply_delete(id, version))
     }
 
@@ -3923,43 +4372,91 @@ impl DiskVamanaIndex {
     ///
     /// Returns an I/O error if a main-vector read from disk fails.
     pub fn get(&self, id: u64) -> io::Result<Option<Vec<f32>>> {
-        if self.tombstones.contains_key(&id) {
-            return Ok(None);
-        }
-        if let Some(v) = self.delta.get(&id) {
-            return Ok(Some(v.clone()));
-        }
-        // Staged for an in-flight flush (delta > flushing).
-        if let Some(v) = self.flushing.get(&id) {
-            return Ok(Some(v.clone()));
-        }
-        // LSM precedence, newest layer first: delta, then the in-flight flush
-        // staging (both above), then the RUNS newest-first, and only then the
-        // base.
-        //
-        // This used to check the base BEFORE the runs, with a comment claiming
-        // the opposite ("newest run wins"). A run holds a freshly flushed
-        // delta, so it is NEWER than the base: any id present in both read
-        // back at its OLD value, and an acknowledged write stayed invisible to
-        // point lookups until a consolidate happened to fold that run into the
-        // base. Search was never affected - `score_ids_quantized` walks runs
-        // newest-first and then the base - so recall stayed high while VGET
-        // lied, which is why nothing caught it for so long. Measured: 3,534 of
-        // 60,000 rows stale on a settled index that held one run.
-        //
-        // Through `newest_location`, not a second copy of the walk. Both of
-        // these were fixed on the same day, independently, and immediately
-        // stated the same rule in two places again - which is how they came to
-        // disagree in the first place.
-        match self.newest_location(id) {
+        // Through `current`, the rule every read path shares: a point lookup
+        // and a search that restate it separately come to disagree.
+        match self.current(id) {
+            None => Ok(None),
+            Some(Current::Mem(v)) => Ok(Some(v.to_vec())),
             // This hands a row to a caller that owns it, where the re-rank
             // only borrows one to score it. Owning it need not mean copying
             // it: a row no cache kept is held by nobody else, and `owned`
             // takes it instead of duplicating it.
-            Some((0, row)) => Ok(Some(owned(self.read_vector(&self.base, row)?))),
-            Some((seg, row)) => Ok(Some(owned(self.read_vector(&self.runs[seg - 1], row)?))),
-            None => Ok(None),
+            Some(Current::Row(0, row)) => Ok(Some(owned(self.read_vector(&self.base, row)?))),
+            Some(Current::Row(seg, row)) => Ok(Some(owned(self.read_vector(&self.runs[seg - 1], row)?))),
         }
+    }
+
+    /// The current copy of `id`, by [`precedence::newest`]: in memory (the
+    /// delta, or the rows an in-flight flush holds), or a row of a segment
+    /// (0 = base, 1.. = runs). `None` if deleted or held nowhere. Each layer
+    /// is looked up only while the ones above it hold nothing.
+    fn current(&self, id: u64) -> Option<Current<'_>> {
+        let copy = precedence::newest(
+            || self.tombstones.contains_key(&id),
+            || self.delta.get(&id),
+            || self.flushing.get(&id),
+            || {
+                #[cfg(all(test, not(feature = "bench-jemalloc")))]
+                run_probes::hit();
+                self.runs
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(ri, r)| r.id_to_main_row.get(&id).map(|&row| (ri + 1, row)))
+            },
+            || self.base.id_to_main_row.get(&id).map(|&row| (0, row)),
+        )?;
+        Some(match copy {
+            precedence::Copy::Delta(v) | precedence::Copy::Flushing(v) => Current::Mem(v),
+            precedence::Copy::Run((seg, row)) | precedence::Copy::Base((seg, row)) => Current::Row(seg, row),
+        })
+    }
+
+    /// The segment behind an index of [`Current::Row`]: 0 = base, 1.. = runs.
+    #[cfg(all(test, not(feature = "bench-jemalloc")))]
+    fn segment(&self, seg: usize) -> &Segment {
+        if seg == 0 { &self.base } else { &self.runs[seg - 1] }
+    }
+
+    /// What a traced search records for a segment row: its id, version and
+    /// the fingerprint of the vector actually stored there.
+    #[cfg(all(test, not(feature = "bench-jemalloc")))]
+    fn trace_row(&self, seg: usize, row: VecId) -> io::Result<filtered_trace::CopySeen> {
+        let s = self.segment(seg);
+        let v = self.read_vector(s, row)?;
+        Ok(filtered_trace::CopySeen {
+            id: s.ids[row as usize],
+            layer: if seg == 0 { "base" } else { "run" },
+            segment: seg,
+            row,
+            version: s.versions[row as usize],
+            fingerprint: filtered_trace::fingerprint(&v),
+        })
+    }
+
+    /// The copy a scorer consumed for `id`, as a traced search records it:
+    /// the same resolution the scorer used, not a second one.
+    #[cfg(all(test, not(feature = "bench-jemalloc")))]
+    fn trace_copy(&self, id: u64, copy: Option<&Current<'_>>) -> io::Result<filtered_trace::CopySeen> {
+        Ok(match copy {
+            None => filtered_trace::CopySeen { id, layer: "none", segment: 0, row: 0, version: 0, fingerprint: 0 },
+            Some(Current::Mem(v)) => {
+                let (layer, version) = if self.delta.contains_key(&id) {
+                    ("delta", self.delta_ver.get(&id).copied().unwrap_or(0))
+                } else {
+                    ("flushing", self.flushing_ver.get(&id).copied().unwrap_or(0))
+                };
+                filtered_trace::CopySeen { id, layer, segment: 0, row: 0, version, fingerprint: filtered_trace::fingerprint(v) }
+            }
+            Some(&Current::Row(seg, row)) => self.trace_row(seg, row)?,
+        })
+    }
+
+    /// Nothing but the base holds rows or hides them: no tombstone, no delta,
+    /// no rows in an in-flight flush, no run. Only here may a read go
+    /// straight to a base row without asking [`Self::current`].
+    fn folded(&self) -> bool {
+        self.tombstones.is_empty() && self.delta.is_empty() && self.flushing.is_empty() && self.runs.is_empty()
     }
 
     /// Where the NEWEST copy of `id` lives: `(segment index, row)` with 0 =
@@ -4229,27 +4726,41 @@ mod tests {
         );
     }
 
+    /// What the cache holds now, unlike its budget: occupied slots only, a
+    /// row that replaced another in its slot counted once.
     #[test]
-    fn maintenance_build_directories_survive_only_successful_builds() {
+    fn row_cache_occupied_bytes_counts_held_rows_not_the_budget() {
+        let dim = 32;
+        let per_row = row_cache_admission::per_row(dim) as u64;
+        let mut cache = RowSlotCache::new(row_cache_admission::budget_bytes(8), dim).unwrap();
+        let n = cache.slots.len() as VecId;
+        assert_eq!(cache.occupied_bytes(dim), 0);
+        cache.put(1, Arc::new(vec![0.0; dim]));
+        assert_eq!(cache.occupied_bytes(dim), per_row);
+        cache.put(1 + n, Arc::new(vec![0.0; dim]));
+        assert_eq!(cache.occupied_bytes(dim), per_row, "an eviction added a row");
+        cache.put(2, Arc::new(vec![0.0; dim]));
+        assert_eq!(cache.occupied_bytes(dim), 2 * per_row);
+    }
+
+    #[test]
+    fn a_build_directory_belongs_to_one_job_and_is_removed_with_it() {
         let tmp = tempfile::TempDir::new().unwrap();
-
-        let failed = tmp.path().join("failed-build");
-        {
-            let _guard = BuildDirGuard::prepare(failed.clone()).unwrap();
-            std::fs::write(failed.join("partial"), b"partial").unwrap();
-        }
-        assert!(!failed.exists(), "an incomplete sidecar must be removed");
-
-        let completed = tmp.path().join("completed-build");
-        {
-            let guard = BuildDirGuard::prepare(completed.clone()).unwrap();
-            std::fs::write(completed.join("complete"), b"complete").unwrap();
-            guard.preserve();
-        }
-        assert!(
-            completed.join("complete").exists(),
-            "a completed sidecar must remain for the finish phase"
-        );
+        let a = BuildDirGuard::create(tmp.path(), "consolidating").unwrap();
+        let b = BuildDirGuard::create(tmp.path(), "consolidating").unwrap();
+        assert_ne!(a.path, b.path, "two jobs of one kind share a staging directory");
+        std::fs::write(a.path.join("partial"), b"a").unwrap();
+        std::fs::write(b.path.join("partial"), b"b").unwrap();
+        let (pa, pb) = (a.path.clone(), b.path.clone());
+        drop(a);
+        assert!(!pa.exists(), "a job's staging outlived its guard");
+        assert_eq!(std::fs::read(pb.join("partial")).unwrap(), b"b", "another job's staging was touched");
+        // A staging that is already gone is not an error to clean up.
+        std::fs::remove_dir_all(&pb).unwrap();
+        drop(b);
+        // And a build for another directory is refused.
+        let c = BuildDirGuard::create(tmp.path(), "flushing").unwrap();
+        assert!(c.start(&tmp.path().join("elsewhere")).is_err());
     }
 
     use super::*;
@@ -4916,7 +5427,7 @@ mod tests {
         std::fs::create_dir_all(&built).unwrap();
         std::fs::write(built.join("new.marker"), b"new").unwrap();
 
-        install_base_generation(tmp.path(), &built).unwrap();
+        assert!(matches!(install_base_generation(tmp.path(), &built).unwrap(), Installed::Certified { cleanup: None }));
 
         assert_eq!(current_slot(tmp.path()).unwrap(), Some(Slot::G1));
         assert!(tmp.path().join(Slot::G1.dir_name()).exists());
@@ -5497,11 +6008,11 @@ mod tests {
             idx.insert(1, &vec![1.0; dim]).unwrap();
             idx.insert(2, &vec![2.0; dim]).unwrap();
 
-            let _failed_job = idx.flush_begin().unwrap().expect("flush starts");
+            let failed_job = idx.flush_begin().unwrap().expect("flush starts");
             idx.insert(1, &vec![10.0; dim]).unwrap();
             idx.delete(2).unwrap();
             idx.insert(3, &vec![3.0; dim]).unwrap();
-            idx.flush_abort();
+            drop(failed_job);
 
             assert_eq!(idx.get(1).unwrap().unwrap(), vec![10.0; dim]);
             assert!(idx.get(2).unwrap().is_none());
@@ -5538,5 +6049,36 @@ mod tests {
             }
             assert!(on.run_count() >= 1, "default auto_flush flushes inline");
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "bench-jemalloc")))]
+mod current_copy {
+    use super::*;
+
+    /// The resolver stops at the layer that answers: a copy in the delta, in
+    /// the rows of a flush in flight, or a tombstone, never costs a look at
+    /// the runs; a copy in a run costs exactly one.
+    #[test]
+    fn layers_below_the_current_copy_are_not_looked_up() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-current-copy");
+        let mut idx = DiskVamanaIndex::create_empty(&vdir, 4, 64).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..4_u64 {
+            idx.insert(id, &[id as f32 + 1.0, 1.0, 0.0, 0.0]).unwrap();
+        }
+        let job = idx.flush_begin().unwrap().unwrap();
+        idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+        idx.insert(10, &[1.0; 4]).unwrap();
+        let job = idx.flush_begin().unwrap().unwrap();
+        idx.insert(11, &[2.0; 4]).unwrap();
+        idx.delete(2).unwrap();
+        run_probes::take();
+        for (id, runs_asked) in [(11_u64, 0), (10, 0), (2, 0), (1, 1), (99, 1)] {
+            assert!(idx.current(id).is_some() != (id == 2 || id == 99), "id {id}: fixture");
+            assert_eq!(run_probes::take(), runs_asked, "id {id}: runs asked");
+        }
+        drop(job);
     }
 }

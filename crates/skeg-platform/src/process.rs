@@ -65,6 +65,19 @@ pub fn cpu_seconds() -> f64 {
     tv(ru.ru_utime) + tv(ru.ru_stime)
 }
 
+/// CPU time of the calling thread in nanoseconds, 0 where unsupported.
+/// Unlike [`cpu_seconds`], time the thread spends parked or preempted is not
+/// counted: wall minus this is time off the core.
+#[must_use]
+pub fn thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes into a fully-owned, correctly-typed struct.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ts) } != 0 {
+        return 0;
+    }
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
+}
+
 /// The process's file-descriptor limits as `(soft, hard)`.
 ///
 /// One descriptor per vlog segment and per vindex segment file means a large
@@ -149,6 +162,21 @@ pub fn open_fd_count() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_thread_clock_counts_work_not_sleep() {
+        let c0 = thread_cpu_ns();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let slept = thread_cpu_ns() - c0;
+        let c1 = thread_cpu_ns();
+        let t = std::time::Instant::now();
+        while t.elapsed() < std::time::Duration::from_millis(30) {
+            std::hint::spin_loop();
+        }
+        let spun = thread_cpu_ns() - c1;
+        assert!(slept < 5_000_000, "sleep charged {slept} ns of CPU");
+        assert!(spun > 20_000_000, "30 ms of spinning charged only {spun} ns");
+    }
 
     #[test]
     fn fd_limit_and_count_are_plausible() {

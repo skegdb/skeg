@@ -27,6 +27,10 @@
 #[cfg(all(test, feature = "bench-jemalloc"))]
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+/// The allocator this test binary links, under the same `cfg` as the
+/// `#[global_allocator]` it names: a build that installs one declares it.
+#[cfg(all(test, feature = "bench-jemalloc"))]
+pub(crate) const ALLOCATOR: &str = "jemalloc";
 
 /// The server's jemalloc tuning, so an RSS bench measures the configuration
 /// production runs and not jemalloc's defaults (`skeg-server/src/main.rs`).
@@ -152,7 +156,7 @@ pub(crate) mod counting_allocator {
         static PEAK: Cell<isize> = const { Cell::new(0) };
     }
 
-    #[cfg_attr(skeg_rerank_bench, allow(dead_code))]
+    #[cfg_attr(any(skeg_rerank_bench, feature = "bench-jemalloc"), allow(dead_code))]
     pub struct Counting;
 
     // SAFETY: every method forwards to `System` unchanged and only adds
@@ -181,7 +185,7 @@ pub(crate) mod counting_allocator {
         }
     }
 
-    #[cfg_attr(skeg_rerank_bench, allow(dead_code))]
+    #[cfg_attr(any(skeg_rerank_bench, feature = "bench-jemalloc"), allow(dead_code))]
     fn add(delta: isize) {
         if delta > 0 {
             let _ = TOTAL.try_with(|total| total.set(total.get() + delta as usize));
@@ -257,3 +261,42 @@ pub(crate) mod counting_allocator {
 #[cfg(all(test, not(skeg_rerank_bench), not(feature = "bench-jemalloc")))]
 #[global_allocator]
 static COUNTING: counting_allocator::Counting = counting_allocator::Counting;
+#[cfg(all(test, not(skeg_rerank_bench), not(feature = "bench-jemalloc")))]
+pub(crate) const ALLOCATOR: &str = "system/counting";
+#[cfg(all(test, skeg_rerank_bench, not(feature = "bench-jemalloc")))]
+pub(crate) const ALLOCATOR: &str = "system";
+
+/// One line a bench prints before measuring memory, and its runner checks
+/// before comparing that memory with the server's.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn allocator_identity() -> String {
+    #[cfg(feature = "bench-jemalloc")]
+    // SAFETY: `malloc_conf` points at a NUL-terminated C string literal.
+    let conf = unsafe { std::ffi::CStr::from_ptr(malloc_conf.expect("jemalloc tuning")) }.to_string_lossy().into_owned();
+    #[cfg(not(feature = "bench-jemalloc"))]
+    let conf = String::from("-");
+    format!(
+        "allocator={ALLOCATOR} bench-jemalloc={} failpoints={} malloc_conf={conf}",
+        cfg!(feature = "bench-jemalloc"),
+        cfg!(feature = "failpoints")
+    )
+}
+
+#[cfg(test)]
+mod allocator_identity_tests {
+    use super::{ALLOCATOR, allocator_identity, counting_allocator};
+
+    #[test]
+    fn the_declared_allocator_is_the_linked_one() {
+        let line = allocator_identity();
+        assert!(line.starts_with(&format!("allocator={ALLOCATOR} ")), "{line}");
+        // Only the counting allocator sees this allocation.
+        let before = counting_allocator::live_bytes();
+        let v = std::hint::black_box(vec![0u8; 4096]);
+        let counted = counting_allocator::live_bytes() - before == 4096;
+        drop(v);
+        assert_eq!(counted, ALLOCATOR == "system/counting", "{line}");
+        assert_eq!(line.contains("malloc_conf=background_thread:true"), ALLOCATOR == "jemalloc", "{line}");
+    }
+}

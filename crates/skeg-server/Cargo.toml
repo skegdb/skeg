@@ -50,6 +50,10 @@ tracing-opentelemetry = { version = "0.33", optional = true }
 
 [features]
 tenant-auth = ["dep:skeg-tenant"]
+# Per-request, per-shard search timings and maintenance job intervals into
+# a bounded buffer, dumped at shutdown to `SKEG_DIAG_TIMINGS_OUT` (see
+# `src/diag_timing.rs`). Off in a normal build: the requests carry no tag.
+diag-timing = []
 # HTTP Prometheus exporter is on by default so the released binary
 # serves `/metrics` out of the box when `--metrics-port <PORT>` is
 # passed. Drop it with `--no-default-features`; the `--metrics-port`
@@ -76,6 +80,9 @@ tracing-otlp = [
 
 [dev-dependencies]
 tokio = { workspace = true }
+# The offline inspection's digest and report (`shard/inspect.rs`).
+sha2 = "0.10"
+serde_json = "1"
 tempfile = { workspace = true }
 # The cgroup gates delete hundreds of thousands of keys; one round trip at a
 # time spends their minutes on the write path instead of the pass under test,

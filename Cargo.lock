@@ -1678,6 +1678,8 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "parking_lot",
+ "serde_json",
+ "sha2",
  "skeg-core",
  "skeg-platform",
  "skeg-proto",

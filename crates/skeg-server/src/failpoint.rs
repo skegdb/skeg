@@ -70,6 +70,8 @@ pub enum WriteFailpoint {
     /// The blob sweep a `VINDEX.DROP` runs once the catalogue no longer names
     /// the index.
     DropBlobSweep,
+    /// Removing a dropped vindex's directory, after the drop is committed.
+    DropDirRemove,
 }
 
 impl WriteFailpoint {
@@ -88,6 +90,7 @@ impl WriteFailpoint {
             WriteFailpoint::PayloadPostCommitCleanup => 1 << 7,
             WriteFailpoint::VdelBlobDelete => 1 << 8,
             WriteFailpoint::DropBlobSweep => 1 << 9,
+            WriteFailpoint::DropDirRemove => 1 << 10,
         }
     }
 }

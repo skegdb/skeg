@@ -91,14 +91,23 @@ pub(super) fn write_tier_cache(
     out.extend_from_slice(&src_mtime.to_le_bytes());
     out.extend_from_slice(body);
     let tmp = path.with_extension("bin.tmp");
-    std::fs::write(&tmp, &out)?;
-    std::fs::rename(&tmp, path)
+    super::fsx::write(&tmp, &out)?;
+    super::fsx::rename(&tmp, path)
 }
 
 pub(super) const VECTORS_FILE: &str = "vectors.bin";
 
-/// Persisted IVF router sidecar (centroids + cell assignment).
+/// Persisted IVF router sidecar (centroids + cell assignment), inside the
+/// base directory it describes and bound to its [`BASE_ID_FILE`].
 pub(super) const IVF_FILE: &str = "ivf.bin";
+
+/// 16 random bytes naming one base generation. Written with the base and
+/// published by the same rename, so a new base always has a new id - even one
+/// with the same ids, the same order and the same vectors. What derives from
+/// a base and is persisted apart from it (the IVF sidecar) carries this id
+/// and is adopted only by the base that has it. ABSENT is a base written
+/// before ids existed: it owns no sidecar until one is minted for it.
+pub(super) const BASE_ID_FILE: &str = "base.id";
 
 /// Per-row [`VectorVersion`] column of a segment: `n` u64s, little-endian, in
 /// graph row order. Written by whatever BUILT the segment and published by the
@@ -155,7 +164,7 @@ fn write_versions(dir: &Path, versions: &[u64]) -> io::Result<()> {
     for &v in versions {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
-    std::fs::write(dir.join(VERSIONS_FILE), &bytes)
+    super::fsx::write(&dir.join(VERSIONS_FILE), &bytes)
 }
 
 /// Save a freshly built segment AND its version column, which is the only way
@@ -167,7 +176,8 @@ pub(super) fn save_segment(index: &VamanaIndex, dir: &Path, versions: &[u64]) ->
         index.ids.len(),
         "version column and row count disagree"
     );
-    index.save(dir)?;
+    index.write_segment(dir)?;
+    crate::build_stage!(crate::failpoint::BuildStage::BaseWritten, dir);
     write_versions(dir, versions)
 }
 
@@ -225,7 +235,7 @@ fn tier_str(t: QuantKind) -> &'static str {
 }
 
 pub(super) fn write_tier(dir: &Path, t: QuantKind) -> io::Result<()> {
-    std::fs::write(dir.join(TIER_FILE), tier_str(t))
+    super::fsx::write(&dir.join(TIER_FILE), tier_str(t).as_bytes())
 }
 
 pub(super) const GRAPH_MAGIC: u32 = 0x4E_4D_56_47; // "GVMN"

@@ -82,13 +82,25 @@ mod maintenance;
 #[path = "../memory_report.rs"]
 pub(crate) mod memory_report;
 mod payload_budget;
-use maintenance::{MaintenanceOutcome, Rung, maintenance_tick, try_off_thread_maintenance};
+#[cfg(test)]
+use maintenance::Rung;
+use maintenance::{MaintenanceOutcome, maintenance_tick, try_off_thread_maintenance};
 // Seen by the tests through `use super::*`.
 #[cfg(test)]
 use maintenance::{
     LsmState, is_budgeted, ladder_plan, maintenance_tick_at, off_thread_maintenance,
     try_off_thread_maintenance_with_abort, try_off_thread_maintenance_with_abort_and_budget,
 };
+#[cfg(test)]
+mod inspect;
+#[cfg(test)]
+mod inspect_kernels;
+#[cfg(test)]
+mod payload_cache_tests;
+#[cfg(test)]
+mod settle_tests;
+#[cfg(all(test, feature = "diag-timing"))]
+mod diag_job_tests;
 mod recovery;
 use recovery::{get_or_reopen, recover_vindexes};
 mod registry;
@@ -271,6 +283,11 @@ struct Vindex {
     /// An `Arc` so a caller can clone it under a brief read lock and then
     /// acquire it holding NO lock at all.
     heavy: Arc<tokio::sync::Semaphore>,
+    /// Set by a committed VINDEX.DROP, under this entry's write lock. A
+    /// maintenance job still holding the entry checks it under the same
+    /// lock before it begins or publishes: the name may already belong to a
+    /// new index, and whatever this one built is not its to install.
+    dropped: bool,
     /// Consecutive maintenance ticks the flush has won while a merge was
     /// also due. Fixed priority plus an early return means a permanently-hot
     /// rung starves the ones below it forever; this is the aging that breaks
@@ -506,6 +523,7 @@ impl Vindex {
             payload: PayloadIndex::default(),
             payload_loaded: true,
             heavy: Arc::new(tokio::sync::Semaphore::new(1)),
+            dropped: false,
             flush_streak: AtomicU64::new(0),
         }
     }
@@ -1039,12 +1057,6 @@ impl VectorBackend {
         }
     }
 
-    fn flush_abort(&mut self) {
-        if let VectorBackend::Disk(i) = self {
-            i.flush_abort();
-        }
-    }
-
     /// IVF rebuild, off-thread: dup the base fd. `None` if flat / empty.
     fn ivf_begin(&self) -> std::io::Result<Option<IvfJob>> {
         match self {
@@ -1144,6 +1156,16 @@ impl VectorBackend {
         match self {
             VectorBackend::Flat(_) => 0,
             VectorBackend::Disk(i) => i.wal_records(),
+        }
+    }
+
+    /// When the index last changed logically; equal across two readings =
+    /// no write in between on the same object. A flat index has no
+    /// maintenance to be quiet for.
+    fn write_stamp(&self) -> u64 {
+        match self {
+            VectorBackend::Flat(_) => 0,
+            VectorBackend::Disk(i) => i.write_stamp(),
         }
     }
 
@@ -2190,6 +2212,9 @@ enum ShardReq {
         /// Report what the search did, for `EXPLAIN`. The probes are
         /// taken either way; this only asks for them back.
         explain: bool,
+        /// Which search and shard this is, for `diag-timing`.
+        #[cfg(feature = "diag-timing")]
+        diag: crate::diag_timing::Tag,
     },
 }
 
@@ -3094,6 +3119,18 @@ async fn ensure_payload_loaded(
                         None => payload.remove(id),
                     }
                 }
+                // A row deleted after the stamp is no longer live: the loop above,
+                // which walks the live rows, never meets it, and the file still
+                // lists it. Every id the file lists that the index no longer holds
+                // is withdrawn, whatever the log still says about it.
+                let t_withdraw = std::time::Instant::now();
+                let live: std::collections::HashSet<u64> = ids.iter().map(|&(id, _)| id).collect();
+                let withdrawn = payload.withdraw_disk_ids_not_in(&live);
+                // What the check costs at open: every cached id visited once,
+                // and a set of the live ids held while it runs.
+                let withdraw_us = t_withdraw.elapsed().as_micros();
+                let live_set_bytes = live.capacity() * (std::mem::size_of::<u64>() + 1);
+                drop(live);
                 // Settle before publication, the same way the slow rebuild does: a
                 // tail refresh only ever shrinks or holds the directory-sized floor,
                 // so this is expected to succeed.
@@ -3135,7 +3172,9 @@ async fn ensure_payload_loaded(
                         refreshed as u64,
                     );
                     tracing::info!(
-                        "payload index for '{name}' read from disk: {covered} ids, {refreshed} re-read from the log"
+                        "payload index for '{name}' read from disk: {covered} ids, {refreshed} re-read from the log, \
+                         {withdrawn} deleted since ({covered} cached ids checked against the live rows in {withdraw_us} us, \
+                         live set ~{live_set_bytes} bytes)"
                     );
                 }
                 return Ok(false);
@@ -4300,15 +4339,14 @@ async fn drop_vindex(
             return Ok(true);
         }
     };
-    // Read everything off the index in a tight block so the guard is gone
-    // before the payload sweep below.
-    let (was_disk, fragment) = {
-        let guard = arc.read_async().await;
-        (
-            matches!(guard.backend, VectorBackend::Disk(_)),
-            guard.backend.len() as u64,
-        )
-    };
+    // The commit and the `dropped` mark happen under the index's WRITE lock,
+    // which is the lock a maintenance job publishes under: a job either
+    // finished before the drop, or finds the mark and installs nothing. No
+    // await while it is held, and a build never holds it, so nothing here
+    // waits on a build.
+    let mut guard = arc.write_async().await;
+    let was_disk = matches!(guard.backend, VectorBackend::Disk(_));
+    let fragment = guard.backend.len() as u64;
     if was_disk {
         // COMMIT FIRST, then delete, and change NOTHING the client can observe
         // until the commit lands. The registry is the commit record, so the
@@ -4330,10 +4368,13 @@ async fn drop_vindex(
         // The rewrite drops the entry because the index is out of the resident
         // map; putting it back is what makes the rollback complete.
         if let Err(e) = persist_registry_removing(dir, catalogue, Some(name)) {
+            drop(guard);
             vindexes.write().insert(name.to_owned(), arc);
             return Err(format!("vindex registry not updated: {e}"));
         }
     }
+    guard.dropped = true;
+    drop(guard);
     // Past this point the drop is COMMITTED: the registry no longer lists
     // it, and neither does the identity catalogue (a flat index was never
     // in the registry; it leaves the catalogue here all the same).
@@ -4450,6 +4491,10 @@ fn clear_scratch(dir: &Path) {
 /// an orphan directory - reclaimable, protected from being overwritten by a
 /// same-named create, and owed an ORPHAN line in HEALTH.
 fn remove_vindex_dir(dir: &Path, name: &str) {
+    #[cfg(any(test, feature = "failpoints"))]
+    if crate::failpoint::armed_at(crate::failpoint::WriteFailpoint::DropDirRemove, name) {
+        return;
+    }
     // Both roots, because a name dies in one place and its artifacts must
     // not outlive it in the other. An index is durable or ephemeral, never
     // both, so one of these two is always a no-op - and which one it is is
@@ -9419,6 +9464,7 @@ mod tests {
             tombs,
             base,
             flush_streak: 0,
+            quiet: false,
         }
     }
 
@@ -10879,7 +10925,7 @@ mod tests {
                     Err(std::io::Error::other("injected build failure"))
                 },
                 |b, built| b.flush_finish(built),
-                VectorBackend::flush_abort,
+                |_| {},
             )
             .await;
             assert!(
@@ -10926,7 +10972,7 @@ mod tests {
                 |b| b.flush_begin(),
                 move |job| job.build(&build_dir),
                 |b, built| b.flush_finish(built),
-                VectorBackend::flush_abort,
+                |_| {},
             )
             .await;
             assert!(
@@ -11490,6 +11536,7 @@ mod tests {
                     tombs: g.backend.tombstone_count(),
                     base: g.backend.main_len(),
                     flush_streak: g.flush_streak.load(Ordering::Relaxed),
+                    quiet: true,
                 }
             };
             assert_eq!(
@@ -11796,6 +11843,253 @@ mod tests {
             name,
             Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
         ))
+    }
+
+    /// A VINDEX.DROP racing a maintenance job of the same index, through the
+    /// server's real drop and the real off-thread maintenance path. The job is
+    /// held at the start of its build with a stage hook of the engine.
+    mod drop_during_maintenance {
+        use super::*;
+        use skeg_vector::failpoint::{BuildStage, stages};
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const WAIT: Duration = Duration::from_secs(60);
+
+        /// Hold the first build that starts under `vdir` until released.
+        fn hold_build(vdir: &Path) -> (stages::Registered, mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (reached_tx, reached_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let reached_tx = std::sync::Mutex::new(Some(reached_tx));
+            let go_rx = std::sync::Mutex::new(go_rx);
+            let hook = stages::on(vdir, move |stage, _| {
+                if stage != BuildStage::StagingPrepared {
+                    return;
+                }
+                let Some(tx) = reached_tx.lock().unwrap().take() else { return };
+                tx.send(()).unwrap();
+                go_rx.lock().unwrap().recv_timeout(WAIT).expect("the test never released the build");
+            });
+            (hook, reached_rx, go_tx)
+        }
+
+        fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            let mut out = std::collections::BTreeMap::new();
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        out.insert(p.strip_prefix(dir).unwrap().to_path_buf(), std::fs::read(&p).unwrap());
+                    }
+                }
+            }
+            out
+        }
+
+        struct Shard {
+            dir: TempDir,
+            vlog: VLog,
+            vindexes: RwLock<VindexSet>,
+            catalogue: RwLock<IdentityCatalogue>,
+            quota: Arc<crate::quota::TenantVectorQuota>,
+            governor: Arc<crate::memory::MemoryGovernor>,
+        }
+
+        impl Shard {
+            async fn with(name: &str, rows: u64) -> (Shard, VectorEntry) {
+                let dir = TempDir::new().unwrap();
+                let vlog = VLog::open(dir.path()).await.unwrap();
+                let entry = disk_entry(&dir.path().join(format!("vindex-{name}")), name, rows);
+                let catalogue: RwLock<IdentityCatalogue> = RwLock::new(HashMap::new());
+                catalogue.write().insert(name.to_owned(), entry.read().identity());
+                persist_registry(dir.path(), &catalogue).unwrap();
+                let vindexes: RwLock<VindexSet> = RwLock::new(HashMap::from([(name.to_owned(), Arc::clone(&entry))]));
+                let shard = Shard {
+                    dir,
+                    vlog,
+                    vindexes,
+                    catalogue,
+                    quota: Arc::new(crate::quota::TenantVectorQuota::new()),
+                    governor: crate::memory::MemoryGovernor::unlimited_for_tests(),
+                };
+                (shard, entry)
+            }
+
+            fn vdir(&self, name: &str) -> PathBuf {
+                self.dir.path().join(format!("vindex-{name}"))
+            }
+
+            async fn drop_index(&self, name: &str) -> Result<bool, String> {
+                drop_vindex(
+                    &self.vlog,
+                    &self.vindexes,
+                    &self.catalogue,
+                    self.dir.path(),
+                    &self.quota,
+                    name,
+                    0,
+                    DropCredit::Fragment,
+                    QuantKind::TurboQuant { bits: 2 },
+                    false,
+                    false,
+                    false,
+                    &self.governor,
+                )
+                .await
+            }
+        }
+
+        /// A consolidate of `entry`, started now; its build is held by the
+        /// caller's hook until released.
+        fn consolidate(entry: &VectorEntry, vdir: PathBuf) -> tokio::task::JoinHandle<MaintenanceOutcome> {
+            let entry = Arc::clone(entry);
+            tokio::spawn(async move {
+                off_thread_maintenance(
+                    &entry,
+                    "consolidate",
+                    0,
+                    |b| b.consolidate_begin(),
+                    move |job| job.build(&vdir),
+                    |b, built| b.consolidate_finish(built),
+                )
+                .await
+            })
+        }
+
+        async fn reached(rx: mpsc::Receiver<()>) {
+            tokio::task::spawn_blocking(move || rx.recv_timeout(WAIT))
+                .await
+                .unwrap()
+                .expect("the build never started");
+        }
+
+        /// DROP, then CREATE under the same name, while a consolidate of the
+        /// dropped index is in its build. The old job must publish nothing:
+        /// the new index's files stay as they are and it serves its own rows.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_job_of_a_dropped_index_publishes_nothing_into_the_recreated_one() {
+            let (shard, old) = Shard::with("dc", 200).await;
+            let vdir = shard.vdir("dc");
+            let (_hook, at_build, go) = hold_build(&vdir);
+            let job = consolidate(&old, vdir.clone());
+            reached(at_build).await;
+
+            assert!(shard.drop_index("dc").await.unwrap(), "the drop did not commit");
+            drop(old);
+            let new = disk_entry(&vdir, "dc", 50);
+            let recreated = files(&vdir);
+
+            go.send(()).unwrap();
+            let outcome = job.await.unwrap();
+            assert_ne!(outcome, MaintenanceOutcome::Ran, "a job of the dropped index was installed");
+            assert_eq!(files(&vdir), recreated, "the old job changed the recreated index's files");
+            drop(new);
+            let reopened = DiskVamanaIndex::open(&vdir).unwrap();
+            let mut ids = reopened.live_ids();
+            ids.sort_unstable();
+            assert_eq!(ids, (0..50).collect::<Vec<u64>>(), "the recreated index serves other rows");
+        }
+
+        /// A DROP whose registry commit fails changes nothing: the index stays
+        /// resident and usable, and the job in flight completes normally.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_drop_leaves_the_job_in_flight_to_complete() {
+            let (shard, entry) = Shard::with("rf", 200).await;
+            let vdir = shard.vdir("rf");
+            let (_hook, at_build, go) = hold_build(&vdir);
+            let job = consolidate(&entry, vdir.clone());
+            reached(at_build).await;
+
+            std::fs::write(shard.dir.path().join(super::super::registry::VINDEX_REGISTRY), b"not a registry").unwrap();
+            assert!(shard.drop_index("rf").await.is_err(), "a drop whose commit failed reported success");
+            assert!(shard.vindexes.read().contains_key("rf"), "the refused drop took the index out");
+
+            go.send(()).unwrap();
+            assert_eq!(job.await.unwrap(), MaintenanceOutcome::Ran, "the refused drop stopped the job");
+            assert_eq!(entry.read().backend.len(), 200);
+        }
+
+        /// The caller of a flush is cancelled while the flush builds - a
+        /// request that timed out, a shard shutting down. The build still
+        /// finishes on its blocking thread, and nobody is left to finish or
+        /// abort it. The next flush must still run, and every write be served.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cancelled_flush_does_not_block_the_next_one() {
+            let (shard, entry) = Shard::with("cf", 200).await;
+            let vdir = shard.vdir("cf");
+            let flush = |entry: &VectorEntry, vdir: PathBuf| {
+                let entry = Arc::clone(entry);
+                tokio::spawn(async move {
+                    try_off_thread_maintenance_with_abort(
+                        &entry,
+                        "flush",
+                        false,
+                        |b| b.flush_begin(),
+                        move |job| job.build(&vdir),
+                        |b, built| b.flush_finish(built),
+                        |_| {},
+                    )
+                    .await
+                    .unwrap_or(MaintenanceOutcome::Failed)
+                })
+            };
+            let (hook, at_build, go) = hold_build(&vdir);
+            let first = flush(&entry, vdir.clone());
+            reached(at_build).await;
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            go.send(()).unwrap();
+            drop(hook);
+
+            {
+                let mut g = entry.write_async().await;
+                let VectorBackend::Disk(idx) = &mut g.backend else { unreachable!("a disk entry") };
+                for id in 1000..1010u64 {
+                    idx.insert(id, &[id as f32; 16]).unwrap();
+                }
+            }
+            // The cancelled build finishes on its own thread; wait for the next
+            // flush to run, with a deadline only so a stuck flush fails the test.
+            let deadline = std::time::Instant::now() + WAIT;
+            let mut outcome = MaintenanceOutcome::NotNeeded;
+            while std::time::Instant::now() < deadline {
+                outcome = flush(&entry, vdir.clone()).await.unwrap();
+                if outcome == MaintenanceOutcome::Ran {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(outcome, MaintenanceOutcome::Ran, "the cancelled flush still holds the flush");
+            let mut ids = entry.read().backend.live_ids();
+            ids.sort_unstable();
+            let want: Vec<u64> = (0..200).chain(1000..1010).collect();
+            assert_eq!(ids, want);
+        }
+
+        /// A committed DROP refuses the old job even when the directory could
+        /// not be removed and still holds the old files.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_committed_drop_refuses_the_old_job_even_if_its_files_remain() {
+            let (shard, old) = Shard::with("rm", 200).await;
+            let vdir = shard.vdir("rm");
+            let (_hook, at_build, go) = hold_build(&vdir);
+            let job = consolidate(&old, vdir.clone());
+            reached(at_build).await;
+
+            crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::DropDirRemove, "rm");
+            assert!(shard.drop_index("rm").await.unwrap(), "the drop did not commit");
+            assert!(crate::failpoint::fired_at(crate::failpoint::WriteFailpoint::DropDirRemove, "rm"));
+            crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::DropDirRemove, "rm");
+            let left = files(&vdir);
+
+            go.send(()).unwrap();
+            assert_ne!(job.await.unwrap(), MaintenanceOutcome::Ran, "a job of the dropped index was installed");
+            assert_eq!(files(&vdir), left, "the old job changed the orphaned directory");
+        }
     }
 
     /// A thread that takes the entry's write lock, blocking, the way a
@@ -12660,5 +12954,46 @@ pub mod vmset_inflight {
         pub(crate) fn enter() -> Self {
             Self
         }
+    }
+}
+
+/// The public filtered path (payload index, then the engine) against rows a
+/// flush holds in flight: a confirmed write is found by its filter, with its
+/// current vector, for as long as the flush runs.
+#[cfg(test)]
+mod filtered_layer_visibility {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn uid_filter(id: u64) -> Option<Filter> {
+        Some(crate::payload::parse_filter(&format!("uid = {id}")).unwrap())
+    }
+
+    #[test]
+    fn a_filtered_search_sees_rows_held_by_a_flush_in_flight() {
+        let dir = TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-filter-flush");
+        let mut disk = DiskVamanaIndex::create_empty(&vdir, 4, 64).unwrap();
+        disk.set_auto_flush(false);
+        for id in 0..8_u64 {
+            disk.insert(id, &[id as f32 + 1.0, 1.0, 0.5, 0.25]).unwrap();
+        }
+        disk.consolidate().unwrap().expect_clean();
+        let fresh = [0.0_f32, 0.0, 1.0, 1.0];
+        disk.insert(9000, &fresh).unwrap();
+        let moved = [1.0_f32, -1.0, 0.0, 0.0];
+        disk.insert(3, &moved).unwrap();
+        let mut idx = Vindex::new(VectorBackend::Disk(Box::new(disk)), 1);
+        for id in (0..8_u64).chain([9000]) {
+            idx.payload.upsert(id, crate::payload::parse_fields(format!("uid={id}").as_bytes()));
+        }
+        let job = idx.backend.flush_begin().unwrap().expect("a delta to flush");
+        for (id, v) in [(9000_u64, fresh), (3, moved)] {
+            let (hits, _) = search_vindex(&mut idx, "t", &v, 1, 0, &uid_filter(id)).unwrap();
+            assert_eq!(hits.len(), 1, "id {id}: a confirmed write missing from its filter while its flush runs");
+            assert_eq!(hits[0].0, id);
+            assert!((hits[0].1 - 1.0).abs() < 1e-4, "id {id} scored {} on a stale copy", hits[0].1);
+        }
+        drop(job);
     }
 }

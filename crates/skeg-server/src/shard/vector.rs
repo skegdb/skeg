@@ -650,6 +650,28 @@ impl ShardSet {
         probe: usize,
         explain: bool,
     ) -> Result<(Vec<(u64, f32, Option<Bytes>)>, SearchExplain), ShardError> {
+        let mut trace = crate::diag_timing::SearchTrace::start(name);
+        let out = self
+            .vsearch_traced(name, query, k, l_search, tenant, want_payload, filter, probe, explain, &mut trace)
+            .await;
+        trace.finish(out.is_ok());
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)] // vsearch_explained's, plus the trace
+    async fn vsearch_traced(
+        &self,
+        name: &str,
+        query: Vec<f32>,
+        k: usize,
+        l_search: u32,
+        tenant: u128,
+        want_payload: bool,
+        filter: Option<Filter>,
+        probe: usize,
+        explain: bool,
+        trace: &mut crate::diag_timing::SearchTrace,
+    ) -> Result<(Vec<(u64, f32, Option<Bytes>)>, SearchExplain), ShardError> {
         // Armed only by a test. Saturating the real pool from a socket test
         // means racing its semaphore against the search that is supposed to
         // find it full, which is not a thing a deterministic test can do.
@@ -726,11 +748,21 @@ impl ShardSet {
                 want_payload,
                 filter: filter.clone(),
                 explain,
+                #[cfg(feature = "diag-timing")]
+                diag: trace.tag(shard),
             };
+            trace.sending(shard);
             match tokio::time::timeout_at(deadline, sender.send(ShardMsg { req, reply: tx })).await
             {
-                Ok(sent) => sent.map_err(|_| ShardError::Unavailable)?,
-                Err(_) => return Err(expired(shard, "accept")),
+                Ok(Ok(())) => trace.accepted(shard),
+                Ok(Err(_)) => {
+                    trace.ended(shard, "closed");
+                    return Err(ShardError::Unavailable);
+                }
+                Err(_) => {
+                    trace.ended(shard, "expired");
+                    return Err(expired(shard, "accept"));
+                }
             }
             pending.push((shard, rx));
         }
@@ -745,8 +777,18 @@ impl ShardSet {
         // that cannot be recognised as one.
         for (shard, rx) in pending {
             let reply = match tokio::time::timeout_at(deadline, rx).await {
-                Ok(reply) => reply.map_err(|_| ShardError::Unavailable)?,
-                Err(_) => return Err(expired(shard, "answer")),
+                Ok(Ok(reply)) => {
+                    trace.ended(shard, "reply");
+                    reply
+                }
+                Ok(Err(_)) => {
+                    trace.ended(shard, "closed");
+                    return Err(ShardError::Unavailable);
+                }
+                Err(_) => {
+                    trace.ended(shard, "expired");
+                    return Err(expired(shard, "answer"));
+                }
             };
             match reply {
                 ShardResp::Vsearch(hits, stats, identity) => {
@@ -845,6 +887,7 @@ impl ShardSet {
         }
         fan_out.verdict_index_op()?;
         let t_merge = std::time::Instant::now();
+        trace.merging();
         // Dedup by id, preferring the copy the OWNER MAP calls live.
         //
         // Best-score-wins was not enough. A duplicate exists on purpose
@@ -905,6 +948,7 @@ impl ShardSet {
             .map(|(id, s, p, _, _)| (id, s, p))
             .collect();
         let merge_ns = t_merge.elapsed().as_nanos() as u64;
+        trace.merged();
         // Shard 0 by convention: a scattered op belongs to no single shard.
         skeg_telemetry::record_op(skeg_telemetry::Op::VSearch, 0, started.elapsed());
         let explained = SearchExplain {

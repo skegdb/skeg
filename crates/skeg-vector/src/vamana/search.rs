@@ -860,6 +860,77 @@ impl DiskVamanaIndex {
             .map(|(h, _)| h)
     }
 
+    /// Score a routed shortlist of BASE ROWS. The half of the routed plan
+    /// that does not depend on how the shortlist was gathered, so the probe
+    /// can be replaced without the scoring being replaced with it - and so a
+    /// test can drive the old probe through the same tail and compare
+    /// sequences rather than sets.
+    fn score_routed_shortlist(
+        &self,
+        query: &[f32],
+        short_rows: &[u64],
+        k: usize,
+        rerank: usize,
+    ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
+        // In the folded steady state score the rows straight: the
+        // row -> id -> hash -> row round trip cost more than the
+        // kernel it fed.
+        if self.folded() {
+            #[allow(clippy::cast_possible_truncation)] // rows come from base, < u32::MAX
+            let mut rows: Vec<VecId> = short_rows.iter().map(|&r| r as VecId).collect();
+            // Ascending row order before scoring. The probe gathers by
+            // cell, which scrambles rows; the codes array is 256 B per
+            // row at dim 1024, so a scrambled 10k-row pass is 10k
+            // random walks through 12 MB. Scoring measured 147ns/row
+            // against a 40ns kernel - the cost is the memory walk, not
+            // the arithmetic, and a sort is the cheapest way to ask
+            // for it back.
+            rows.sort_unstable();
+            // An empty shortlist still mapped and probed: the route
+            // ran, and reports zero candidates.
+            return self
+                .score_base_rows_quantized(query, &rows, k, rerank)
+                .map(|(h, st)| (h, Some(st)));
+        }
+        let shortlist: Vec<u64> = short_rows
+            .iter()
+            .map(|&r| self.base.ids[r as usize])
+            .collect();
+        self.score_ids_quantized_stats(query, &shortlist, k, rerank)
+    }
+
+    /// The routed plan as it was before the marked probe: `s` materialised as
+    /// rows and re-bucketed per query by [`IvfRouter::probe`].
+    ///
+    /// The reference the marked probe is checked against, kept as CODE and
+    /// not as a recorded expectation: what has to agree is a SEQUENCE that a
+    /// budget cuts, and a recorded one would only say the two agreed on the
+    /// corpus it was recorded from.
+    ///
+    /// # Panics
+    /// Panics without a router, or on a match set the base does not fully
+    /// hold - neither is a routed plan, and a reference that quietly scanned
+    /// instead would agree with anything.
+    #[cfg(test)]
+    pub(crate) fn search_filtered_routed_reference(
+        &self,
+        query: &[f32],
+        s: &[u64],
+        k: usize,
+        rerank: usize,
+    ) -> io::Result<Vec<(u64, f32)>> {
+        let router = self.ivf.as_ref().expect("routed reference without a router");
+        let s_rows: Vec<u64> = s
+            .iter()
+            .filter_map(|id| self.base.id_to_main_row.get(id).map(|&r| u64::from(r)))
+            .collect();
+        assert_eq!(s_rows.len(), s.len(), "reference: match set outside the base");
+        let q = normalized(query);
+        let short_rows = router.probe(&q, &s_rows, shortlist().max(rerank));
+        self.score_routed_shortlist(query, &short_rows, k, rerank)
+            .map(|(h, _)| h)
+    }
+
     /// [`search_filtered_hybrid`](Self::search_filtered_hybrid) with what
     /// the planner did: the plan it chose ([`SearchPlan::ExactScan`] or
     /// [`SearchPlan::IvfRoute`]), the rows it scored, the f32 rows it read,
@@ -897,6 +968,8 @@ impl DiskVamanaIndex {
         if k == 0 || s.is_empty() || self.live_count == 0 {
             return Ok((Vec::new(), None));
         }
+        #[cfg(all(test, not(feature = "bench-jemalloc")))]
+        super::filtered_trace::record(|t| t.matches = s.len());
         // One record per search, here, after the plan's own phases are in;
         // a scan that scored nothing has no stats and publishes nothing.
         let published = |r: io::Result<(Vec<(u64, f32)>, Option<SearchStats>)>| {
@@ -914,13 +987,53 @@ impl DiskVamanaIndex {
                 // Timed: this pass and the routing below are O(|S|) and the
                 // router cuts neither, which is what the end-to-end numbers
                 // could not separate.
+                //
+                // Above the budget the pass writes one BIT per matching base
+                // row instead of a u64 per match - the same lookups, a
+                // fraction of the transient memory - and the router walks its
+                // own member lists testing those bits instead of re-bucketing
+                // `s` cell by cell, once per query, over a grouping that does
+                // not change between queries. At or below the budget `probe`
+                // hands `s` back unchanged, duplicates and arrival order
+                // included, and a bitmap can carry neither: that case stays
+                // on the rows.
+                let budget = shortlist.max(rerank);
+                let marking = s.len() > budget;
                 let t_map = Instant::now();
-                let s_rows: Vec<u64> = s
-                    .iter()
-                    .filter_map(|id| self.base.id_to_main_row.get(id).map(|&r| u64::from(r)))
-                    .collect();
+                let mut marked = if marking {
+                    vec![0u64; (self.base.main_n as usize).div_ceil(64)]
+                } else {
+                    Vec::new()
+                };
+                let mut s_rows: Vec<u64> = Vec::with_capacity(if marking { 0 } else { s.len() });
+                let mut found = 0usize;
+                let mut sorted_unique = true;
+                let mut prev = 0u64;
+                for (i, &id) in s.iter().enumerate() {
+                    if i > 0 && id <= prev {
+                        sorted_unique = false;
+                    }
+                    prev = id;
+                    if let Some(&r) = self.base.id_to_main_row.get(&id) {
+                        found += 1;
+                        if marking {
+                            marked[r as usize / 64] |= 1u64 << (r % 64);
+                        } else {
+                            s_rows.push(u64::from(r));
+                        }
+                    }
+                }
                 let map_ns = t_map.elapsed().as_nanos() as u64;
-                if s_rows.len() < s.len() {
+                // Every id, including the last: a match outside the base is a
+                // match this route would silently drop, and the pass above
+                // reads all of `s` rather than stopping once the budget could
+                // be met.
+                if found < s.len() {
+                    #[cfg(all(test, not(feature = "bench-jemalloc")))]
+                    super::filtered_trace::record(|t| {
+                        t.plan = Some(super::filtered_trace::Plan::RoutedFallbackOutsideBase);
+                        t.events.push(super::filtered_trace::Event::Plan);
+                    });
                     // Some matches are outside the base (delta): can't route them
                     // reliably, so scan all of `s` exactly.
                     return published(self.score_ids_quantized_stats(query, s, k, rerank).map(
@@ -944,8 +1057,35 @@ impl DiskVamanaIndex {
                 // folds runs/delta and rebuilds the router.
                 let q = normalized(query);
                 let t_route = Instant::now();
-                let short_rows = router.probe(&q, &s_rows, shortlist.max(rerank));
+                let short_rows = match (marking && sorted_unique)
+                    .then(|| router.probe_marked(&q, &marked, budget))
+                    .flatten()
+                {
+                    Some(rows) => rows,
+                    // A repeated id, an out-of-order one, or a router with no
+                    // member lists: the bitmap collapses a repeat and loses
+                    // the arrival order, and `probe` keeps both. Rare enough
+                    // to pay a second pass for, and `probe` is the definition
+                    // of the answer either way.
+                    None => {
+                        if marking {
+                            s_rows = s
+                                .iter()
+                                .filter_map(|id| {
+                                    self.base.id_to_main_row.get(id).map(|&r| u64::from(r))
+                                })
+                                .collect();
+                        }
+                        router.probe(&q, &s_rows, budget)
+                    }
+                };
                 let route_ns = t_route.elapsed().as_nanos() as u64;
+                #[cfg(all(test, not(feature = "bench-jemalloc")))]
+                super::filtered_trace::record(|t| {
+                    t.plan = Some(super::filtered_trace::Plan::Routed);
+                    t.events.extend([super::filtered_trace::Event::Plan, super::filtered_trace::Event::Shortlist]);
+                    t.shortlist = Some(short_rows.iter().map(|&r| self.base.ids[r as usize]).collect());
+                });
                 let routed = |r: io::Result<(Vec<(u64, f32)>, Option<SearchStats>)>| {
                     published(r.map(|(h, st)| {
                         (
@@ -959,34 +1099,16 @@ impl DiskVamanaIndex {
                         )
                     }))
                 };
-                // In the folded steady state score the rows straight: the
-                // row -> id -> hash -> row round trip cost more than the
-                // kernel it fed.
-                if self.tombstones.is_empty() && self.delta.is_empty() && self.runs.is_empty() {
-                    #[allow(clippy::cast_possible_truncation)] // rows come from base, < u32::MAX
-                    let mut rows: Vec<VecId> = short_rows.iter().map(|&r| r as VecId).collect();
-                    // Ascending row order before scoring. The probe gathers by
-                    // cell, which scrambles rows; the codes array is 256 B per
-                    // row at dim 1024, so a scrambled 10k-row pass is 10k
-                    // random walks through 12 MB. Scoring measured 147ns/row
-                    // against a 40ns kernel - the cost is the memory walk, not
-                    // the arithmetic, and a sort is the cheapest way to ask
-                    // for it back.
-                    rows.sort_unstable();
-                    // An empty shortlist still mapped and probed: the route
-                    // ran, and reports zero candidates.
-                    return routed(
-                        self.score_base_rows_quantized(query, &rows, k, rerank)
-                            .map(|(h, st)| (h, Some(st))),
-                    );
-                }
-                let shortlist: Vec<u64> = short_rows
-                    .iter()
-                    .map(|&r| self.base.ids[r as usize])
-                    .collect();
-                routed(self.score_ids_quantized_stats(query, &shortlist, k, rerank))
+                routed(self.score_routed_shortlist(query, &short_rows, k, rerank))
             }
-            _ => published(self.score_ids_quantized_stats(query, s, k, rerank)),
+            _ => {
+                #[cfg(all(test, not(feature = "bench-jemalloc")))]
+                super::filtered_trace::record(|t| {
+                    t.plan = Some(super::filtered_trace::Plan::Exact);
+                    t.events.push(super::filtered_trace::Event::Plan);
+                });
+                published(self.score_ids_quantized_stats(query, s, k, rerank))
+            }
         }
     }
 
@@ -1370,6 +1492,172 @@ mod tests {
         assert!(
             skeg_telemetry::counter_value(skeg_telemetry::Counter::EntryCacheHits) > hits0,
             "the repeat query never hit the entry cache"
+        );
+    }
+}
+
+/// The routed plan, driven through the public planner on a base large enough
+/// for the planner to choose it.
+///
+/// The crossover is 12,288 matches: a fixture below it measures the scan path
+/// however carefully it is written, and a helper that repeats the planner's
+/// own condition measures the helper. Graph quality is irrelevant here - a
+/// routed plan scores a shortlist and never walks the graph - so the build is
+/// as cheap as the config allows.
+#[cfg(test)]
+mod routed_plan {
+    use super::super::{DiskVamanaIndex, SearchPlan, VamanaConfig, VamanaIndex};
+
+    const DIM: usize = 8;
+
+    fn vector(r: usize) -> Vec<f32> {
+        let mut v: Vec<f32> = (0..DIM)
+            .map(|j| (((r * 131 + j * 977) % 1000) as f32) / 1000.0 - 0.5)
+            .collect();
+        let nrm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+        v.iter_mut().for_each(|x| *x /= nrm);
+        v
+    }
+
+    /// `n` rows under ids that are NOT the row numbers, plus a router. The
+    /// returned ids are sorted: the match set a filter hands the planner.
+    fn routed_index(dir: &std::path::Path, n: usize) -> (DiskVamanaIndex, Vec<u64>) {
+        let vectors: Vec<f32> = (0..n).flat_map(vector).collect();
+        // Distinct, and in an order unrelated to the rows, so an order that
+        // came from the rows instead of the ids is visible.
+        let ids: Vec<u64> = (0..n as u64).map(|r| (r * 7919) % 1_000_003).collect();
+        let cfg = VamanaConfig {
+            r: 8,
+            l_build: 16,
+            ..VamanaConfig::default()
+        };
+        VamanaIndex::build(vectors, ids.clone(), DIM, &cfg)
+            .save(dir)
+            .unwrap();
+        let mut idx = DiskVamanaIndex::open(dir).unwrap();
+        idx.build_ivf(64, 3).unwrap().expect_clean();
+        let mut sorted = ids;
+        sorted.sort_unstable();
+        (idx, sorted)
+    }
+
+    /// Same answers as the probe this replaced, through the real planner.
+    #[test]
+    fn the_routed_plan_answers_what_the_old_probe_answered() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Above the 12,288 crossover, so the planner routes rather than scans.
+        let (idx, s) = routed_index(tmp.path(), 13_000);
+        for k in [1usize, 10, 100] {
+            for query_seed in [3usize, 500_001] {
+                let q = vector(query_seed);
+                let (got, stats) = idx.search_filtered_hybrid_stats(&q, &s, k, k * 8).unwrap();
+                assert_eq!(
+                    stats.expect("a routed plan has stats").plan,
+                    SearchPlan::IvfRoute,
+                    "the fixture stopped measuring the routed plan"
+                );
+                let want = idx.search_filtered_routed_reference(&q, &s, k, k * 8).unwrap();
+                assert_eq!(got, want, "k={k} seed={query_seed}");
+                assert_eq!(got.len(), k.min(s.len()));
+            }
+        }
+    }
+
+    /// One match the base does not hold - the last one - and the whole plan
+    /// changes. The membership pass therefore reads all of `s` and does not
+    /// stop once the budget could be met: a delta id routed by a base row it
+    /// does not have is an answer about another vector.
+    #[test]
+    fn a_match_outside_the_base_is_scanned_not_routed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (idx, s) = routed_index(tmp.path(), 13_000);
+        let q = vector(29);
+        let mut with_stranger = s.clone();
+        with_stranger.push(u64::MAX);
+        let (_, stats) = idx
+            .search_filtered_hybrid_stats(&q, &with_stranger, 10, 80)
+            .unwrap();
+        assert_eq!(
+            stats.expect("a scan that scored something has stats").plan,
+            SearchPlan::ExactScan,
+            "routed a match set the base does not hold"
+        );
+    }
+
+    /// The bitmap covers BASE ROWS, not live records.
+    ///
+    /// A delete leaves its row in the base - that is what a delete patch is
+    /// for later - so a bitmap sized on the live count is short by every
+    /// deletion, and the rows past the end are the high ones: the last cells
+    /// of the base, silently or fatally.
+    #[test]
+    fn the_bitmap_is_sized_on_the_base_and_not_on_what_is_live() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut idx, s) = routed_index(tmp.path(), 13_000);
+        // Delete the ids on the LOWEST rows, so the match set still reaches
+        // the highest ones.
+        let gone: Vec<u64> = idx.base.ids[..200].to_vec();
+        for id in &gone {
+            idx.delete(*id).unwrap();
+        }
+        let rest: Vec<u64> = s.iter().copied().filter(|id| !gone.contains(id)).collect();
+        assert!(rest.len() > super::shortlist(), "still a routed plan");
+        let q = vector(31);
+        let got = idx.search_filtered_hybrid(&q, &rest, 10, 80).unwrap();
+        let want = idx.search_filtered_routed_reference(&q, &rest, 10, 80).unwrap();
+        assert_eq!(got, want);
+        assert!(
+            got.iter().all(|(id, _)| !gone.contains(id)),
+            "a deleted id came back"
+        );
+    }
+
+    /// A match set with repeats, or out of order, is outside what a bitmap
+    /// carries: it collapses the repeat and loses the arrival order, and the
+    /// old probe keeps both. The planner has to notice and hand those back to
+    /// it - silently collapsing them would change answers for any caller
+    /// whose filter does not produce a strictly increasing set.
+    #[test]
+    fn a_repeated_or_unsorted_match_set_keeps_the_old_probe() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (idx, s) = routed_index(tmp.path(), 13_000);
+        let k = 10;
+        let q = vector(11);
+
+        // Repeats: every id once, then the first two thousand again.
+        let mut repeated = s.clone();
+        repeated.extend_from_slice(&s[..2_000]);
+        repeated.sort_unstable();
+        // Out of order: the same set, descending.
+        let mut descending = s.clone();
+        descending.reverse();
+
+        for (label, input) in [("repeated", &repeated), ("descending", &descending)] {
+            let got = idx.search_filtered_hybrid(&q, input, k, k * 8).unwrap();
+            let want = idx
+                .search_filtered_routed_reference(&q, input, k, k * 8)
+                .unwrap();
+            assert_eq!(got, want, "{label}");
+        }
+
+        // And the distinction is not academic: the marked probe on the same
+        // input does NOT produce the reference's shortlist, which is why the
+        // planner has to check rather than assume.
+        let router = idx.ivf.as_ref().unwrap();
+        let mut marked = vec![0u64; (idx.base.main_n as usize).div_ceil(64)];
+        for id in &repeated {
+            let r = idx.base.id_to_main_row[id] as usize;
+            marked[r / 64] |= 1u64 << (r % 64);
+        }
+        let budget = super::shortlist().max(k * 8);
+        let rows: Vec<u64> = repeated
+            .iter()
+            .map(|id| u64::from(idx.base.id_to_main_row[id]))
+            .collect();
+        assert_ne!(
+            router.probe_marked(&super::normalized(&q), &marked, budget),
+            Some(router.probe(&super::normalized(&q), &rows, budget)),
+            "the two agree here, so the fallback proves nothing"
         );
     }
 }
