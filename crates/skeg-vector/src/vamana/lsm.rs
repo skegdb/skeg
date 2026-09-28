@@ -563,8 +563,12 @@ impl DiskVamanaIndex {
             None
         };
         let staging = BuildDirGuard::create(&self.dir, "consolidating")?;
+        let lease = self.claim_heavy_slot();
+        // What a flush begun while this fold builds must leave alone: the
+        // fold publishes these rows, as it took them, in its base.
+        self.fold_covered = Some((std::sync::Arc::downgrade(&lease), delta_ids.iter().copied().collect()));
         Ok(Some(ConsolidateJob {
-            lease: self.claim_heavy_slot(),
+            lease,
             // The fold's snapshot takes `flushing` whole: the reservation
             // holding it is the one this fold covers.
             covered_flush: self.flush_slot.as_ref().map(|(id, _)| *id),
@@ -605,6 +609,10 @@ impl DiskVamanaIndex {
         // Before reading the WAL or touching a file: the job must hold this
         // index's heavy slot, and belong to it as it is now.
         self.release_heavy_slot(&built.lease)?;
+        // The rows this fold took from the delta. Taken here whatever
+        // follows: a finish that fails before its commit publishes none of
+        // them, and they are still in the delta.
+        let taken = self.fold_covered.take().map(|(_, rows)| rows).unwrap_or_default();
         self.check_incarnation()?;
         self.check_job_base(&built.base_file)?;
         let dir = self.dir.clone();
@@ -632,6 +640,15 @@ impl DiskVamanaIndex {
             let suffix = wal.get(suffix_start..).unwrap_or(&[]);
             decode_wal_payload(self.wal_format, suffix, self.dim)?
         };
+        // A flush that compacted the WAL while this fold built kept the
+        // delta in it, and the delta still held the rows this fold took: the
+        // new base has them at those versions. Replaying them would put a
+        // second copy of each back in the delta - and, rewritten into the
+        // WAL, back after every reopen.
+        let suffix_ops: Vec<DeltaWalOp> = suffix_ops
+            .into_iter()
+            .filter(|op| !matches!(op, DeltaWalOp::Insert { id, .. } if taken.contains(id)))
+            .collect();
         // Swap in the built base, drop every run dir (pre-begin runs are folded
         // into the new base; post-begin runs replay from the WAL suffix).
         // Atomic base swap: the whole new generation (graph + vectors + tier
@@ -1190,13 +1207,46 @@ impl DiskVamanaIndex {
         if self.delta.is_empty() {
             return Ok(None);
         }
+        // A fold in flight took some of these rows at its begin and publishes
+        // them itself, as it took them. A run of them would be a second copy
+        // of the same rows: they stay in the delta, served, until the fold's
+        // finish drops them. What was written after its begin - new ids, and
+        // ids written again since - flushes as usual. `None` = the whole
+        // delta.
+        if self.fold_covered.as_ref().is_some_and(|(lease, _)| lease.strong_count() == 0) {
+            self.fold_covered = None;
+        }
+        let moving: Option<Vec<u64>> = self.fold_covered.as_ref().map(|(_, taken)| {
+            self.delta
+                .keys()
+                .filter(|id| !taken.contains(id))
+                .copied()
+                .collect()
+        });
+        if moving.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(None);
+        }
         // The one fallible step, before any state moves: a begin that fails
         // leaves the delta where it was and the flush free to be retried.
         let staging = BuildDirGuard::create(&self.dir, "flushing")?;
         let lease = super::JobLease::new();
         self.flush_slot = Some((lease.id, std::sync::Arc::downgrade(&lease)));
-        self.flushing = std::mem::take(&mut self.delta);
-        self.flushing_ver = std::mem::take(&mut self.delta_ver);
+        match moving {
+            None => {
+                self.flushing = std::mem::take(&mut self.delta);
+                self.flushing_ver = std::mem::take(&mut self.delta_ver);
+            }
+            Some(ids) => {
+                for id in ids {
+                    if let Some(v) = self.delta.remove(&id) {
+                        self.flushing.insert(id, v);
+                    }
+                    if let Some(ver) = self.delta_ver.remove(&id) {
+                        self.flushing_ver.insert(id, ver);
+                    }
+                }
+            }
+        }
         let mut vectors: Vec<f32> = Vec::with_capacity(self.flushing.len() * self.dim);
         let mut ids: Vec<u64> = Vec::with_capacity(self.flushing.len());
         let mut versions: Vec<u64> = Vec::with_capacity(self.flushing.len());

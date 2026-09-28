@@ -2890,6 +2890,18 @@ pub struct DiskVamanaIndex {
     /// runs-merge), if any. One at a time: each replaces what the others
     /// read.
     heavy_slot: Option<(u64, std::sync::Weak<JobLease>)>,
+    /// The ids of the delta rows a background consolidate took at its
+    /// begin and that no write has touched since, with that job's lease.
+    /// While the job lives, a flush leaves these rows in the delta - the
+    /// fold publishes them as it took them - and the fold's finish drops
+    /// any replayed copy of them. An insert of an id after the begin takes
+    /// it out: the row is then newer than what the fold took, whatever
+    /// versions say (legacy rows all carry version 0). A delete needs
+    /// nothing here: it takes the row out of the delta itself, and only
+    /// inserts are dropped from the replay. Stale once
+    /// the lease is gone: a failed or dropped fold publishes nothing, and
+    /// the rows are flushed as any others.
+    fold_covered: Option<(std::sync::Weak<JobLease>, AHashSet<u64>)>,
     /// Runs a recovery could bring back although they are not served: out
     /// of the served set with their retirement not certified, or published
     /// by a finish that failed before adopting them. Their ids keep the
@@ -3280,6 +3292,7 @@ impl DiskVamanaIndex {
             dir_handle: File::open(dir)?,
             flush_slot: None,
             heavy_slot: None,
+            fold_covered: None,
             retiring: Vec::new(),
             base_uncertified: false,
             attr: None,
@@ -3533,6 +3546,18 @@ impl DiskVamanaIndex {
         self.delta.len()
     }
 
+    /// The base's, each run's and the delta's rows as `(id, version)`, for
+    /// tests that check which copies a sequence of jobs left. Not built
+    /// outside tests and the failpoints feature.
+    #[cfg(any(test, feature = "failpoints"))]
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn layers_for_tests(&self) -> (Vec<(u64, u64)>, Vec<Vec<(u64, u64)>>, Vec<(u64, u64)>) {
+        let rows = |s: &Segment| s.ids.iter().copied().zip(s.versions.iter().copied()).collect::<Vec<_>>();
+        let delta = self.delta.keys().map(|&id| (id, self.delta_ver.get(&id).copied().unwrap_or(0))).collect();
+        (rows(&self.base), self.runs.iter().map(rows).collect(), delta)
+    }
+
     /// Number of mutation records in the recoverable delta WAL.
     ///
     /// Unlike [`Self::delta_len`], this grows when the same bounded set of ids
@@ -3541,6 +3566,14 @@ impl DiskVamanaIndex {
     #[must_use]
     pub fn wal_records(&self) -> usize {
         self.wal_records
+    }
+
+    /// An insert of `id` after a background fold's begin: the fold's copy is
+    /// no longer the row's latest, so the id is no longer covered by it.
+    fn uncover(&mut self, id: u64) {
+        if let Some((_, covered)) = &mut self.fold_covered {
+            covered.remove(&id);
+        }
     }
 
     /// When this object last changed logically; see the field. Equal across
@@ -4077,6 +4110,7 @@ impl DiskVamanaIndex {
         self.delta_log.write_all(&rec)?;
         self.wal_records = self.wal_records.saturating_add(1);
         self.write_stamp = next_write_stamp();
+        self.uncover(id);
         self.replay_wal_ops(vec![op]);
         // Keep the brute-forced L0 small: once it fills, fold it into a navigable
         // run so search stays sub-linear. INLINE (synchronous) - fine for direct
