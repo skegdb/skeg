@@ -71,6 +71,22 @@ pub fn scan_file(pf: &PlatformFile, f: impl FnMut(u64, Record)) -> io::Result<u6
     scan_file_from(pf, 0, f)
 }
 
+/// [`scan_file_from`], also saying why the scan stopped, and whether it
+/// reached the end of what the file holds: the end of the file, or only zero
+/// bytes (the preallocation) after the stop.
+pub(crate) fn scan_file_to_end(
+    pf: &PlatformFile,
+    start: u64,
+    mut f: impl FnMut(u64, Record),
+) -> io::Result<(u64, bool)> {
+    let (offset, stop) = for_each_record_until(pf, start, |off, rec| {
+        f(off, rec.to_owned());
+        ControlFlow::Continue(())
+    })?;
+    let at_end = stop == ScanStop::EndOfFile || crate::verify::zeros(pf, offset, pf.size()?)?;
+    Ok((offset, at_end))
+}
+
 /// Like [`scan_file`] but resumes at `start`, for recovery that already has a
 /// snapshot covering the prefix. `start` must be a record boundary; a wrong one
 /// yields a bad header and stops the scan, so callers pass an offset they wrote
@@ -165,11 +181,42 @@ pub(crate) fn for_each_record_in(
     base + at as u64
 }
 
+/// Why a scan of a segment stopped where it did. Recovery treats every
+/// cause alike, as the end of what the file holds; a verification needs to
+/// tell them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanStop {
+    /// No byte left after the last record.
+    EndOfFile,
+    /// Fewer bytes left than a header.
+    IncompleteHeader,
+    /// A header whose lengths no segment could hold.
+    ImplausibleLength,
+    /// A header whose record the file does not hold whole.
+    IncompleteRecord,
+    /// A whole record with an unknown kind byte.
+    UnknownKind { padded: usize },
+    /// A whole record whose checksum does not match. Zero bytes read as a
+    /// header decode this way: preallocation ends a scan here too.
+    CrcMismatch { padded: usize },
+    /// The caller asked to stop.
+    Caller,
+}
+
 pub(crate) fn for_each_record(
     pf: &PlatformFile,
     start: u64,
-    mut f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
+    f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
 ) -> io::Result<u64> {
+    for_each_record_until(pf, start, f).map(|(offset, _)| offset)
+}
+
+/// [`for_each_record`], also saying why it stopped.
+pub(crate) fn for_each_record_until(
+    pf: &PlatformFile,
+    start: u64,
+    mut f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
+) -> io::Result<(u64, ScanStop)> {
     let mut offset = start;
     // Bytes of the file at `[window, window + buf.len())`, refilled forward.
     let mut buf: Vec<u8> = Vec::new();
@@ -196,11 +243,14 @@ pub(crate) fn for_each_record(
             .unwrap_or(0)
     }
 
-    loop {
+    let stop = loop {
         if held(offset, window, &buf) < HEADER_SIZE {
             refill(&mut buf, &mut window, offset, SCAN_CHUNK)?;
+            if buf.is_empty() {
+                break ScanStop::EndOfFile;
+            }
             if buf.len() < HEADER_SIZE {
-                break; // EOF or partial header
+                break ScanStop::IncompleteHeader;
             }
         }
         let at = usize::try_from(offset - window).expect("offset is inside the window");
@@ -216,7 +266,7 @@ pub(crate) fn for_each_record(
         // process at startup. A record can never exceed the segment ceiling -
         // treat an implausible length as the corrupt-tail recovery boundary.
         if padded as u64 > MAX_SEGMENT_SIZE {
-            break;
+            break ScanStop::ImplausibleLength;
         }
 
         if held(offset, window, &buf) < padded {
@@ -224,7 +274,7 @@ pub(crate) fn for_each_record(
             // single giant key costs one trip rather than one per chunk.
             refill(&mut buf, &mut window, offset, padded.max(SCAN_CHUNK))?;
             if buf.len() < padded {
-                break; // truncated record
+                break ScanStop::IncompleteRecord;
             }
         }
         let at = usize::try_from(offset - window).expect("offset is inside the window");
@@ -234,11 +284,13 @@ pub(crate) fn for_each_record(
                 // A caller that stops resumes AT the record it stopped on: it
                 // said the record did not fit, not that it was handled.
                 if f(offset, rec).is_break() {
-                    break;
+                    break ScanStop::Caller;
                 }
                 offset += u64::try_from(padded).expect("padded fits u64");
             }
-            Err(_) => break, // CRC failure / corrupt kind -> recovery boundary
+            // CRC failure / corrupt kind -> recovery boundary
+            Err(crate::Error::UnknownKind { .. }) => break ScanStop::UnknownKind { padded },
+            Err(_) => break ScanStop::CrcMismatch { padded },
         }
 
         // A record wider than the chunk left an outsized buffer behind; the
@@ -247,9 +299,9 @@ pub(crate) fn for_each_record(
             buf = Vec::new();
             window = offset;
         }
-    }
+    };
 
-    Ok(offset)
+    Ok((offset, stop))
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

@@ -101,7 +101,12 @@ async fn delayed_error_with_pending_append(batch: bool, snapshot: bool) {
         let flush = v.flush().await;
         let fired = failpoint::fired_at(point, key);
         failpoint::disarm_at(point, key);
-        assert!(fired && flush.is_err());
+        // Two different failures, kept apart: the write never reached the
+        // committer before the barrier (the setup did not happen), or it did
+        // and the barrier still answered Ok (a committer that let a failed
+        // write through).
+        assert!(fired, "the injected write was never attempted; barrier answered {flush:?}");
+        assert!(flush.is_err(), "the write failed and the barrier after it answered {flush:?}");
 
         // The error is ready, but its caller has not consumed it. Another
         // append reserves space before that caller gets its next poll.

@@ -37,7 +37,7 @@ use crate::index::{Index, IndexEntry, fingerprint};
 use crate::record::{Record, RecordKind, decode_record, encode_record, padded_record_size};
 use futures_util::stream::{self, StreamExt};
 
-use crate::segment::{MAX_SEGMENT_SIZE, list_segments, scan_file, scan_file_from, segment_path};
+use crate::segment::{MAX_SEGMENT_SIZE, list_segments, scan_file, scan_file_to_end, segment_path};
 use crate::segment_lookup::position_by_id;
 use crate::snapshot;
 use crate::{Error, Result};
@@ -93,7 +93,7 @@ type RelocOutcome = Result<Option<(u16, Arc<PlatformFile>, u32, bool)>>;
 /// never spans segments (its blob is written to one segment), so a fresh gate
 /// per segment is enough; anything still pending when a segment ends is dropped.
 #[derive(Default)]
-struct BatchGate {
+pub(crate) struct BatchGate {
     expect: Option<usize>,
     pending: Vec<(u64, Record)>,
     /// Where the batch still in flight began: the offset of its `BatchBegin`.
@@ -112,7 +112,7 @@ impl BatchGate {
     /// A record outside a batch is applied straight through (zero allocation -
     /// the hot path for every normal recovery); a batch's members are held in
     /// `pending` and applied together once the batch completes.
-    fn feed(&mut self, offset: u64, rec: Record, mut apply: impl FnMut(u64, Record)) {
+    pub(crate) fn feed(&mut self, offset: u64, rec: Record, mut apply: impl FnMut(u64, Record)) {
         if rec.kind == RecordKind::BatchBegin {
             let n = rec
                 .value
@@ -146,7 +146,12 @@ impl BatchGate {
     /// The end of the last COMPLETE batch: with members of an unfinished one
     /// on disk, that is the header they follow, because none of those bytes
     /// mean anything and the next append must not land behind them.
-    fn safe_end(&self, last_valid: u64) -> u64 {
+    /// A batch has begun and not all its members have been seen.
+    pub(crate) fn in_batch(&self) -> bool {
+        self.expect.is_some()
+    }
+
+    pub(crate) fn safe_end(&self, last_valid: u64) -> u64 {
         match (self.expect, self.pending_start) {
             (Some(_), Some(start)) => start,
             _ => last_valid,
@@ -182,6 +187,21 @@ struct ReadSegment {
     /// nothing" would hide its dead bytes for the life of the store - so
     /// until it has been read, it is always worth reading.
     verified: Cell<bool>,
+}
+
+/// A reading of segment `seg_id` that stopped at `offset` reached the end of
+/// what the segment holds only if nothing but zeros (its preallocation)
+/// follows. An unreadable record with bytes after it leaves the rest unknown,
+/// and nothing may be counted, decided or deleted on the part before it.
+async fn confirm_read_to_end(file: &Arc<PlatformFile>, seg_id: u16, offset: u64) -> Result<()> {
+    let f = Arc::clone(file);
+    let clean = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+        let len = f.size()?;
+        crate::verify::zeros(&f, offset.min(len), len)
+    })
+    .await
+    .map_err(|why| Error::Io(std::io::Error::other(why)))??;
+    if clean { Ok(()) } else { Err(Error::SegmentUnreadable { segment: seg_id, offset }) }
 }
 
 /// `segs` is kept sorted ascending by id at every call site, so a lookup by
@@ -1004,7 +1024,7 @@ fn summarise_snapshot_tail(
         let mut used = 0u64;
         let mut tombs = 0u64;
         let mut gate = BatchGate::default();
-        let last_valid = scan_file_from(&seg.file, start, |offset, rec| {
+        let (last_valid, read_to_end) = scan_file_to_end(&seg.file, start, |offset, rec| {
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogRecoveryRecords);
             max_ts = max_ts.max(rec.ts);
             let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
@@ -1055,7 +1075,10 @@ fn summarise_snapshot_tail(
         if over_budget {
             return Ok(None);
         }
-        counts.push((id, used, tombs, !resumable));
+        // Known in full only if read from its first byte to its end: a scan
+        // that stopped on an unreadable record with data after it knows a
+        // prefix.
+        counts.push((id, used, tombs, !resumable && read_to_end));
         if Some(id) == last_id {
             // Same boundary as the full scan: a tail that ends inside an
             // unfinished batch resumes at its header, not after the members
@@ -1355,7 +1378,7 @@ impl VLog {
             for seg in &read_segments {
                 let id = seg.id;
                 let mut gate = BatchGate::default();
-                let last_valid = scan_file(&seg.file, |offset, rec| {
+                let (last_valid, read_to_end) = scan_file_to_end(&seg.file, 0, |offset, rec| {
                     if rec.ts > max_ts {
                         max_ts = rec.ts;
                     }
@@ -1390,9 +1413,12 @@ impl VLog {
                 if let Some(why) = failure.take() {
                     return Err(why);
                 }
-                // Read from the first byte to the last, so what it holds is
-                // established and a reclaim need not read it again to find out.
-                seg.verified.set(true);
+                // Read from the first byte to its end, so what it holds is
+                // established and a reclaim need not read it again to find
+                // out. A scan that stopped on an unreadable record with data
+                // after it established a prefix; the last segment of a
+                // writable open is cut to what was read just below.
+                seg.verified.set(read_to_end || (Some(id) == last_id && !read_only));
                 if Some(id) == last_id {
                     // The end of the last COMPLETE batch, which is where the
                     // log is safe to resume: truncating to the last valid
@@ -2576,15 +2602,14 @@ impl VLog {
         // exact where the one above could only be a guess.
         let mut rewrite = Vec::with_capacity(targets.len());
         for &id in &targets {
-            // Only where a tombstone may be. A segment this process has read,
-            // and read no tombstone in, has nothing to compare against
-            // anything else: its own counts already say whether it holds dead
-            // bytes, and reading it twice would buy nothing.
-            if self.may_hold_a_tombstone(id) {
-                if self.survey_segment(id, &mut tally).await? {
-                    rewrite.push(id);
-                }
-            } else {
+            // Every target is read before anything is rewritten, including a
+            // segment this process has read before and found no tombstone in:
+            // its own counts would say whether it holds dead bytes, but only a
+            // reading now says it is still readable to its end. Meeting damage
+            // while compacting it, after others were rewritten on a tally
+            // that did not include it, is what this rules out.
+            let may_hold = self.may_hold_a_tombstone(id);
+            if self.survey_segment(id, &mut tally).await? || !may_hold {
                 rewrite.push(id);
             }
         }
@@ -2605,6 +2630,14 @@ impl VLog {
             self.compact_segment_counted(id, &mut tally).await?;
         }
         Ok(tally.stats())
+    }
+
+    /// What this process knew of a segment's contents no longer holds: its
+    /// counts are a reading's again, not a fact.
+    fn unverify(&self, seg_id: u16) {
+        if let Some(seg) = segment_at(&self.inner.read_segments.borrow(), seg_id) {
+            seg.verified.set(false);
+        }
     }
 
     /// Could this segment hold a tombstone?
@@ -2674,6 +2707,10 @@ impl VLog {
                 break;
             }
             offset = next;
+        }
+        if let Err(e) = confirm_read_to_end(&file, seg_id, offset).await {
+            self.unverify(seg_id);
+            return Err(e);
         }
         let segs = self.inner.read_segments.borrow();
         if let Some(seg) = segment_at(&segs, seg_id) {
@@ -2823,6 +2860,13 @@ impl VLog {
                 break; // nothing whole left in this window: the file ends here
             }
             offset = next;
+        }
+        // Before the counts, the tombstone decisions and the unlink: a walk
+        // that stopped short of the segment's end has not established what it
+        // holds.
+        if let Err(e) = confirm_read_to_end(&file, seg_id, offset).await {
+            self.unverify(seg_id);
+            return Err(e);
         }
         // What the segment holds, now established by reading it rather than
         // carried over from anywhere. A segment that came up unverified stops
@@ -3702,6 +3746,9 @@ impl Drop for InFlightCompaction {
 #[cfg(test)]
 #[path = "vlog_crash_audit_tests.rs"]
 mod crash_audit_tests;
+#[cfg(test)]
+#[path = "vlog_reclaim_damage_tests.rs"]
+mod reclaim_damage_tests;
 
 #[cfg(test)]
 mod tests {

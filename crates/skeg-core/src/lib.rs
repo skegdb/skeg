@@ -195,6 +195,7 @@ pub mod segment;
 mod segment_lookup;
 pub(crate) mod shared_committer;
 pub mod snapshot;
+pub mod verify;
 pub mod vlog;
 
 pub use cache::S3Fifo;
@@ -219,6 +220,12 @@ pub enum Error {
 
     #[error("unknown record kind: {kind:#04x}")]
     UnknownKind { kind: u8 },
+
+    /// A segment read to an unreadable record with bytes written after it:
+    /// what it holds past `offset` is not known, so nothing may be decided or
+    /// deleted on what was read before it.
+    #[error("segment {segment} unreadable at byte {offset}, with data after it")]
+    SegmentUnreadable { segment: u16, offset: u64 },
 
     #[error("tenant disk quota exceeded")]
     DiskQuota,
