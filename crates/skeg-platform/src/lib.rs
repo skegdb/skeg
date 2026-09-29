@@ -8,6 +8,7 @@ pub mod aligned;
 mod cgroup;
 pub mod durability;
 pub mod file;
+pub mod beneath;
 pub mod lock;
 mod process;
 pub use process::{cpu_seconds, fd_limit, open_fd_count, raise_fd_limit, rss_bytes, thread_cpu_ns};
@@ -20,6 +21,7 @@ pub use file::{
     BUFFER_ALIGNMENT, MappedFile, PlatformFile, advise_sequential_file, read_bounded,
     read_small_bytes, read_small_file, release_page_cache, sync_dir, sync_reads_on_this_thread,
 };
+pub use beneath::Dir;
 pub use lock::{DirLock, ExclusiveDirLock, LOCK_FILE};
 #[cfg(all(target_os = "linux", feature = "uring"))]
 pub use uring::UringBatchReader;

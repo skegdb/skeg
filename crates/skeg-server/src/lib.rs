@@ -15,6 +15,7 @@ mod auth_admission;
 pub mod bind_policy;
 mod capabilities;
 pub mod catalog_intent;
+pub mod convert;
 pub mod conversion_marker;
 pub mod diag_timing;
 #[cfg(all(test, feature = "diag-timing"))]

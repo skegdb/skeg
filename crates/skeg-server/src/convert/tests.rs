@@ -1,0 +1,282 @@
+use std::path::Path;
+
+use super::*;
+use crate::shard::ShardSet;
+
+const SHARDS: usize = 3;
+
+async fn made(dir: &Path) {
+    let s = ShardSet::open(dir, SHARDS).unwrap();
+    s.vindex_create("docs", 4, 0, 1).await.unwrap();
+    for id in 0..30u64 {
+        s.vset("docs", id, vec![1.0, id as f32, 0.5, 0.25], 0, None, None).await.unwrap();
+    }
+    s.shutdown().await.unwrap();
+    // A store closed in this process can hold its lock a moment longer, a
+    // rotation's preparation on its way out: the fixture is handed over only
+    // once every shard is free, as it would be after the server process
+    // exited.
+    for id in 0..SHARDS {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while skeg_platform::DirLock::acquire_exclusive(&shard(dir, id)).is_err() {
+            assert!(std::time::Instant::now() < deadline, "shard-{id} never released");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+/// Every regular file under `dir` by path with its bytes: what "the source
+/// is unchanged" compares. Any error reading the tree fails the test.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let (p, kind) = (e.path(), e.file_type().unwrap());
+        if kind.is_dir() {
+            out.extend(files(&p));
+        } else {
+            assert!(kind.is_file(), "{} is not a file", p.display());
+            out.insert(p.clone(), std::fs::read(&p).unwrap());
+        }
+    }
+    out
+}
+
+fn shard(root: &Path, id: usize) -> PathBuf {
+    root.join(format!("shard-{id}"))
+}
+
+/// A source whose every file but the shards' lock files is a FIFO: opening
+/// one for reading blocks until a writer comes, so ANY read of the source -
+/// through any path, any API - hangs instead of passing unseen. Locking must
+/// finish without touching one.
+fn trapped_source(root: &Path, shards: usize) {
+    let fifo = |p: &Path| {
+        let made = std::process::Command::new("mkfifo").arg(p).status().unwrap();
+        assert!(made.success(), "mkfifo {}", p.display());
+    };
+    // No LAYOUT, as in a store from before the manifest: it is read after the
+    // locks, through the one way in, which refuses a FIFO without waiting.
+    for id in 0..shards {
+        let s = shard(root, id);
+        std::fs::create_dir_all(s.join("vindex-docs")).unwrap();
+        std::fs::write(s.join(skeg_platform::LOCK_FILE), b"").unwrap();
+        for f in ["vindexes.registry", "0000000000.seg", "index.snapshot", "vindex-docs/delta.log"] {
+            fifo(&s.join(f));
+        }
+    }
+}
+
+/// Run `f` off this thread; a blocking read of a trapped source under `root`
+/// hangs it, and that is the failure. What the trap proves is exactly that:
+/// no blocking open of a prepared file - not the absence of every access
+/// (a metadata call, a non-blocking open, a reader refusing non-regular
+/// files all pass it). Past the deadline every FIFO under `root` is opened
+/// for writing, which releases a reader blocked on one before failing.
+fn within<T: Send + 'static>(root: &Path, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(v) => v,
+        Err(_) => {
+            release_fifos(root);
+            panic!("the source was read: an open of one of its files blocked");
+        }
+    }
+}
+
+fn release_fifos(dir: &Path) {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let kind = e.file_type().unwrap();
+        if kind.is_dir() {
+            release_fifos(&e.path());
+        } else if kind.is_fifo() {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(e.path());
+        }
+    }
+}
+
+/// Two properties of one failure, on a source that traps every read: a lock
+/// that cannot be had midway returns at once with no file of the source
+/// opened, and the locks already taken are released.
+#[test]
+fn locking_reads_nothing_and_a_failure_midway_releases_what_it_took() {
+    let d = tempfile::TempDir::new().unwrap();
+    trapped_source(d.path(), SHARDS);
+    let held = skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), 1)).unwrap();
+    let root = d.path().to_path_buf();
+    let e = within(d.path(), move || lock_source(&root)).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+    drop(
+        skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), 0))
+            .expect("shard-0, taken before the failure, is released"),
+    );
+    drop(held);
+
+    // And with every shard free: all locked, still nothing read.
+    let root = d.path().to_path_buf();
+    let locks = within(d.path(), move || lock_source(&root)).expect("every shard locked");
+    assert_eq!(locks.shards(), (0..SHARDS).collect::<Vec<_>>());
+}
+
+/// Two properties of one failure: a lock that cannot be had midway leaves no
+/// file of the source opened, and releases the locks already taken.
+#[tokio::test]
+async fn a_lock_that_cannot_be_had_opens_nothing_and_releases_the_rest() {
+    let d = tempfile::TempDir::new().unwrap();
+    made(d.path()).await;
+    let untouched = files(d.path());
+    let held = skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), 1)).unwrap();
+
+    let e = lock_source(d.path()).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+
+    // Nothing of the source was opened.
+    let events = events_of(d.path());
+    assert!(
+        events.iter().all(|e| matches!(e, SourceEvent::Locked(_))),
+        "a file was opened: {events:?}"
+    );
+    // Every lock taken before the failure was released.
+    for id in (0..SHARDS).filter(|&id| id != 1) {
+        drop(
+            skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), id))
+                .unwrap_or_else(|e| panic!("shard-{id} still locked: {e}")),
+        );
+    }
+    drop(held);
+    assert_eq!(files(d.path()), untouched, "the source changed");
+}
+
+#[tokio::test]
+async fn a_shard_without_its_lock_file_is_refused_and_nothing_is_created() {
+    let d = tempfile::TempDir::new().unwrap();
+    made(d.path()).await;
+    std::fs::remove_file(shard(d.path(), 2).join(skeg_platform::LOCK_FILE)).unwrap();
+    let untouched = files(d.path());
+
+    let e = lock_source(d.path()).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+    assert_eq!(files(d.path()), untouched, "a lock file was created or the source changed");
+    for id in 0..2 {
+        drop(
+            skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), id))
+                .unwrap_or_else(|e| panic!("shard-{id} still locked: {e}")),
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_file_is_opened_after_the_last_lock() {
+    let d = tempfile::TempDir::new().unwrap();
+    made(d.path()).await;
+    let locks = lock_source(d.path()).unwrap();
+    assert_eq!(locks.shards(), (0..SHARDS).collect::<Vec<_>>());
+    for id in 0..SHARDS {
+        // Another process cannot open the source now.
+        assert!(skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), id)).is_err());
+        drop(locks.open(&Path::new(&format!("shard-{id}")).join("vindexes.registry")).unwrap());
+    }
+    let events = events_of(d.path());
+    let last_lock = events.iter().rposition(|e| matches!(e, SourceEvent::Locked(_))).unwrap();
+    let first_open = events.iter().position(|e| matches!(e, SourceEvent::Opened(_))).unwrap();
+    assert_eq!(last_lock, SHARDS - 1, "{events:?}");
+    assert!(first_open > last_lock, "{events:?}");
+    assert_eq!(events[first_open], SourceEvent::Opened("LAYOUT".into()), "the layout, first");
+}
+
+#[tokio::test]
+async fn only_the_source_is_opened_and_never_through_a_link() {
+    let d = tempfile::TempDir::new().unwrap();
+    made(d.path()).await;
+    let outside = tempfile::TempDir::new().unwrap();
+    std::fs::write(outside.path().join("secret"), b"x").unwrap();
+    let link = shard(d.path(), 0).join("link");
+    std::os::unix::fs::symlink(outside.path().join("secret"), &link).unwrap();
+    let locks = lock_source(d.path()).unwrap();
+    assert!(locks.open(&outside.path().join("secret")).is_err(), "an absolute path outside");
+    assert!(locks.open(Path::new("shard-0/link")).is_err(), "a link");
+    assert!(locks.open(Path::new("shard-0/../../x")).is_err(), "a path climbing out");
+    let _ = link;
+}
+
+#[tokio::test]
+async fn a_root_without_shards_is_not_a_source() {
+    let d = tempfile::TempDir::new().unwrap();
+    assert!(lock_source(d.path()).is_err());
+    assert!(lock_source(&d.path().join("missing")).is_err());
+}
+
+// ── What counts as a shard, and what may be read ──────────────────────────
+
+/// Anything named like a shard that is not a plain shard directory - a link,
+/// a file, a FIFO, a name spelled another way - is refused, not skipped: a
+/// skipped shard is a shard nobody locked. Refused before any read, with the
+/// locks already taken released.
+#[test]
+fn every_entry_named_like_a_shard_is_a_shard_or_a_refusal() {
+    // (what the entry is, how it is made, what the refusal names)
+    type Shape = (&'static str, fn(&Path), &'static str);
+    let shapes: [Shape; 5] = [
+        ("a link", |root| {
+            let other = root.join("other");
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join(skeg_platform::LOCK_FILE), b"").unwrap();
+            std::os::unix::fs::symlink(&other, shard(root, 1)).unwrap();
+        }, "shard-1 is not a directory"),
+        ("a file", |root| std::fs::write(shard(root, 1), b"").unwrap(), "shard-1 is not a directory"),
+        ("a fifo", |root| {
+            let made = std::process::Command::new("mkfifo").arg(shard(root, 1)).status().unwrap();
+            assert!(made.success());
+        }, "shard-1 is not a directory"),
+        ("another spelling", |root| {
+            std::fs::create_dir(root.join("shard-01")).unwrap();
+            std::fs::write(root.join("shard-01").join(skeg_platform::LOCK_FILE), b"").unwrap();
+        }, "shard-01 is not a shard's name"),
+        ("a gap", |root| {
+            std::fs::create_dir(shard(root, 2)).unwrap();
+            std::fs::write(shard(root, 2).join(skeg_platform::LOCK_FILE), b"").unwrap();
+        }, "numbered in order"),
+    ];
+    for (shape, make, says) in shapes {
+        let d = tempfile::TempDir::new().unwrap();
+        trapped_source(d.path(), 1);
+        make(d.path());
+        let root = d.path().to_path_buf();
+        let e = within(d.path(), move || lock_source(&root)).expect_err(shape);
+        assert!(e.to_string().contains(says), "{shape}: {e}");
+        drop(
+            skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), 0))
+                .unwrap_or_else(|e| panic!("{shape}: shard-0 still locked: {e}")),
+        );
+    }
+}
+
+/// A store that declares its shard count is held to it.
+#[tokio::test]
+async fn a_layout_that_counts_other_shards_is_refused() {
+    let d = tempfile::TempDir::new().unwrap();
+    made(d.path()).await;
+    std::fs::remove_dir_all(shard(d.path(), 2)).unwrap();
+    let e = lock_source(d.path()).unwrap_err();
+    assert!(e.to_string().contains("LAYOUT"), "{e}");
+}
+
+/// No link is followed on the way to a file of the source - not one that
+/// leaves it, not one that stays inside.
+#[tokio::test]
+async fn a_link_inside_the_source_is_not_a_way_in() {
+    let d = tempfile::TempDir::new().unwrap();
+    made(d.path()).await;
+    std::os::unix::fs::symlink(shard(d.path(), 0), d.path().join("alias")).unwrap();
+    let locks = lock_source(d.path()).unwrap();
+    assert!(locks.open(Path::new("alias/vindexes.registry")).is_err(), "through an inner link");
+    assert!(locks.open(Path::new("shard-0/vindexes.registry")).is_ok(), "the plain path");
+}

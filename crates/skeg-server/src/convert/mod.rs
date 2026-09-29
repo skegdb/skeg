@@ -1,0 +1,251 @@
+//! `skeg convert`: an offline conversion of a store this build refuses to
+//! write into a new store it can. Its contract lives with the plans; what
+//! this module guarantees so far:
+//!
+//! - **The source is held before it is read, and while it is read.** Every
+//!   shard's existing lock file is opened - never created - and locked
+//!   exclusively, all of them before any other file of the source is
+//!   opened, all released if one cannot be had. Before that the only access
+//!   is listing the source's root to find its shards and opening their lock
+//!   files. Every file read afterwards borrows the locks: it cannot outlive
+//!   them.
+//! - **Every shard or a refusal.** An entry named like a shard that is not a
+//!   plain shard directory - a link, a file, another spelling of the number,
+//!   a gap in the numbering, a count other than the store's `LAYOUT`
+//!   declares - refuses the source. A skipped shard would be a shard nobody
+//!   locked.
+//! - **One way in.** [`SourceLocks::open`] is the only way the conversion
+//!   opens a file of the source: read-only, a regular file, by a plain path
+//!   beneath the source's root, walked one component at a time with no link
+//!   followed anywhere on the way.
+//!
+//! A file read cannot outlive the locks it was opened under. Read while they
+//! are held:
+//!
+//! ```no_run
+//! # fn f(root: &std::path::Path) -> std::io::Result<()> {
+//! let locks = skeg_server::convert::lock_source(root)?;
+//! let file = locks.open(std::path::Path::new("shard-0/vindexes.registry"))?;
+//! let _ = file.metadata();
+//! drop(locks);
+//! # Ok(()) }
+//! ```
+//!
+//! and not after:
+//!
+//! ```compile_fail
+//! # fn f(root: &std::path::Path) -> std::io::Result<()> {
+//! let locks = skeg_server::convert::lock_source(root)?;
+//! let file = locks.open(std::path::Path::new("shard-0/vindexes.registry"))?;
+//! drop(locks);
+//! let _ = file.metadata();
+//! # Ok(()) }
+//! ```
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+
+use skeg_platform::{Dir, ExclusiveDirLock, LOCK_FILE};
+
+/// Every shard of a source, locked exclusively: the precondition of reading
+/// any of it.
+#[derive(Debug)]
+pub struct SourceLocks {
+    /// The root as it was named, for messages and the test probe.
+    named: PathBuf,
+    root: Dir,
+    shards: Vec<(usize, ExclusiveDirLock)>,
+}
+
+/// A file of the source, open for reading for as long as the locks it was
+/// opened under are held - it borrows them.
+#[derive(Debug)]
+pub struct SourceFile<'a> {
+    file: File,
+    _locks: PhantomData<&'a SourceLocks>,
+}
+
+impl Read for SourceFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Seek for SourceFile<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+impl SourceFile<'_> {
+    /// The file's metadata, from its descriptor.
+    ///
+    /// # Errors
+    ///
+    /// The underlying `fstat` error.
+    pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+}
+
+fn refused(root: &Path, what: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{} is not a source this build converts: {what}", root.display()),
+    )
+}
+
+/// Lock every shard of the store at `root`.
+///
+/// # Errors
+///
+/// A root that holds no shard, an entry named like a shard that is not a
+/// plain shard directory, a gap in the numbering, a `LAYOUT` counting other
+/// shards, a shard without its lock file (a missing protection: nothing is
+/// created in its place), a shard another process holds, or any error
+/// listing the root.
+pub fn lock_source(root: &Path) -> io::Result<SourceLocks> {
+    let dir = Dir::open(root)?;
+    let mut ids = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(number) = name.to_str().and_then(|n| n.strip_prefix("shard-")) else {
+            if name.as_encoded_bytes().starts_with(b"shard-") {
+                return Err(refused(root, format!("{} is not a shard's name", name.display())));
+            }
+            continue;
+        };
+        // The one spelling the store writes: no sign, no leading zero.
+        let id = number
+            .parse::<usize>()
+            .ok()
+            .filter(|id| id.to_string() == number)
+            .ok_or_else(|| refused(root, format!("shard-{number} is not a shard's name")))?;
+        if !entry.file_type()?.is_dir() {
+            return Err(refused(root, format!("shard-{id} is not a directory")));
+        }
+        ids.push(id);
+    }
+    if ids.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} holds no shard: it is not a store", root.display()),
+        ));
+    }
+    ids.sort_unstable();
+    if let Some(gap) = ids.iter().enumerate().find(|(i, id)| i != *id) {
+        return Err(refused(root, format!("its shards stop being numbered in order at shard-{}", gap.0)));
+    }
+    // Taken in order and kept in `shards`: a failure returns early and drops
+    // the ones already held, releasing them.
+    let mut shards = Vec::with_capacity(ids.len());
+    for id in ids {
+        let rel = PathBuf::from(format!("shard-{id}")).join(LOCK_FILE);
+        let lock = dir
+            .open_beneath(&rel)
+            .and_then(ExclusiveDirLock::lock_existing)
+            .map_err(|e| {
+                let why = match e.kind() {
+                    io::ErrorKind::NotFound => {
+                        "has no lock file: a store skeg opened always has one, and without it \
+                         nothing keeps a writer out"
+                    }
+                    io::ErrorKind::WouldBlock => "is open by another process",
+                    _ => "cannot be locked",
+                };
+                io::Error::new(e.kind(), format!("shard-{id} of {} {why}: {e}", root.display()))
+            })?;
+        #[cfg(test)]
+        record(root, SourceEvent::Locked(id));
+        shards.push((id, lock));
+    }
+    let locks = SourceLocks {
+        named: root.to_path_buf(),
+        root: dir,
+        shards,
+    };
+    // A store that declares its shard count is held to it; one from before
+    // the manifest declares nothing.
+    match locks.open(Path::new("LAYOUT")) {
+        Ok(mut f) => {
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            let declared = crate::layout_manifest::LayoutManifest::decode(&bytes, root)?
+                .shard_count()
+                .get();
+            if declared != locks.shards.len() {
+                return Err(refused(
+                    root,
+                    format!("its LAYOUT declares {declared} shards and it holds {}", locks.shards.len()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(locks)
+}
+
+impl SourceLocks {
+    /// The shards held, by id.
+    #[must_use]
+    pub fn shards(&self) -> Vec<usize> {
+        self.shards.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// Open the regular file at `rel`, a plain path beneath the source's
+    /// root, for reading.
+    ///
+    /// # Errors
+    ///
+    /// A path that is not relative and plain, a link anywhere on the way,
+    /// anything but a regular file, or the open's own error.
+    pub fn open(&self, rel: &Path) -> io::Result<SourceFile<'_>> {
+        #[cfg(test)]
+        record(&self.named, SourceEvent::Opened(rel.to_path_buf()));
+        let file = self.root.open_beneath(rel).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("{} beneath {}: {e}", rel.display(), self.named.display()),
+            )
+        })?;
+        Ok(SourceFile {
+            file,
+            _locks: PhantomData,
+        })
+    }
+}
+
+/// What a conversion did to its source, in order, for the tests to check
+/// that nothing was opened before the last lock.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SourceEvent {
+    Locked(usize),
+    Opened(PathBuf),
+}
+
+#[cfg(test)]
+pub(crate) static SOURCE_EVENTS: parking_lot::Mutex<Vec<(PathBuf, SourceEvent)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record(root: &Path, event: SourceEvent) {
+    SOURCE_EVENTS.lock().push((root.to_path_buf(), event));
+}
+
+#[cfg(test)]
+pub(crate) fn events_of(root: &Path) -> Vec<SourceEvent> {
+    SOURCE_EVENTS
+        .lock()
+        .iter()
+        .filter(|(r, _)| r == root)
+        .map(|(_, e)| e.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

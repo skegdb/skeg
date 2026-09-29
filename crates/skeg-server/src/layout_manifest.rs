@@ -256,7 +256,7 @@ impl LayoutManifest {
         b
     }
 
-    fn decode(bytes: &[u8], root: &Path) -> io::Result<Self> {
+    pub(crate) fn decode(bytes: &[u8], root: &Path) -> io::Result<Self> {
         let where_ = root.join(FILE);
         // Length first, and exactly: a longer file is not a newer format - the
         // version field is what says the format. Tolerating a tail is how a

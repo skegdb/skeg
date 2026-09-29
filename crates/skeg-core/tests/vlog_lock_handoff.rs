@@ -8,18 +8,58 @@ use std::path::Path;
 use skeg_core::{Durability, VLog, new_shared_disk};
 use skeg_platform::{DirLock, ExclusiveDirLock};
 
-/// Every file under `dir`, with its bytes.
-fn files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+/// One entry of a store as the invariance oracle sees it: a regular file
+/// by its bytes, a link by its target - kept as the bytes the filesystem
+/// holds, never through a lossy display - and never one for the other.
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    File(Vec<u8>),
+    Symlink(Vec<u8>),
+}
+
+/// Every regular file and every symbolic link under `dir`, by path: what
+/// "the store is unchanged" compares. Directories count only through what
+/// they hold (an empty one is not recorded); metadata (times, permissions)
+/// is outside it. Any error reading the tree, or an entry of another kind,
+/// fails the test: an invariance check must not skip what it could not read.
+fn files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Entry> {
+    use std::os::unix::ffi::OsStrExt;
     let mut out = std::collections::BTreeMap::new();
-    for e in std::fs::read_dir(dir).unwrap().flatten() {
-        let p = e.path();
-        if p.is_dir() {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let (p, kind) = (e.path(), e.file_type().unwrap());
+        if kind.is_dir() {
             out.extend(files(&p));
+        } else if kind.is_file() {
+            out.insert(p.clone(), Entry::File(std::fs::read(&p).unwrap()));
+        } else if kind.is_symlink() {
+            let target = std::fs::read_link(&p).unwrap();
+            out.insert(p.clone(), Entry::Symlink(target.as_os_str().as_bytes().to_vec()));
         } else {
-            out.insert(p.clone(), std::fs::read(&p).unwrap());
+            panic!("{} is neither a file, a directory nor a link", p.display());
         }
     }
     out
+}
+
+#[test]
+fn the_oracle_tells_a_file_from_a_link_and_one_target_from_another() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = tempfile::TempDir::new().unwrap();
+    let p = d.path().join("x");
+    std::fs::write(&p, b"-> target").unwrap();
+    let as_file = files(d.path());
+    std::fs::remove_file(&p).unwrap();
+    std::os::unix::fs::symlink("target", &p).unwrap();
+    assert_ne!(files(d.path()), as_file, "a link read as the file that spells it");
+
+    let t = |b: &[u8]| std::ffi::OsStr::from_bytes(b).to_owned();
+    std::fs::remove_file(&p).unwrap();
+    std::os::unix::fs::symlink(t(b"tar\xffget"), &p).unwrap();
+    let one = files(d.path());
+    std::fs::remove_file(&p).unwrap();
+    std::os::unix::fs::symlink(t(b"tar\xfeget"), &p).unwrap();
+    assert_ne!(files(d.path()), one, "two targets that display alike");
 }
 
 async fn store(dir: &Path) {

@@ -72,9 +72,13 @@ fn with_log(dir: &Path, shards: usize, name: &str, log: Option<&[u8]>) {
     }
 }
 
-/// Every file of the store with a digest of its bytes, nothing left out:
-/// the value log's segments and snapshot, the layout, the registries, every
-/// vindex file, every cache.
+/// Every regular file of the store by path with a digest of its bytes,
+/// nothing left out - the value log's segments and snapshot, the layout,
+/// the registries, every vindex file, every cache - and every symbolic link
+/// with its target. Directories count only through what they hold (an empty
+/// one is not recorded); metadata - times, permissions - is outside it. Any
+/// error reading the tree fails the test: an invariance check must not skip
+/// a file it could not read.
 fn every_file(dir: &Path) -> BTreeMap<String, (u64, u64)> {
     use std::hash::Hasher;
     use std::io::Read;
@@ -82,12 +86,23 @@ fn every_file(dir: &Path) -> BTreeMap<String, (u64, u64)> {
     let mut stack = vec![dir.to_path_buf()];
     let mut buf = vec![0u8; 1 << 20];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).unwrap().flatten() {
-            let p = e.path();
-            if p.is_dir() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            let (p, kind) = (e.path(), e.file_type().unwrap());
+            if kind.is_dir() {
                 stack.push(p);
                 continue;
             }
+            if kind.is_symlink() {
+                use std::os::unix::ffi::OsStrExt;
+                let target = std::fs::read_link(&p).unwrap();
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                h.write(target.as_os_str().as_bytes());
+                let key = p.strip_prefix(dir).unwrap().display().to_string();
+                out.insert(key, (u64::MAX, h.finish()));
+                continue;
+            }
+            assert!(kind.is_file(), "{} is neither a file, a directory nor a link", p.display());
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let mut f = std::fs::File::open(&p).unwrap();
             let mut len = 0u64;

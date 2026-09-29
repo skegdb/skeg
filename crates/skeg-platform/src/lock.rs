@@ -126,6 +126,35 @@ impl ExclusiveDirLock {
         })
     }
 
+    /// Take the exclusive lock of a store that already exists, on its lock
+    /// file as the caller opened it - read-only, without creating it, by a
+    /// path the caller trusts. Two system calls on one descriptor: the file
+    /// is opened, then locked; the lock is on that file and no other. A store
+    /// another process holds is refused, not waited for.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::WouldBlock`] for a store another process holds, or
+    /// the error of locking.
+    pub fn lock_existing(file: File) -> io::Result<Self> {
+        // SAFETY: `flock` on a valid fd owned by `file`; LOCK_NB as above. An
+        // exclusive flock does not need the file open for writing.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "store already open by another process",
+                ));
+            }
+            return Err(err);
+        }
+        Ok(Self {
+            lock: DirLock { _file: file },
+        })
+    }
+
     /// The lock, once it is proven to be `dir`'s: the lock file in `dir`,
     /// however `dir` is spelled, is the file this lock holds.
     ///
