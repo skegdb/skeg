@@ -914,15 +914,29 @@ pub fn read_small_bytes(path: &Path) -> io::Result<Vec<u8>> {
 ///
 /// # Errors
 ///
-/// `InvalidData` if the file exceeds `max`; otherwise any IO error from
-/// opening or reading it. `NotFound` is passed through, since an absent file
-/// is often a legitimate state.
+/// `InvalidData` if the file exceeds `max` or is not a regular file;
+/// otherwise any IO error from opening or reading it. `NotFound` is passed
+/// through, since an absent file is often a legitimate state.
 pub fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Non-blocking, then a regular file or nothing: a plain open of a FIFO
+    // waits for a writer, before the bound has anything to refuse. On a
+    // regular file the flag changes nothing.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
     let mut buf = Vec::with_capacity(64);
     // max + 1: reading one byte past the bound is what distinguishes a file
     // that sits exactly at it from one that runs beyond it.
-    File::open(path)?.take(max + 1).read_to_end(&mut buf)?;
+    file.take(max + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -946,7 +960,16 @@ pub fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
 ///
 /// Returns an IO error if the directory cannot be opened or synced.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    let d = File::open(dir)?;
+    sync_dir_fd(&File::open(dir)?)
+}
+
+/// [`sync_dir`] on a directory already open: the one way this crate makes a
+/// directory's entries durable, so two callers cannot drift apart.
+///
+/// # Errors
+///
+/// Returns the sync's error.
+pub fn sync_dir_fd(d: &File) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::io::AsRawFd;
@@ -1417,6 +1440,20 @@ mod tests {
         assert_eq!(file.pread_sync(10, &mut tail).unwrap(), 5);
         assert_eq!(&tail, b"after");
     }
+    /// A FIFO where a small file is expected is refused, not waited on: a
+    /// plain open blocks until something writes to it, and the size bound
+    /// only applies once there is something to read.
+    #[test]
+    fn a_bounded_read_of_a_fifo_is_refused_without_blocking() {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("fifo");
+        let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read_bounded(&p, 64).map_err(|e| e.kind())).unwrap());
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(got, Ok(Err(io::ErrorKind::InvalidData)), "blocked, or read a FIFO as a file");
+    }
 }
 
 /// Measured, not assumed: does `release_page_cache` actually give the pages
@@ -1523,4 +1560,5 @@ mod page_cache_release_tests {
             "advice on a dirty file must not cost data"
         );
     }
+
 }

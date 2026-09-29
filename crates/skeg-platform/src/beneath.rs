@@ -34,6 +34,10 @@ pub struct Stat {
     pub mtime: (i64, u32),
     pub ctime: (i64, u32),
     pub nlink: u64,
+    /// The file's identity - not part of what a digest records, but what
+    /// ties a later open of the name to this `stat`.
+    pub dev: u64,
+    pub ino: u64,
 }
 
 /// What an entry of a directory is, read without following it.
@@ -190,16 +194,14 @@ impl Dir {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    /// Make this directory's entries durable (`fsync` of the directory).
+    /// Make this directory's entries durable, as `sync_dir` does (on macOS a
+    /// full sync to the device, not only to the drive's cache).
     ///
     /// # Errors
     ///
     /// The `fsync` error.
     pub fn sync(&self) -> io::Result<()> {
-        // SAFETY: a valid descriptor.
-        if unsafe { libc::fsync(self.0.as_raw_fd()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        crate::file::sync_dir_fd(&self.0)?;
         #[cfg(any(test, feature = "testing"))]
         sync_log::record(&self.0);
         Ok(())
@@ -350,7 +352,7 @@ impl Dir {
         let file = openat(
             parent,
             last.as_bytes(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
         )?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
@@ -524,6 +526,8 @@ fn stat_at(dir: &File, name: &[u8]) -> io::Result<Stat> {
         mtime: (st.st_mtime as i64, st.st_mtime_nsec as u32),
         ctime: (st.st_ctime as i64, st.st_ctime_nsec as u32),
         nlink: st.st_nlink as u64,
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
     })
 }
 

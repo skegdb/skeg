@@ -265,15 +265,7 @@ fn present(path: &Path) -> io::Result<bool> {
 }
 
 fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(invalid(format!("{} is larger than a manifest", path.display())));
-    }
-    Ok(bytes)
+    skeg_platform::read_bounded(path, MAX_BYTES)
 }
 
 fn encode_declared(d: &Declared) -> io::Result<String> {
@@ -467,5 +459,17 @@ mod tests {
         };
         check_backend(&none, None).unwrap();
         check_backend(&none, Some(read("other auth"))).expect("more protection than declared");
+    }
+
+    /// A `CONVERTED` that is a FIFO is refused, not waited on.
+    #[test]
+    fn a_marker_that_is_a_fifo_is_refused_without_blocking() {
+        let d = tempfile::TempDir::new().unwrap();
+        let fifo = std::process::Command::new("mkfifo").arg(d.path().join(CONVERTED)).status();
+        assert!(fifo.unwrap().success());
+        let root = d.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(gate(&root).is_err()).unwrap());
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "blocked on the FIFO");
     }
 }
