@@ -566,3 +566,150 @@ async fn an_unfinished_drop_does_not_excuse_a_missing_directory() {
     let changed = differences(&untouched, &every_file(d.path()));
     assert!(changed.is_empty(), "a refused open changed {changed:?}");
 }
+
+/// An unfinished CREATE is the open's to undo: whatever a crash left of the
+/// index's files - no directory, an empty delta log - is not a store to
+/// refuse but an index the open removes. A DROP refused on every shard keeps
+/// its index, so a missing directory there is damage, and refused.
+#[tokio::test]
+async fn an_unfinished_create_is_undone_whatever_a_crash_left_of_its_files() {
+    type Left = (&'static str, fn(&Path));
+    let lefts: [Left; 2] = [
+        ("no directory", |d| std::fs::remove_dir_all(d.join("shard-1").join("vindex-docs")).unwrap()),
+        ("an empty delta log", |d| std::fs::write(d.join("shard-1").join("vindex-docs").join("delta.log"), b"").unwrap()),
+    ];
+    for (left, make) in lefts {
+        let d = TempDir::new().unwrap();
+        made(d.path(), SHARDS, "docs").await;
+        crate::catalog_intent::record(d.path(), crate::catalog_intent::Op::Create, "docs").unwrap();
+        make(d.path());
+        let s = ShardSet::open(d.path(), SHARDS).unwrap_or_else(|e| panic!("{left}: {e}"));
+        s.shutdown().await.unwrap();
+        for shard in 0..SHARDS {
+            let names: Vec<String> =
+                read_registry(&d.path().join(format!("shard-{shard}"))).unwrap().into_iter().map(|e| e.name).collect();
+            assert!(!names.contains(&"docs".to_owned()), "{left}: shard {shard} still names it");
+        }
+    }
+}
+
+/// A shard directory that is a link - a shard on another disk - is a shard
+/// like any other: locked before the store is judged, judged like the rest.
+/// A legacy registry behind the link refuses the store; a healthy one opens
+/// as it did, with the linked shard held from before the preflight.
+#[tokio::test]
+async fn a_linked_shard_is_locked_and_judged_like_the_others() {
+    let elsewhere = TempDir::new().unwrap();
+    let link = |root: &Path| {
+        let moved = elsewhere.path().join(format!("shard-1-of-{}", root.file_name().unwrap().to_string_lossy()));
+        std::fs::rename(root.join("shard-1"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, root.join("shard-1")).unwrap();
+    };
+
+    let d = TempDir::new().unwrap();
+    made(d.path(), SHARDS, "docs").await;
+    link(d.path());
+    without_generations(d.path(), SHARDS, "docs");
+    std::fs::remove_file(d.path().join("LAYOUT")).unwrap();
+    // Only shard-1's registry is legacy: shard-0's is put back.
+    let entries = read_registry(&d.path().join("shard-0")).unwrap();
+    let rows: Vec<(&str, usize, u8, super::IndexGeneration)> = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.dim, e.kind.unwrap_or(0), super::IndexGeneration::new(7)))
+        .collect();
+    write_registry(&d.path().join("shard-0"), &rows).unwrap();
+    let untouched = every_file(elsewhere.path());
+    let root_before = every_file(d.path());
+    let Err(e) = ShardSet::open(d.path(), SHARDS) else {
+        panic!("a legacy registry behind a linked shard opened for writing");
+    };
+    assert!(names_the_conversion(&e.to_string()), "{e}");
+    assert_eq!(differences(&untouched, &every_file(elsewhere.path())), Vec::<String>::new());
+    assert_eq!(differences(&root_before, &every_file(d.path())), Vec::<String>::new(), "LAYOUT or anything else written");
+
+    let d = TempDir::new().unwrap();
+    made(d.path(), SHARDS, "docs").await;
+    link(d.path());
+    let seen: std::sync::Arc<parking_lot::Mutex<Option<String>>> = Default::default();
+    let (shard1, record) = (d.path().join("shard-1"), seen.clone());
+    super::OPEN_PROBES.lock().push((
+        d.path().to_path_buf(),
+        Box::new(move || {
+            let r = skeg_platform::DirLock::acquire_exclusive(&shard1);
+            *record.lock() = Some(r.map_or_else(|e| format!("{:?}", e.kind()), |_| "taken".into()));
+        }),
+    ));
+    let s = ShardSet::open(d.path(), SHARDS).expect("a healthy store with a linked shard opens");
+    assert_eq!(s.vget("docs", 1).await.unwrap(), Some(v(1)));
+    s.shutdown().await.unwrap();
+    assert_eq!(seen.lock().as_deref(), Some("WouldBlock"), "the linked shard was not held from the preflight");
+}
+
+/// A conversion's destination is refused before the open takes any lock:
+/// locking creates a shard's missing lock file, and an unconcluded
+/// destination is not a store for the open to write into.
+#[tokio::test]
+async fn an_unconcluded_destination_gets_no_lock_file() {
+    let d = TempDir::new().unwrap();
+    std::fs::create_dir(d.path().join("shard-0")).unwrap();
+    std::fs::write(d.path().join(crate::conversion_marker::CONVERTING), b"").unwrap();
+    let untouched = every_file(d.path());
+    let Err(e) = ShardSet::open(d.path(), 1) else {
+        panic!("an unconcluded destination opened");
+    };
+    assert!(e.to_string().contains("did not conclude"), "{e}");
+    assert_eq!(differences(&untouched, &every_file(d.path())), Vec::<String>::new(), "a lock file was made");
+}
+
+// ── A catalogue that went missing ──────────────────────────────────────────
+
+/// A shard whose registry is gone still holds its indexes' directories and
+/// their payload blobs. An open that cannot see the registry cannot tell
+/// those blobs are owned, and must not collect them: put the registry back
+/// and every payload is still there - whether the open was refused or not.
+#[tokio::test]
+#[ignore = "open: a shard without its registry collects every payload blob at a writable open"]
+async fn an_open_without_the_registry_collects_no_payload() {
+    let d = TempDir::new().unwrap();
+    made(d.path(), SHARDS, "docs").await;
+    let held = |dir: &Path| {
+        let dir = dir.to_path_buf();
+        async move {
+            let s = ShardSet::open(&dir, SHARDS).unwrap();
+            let n = s.payload_blobs_held(0, "docs").await.unwrap();
+            s.shutdown().await.unwrap();
+            n
+        }
+    };
+    let before = held(d.path()).await;
+    assert_eq!(before, 40, "fixture: one blob per row written with a payload");
+    let registry = |shard: usize| d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY);
+    for shard in 0..SHARDS {
+        std::fs::rename(registry(shard), registry(shard).with_extension("aside")).unwrap();
+    }
+    if let Ok(s) = ShardSet::open(d.path(), SHARDS) {
+        s.shutdown().await.unwrap();
+    }
+    for shard in 0..SHARDS {
+        std::fs::rename(registry(shard).with_extension("aside"), registry(shard)).unwrap();
+    }
+    assert_eq!(held(d.path()).await, before, "payloads collected by an open that could not see their index");
+}
+
+/// A drop refused on every shard leaves its index, and the open keeps it: its
+/// files are judged like any other's. The preflight counts the shards on disk
+/// and the open the store's; a directory beyond them would tell the two
+/// apart, and the store is refused over it before anything is written.
+#[tokio::test]
+async fn a_settled_drop_is_judged_whatever_lies_beyond_the_shards() {
+    let d = TempDir::new().unwrap();
+    made(d.path(), SHARDS, "docs").await;
+    std::fs::create_dir(d.path().join(format!("shard-{SHARDS}"))).unwrap();
+    crate::catalog_intent::record(d.path(), crate::catalog_intent::Op::Drop, "docs").unwrap();
+    std::fs::remove_dir_all(d.path().join("shard-1").join("vindex-docs")).unwrap();
+    let before = every_file(d.path());
+    let Err(_) = ShardSet::open(d.path(), SHARDS) else {
+        panic!("a kept index without its directory opened");
+    };
+    assert_eq!(differences(&before, &every_file(d.path())), Vec::<String>::new(), "written before refusing");
+}

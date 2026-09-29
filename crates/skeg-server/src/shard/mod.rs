@@ -4833,6 +4833,7 @@ async fn join_shard_workers(
 /// briefly, as the value log does; a store open elsewhere is refused.
 fn lock_existing_shards(
     base_dir: &Path,
+    n_shards: usize,
 ) -> std::io::Result<HashMap<usize, skeg_platform::ExclusiveDirLock>> {
     const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
     const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
@@ -4844,15 +4845,26 @@ fn lock_existing_shards(
     };
     for entry in entries {
         let entry = entry?;
-        let Some(id) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.strip_prefix("shard-"))
-            .and_then(|n| n.parse::<usize>().ok())
-        else {
+        let name = entry.file_name();
+        let Some(number) = name.to_str().and_then(|n| n.strip_prefix("shard-")) else {
             continue;
         };
-        if !entry.file_type()?.is_dir() {
+        // The one spelling the layout accepts; another would map two
+        // directories to one shard, and one of their locks would be lost.
+        let Some(id) = number.parse::<usize>().ok().filter(|id| id.to_string() == number) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} is not the canonical name of a shard", entry.path().display()),
+            ));
+        };
+        // Not one of this store's shards: nothing is written into it, and
+        // the layout check refuses the store over it.
+        if id >= n_shards {
+            continue;
+        }
+        // Followed if a link, as the layout check and the shard's own open
+        // follow it: a shard on another disk is locked like the others.
+        if !std::fs::metadata(entry.path())?.is_dir() {
             continue;
         }
         let deadline = std::time::Instant::now() + LOCK_WAIT;
@@ -5070,14 +5082,15 @@ impl ShardSet {
         // saw is what the shards open, and a store held elsewhere is refused
         // before the layout or anything else is written. All or none: a
         // lock that cannot be had releases the ones already taken.
+        // A conversion's destination first, in every mode, and before any
+        // lock (taking one creates a shard's missing lock file): one that did
+        // not conclude is not a store at all, and nothing is written into it.
+        let conversion = crate::conversion_marker::gate(base_dir)?;
         let mut locks = if read_only {
             HashMap::new()
         } else {
-            lock_existing_shards(base_dir)?
+            lock_existing_shards(base_dir, n_shards)?
         };
-        // A conversion's destination first, in every mode: one that did not
-        // conclude is not a store at all, whatever else its files say.
-        let conversion = crate::conversion_marker::gate(base_dir)?;
         if !read_only {
             recovery::refuse_stores_needing_conversion(base_dir)?;
         }
@@ -5235,8 +5248,9 @@ impl ShardSet {
         let mut reports: Vec<ShardReady> = Vec::with_capacity(n_shards);
         for _ in 0..n_shards {
             // Each shard signals exactly once: `Ok` when queryable, `Err` when
-            // its store could not be opened. recover_vindexes never panics (bad
-            // indexes are logged and skipped), so this always gets its n signals.
+            // its store could not be opened. recover_vindexes never panics (an
+            // index that will not open fails the shard's open, reported as
+            // `Err`), so this always gets its n signals.
             // A hard panic before signalling (e.g. OOM) drops the sender and
             // yields a recv error, which we treat as a failed shard.
             match ready_rx.recv() {

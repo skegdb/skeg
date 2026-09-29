@@ -105,7 +105,11 @@ fn nothing_is_followed_and_nothing_but_a_file_is_opened() {
         let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
         panic!("the digest opened the FIFO and waited on it");
     };
-    assert_eq!(special, vec![std::path::PathBuf::from("shard-0/fifo")], "the FIFO, reported");
+    assert_eq!(
+        special,
+        vec![std::path::PathBuf::from("shard-0/fifo"), std::path::PathBuf::from("shard-0/out")],
+        "the FIFO and the link, reported"
+    );
     std::fs::write(outside.path().join("f"), b"2").unwrap();
     std::fs::write(outside.path().join("g"), b"3").unwrap();
     assert_eq!(locks.digest(None).unwrap().sha256, before, "the link was followed");
@@ -305,4 +309,125 @@ fn a_listing_that_cannot_be_written_is_an_error() {
         let mut w = FailsAfter(n);
         assert!(locks.digest(Some(&mut w)).is_err(), "a write failing after {n} bytes went unreported");
     }
+}
+
+/// Metadata and bytes come from one file: a file replaced by another between
+/// its stat and its open is an error, never one's metadata with the other's
+/// bytes.
+#[test]
+fn a_file_replaced_between_stat_and_open_is_an_error() {
+    let d = source();
+    std::fs::write(d.path().join("shard-0/f"), b"first").unwrap();
+    let locks = lock_source(d.path()).unwrap();
+    let f = d.path().join("shard-0/f");
+    let armed = crate::convert::digest::arm_between_stat_and_open(
+        d.path(),
+        std::path::Path::new("shard-0/f"),
+        move || {
+            let tmp = f.with_extension("new");
+            std::fs::write(&tmp, b"second").unwrap();
+            std::fs::rename(&tmp, &f).unwrap();
+        },
+    );
+    assert!(locks.digest(None).is_err(), "one file's metadata with another's bytes");
+    assert!(!armed.is_armed(), "the replacement happened in this walk");
+}
+
+#[test]
+fn a_probe_armed_for_one_source_is_left_to_it() {
+    let (a, b) = (source(), source());
+    for d in [&a, &b] {
+        std::fs::write(d.path().join("shard-0/f"), b"x").unwrap();
+    }
+    let armed = crate::convert::digest::arm_between_stat_and_open(a.path(), std::path::Path::new("shard-0/f"), || {});
+    lock_source(b.path()).unwrap().digest(None).unwrap();
+    assert!(armed.is_armed(), "another source with the same file took the probe");
+    lock_source(a.path()).unwrap().digest(None).unwrap();
+    assert!(!armed.is_armed(), "its own source ran it");
+}
+
+/// Two listings of one source name every entry that differs, by path, with
+/// how: here a file rewritten, one added, one removed - and their directory,
+/// whose metadata the adding and removing changed.
+#[test]
+fn two_listings_name_what_differs() {
+    use crate::convert::{Change, differences};
+    let d = source();
+    let s = d.path().join("shard-0");
+    std::fs::write(s.join("a"), b"one").unwrap();
+    std::fs::write(s.join("gone"), b"x").unwrap();
+    let locks = lock_source(d.path()).unwrap();
+    let first = listing(&locks);
+    assert_eq!(differences(&first, &first).unwrap(), Vec::new(), "a listing against itself");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(s.join("a"), b"two").unwrap();
+    std::fs::remove_file(s.join("gone")).unwrap();
+    std::fs::write(s.join("new"), b"y").unwrap();
+    let second = listing(&locks);
+    let p = |n: &str| std::path::PathBuf::from(n);
+    assert_eq!(
+        differences(&first, &second).unwrap(),
+        vec![
+            (p("shard-0"), Change::Modified),
+            (p("shard-0/a"), Change::Modified),
+            (p("shard-0/gone"), Change::Removed),
+            (p("shard-0/new"), Change::Added),
+        ]
+    );
+}
+
+/// A listing that is not a whole version-1 listing is an error, never "no
+/// difference".
+#[test]
+fn a_listing_that_is_not_whole_is_refused() {
+    use crate::convert::differences;
+    let d = source();
+    let locks = lock_source(d.path()).unwrap();
+    let whole = listing(&locks);
+    for (what, bad) in [
+        ("cut short", whole[..whole.len() - 1].to_vec()),
+        ("another version", [&b"SKDG"[..], &2u32.to_le_bytes(), &whole[8..]].concat()),
+        ("not a listing", b"hello".to_vec()),
+    ] {
+        assert!(differences(&whole, &bad).is_err(), "{what}");
+        assert!(differences(&bad, &whole).is_err(), "{what}");
+    }
+}
+
+/// A sparse file - a preallocated segment - is hashed as the bytes it reads
+/// as, holes as zeros, and its holes are not read.
+#[test]
+fn a_sparse_file_is_hashed_whole_and_its_holes_are_not_read() {
+    use sha2::Digest as _;
+    use std::os::unix::fs::FileExt;
+    const MB: u64 = 1 << 20;
+    let d = source();
+    let p = d.path().join("shard-0/segment");
+    let f = std::fs::File::create(&p).unwrap();
+    f.set_len(64 * MB).unwrap();
+    f.write_all_at(b"head", 0).unwrap();
+    f.write_all_at(b"middle", 30 * MB).unwrap();
+    drop(f);
+    let covered = {
+        let f = std::fs::File::open(&p).unwrap();
+        let (mut at, mut covered) = (0, 0);
+        while let Some((s, e)) = skeg_platform::next_data(&f, at).unwrap() {
+            let e = e.min(64 * MB);
+            covered += e - s;
+            if e >= 64 * MB {
+                break;
+            }
+            at = e;
+        }
+        covered
+    };
+    assert!(covered < 8 * MB, "fixture: the filesystem reports no holes");
+    let logical = std::fs::read(&p).unwrap();
+    let record = [&(logical.len() as u64).to_le_bytes()[..], &sha2::Sha256::digest(&logical)[..]].concat();
+    let locks = lock_source(d.path()).unwrap();
+    crate::convert::digest::BYTES_READ.with(|b| b.set(0));
+    let out = listing(&locks);
+    let read = crate::convert::digest::BYTES_READ.with(std::cell::Cell::get);
+    assert!(out.windows(record.len()).any(|w| w == record), "the listing does not hold the file's length and SHA-256");
+    assert!(read <= covered, "{read} bytes read for {covered} bytes of data");
 }

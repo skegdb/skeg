@@ -63,3 +63,22 @@ fn a_path_that_is_not_utf8_is_reported_on() {
     assert_eq!(o.status.code(), Some(1), "{err}");
     assert!(err.contains("stopped at: lock"), "{err}");
 }
+
+/// A source and a destination whose names are not UTF-8 go all the way: the
+/// run reaches the conversion, and the marker is at the destination's exact
+/// bytes. (APFS refuses such names; this runs where they exist.)
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_are_not_utf8_go_all_the_way() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = tempfile::TempDir::new().unwrap();
+    let src = out.path().join(std::ffi::OsStr::from_bytes(b"src-\xff"));
+    small_source(&src);
+    let dst = out.path().join(std::ffi::OsStr::from_bytes(b"dst-\xfe"));
+    let o = Command::new(env!("CARGO_BIN_EXE_skeg")).arg("convert").arg("--from").arg(&src).arg("--to").arg(&dst).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("stopped at: convert"), "{err}");
+    assert!(err.contains("source: unchanged"), "{err}");
+    assert!(dst.join("CONVERTING").is_file());
+}

@@ -949,6 +949,38 @@ pub fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// The first region of `file` at or after `from` that may hold data, as
+/// `(start, end)` with `end` exclusive; `None` when nothing but a hole is
+/// left. Whatever lies between `from` and `start` reads as zeros.
+///
+/// A filesystem that cannot tell holes from data answers with the whole
+/// rest, `(from, u64::MAX)`: every byte is then data, read as before. The
+/// file's offset moves; positioned reads are not affected.
+///
+/// # Errors
+///
+/// Any error `lseek` reports but "no data past here" and "not supported".
+pub fn next_data(file: &File, from: u64) -> io::Result<Option<(u64, u64)>> {
+    let fd = file.as_raw_fd();
+    let at = libc::off_t::try_from(from).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset past off_t"))?;
+    // SAFETY: `fd` is open for the life of `file`; lseek reads no memory.
+    let start = unsafe { libc::lseek(fd, at, libc::SEEK_DATA) };
+    if start < 0 {
+        let e = io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::ENXIO) => Ok(None),
+            Some(libc::EINVAL | libc::ENOTSUP) => Ok(Some((from, u64::MAX))),
+            _ => Err(e),
+        };
+    }
+    // SAFETY: as above.
+    let end = unsafe { libc::lseek(fd, start, libc::SEEK_HOLE) };
+    if end < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some((start as u64, end as u64)))
+}
+
 /// fsync a directory so a newly created or renamed entry within it survives
 /// power loss. Syncing a *file* does not persist its directory entry on ext4
 /// (data=ordered) or APFS, so a segment created during rotation - or a
@@ -1453,6 +1485,34 @@ mod tests {
         std::thread::spawn(move || tx.send(read_bounded(&p, 64).map_err(|e| e.kind())).unwrap());
         let got = rx.recv_timeout(std::time::Duration::from_secs(10));
         assert_eq!(got, Ok(Err(io::ErrorKind::InvalidData)), "blocked, or read a FIFO as a file");
+    }
+
+    /// The data regions of a sparse file, holes skipped: every byte written
+    /// lies in one, and the space between is reported as none.
+    #[test]
+    fn next_data_skips_the_holes_of_a_sparse_file() {
+        use std::os::unix::fs::FileExt;
+        const MB: u64 = 1 << 20;
+        let d = TempDir::new().unwrap();
+        let f = File::options().read(true).write(true).create(true).truncate(true).open(d.path().join("s")).unwrap();
+        f.set_len(8 * MB).unwrap();
+        f.write_all_at(b"x", 2 * MB).unwrap();
+        f.write_all_at(b"y", 6 * MB).unwrap();
+        let mut regions = Vec::new();
+        let mut at = 0;
+        while let Some((start, end)) = next_data(&f, at).unwrap() {
+            let end = end.min(8 * MB);
+            regions.push((start, end));
+            if end >= 8 * MB {
+                break;
+            }
+            at = end;
+        }
+        for written in [2 * MB, 6 * MB] {
+            assert!(regions.iter().any(|&(s, e)| s <= written && written < e), "{written} not in {regions:?}");
+        }
+        let covered: u64 = regions.iter().map(|(s, e)| e - s).sum();
+        assert!(covered < 8 * MB, "no hole reported: {regions:?}");
     }
 }
 

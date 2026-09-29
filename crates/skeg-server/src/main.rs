@@ -203,22 +203,40 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
         match &report.source {
             skeg_server::convert::SourceCheck::NotTaken => "not verified (never digested)".to_owned(),
             skeg_server::convert::SourceCheck::Unchanged => "unchanged".to_owned(),
-            skeg_server::convert::SourceCheck::Changed =>
-                "CHANGED while it was held: the second digest differs from the first".to_owned(),
+            skeg_server::convert::SourceCheck::Changed(changed) => format!(
+                "CHANGED while it was held: the second digest differs from the first, in {}",
+                changed
+                    .iter()
+                    .map(|(p, c)| format!("{} ({})", p.display(), match c {
+                        skeg_server::convert::Change::Added => "added",
+                        skeg_server::convert::Change::Removed => "removed",
+                        skeg_server::convert::Change::Modified => "modified",
+                    }))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             skeg_server::convert::SourceCheck::Unverified(e) => format!("not verified: {e}"),
         }
     );
     match &report.destination {
         skeg_server::convert::DestinationState::None => eprintln!("destination: none created"),
-        skeg_server::convert::DestinationState::HiddenLeft(p) => eprintln!(
-            "destination: none at the final path; a hidden directory was left behind: {}",
-            p.display()
+        skeg_server::convert::DestinationState::HiddenLeft { path, marked } => eprintln!(
+            "destination: none at the final path; a hidden directory was left behind: {}{}",
+            path.display(),
+            if *marked { " (marked CONVERTING)" } else { " (NOT known to be marked CONVERTING: remove it by hand)" }
         ),
         skeg_server::convert::DestinationState::Marked { path, certified } => eprintln!(
             "destination: {} - left marked CONVERTING; no server opens it{}",
             path.display(),
             if *certified { "" } else { " (its publication was not made durable)" }
         ),
+    }
+    if report.listings.is_empty() {
+        eprintln!("source listings: not kept");
+    } else {
+        for p in &report.listings {
+            eprintln!("source listing: {}", p.display());
+        }
     }
     1
 }

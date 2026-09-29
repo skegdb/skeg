@@ -14,10 +14,10 @@
 //!   a gap in the numbering, a count other than the store's `LAYOUT`
 //!   declares - refuses the source. A skipped shard would be a shard nobody
 //!   locked.
-//! - **One way in.** [`SourceLocks::open`] is the only way the conversion
-//!   opens a file of the source: read-only, a regular file, by a plain path
-//!   beneath the source's root, walked one component at a time with no link
-//!   followed anywhere on the way.
+//! - **Anchored reads only.** A file of the source is opened read-only, as a
+//!   regular file, beneath the source's root, one component at a time with no
+//!   link followed anywhere on the way: by path through [`SourceLocks::open`],
+//!   or by the digest's walk through the same `skeg_platform::Dir` opens.
 //!
 //! A file read cannot outlive the locks it was opened under. Read while they
 //! are held:
@@ -274,9 +274,9 @@ mod destination;
 mod digest;
 mod run;
 
-pub use destination::{Destination, DestinationError, Reached, create_destination};
-pub use digest::SourceDigest;
-pub use run::{DestinationState, Phase, Report, SourceCheck, run};
+pub use destination::{Destination, DestinationError, Reached, check_destination, create_destination};
+pub use digest::{Change, SourceDigest, differences};
+pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, Phase, Report, SourceCheck, run};
 
 #[cfg(test)]
 mod tests;

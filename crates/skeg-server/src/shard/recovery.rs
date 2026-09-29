@@ -26,17 +26,19 @@ use super::{
 /// A registered index is judged by its registry entry first: a legacy one is
 /// refused whatever its files look like. One whose directory is missing, or
 /// cannot be examined, is refused too, here and not at recovery - by then
-/// other shards have written. No crash leaves that state (a create writes
-/// the directory before the registry, a drop removes the entry before the
-/// files), so it is damage, and an unfinished catalogue operation does not
-/// excuse it. Every error reading what the check reads is the open's error,
-/// never "absent".
+/// other shards have written - unless the open is about to remove it: an
+/// unfinished CREATE is always undone, and an unfinished DROP is finished
+/// unless every shard still lists the index (a drop refused everywhere,
+/// whose index stays). A crash can leave such an index's files in any state,
+/// and they are not the store's to be judged by. Every error reading what
+/// the check reads is the open's error, never "absent".
 pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Result<()> {
     let shards = match std::fs::read_dir(base_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    let intents = crate::catalog_intent::pending(base_dir)?;
     let refuse = |name: &str| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -47,6 +49,7 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
             ),
         )
     };
+    let mut registries = Vec::new();
     for shard in shards {
         let shard = shard?;
         let is_shard = shard
@@ -54,15 +57,30 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
             .to_str()
             .and_then(|n| n.strip_prefix("shard-"))
             .is_some_and(|n| n.parse::<usize>().is_ok());
-        // Not following links: a shard is a directory of the store, and the
-        // layout check refuses anything else by that name.
-        if !is_shard || !shard.file_type()?.is_dir() {
+        // Followed if a link, as the layout check and the shard's own open
+        // follow it: a shard on another disk is still a shard to judge.
+        if !is_shard || !std::fs::metadata(shard.path())?.is_dir() {
             continue;
         }
         let sdir = shard.path();
-        for entry in read_registry(&sdir)? {
+        registries.push((read_registry(&sdir)?, sdir));
+    }
+    // What the open will remove, decided as the open decides it.
+    let removed = |name: &str| {
+        intents.iter().any(|(op, n)| {
+            n == name
+                && (*op == crate::catalog_intent::Op::Create
+                    || registries.iter().filter(|(r, _)| r.iter().any(|e| e.name == name)).count()
+                        < registries.len())
+        })
+    };
+    for (entries, sdir) in &registries {
+        for entry in entries.clone() {
             if entry.generation.is_legacy() {
                 return Err(refuse(&entry.name));
+            }
+            if removed(&entry.name) {
+                continue;
             }
             let vdir = sdir.join(format!("vindex-{}", entry.name));
             match std::fs::symlink_metadata(&vdir) {

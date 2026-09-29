@@ -64,37 +64,42 @@ impl LimitsStore {
         self.by_tenant.get(&tenant).copied().unwrap_or((None, None))
     }
 
-    /// Set `tenant`'s limits and persist atomically.
+    /// Set `tenant`'s limits and persist atomically. Applied only once
+    /// saved: on an error the limits in force are unchanged.
     ///
     /// # Errors
     ///
     /// Returns an IO error if the file cannot be written.
     pub fn set(&mut self, tenant: [u8; 16], limits: Limits) -> io::Result<()> {
-        self.by_tenant.insert(tenant, limits);
-        self.persist()
+        let mut next = self.by_tenant.clone();
+        next.insert(tenant, limits);
+        self.commit(next)
     }
 
     /// Drop `tenant`'s limits and persist. A no-op (still persists) if the
-    /// tenant had no entry.
+    /// tenant had no entry. Applied only once saved, like [`set`](Self::set).
     ///
     /// # Errors
     ///
     /// Returns an IO error if the file cannot be written.
     pub fn remove(&mut self, tenant: [u8; 16]) -> io::Result<()> {
-        self.by_tenant.remove(&tenant);
-        self.persist()
+        let mut next = self.by_tenant.clone();
+        next.remove(&tenant);
+        self.commit(next)
     }
 
-    /// Write the whole table out atomically (tmp + rename).
-    fn persist(&self) -> io::Result<()> {
-        let body: String = self
-            .by_tenant
+    /// Write `next` out atomically (tmp + rename), then make it the table in
+    /// force. The rename is the commit: nothing changes in memory before it.
+    fn commit(&mut self, next: HashMap<[u8; 16], Limits>) -> io::Result<()> {
+        let body: String = next
             .iter()
             .map(|(t, (mv, md))| format!("{} {} {}\n", u128::from_le_bytes(*t), opt(*mv), opt(*md)))
             .collect();
         let tmp = self.path.with_extension("quotas.tmp");
         std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &self.path)
+        std::fs::rename(&tmp, &self.path)?;
+        self.by_tenant = next;
+        Ok(())
     }
 }
 
@@ -174,5 +179,24 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let s = LimitsStore::open_identified(dir.path().join("nope.quotas")).unwrap().0;
         assert_eq!(s.get([1u8; 16]), (None, None));
+    }
+
+    /// A change that could not be saved is not applied: the limits in force
+    /// stay the ones on disk, which a restart would load anyway.
+    #[test]
+    fn a_change_that_cannot_be_saved_is_not_applied() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("auth.kdb.quotas");
+        let t = 7u128.to_le_bytes();
+        let mut store = LimitsStore::open_identified(&p).unwrap().0;
+        store.set(t, (Some(10), Some(100))).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let set = store.set(t, (None, None));
+        let removed = store.remove(t);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(set.is_err() && removed.is_err(), "fixture: the saves fail");
+        assert_eq!(store.get(t), (Some(10), Some(100)), "limits lifted in memory by a change not saved");
+        assert_eq!(LimitsStore::open_identified(&p).unwrap().0.get(t), (Some(10), Some(100)));
     }
 }

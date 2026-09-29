@@ -460,3 +460,41 @@ async fn writes_then_a_reopen_between_two_sweeps_are_not_quiet() {
     assert!(sweeps_to_empty(&mut s, &arc, SETTLE_SWEEPS).await.is_some());
     all_there(&arc, 0..300);
 }
+
+/// Rows written and deleted again - a queue's ids - leave the delta empty and
+/// a record for each write in the WAL, plus a tombstone per id that masks
+/// nothing. Whatever the maintenance does with them, it must not let them
+/// pile up for ever: the WAL is what every reopen replays.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "open: with the delta empty no rung is due, so the WAL and the tombstones of deleted rows grow without bound"]
+async fn transient_rows_do_not_pile_up_in_the_wal() {
+    let dir = TempDir::new().unwrap();
+    let (set, arc) = store(dir.path(), "queue");
+    let mut s = Sweeper { set, dir: dir.path().to_path_buf(), prev: HashMap::new() };
+    let batch = 256u64;
+    let rounds = 4 * FLUSH_ROWS as u64 / batch;
+    for r in 0..rounds {
+        let ids = r * batch..(r + 1) * batch;
+        write(&arc, ids.clone());
+        {
+            let mut g = arc.write();
+            let VectorBackend::Disk(i) = &mut g.backend else { unreachable!() };
+            for id in ids {
+                assert!(i.delete(id).unwrap());
+            }
+        }
+        s.sweep().await;
+    }
+    for _ in 0..SETTLE_SWEEPS {
+        s.sweep().await;
+    }
+    let g = arc.read();
+    assert_eq!(g.backend.delta_len(), 0, "fixture: nothing live");
+    assert!(
+        g.backend.wal_records() <= FLUSH_ROWS,
+        "{} WAL records and {} tombstones kept for {} rows that no longer exist",
+        g.backend.wal_records(),
+        g.backend.tombstone_count(),
+        rounds * batch
+    );
+}

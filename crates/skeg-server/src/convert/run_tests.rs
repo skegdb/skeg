@@ -125,13 +125,14 @@ fn a_failed_phase_stops_the_ones_that_depend_on_it() {
     assert_eq!(r.source, SourceCheck::Unchanged, "{r:?}");
     assert!(!dst.exists(), "a destination for a source that cannot be converted");
 
-    // Destination: inside the source.
+    // Destination: inside the source - refused before the source is read,
+    // so there is no digest to verify against.
     let d = small_source();
     let src = d.path().to_path_buf();
     let dst = src.join("converted");
     let r = run(&src, &dst);
     assert_eq!(r.stopped.0, Phase::Destination, "{r:?}");
-    assert_eq!(r.source, SourceCheck::Unchanged, "{r:?}");
+    assert_eq!(r.source, SourceCheck::NotTaken, "{r:?}");
     assert!(!dst.exists());
 }
 
@@ -154,7 +155,37 @@ fn a_source_changed_while_held_is_reported() {
         }),
     ));
     let r = run(&src, &dst);
-    assert_eq!(r.source, SourceCheck::Changed, "{r:?}");
+    let changed = vec![(PathBuf::from("shard-0/vindexes.registry"), crate::convert::Change::Modified)];
+    assert_eq!(r.source, SourceCheck::Changed(changed.clone()), "{r:?}");
+    // The listings kept are the two compared: they tell the same difference.
+    let (first, second) = (std::fs::read(dst.join(LISTING_FIRST)).unwrap(), std::fs::read(dst.join(LISTING_SECOND)).unwrap());
+    assert_eq!(crate::convert::differences(&first, &second).unwrap(), changed);
+}
+
+/// A run that made its destination keeps both listings of the source in it:
+/// what each digest hashed, so a difference can be looked at after the run.
+#[test]
+fn a_run_keeps_both_listings_in_its_destination() {
+    use sha2::Digest as _;
+    let d = small_source();
+    let out = tempfile::TempDir::new().unwrap();
+    let dst = out.path().join("converted");
+    let r = run(d.path(), &dst);
+    assert_eq!(r.source, SourceCheck::Unchanged, "{r:?}");
+    let kept = vec![dst.join(LISTING_FIRST), dst.join(LISTING_SECOND)];
+    assert_eq!(r.listings, kept, "{r:?}");
+    let digest = crate::convert::lock_source(d.path()).unwrap().digest(None).unwrap().sha256;
+    for p in &kept {
+        let bytes = std::fs::read(p).unwrap();
+        assert_eq!(<[u8; 32]>::from(sha2::Sha256::digest(&bytes)), digest, "{} is not what the digest hashed", p.display());
+    }
+
+    // No destination of its own: nothing kept, and the report says so.
+    let d = small_source();
+    let dst = out.path().join("uncertified");
+    crate::convert::destination::FAIL_SYNC.lock().push((dst.clone(), crate::convert::destination::DestEvent::ParentSynced));
+    let r = run(d.path(), &dst);
+    assert!(r.listings.is_empty(), "{r:?}");
 }
 
 /// What a failed creation left is reported from what it did: published and
@@ -211,10 +242,44 @@ fn a_failed_destination_is_reported_as_far_as_it_got() {
         ));
         let r = run(d.path(), &dst);
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let DestinationState::HiddenLeft(left) = &r.destination else {
+        let DestinationState::HiddenLeft { path: left, marked: true } = &r.destination else {
             panic!("the hidden directory left is not reported: {r:?}");
         };
         assert!(left.starts_with(&sub) && left.is_dir(), "{}", left.display());
+        assert!(left.join(CONVERTING).is_file(), "the directory left behind is not marked");
         assert!(!dst.exists());
     }
+}
+
+/// A store never writes a link: one in the source is foreign content, and
+/// refused before anything is written - wherever it points.
+#[test]
+fn a_link_in_the_source_is_refused() {
+    let out = tempfile::TempDir::new().unwrap();
+    for (what, target) in [("out of the source", "/etc"), ("inside it", "vindexes.registry")] {
+        let d = small_source();
+        std::os::unix::fs::symlink(target, d.path().join("shard-0/l")).unwrap();
+        let dst = out.path().join(format!("converted-{}", what.replace(' ', "-")));
+        let r = run(d.path(), &dst);
+        assert_eq!(r.stopped.0, Phase::Special, "{what}: {r:?}");
+        assert!(r.stopped.1.contains("shard-0/l"), "{what}: {r:?}");
+        assert!(!dst.exists(), "{what}");
+    }
+}
+
+/// A destination that cannot be one is refused before the source is read:
+/// no file of it opened but the layout the locking checks, however large its
+/// digest would have been.
+#[test]
+fn a_destination_that_cannot_be_is_refused_before_reading() {
+    let d = small_source();
+    let dst = d.path().join("converted");
+    let r = run(d.path(), &dst);
+    assert_eq!(r.stopped.0, Phase::Destination, "{r:?}");
+    let opened: Vec<_> = crate::convert::events_of(d.path())
+        .into_iter()
+        .filter(|e| matches!(e, crate::convert::SourceEvent::Opened(p) if p.as_os_str() != "LAYOUT"))
+        .collect();
+    assert!(opened.is_empty(), "read before refusing: {opened:?}");
+    assert_eq!(r.source, SourceCheck::NotTaken, "nothing digested");
 }

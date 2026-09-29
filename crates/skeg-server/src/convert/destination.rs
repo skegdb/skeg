@@ -56,6 +56,7 @@ pub(crate) enum Stage {
     TempMade,
     MarkerWritten,
     Renamed,
+    Remark,
 }
 
 #[cfg(test)]
@@ -140,8 +141,10 @@ pub enum Reached {
     /// Nothing of it is left: no hidden directory, nothing at the final path.
     Nothing,
     /// Nothing at the final path, but the hidden directory could not be
-    /// removed and is left behind here.
-    HiddenLeft(PathBuf),
+    /// removed and is left behind here - `marked` only when this run knows
+    /// it left `CONVERTING` in it: a server would take an unmarked empty
+    /// directory for a new store.
+    HiddenLeft { path: PathBuf, marked: bool },
     /// Its own rename put it at the final path, marked `CONVERTING`, and the
     /// publication was not made durable: it is there, and no open takes it.
     PublishedUncertified(PathBuf),
@@ -166,9 +169,13 @@ impl std::fmt::Display for DestinationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.reached {
             Reached::Nothing => write!(f, "{}", self.error),
-            Reached::HiddenLeft(p) => {
-                write!(f, "{}; the hidden directory {} was left behind", self.error, p.display())
-            }
+            Reached::HiddenLeft { path, marked } => write!(
+                f,
+                "{}; the hidden directory {} was left behind{}",
+                self.error,
+                path.display(),
+                if *marked { ", marked CONVERTING" } else { ", NOT known to be marked CONVERTING" }
+            ),
             Reached::PublishedUncertified(p) => write!(
                 f,
                 "{}; {} was published, marked CONVERTING, without its publication made durable",
@@ -180,6 +187,8 @@ impl std::fmt::Display for DestinationError {
 }
 
 impl std::error::Error for DestinationError {}
+
+const MARKER_TEXT: &[u8] = b"skeg convert: this directory is a conversion that has not concluded\n";
 
 fn nothing(error: io::Error) -> DestinationError {
     DestinationError {
@@ -205,8 +214,29 @@ pub fn create_destination(source: &SourceLocks, dst: &Path) -> Result<Destinatio
     publish(dst, &parent, parent_path, name, &temp)
 }
 
+/// Whether `dst` can be the destination for converting `source`: a plain final
+/// name, a parent that opens, not inside the source, not already there.
+/// Makes nothing - so the command can ask before it reads the source.
+///
+/// # Errors
+///
+/// Why `dst` cannot be the destination.
+pub fn check_destination(source: &SourceLocks, dst: &Path) -> io::Result<()> {
+    checked(source, dst).map(|_| ())
+}
+
 /// The checks and the hidden directory: nothing of this is at the final path.
 fn prepare<'a>(source: &SourceLocks, dst: &'a Path) -> io::Result<(Dir, &'a Path, &'a OsStr, OsString)> {
+    let (parent, parent_path, name) = checked(source, dst)?;
+    #[cfg(test)]
+    at(dst, Stage::Checked)?;
+
+    let temp = temp_name(name);
+    parent.mkdir(&temp, 0o755)?;
+    Ok((parent, parent_path, name, temp))
+}
+
+fn checked<'a>(source: &SourceLocks, dst: &'a Path) -> io::Result<(Dir, &'a Path, &'a OsStr)> {
     let name = dst.file_name().ok_or_else(|| refused(dst, "it has no final name"))?;
     if dst.components().next_back() != Some(std::path::Component::Normal(name)) {
         return Err(refused(dst, "its last component is not a plain name"));
@@ -240,12 +270,7 @@ fn prepare<'a>(source: &SourceLocks, dst: &'a Path) -> io::Result<(Dir, &'a Path
             format!("{} exists: a conversion writes into a new directory only", dst.display()),
         )),
     }
-    #[cfg(test)]
-    at(dst, Stage::Checked)?;
-
-    let temp = temp_name(name);
-    parent.mkdir(&temp, 0o755)?;
-    Ok((parent, parent_path, name, temp))
+    Ok((parent, parent_path, name))
 }
 
 /// Mark the hidden directory, rename it into place and make that durable.
@@ -256,12 +281,14 @@ fn publish(
     name: &OsStr,
     temp: &OsStr,
 ) -> Result<Destination, DestinationError> {
+    let mut wrote_marker = false;
     let made = (|| {
         #[cfg(test)]
         at(dst, Stage::TempMade)?;
         let dir = parent.subdir(temp)?;
         let mut marker = dir.create_new(OsStr::new(CONVERTING))?;
-        marker.write_all(b"skeg convert: this directory is a conversion that has not concluded\n")?;
+        wrote_marker = true;
+        marker.write_all(MARKER_TEXT)?;
         #[cfg(test)]
         at(dst, Stage::MarkerWritten)?;
         durable(dst, DestStep::Marker, || skeg_platform::sync_file(&marker))?;
@@ -275,17 +302,29 @@ fn publish(
             // Nothing was published: the hidden directory goes, and whatever
             // is at the final name - if something appeared - is not touched.
             // A hidden directory that will not go is reported, not left
-            // silently: it is not at the final path, but it is left behind.
-            let marker = match parent.subdir(temp).and_then(|d| d.remove_file(OsStr::new(CONVERTING))) {
-                Err(m) if m.kind() != io::ErrorKind::NotFound => Some(m),
-                _ => None,
+            // silently, with whether it is marked as far as this run knows.
+            let left = match parent.subdir(temp) {
+                Ok(d) => match d.remove_file(OsStr::new(CONVERTING)) {
+                    Err(m) if m.kind() != io::ErrorKind::NotFound => Some((m, wrote_marker)),
+                    _ => parent.remove_dir(temp).err().map(|c| {
+                        // The directory stays without its marker: marked
+                        // again, and reported unmarked if that fails too.
+                        let remarked = (|| {
+                            #[cfg(test)]
+                            at(dst, Stage::Remark)?;
+                            d.create_new(OsStr::new(CONVERTING))?.write_all(MARKER_TEXT)
+                        })();
+                        (c, remarked.is_ok())
+                    }),
+                },
+                Err(c) if c.kind() != io::ErrorKind::NotFound => Some((c, false)),
+                Err(_) => None,
             };
-            let left = marker.or_else(|| parent.remove_dir(temp).err());
             return Err(match left {
                 None => nothing(e),
-                Some(c) => DestinationError {
+                Some((c, marked)) => DestinationError {
                     error: io::Error::new(e.kind(), format!("{e} (removing the hidden directory: {c})")),
-                    reached: Reached::HiddenLeft(parent_path.join(temp)),
+                    reached: Reached::HiddenLeft { path: parent_path.join(temp), marked },
                 },
             });
         }

@@ -93,6 +93,9 @@ pub(in crate::shard) async fn idle_maintenance_sweep(
     prev: &mut HashMap<String, u64>,
 ) {
     let names: Vec<String> = vindexes.read().keys().cloned().collect();
+    // A name no longer resident - dropped or evicted - keeps no stamp: the
+    // map would otherwise grow with every index this shard ever held.
+    prev.retain(|n, _| names.contains(n));
     for name in names {
         let Some(arc) = vindexes.read().get(&name).cloned() else {
             continue; // dropped or evicted since the sweep listed it

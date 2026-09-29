@@ -220,6 +220,29 @@ fn a_hidden_directory_left_behind_is_reported() {
     assert!(e.to_string().contains("was left behind"), "{e}");
     let hidden: Vec<_> = names(out.path()).into_iter().filter(|n| n.to_string_lossy().starts_with('.')).collect();
     assert_eq!(hidden.len(), 1, "the residue the error names: {hidden:?}");
+    assert!(out.path().join(&hidden[0]).join(CONVERTING).is_file(), "left behind unmarked");
+    assert!(matches!(e.reached, Reached::HiddenLeft { marked: true, .. }), "{e:?}");
     assert!(e.to_string().contains(&*hidden[0].to_string_lossy()), "{e}");
     assert!(!dst.exists());
+}
+
+/// A residue that could not be marked again is reported as such - not as
+/// protected.
+#[test]
+fn a_residue_that_cannot_be_marked_again_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let (src, out) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+    source(src.path());
+    let locks = lock_source(src.path()).unwrap();
+    let dst = out.path().join("converted");
+    let parent = out.path().to_path_buf();
+    probe(&dst, Stage::MarkerWritten, move || {
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))?;
+        Err(io::Error::other("stopped here"))
+    });
+    probe(&dst, Stage::Remark, || Err(io::Error::other("cannot mark")));
+    let e = create_destination(&locks, &dst).unwrap_err();
+    std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(e.reached, Reached::HiddenLeft { marked: false, .. }), "{e:?}");
+    assert!(e.to_string().contains("NOT known to be marked"), "{e}");
 }

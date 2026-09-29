@@ -22,13 +22,17 @@
 //!
 //! The walk is anchored to descriptors: every directory is opened relative to
 //! its parent's, no link is followed, nothing but a regular file is opened,
-//! and only with the source's locks held. The listing is streamed, never
+//! and only with the source's locks held. It opens through `skeg_platform::Dir`
+//! directly - the same anchored opens `SourceLocks::open` makes - and checks
+//! that what it opened is what it `stat`ed: a name replaced in between is an
+//! error, not one file's metadata with another's bytes. The listing is streamed, never
 //! held; what the walk holds is the sorted name list of every directory on
 //! the path from the root to the one being read - the sum of those lists, not
-//! the size of the tree - and one read buffer.
+//! the size of the tree - and one read buffer. A file's holes are hashed as
+//! the zeros they read as, without being read.
 
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
@@ -39,14 +43,74 @@ use super::SourceLocks;
 
 const VERSION: u32 = 1;
 
-/// A source's digest, and what the walk found that a conversion cannot
-/// carry: entries that are neither a directory, a file nor a link. The hash
+/// A source's digest, and what the walk found that a store never writes and
+/// a conversion does not carry: links, FIFOs, sockets, devices. The hash
 /// alone would not say so; the command refuses on these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceDigest {
     pub sha256: [u8; 32],
-    /// FIFOs, sockets, devices: recorded, never opened.
+    /// Recorded in the listing, never followed nor opened.
     pub special: Vec<PathBuf>,
+}
+
+/// Test probes, each armed for one file of one source (the root's identity
+/// on the filesystem and the path under it) and run once, when the walk has
+/// `stat`ed that file and before it opens it. A walk of any other source, in
+/// any other test, leaves it armed.
+#[cfg(test)]
+type StatProbe = ((u64, u64), PathBuf, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+static BETWEEN_STAT_AND_OPEN: parking_lot::Mutex<Vec<StatProbe>> = parking_lot::Mutex::new(Vec::new());
+
+/// An armed probe; disarmed when dropped, if it has not run.
+#[cfg(test)]
+#[must_use]
+pub(crate) struct Armed((u64, u64), PathBuf);
+
+#[cfg(test)]
+impl Drop for Armed {
+    fn drop(&mut self) {
+        BETWEEN_STAT_AND_OPEN.lock().retain(|(id, p, _)| (*id, p) != (self.0, &self.1));
+    }
+}
+
+#[cfg(test)]
+impl Armed {
+    pub(crate) fn is_armed(&self) -> bool {
+        BETWEEN_STAT_AND_OPEN.lock().iter().any(|(id, p, _)| (*id, p) == (self.0, &self.1))
+    }
+}
+
+/// Arm a probe for `file`, a path under the source `root`.
+#[cfg(test)]
+pub(crate) fn arm_between_stat_and_open(
+    root: &std::path::Path,
+    file: &std::path::Path,
+    probe: impl FnOnce() + Send + 'static,
+) -> Armed {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(root).unwrap();
+    let id = (m.dev(), m.ino());
+    BETWEEN_STAT_AND_OPEN.lock().push((id, file.to_path_buf(), Box::new(probe)));
+    Armed(id, file.to_path_buf())
+}
+
+// Bytes the walk read from files on this thread, for tests that check what
+// was not read.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The file or directory opened by name is the one `stat` described.
+fn same(opened: (u64, u64), st: &Stat, path: &[OsString]) -> io::Result<()> {
+    if opened == (st.dev, st.ino) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{} changed between its stat and its open: the source is changing while it is read",
+        path.iter().collect::<PathBuf>().display()
+    )))
 }
 
 /// Where the listing goes: always into the hash, and into `copy` when one
@@ -104,27 +168,42 @@ impl SourceLocks {
             path.push(name.clone());
             entry(out, path, &st)?;
             match st.kind {
-                Kind::Dir => self.walk(&dir.subdir(&name)?, path, out, special)?,
+                Kind::Dir => {
+                    let sub = dir.subdir(&name)?;
+                    same(sub.identity()?, &st, path)?;
+                    self.walk(&sub, path, out, special)?;
+                }
                 Kind::File => {
                     #[cfg(test)]
                     super::record(&self.named, super::SourceEvent::Opened(path.iter().collect::<PathBuf>()));
-                    let mut file = dir.open_beneath(std::path::Path::new(&name))?;
-                    let (mut sha, mut len, mut buf) = (Sha256::new(), 0u64, vec![0u8; 1 << 16]);
-                    loop {
-                        let n = file.read(&mut buf)?;
-                        if n == 0 {
-                            break;
+                    #[cfg(test)]
+                    {
+                        let (here, root): (PathBuf, _) = (path.iter().collect(), self.root.identity()?);
+                        let probe = {
+                            let mut probes = BETWEEN_STAT_AND_OPEN.lock();
+                            let i = probes.iter().position(|(id, p, _)| (*id, p) == (root, &here));
+                            i.map(|i| probes.remove(i).2)
+                        };
+                        if let Some(probe) = probe {
+                            probe();
                         }
-                        sha.update(&buf[..n]);
-                        len += n as u64;
                     }
+                    let file = dir.open_beneath(std::path::Path::new(&name))?;
+                    let size = {
+                        use std::os::unix::fs::MetadataExt;
+                        let m = file.metadata()?;
+                        same((m.dev(), m.ino()), &st, path)?;
+                        m.len()
+                    };
+                    let (sha, len) = hash_file(&file, size, path)?;
                     out.put(&len.to_le_bytes())?;
-                    out.put(&sha.finalize())?;
+                    out.put(&sha)?;
                 }
                 Kind::Symlink => {
                     let target = dir.read_link_at(&name)?;
                     out.put(&len32(target.len())?.to_le_bytes())?;
                     out.put(&target)?;
+                    special.push(path.iter().collect());
                 }
                 // Recorded by its metadata; never opened.
                 Kind::Other => special.push(path.iter().collect()),
@@ -133,6 +212,143 @@ impl SourceLocks {
         }
         Ok(())
     }
+}
+
+/// How an entry differs between two listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// In the second listing only.
+    Added,
+    /// In the first listing only.
+    Removed,
+    /// In both, with different metadata or content.
+    Modified,
+}
+
+/// The entries two listings of one source disagree on, by path, in the
+/// listings' order.
+///
+/// # Errors
+///
+/// `InvalidData` if either is not a whole version-1 listing.
+pub fn differences(first: &[u8], second: &[u8]) -> io::Result<Vec<(PathBuf, Change)>> {
+    use std::collections::BTreeMap;
+    // Components compared as bytes, one by one: the listing's own order.
+    let (a, b): (BTreeMap<_, _>, BTreeMap<_, _>) =
+        (records(first)?.into_iter().collect(), records(second)?.into_iter().collect());
+    let mut paths: Vec<&Vec<&[u8]>> = a.keys().chain(b.keys()).collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| {
+            let change = match (a.get(path), b.get(path)) {
+                (Some(x), Some(y)) if x == y => return None,
+                (Some(_), Some(_)) => Change::Modified,
+                (Some(_), None) => Change::Removed,
+                (None, _) => Change::Added,
+            };
+            let named: PathBuf = path.iter().map(|c| std::ffi::OsStr::from_bytes(c)).collect();
+            Some((if named.as_os_str().is_empty() { PathBuf::from(".") } else { named }, change))
+        })
+        .collect())
+}
+
+/// An entry of a listing: its path components and its whole record.
+type Record<'a> = (Vec<&'a [u8]>, &'a [u8]);
+
+/// Each entry of a version-1 listing, as `entry` and the walk wrote them.
+fn records(listing: &[u8]) -> io::Result<Vec<Record<'_>>> {
+    struct Cursor<'a>(&'a [u8], usize);
+    impl<'a> Cursor<'a> {
+        fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+            let end = self.1.checked_add(n).filter(|&e| e <= self.0.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "not a whole version-1 source listing")
+            })?;
+            let taken = &self.0[self.1..end];
+            self.1 = end;
+            Ok(taken)
+        }
+        fn u32(&mut self) -> io::Result<usize> {
+            Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")) as usize)
+        }
+    }
+    // mode, uid, gid, size, mtime, ctime, link count.
+    const METADATA: usize = 4 + 4 + 4 + 8 + (8 + 4) + (8 + 4) + 8;
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a whole version-1 source listing");
+    let mut c = Cursor(listing, 0);
+    if c.take(4)? != b"SKDG" || c.u32()? != VERSION as usize {
+        return Err(bad());
+    }
+    let mut out = Vec::new();
+    while c.1 < listing.len() {
+        let start = c.1;
+        let tag = c.take(1)?[0];
+        let mut path = Vec::new();
+        for _ in 0..c.u32()? {
+            let n = c.u32()?;
+            path.push(c.take(n)?);
+        }
+        c.take(METADATA)?;
+        match tag {
+            1 | 4 => {}
+            2 => {
+                c.take(8 + 32)?;
+            }
+            3 => {
+                let n = c.u32()?;
+                c.take(n)?;
+            }
+            _ => return Err(bad()),
+        }
+        out.push((path, &listing[start..c.1]));
+    }
+    Ok(out)
+}
+
+/// The SHA-256 of a file's `size` bytes as they read, and how many that is.
+///
+/// Holes are hashed as the zeros they read as, without being read: a value
+/// log preallocates its segments, and most of a young store is hole. What
+/// the hash covers is the file's logical content either way; only the
+/// physical reads change.
+fn hash_file(file: &std::fs::File, size: u64, path: &[OsString]) -> io::Result<([u8; 32], u64)> {
+    use std::os::unix::fs::FileExt;
+    static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
+    let (mut sha, mut len, mut buf) = (Sha256::new(), 0u64, vec![0u8; 1 << 16]);
+    while len < size {
+        let (start, end) = match skeg_platform::next_data(file, len)? {
+            Some((start, end)) => (start.min(size), end.min(size)),
+            None => (size, size),
+        };
+        while len < start {
+            let n = (start - len).min(ZEROS.len() as u64) as usize;
+            sha.update(&ZEROS[..n]);
+            len += n as u64;
+        }
+        while len < end {
+            let want = (end - len).min(buf.len() as u64) as usize;
+            let n = match file.read_at(&mut buf[..want], len) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "{} shrank while it was read: the source is changing",
+                            path.iter().collect::<PathBuf>().display()
+                        ),
+                    ));
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            sha.update(&buf[..n]);
+            len += n as u64;
+            #[cfg(test)]
+            BYTES_READ.with(|b| b.set(b.get() + n as u64));
+        }
+    }
+    Ok((sha.finalize().into(), len))
 }
 
 fn len32(n: usize) -> io::Result<u32> {

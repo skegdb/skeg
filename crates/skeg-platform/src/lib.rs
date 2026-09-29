@@ -18,7 +18,7 @@ pub use affinity::{QosClass, current_thread_qos, pin_current_thread_to_performan
 pub use aligned::AlignedBytes;
 pub use durability::{DURABILITY_MODEL, DurabilityModel, resolve_durability_model};
 pub use file::{
-    BUFFER_ALIGNMENT, MappedFile, PlatformFile, advise_sequential_file, read_bounded,
+    BUFFER_ALIGNMENT, MappedFile, PlatformFile, advise_sequential_file, next_data, read_bounded,
     read_small_bytes, read_small_file, release_page_cache, sync_dir, sync_reads_on_this_thread,
 };
 pub use beneath::{Dir, Kind, Stat, sync_file};

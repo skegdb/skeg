@@ -66,7 +66,7 @@ pub(super) struct LsmState {
     pub(super) base: usize,
     /// Consecutive ticks a due merge has lost to the flush.
     pub(super) flush_streak: u64,
-    /// No write since the previous sweep: the WAL's record count, which
+    /// No write since the previous sweep: the index's write stamp, which
     /// every insert, overwrite and delete moves, did not change.
     pub(super) quiet: bool,
 }
