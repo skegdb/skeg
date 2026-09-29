@@ -102,6 +102,58 @@ impl DirLock {
     }
 }
 
+/// The exclusive lock of one store directory, carried from the moment it is
+/// taken to the open that relies on it: the only lock a writable open can be
+/// handed. An open checks - before it touches any data - that the lock file
+/// this lock holds is the one in the directory it opens, the file every
+/// other writer of that directory contends on: so not a shared lock (the
+/// type cannot be built from one), not another directory's, not a lock file
+/// since replaced.
+#[derive(Debug)]
+pub struct ExclusiveDirLock {
+    lock: DirLock,
+}
+
+impl ExclusiveDirLock {
+    /// Take the exclusive lock of `dir` (see [`DirLock::acquire_exclusive`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`DirLock::acquire_exclusive`], or the directory's metadata.
+    pub fn acquire(dir: &Path) -> io::Result<Self> {
+        Ok(Self {
+            lock: DirLock::acquire_exclusive(dir)?,
+        })
+    }
+
+    /// The lock, once it is proven to be `dir`'s: the lock file in `dir`,
+    /// however `dir` is spelled, is the file this lock holds.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::PermissionDenied`] for a lock that does not exclude
+    /// other writers from `dir`, or the metadata of either.
+    pub fn for_dir(self, dir: &Path) -> io::Result<DirLock> {
+        let file_now = identity(&std::fs::metadata(dir.join(LOCK_FILE))?);
+        let file_held = identity(&self.lock._file.metadata()?);
+        if file_now != file_held {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the lock handed to this open does not exclude other writers from {}",
+                    dir.display()
+                ),
+            ));
+        }
+        Ok(self.lock)
+    }
+}
+
+fn identity(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4831,7 +4831,9 @@ async fn join_shard_workers(
 /// `base_dir`, by shard, taken before a writable open decides anything. A
 /// lock still being released by a store closed in this process is waited for
 /// briefly, as the value log does; a store open elsewhere is refused.
-fn lock_existing_shards(base_dir: &Path) -> std::io::Result<HashMap<usize, skeg_platform::DirLock>> {
+fn lock_existing_shards(
+    base_dir: &Path,
+) -> std::io::Result<HashMap<usize, skeg_platform::ExclusiveDirLock>> {
     const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
     const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
     let mut locks = HashMap::new();
@@ -4855,7 +4857,7 @@ fn lock_existing_shards(base_dir: &Path) -> std::io::Result<HashMap<usize, skeg_
         }
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         let lock = loop {
-            match skeg_platform::DirLock::acquire_exclusive(&entry.path()) {
+            match skeg_platform::ExclusiveDirLock::acquire(&entry.path()) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
                     && std::time::Instant::now() < deadline =>
                 {

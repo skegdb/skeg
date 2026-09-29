@@ -1152,14 +1152,32 @@ impl VLog {
     /// the lock again here would fail - `flock` belongs to the open file
     /// description, and a second one conflicts even within one process.
     ///
+    /// Only an exclusive lock can be handed over, and it is checked to be
+    /// `dir`'s before any data is touched:
+    ///
+    /// ```no_run
+    /// # async fn f(dir: &std::path::Path) {
+    /// let lock = skeg_platform::ExclusiveDirLock::acquire(dir).unwrap();
+    /// skeg_core::VLog::open_with_shared_disk_locked(dir, skeg_core::new_shared_disk(), lock).await;
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # async fn f(dir: &std::path::Path) {
+    /// let shared = skeg_platform::DirLock::acquire_shared(dir).unwrap();
+    /// skeg_core::VLog::open_with_shared_disk_locked(dir, skeg_core::new_shared_disk(), shared).await;
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
-    /// Returns an error on IO failure.
+    /// A lock that does not exclude other writers from `dir`, or IO failure.
     pub async fn open_with_shared_disk_locked(
         dir: &Path,
         tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
-        lock: skeg_platform::DirLock,
+        lock: skeg_platform::ExclusiveDirLock,
     ) -> Result<Self> {
+        let lock = lock.for_dir(dir)?;
         Self::open_shared_mode(dir, MAX_SEGMENT_SIZE, tenant_disk, false, Some(lock)).await
     }
 
@@ -1276,6 +1294,7 @@ impl VLog {
             )
             .await?,
         });
+        crate::failpoint::note_data_reached(dir);
         let seg_ids = list_segments(dir)?;
         if read_only && seg_ids.is_empty() {
             return Err(Error::Io(std::io::Error::new(
@@ -3766,6 +3785,9 @@ impl Drop for InFlightCompaction {
 #[cfg(test)]
 #[path = "vlog_crash_audit_tests.rs"]
 mod crash_audit_tests;
+#[cfg(test)]
+#[path = "vlog_lock_handoff_tests.rs"]
+mod lock_handoff_tests;
 #[cfg(test)]
 #[path = "vlog_reclaim_damage_tests.rs"]
 mod reclaim_damage_tests;

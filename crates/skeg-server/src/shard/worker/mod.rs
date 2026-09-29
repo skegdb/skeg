@@ -144,7 +144,7 @@ pub(super) fn run_shard(
     routed: Arc<HashSet<String>>,
     // The shard's store lock, when the opener took it before deciding to
     // open - it is handed over, never released and taken again.
-    lock: Option<skeg_platform::DirLock>,
+    lock: Option<skeg_platform::ExclusiveDirLock>,
     // Reports the shard's startup outcome to `ShardSet::open`: `Ok` once recovery
     // is done and the request loop is about to run, `Err` if the store cannot be
     // opened (e.g. already locked by another process). `open` blocks on this and

@@ -445,3 +445,35 @@ pub fn file_key(file: &PlatformFile) -> u64 {
 pub(crate) fn injected(what: &'static str) -> std::io::Error {
     std::io::Error::other(format!("commit failpoint: {what}"))
 }
+
+/// Test probe: the store directories whose open reached their data - the
+/// first read of the segments. A check that must precede any data access is
+/// proven by this staying empty for its directory, which an error message
+/// alone cannot prove: an open could read, discard what it found and report
+/// the check's error anyway.
+#[cfg(any(test, feature = "failpoints"))]
+static DATA_REACHED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Record that an open of `dir` is about to read its data.
+#[inline]
+pub fn note_data_reached(dir: &std::path::Path) {
+    #[cfg(any(test, feature = "failpoints"))]
+    DATA_REACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(dir.to_path_buf());
+    #[cfg(not(any(test, feature = "failpoints")))]
+    let _ = dir;
+}
+
+/// How many opens of `dir` have reached its data (see [`note_data_reached`]).
+#[cfg(any(test, feature = "failpoints"))]
+#[must_use]
+pub fn data_reached(dir: &std::path::Path) -> usize {
+    DATA_REACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|d| *d == dir)
+        .count()
+}
