@@ -3842,7 +3842,7 @@ pub(in crate::shard) mod tests {
         let shards = ShardSet::open_mode_with_workers(
             dir.path(),
             2,
-            false,
+            true,
             skeg_vector::QuantKind::TurboQuant { bits: 2 },
             1,
         )
@@ -3865,16 +3865,29 @@ pub(in crate::shard) mod tests {
             Err(ShardError::IndexPredatesGenerations { .. }) => {}
             other => panic!("a full fan-out over two legacy copies: got {other:?}"),
         }
-        // One shard re-created since generations existed, the other not.
-        let generation = mint_generation();
-        replace_copy_on(&shards, 1, 8, generation).await;
-        let outcome = shards
-            .vsearch_with_probe("rs", cluster_vec(0), 5, 0, 0, false, None, 0)
-            .await;
-        match outcome {
-            Err(ShardError::IndexInconsistent { .. }) => {}
-            other => panic!("legacy next to generational: got {other:?}"),
-        }
+        // One shard's copy recorded with a generation, the other not: two
+        // indexes under one name. Made offline - re-creating a copy needs a
+        // writable open, which a store holding a legacy copy is refused - so
+        // it meets the open, which refuses a routed index its registries
+        // describe differently before any search can merge the two.
+        shards.shutdown().await.unwrap();
+        let sdir = dir.path().join("shard-1");
+        let entry = crate::shard::registry::read_registry(&sdir).unwrap().remove(0);
+        crate::shard::registry::write_registry(
+            &sdir,
+            &[(entry.name.as_str(), entry.dim, entry.kind.unwrap_or(4), mint_generation())],
+        )
+        .unwrap();
+        let Err(e) = ShardSet::open_mode_with_workers(
+            dir.path(),
+            2,
+            true,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            1,
+        ) else {
+            panic!("legacy next to generational opened as one routed index");
+        };
+        assert!(e.to_string().contains("described differently"), "{e}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3961,7 +3974,7 @@ pub(in crate::shard) mod tests {
         let shards = ShardSet::open_mode_with_workers(
             dir.path(),
             2,
-            false,
+            true,
             skeg_vector::QuantKind::TurboQuant { bits: 2 },
             1,
         )
@@ -3978,7 +3991,8 @@ pub(in crate::shard) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_legacy_index_on_one_shard_has_nothing_to_compare_and_is_served() {
         // The rule bites only where there are copies to compare: a store
-        // with one shard (the common one) upgrades and searches as before.
+        // with one shard (the common one) is searched as before - read-only,
+        // the only way such a store opens.
         let dir = tempfile::tempdir().unwrap();
         {
             let shards = ShardSet::open_mode_with_workers(
@@ -4001,7 +4015,7 @@ pub(in crate::shard) mod tests {
         let shards = ShardSet::open_mode_with_workers(
             dir.path(),
             1,
-            false,
+            true,
             skeg_vector::QuantKind::TurboQuant { bits: 2 },
             1,
         )

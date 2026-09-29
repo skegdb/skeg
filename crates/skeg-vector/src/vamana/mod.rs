@@ -85,7 +85,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
-pub use wal::PayloadRef;
+pub use wal::{PayloadRef, delta_log_records_versions};
 use wal::{
     DELTA_LOG_FILE, DeltaWalFormat, DeltaWalOp, decode_wal, encode_wal_record, write_framed_wal,
 };
@@ -3581,6 +3581,14 @@ impl DiskVamanaIndex {
     #[must_use]
     pub fn write_stamp(&self) -> u64 {
         self.write_stamp
+    }
+
+    /// Whether the delta log records row versions. A log in a format older
+    /// than V3 does not: a write logged in it replays at version 0, below
+    /// the version it replaced.
+    #[must_use]
+    pub fn records_versions(&self) -> bool {
+        self.wal_format == DeltaWalFormat::V3Versioned
     }
 
     /// Number of vectors in the consolidated main graph.

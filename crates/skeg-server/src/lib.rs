@@ -15,6 +15,7 @@ mod auth_admission;
 pub mod bind_policy;
 mod capabilities;
 pub mod catalog_intent;
+pub mod conversion_marker;
 pub mod diag_timing;
 #[cfg(all(test, feature = "diag-timing"))]
 mod diag_timing_tests;
@@ -441,6 +442,13 @@ impl Server {
                  authenticate or scope keys: serve RESP3 with run_resp3(), or \
                  build the server without with_tenant_backend()",
             ));
+        }
+        // A converted store is served only with the authentication and quotas
+        // its conversion declared: the data directory holds neither, and
+        // without this it would come up with none.
+        if let Some(declared) = shards.conversion() {
+            let loaded = tenant_backend.as_ref().and_then(|b| b.loaded_files());
+            crate::conversion_marker::check_backend(declared, loaded)?;
         }
         let fds = raise_descriptor_limit();
         info!(

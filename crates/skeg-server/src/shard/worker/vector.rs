@@ -109,7 +109,9 @@ pub(in crate::shard) async fn on_vset(
     // whole span, so nothing else can write this id in between.
     let admitted: Result<Option<Admitted>, ShardError> = {
         let mut idx = arc.write_async().await;
-        if idx.backend.dim() != vector.len() {
+        if let Err(e) = idx.writable(&name) {
+            Err(e)
+        } else if idx.backend.dim() != vector.len() {
             Err(ShardError::DimMismatch {
                 index: name.clone(),
                 expected: idx.backend.dim(),
@@ -491,6 +493,9 @@ pub(in crate::shard) async fn on_vdel(
             let outcome = {
                 let mut g = arc.write_async().await;
                 let generation = g.generation;
+                if let Err(e) = g.writable(&name) {
+                    Err(ShardResp::Refused(e))
+                }
                 // `version: None` with `effect: Delete` means the
                 // coordinator's owner map had nothing to say about
                 // this id (unrouted, or not migrated here yet): this
@@ -502,7 +507,7 @@ pub(in crate::shard) async fn on_vdel(
                 // version allocated, no WAL record, no tombstone. A
                 // relocation (`Move`/`Replica`) always carries its own
                 // version and never reaches this path.
-                if version.is_none()
+                else if version.is_none()
                     && matches!(effect, crate::quota::QuotaEffect::Delete)
                     && !g.backend.contains(id)
                 {

@@ -19,15 +19,29 @@ pub struct LimitsStore {
 }
 
 impl LimitsStore {
-    /// Open the store at `path`. A missing file is an empty store.
+    /// Open the store at `path`, with the file the limits were read from,
+    /// still open (see `AuthStore::open_identified`); `None` when no file
+    /// existed. Only a missing file is an
+    /// empty store: one that exists and cannot be read is an error, never
+    /// "no limits".
     ///
     /// # Errors
     ///
     /// Returns an IO error on read failure or a malformed line.
-    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+    pub fn open_identified(path: impl AsRef<Path>) -> io::Result<(Self, Option<std::fs::File>)> {
+        use std::io::Read;
         let path = path.as_ref().to_path_buf();
         let mut by_tenant = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        let (text, identity) = match std::fs::File::open(&path) {
+            Ok(mut file) => {
+                let mut text = String::new();
+                file.read_to_string(&mut text)?;
+                (Some(text), Some(file))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
+            Err(e) => return Err(e),
+        };
+        if let Some(text) = text {
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
                 let mut f = line.split_whitespace();
                 let (Some(t), Some(mv), Some(md), None) = (f.next(), f.next(), f.next(), f.next())
@@ -41,7 +55,7 @@ impl LimitsStore {
                 by_tenant.insert(tid, (parse_opt(mv)?, parse_opt(md)?));
             }
         }
-        Ok(Self { path, by_tenant })
+        Ok((Self { path, by_tenant }, identity))
     }
 
     /// Limits for `tenant` (both `None` if untracked).
@@ -104,11 +118,37 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Only a missing file is an empty store. One that exists and cannot be
+    /// read is not "no quotas": that would lift every limit without a word.
+    #[test]
+    fn an_unreadable_quota_file_is_an_error_not_an_empty_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("auth.kdb.quotas");
+        std::fs::write(&p, "1 10 *\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let opened = LimitsStore::open_identified(&p);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(opened.is_err(), "an unreadable quota file opened as an empty store");
+        assert!(LimitsStore::open_identified(dir.path().join("missing")).is_ok(), "a missing file is empty");
+    }
+
+    /// Malformed content is an error too, never degraded to fewer limits.
+    #[test]
+    fn a_malformed_quota_file_is_an_error_not_an_empty_store() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("auth.kdb.quotas");
+        for bad in ["1 10\n", "x 10 *\n", "1 ten *\n", "1 10 * extra\n", "1 10 *\n2 -3 *\n"] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(LimitsStore::open_identified(&p).is_err(), "{bad:?} opened");
+        }
+    }
+
     #[test]
     fn set_get_roundtrip() {
         let dir = TempDir::new().unwrap();
         let p = dir.path().join("auth.kdb.quotas");
-        let mut s = LimitsStore::open(&p).unwrap();
+        let mut s = LimitsStore::open_identified(&p).unwrap().0;
         assert_eq!(s.get([1u8; 16]), (None, None));
         s.set([1u8; 16], (Some(100), None)).unwrap();
         s.set([2u8; 16], (None, Some(4096))).unwrap();
@@ -121,10 +161,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let p = dir.path().join("auth.kdb.quotas");
         {
-            let mut s = LimitsStore::open(&p).unwrap();
+            let mut s = LimitsStore::open_identified(&p).unwrap().0;
             s.set([7u8; 16], (Some(5), Some(9))).unwrap();
         }
-        let s = LimitsStore::open(&p).unwrap();
+        let s = LimitsStore::open_identified(&p).unwrap().0;
         assert_eq!(s.get([7u8; 16]), (Some(5), Some(9)));
         assert_eq!(s.get([8u8; 16]), (None, None));
     }
@@ -132,7 +172,7 @@ mod tests {
     #[test]
     fn missing_file_is_empty() {
         let dir = TempDir::new().unwrap();
-        let s = LimitsStore::open(dir.path().join("nope.quotas")).unwrap();
+        let s = LimitsStore::open_identified(dir.path().join("nope.quotas")).unwrap().0;
         assert_eq!(s.get([1u8; 16]), (None, None));
     }
 }

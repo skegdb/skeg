@@ -7,9 +7,12 @@ use skeg_server::Server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// Wait until the server process answers PING. Past the deadline the test
+/// fails with the process's state and everything it wrote, so a slow start
+/// is a diagnosis and not a bare timeout.
 #[cfg(unix)]
-async fn wait_listening(addr: std::net::SocketAddr) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+async fn wait_listening(addr: std::net::SocketAddr, child: &mut std::process::Child) {
+    let listening = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(mut stream) = TcpStream::connect(addr).await
                 && stream.write_all(b"*1\r\n$4\r\nPING\r\n").await.is_ok()
@@ -22,8 +25,30 @@ async fn wait_listening(addr: std::net::SocketAddr) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .expect("server listen deadline");
+    .await;
+    if listening.is_ok() {
+        return;
+    }
+    let state = match child.try_wait() {
+        Ok(Some(status)) => format!("exited on its own: {status}"),
+        Ok(None) => {
+            let _ = child.kill();
+            format!("still running at the deadline, killed: {:?}", child.wait())
+        }
+        Err(e) => format!("state unknown: {e}"),
+    };
+    let mut out = String::new();
+    let mut err = String::new();
+    {
+        use std::io::Read;
+        if let Some(mut s) = child.stdout.take() {
+            let _ = s.read_to_string(&mut out);
+        }
+        if let Some(mut s) = child.stderr.take() {
+            let _ = s.read_to_string(&mut err);
+        }
+    }
+    panic!("server listen deadline: {state}\n--- stdout ---\n{out}\n--- stderr ---\n{err}");
 }
 
 #[cfg(unix)]
@@ -44,7 +69,7 @@ fn process_server(dir: &std::path::Path, addr: std::net::SocketAddr) -> std::pro
         .arg(dir)
         .env("SKEG_SHARDS", "1")
         .env("RUST_LOG", "off")
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     command
 }
@@ -146,7 +171,7 @@ async fn sigterm_waits_for_the_barrier_and_exits_zero_when_it_lands() {
     let mut command = process_server(dir.path(), addr);
     command.env("SKEG_TEST_SHUTDOWN_FLUSH_DELAY_MS", "300");
     let mut child = command.spawn().unwrap();
-    wait_listening(addr).await;
+    wait_listening(addr, &mut child).await;
     sigterm(&child);
     tokio::time::sleep(Duration::from_millis(75)).await;
     assert!(
@@ -180,8 +205,8 @@ async fn eio_and_enospc_in_the_final_flush_reach_the_process_exit_code() {
         command
             .env("SKEG_SHARDS", "2")
             .env("SKEG_TEST_SHUTDOWN_FLUSH_ERROR", kind);
-        let child = command.spawn().unwrap();
-        wait_listening(addr).await;
+        let mut child = command.spawn().unwrap();
+        wait_listening(addr, &mut child).await;
         sigterm(&child);
         let output = tokio::time::timeout(
             Duration::from_secs(10),
@@ -216,8 +241,8 @@ async fn connection_deadline_reaches_the_process_exit_code_after_shards_join() {
     drop(probe);
     let mut command = process_server(dir.path(), addr);
     command.env("SKEG_SHUTDOWN_TIMEOUT_MS", "50");
-    let child = command.spawn().unwrap();
-    wait_listening(addr).await;
+    let mut child = command.spawn().unwrap();
+    wait_listening(addr, &mut child).await;
     let _idle = TcpStream::connect(addr).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     sigterm(&child);

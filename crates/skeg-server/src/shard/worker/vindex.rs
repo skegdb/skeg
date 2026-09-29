@@ -600,6 +600,9 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
     {
         Err(e) => ShardResp::Refused(e),
         Ok(arc) => {
+            if let Err(e) = arc.with_read(|idx| idx.writable(&name)).await {
+                return ShardResp::Refused(e);
+            }
             // This used to be `arc.write().backend.consolidate()`, which
             // held the per-vindex write lock for the WHOLE rebuild: every
             // query to that vindex queued behind it. Measured on 4,000

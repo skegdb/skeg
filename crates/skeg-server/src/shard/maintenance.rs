@@ -551,6 +551,12 @@ where
             trace.end("failed");
             return Err(format!("{label}: the index was dropped"));
         }
+        // Every job rewrites the delta log or the segments, which a copy
+        // waiting for conversion must keep as they are.
+        if !g.takes_writes() {
+            trace.end("not needed");
+            return Ok(MaintenanceOutcome::NotNeeded);
+        }
         let bytes = g.backend.maintenance_working_set_bytes(label);
         let memory_permit = if bytes == 0 {
             None

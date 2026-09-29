@@ -140,6 +140,13 @@ pub trait TenantBackend: Send + Sync {
     /// bytes match a real tenant id.
     fn has_tenant(&self, id: TenantId) -> bool;
 
+    /// The files this backend read its identities and its quotas from, held
+    /// open, if any. A converted store declares which files it must be
+    /// served with, and a backend that names none cannot satisfy that.
+    fn loaded_files(&self) -> Option<crate::conversion_marker::LoadedFiles<'_>> {
+        None
+    }
+
     /// Strict or lenient handling of `HELLO 3` without AUTH.
     fn anonymous_policy(&self) -> AnonymousPolicy {
         AnonymousPolicy::Lenient

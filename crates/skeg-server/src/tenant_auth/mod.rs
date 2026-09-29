@@ -32,6 +32,10 @@ pub struct AuthStoreBackend {
     strict: bool,
     /// Tenant allowed to run admin commands, if any (`--admin-tenant`).
     admin: Option<TenantTenantId>,
+    /// The files read, held open for as long as the backend lives: `auth.kdb`
+    /// and its `.quotas` beside it.
+    auth_file: Option<std::fs::File>,
+    quotas_file: Option<std::fs::File>,
 }
 
 impl AuthStoreBackend {
@@ -49,9 +53,9 @@ impl AuthStoreBackend {
         admin_tenant: Option<&str>,
     ) -> Result<Arc<Self>, Box<dyn Error>> {
         let path = path.as_ref();
-        let store = AuthStore::open(path)?;
+        let (store, auth_file) = AuthStore::open_identified(path)?;
         let quotas_path: std::path::PathBuf = format!("{}.quotas", path.to_string_lossy()).into();
-        let limits = LimitsStore::open(quotas_path)?;
+        let (limits, quotas_file) = LimitsStore::open_identified(&quotas_path)?;
         // Precomputed decoy hash used when verifying an unknown user, so the
         // timing of "wrong password" and "unknown user" is the same.
         let decoy = hash_password_with(b"skeg-decoy", Argon2Params::default())?;
@@ -61,6 +65,8 @@ impl AuthStoreBackend {
             decoy,
             strict,
             admin: admin_tenant.map(TenantTenantId::from_name),
+            auth_file,
+            quotas_file,
         }))
     }
 }
@@ -74,6 +80,13 @@ fn tid_from_engine(t: TenantId) -> TenantTenantId {
 }
 
 impl TenantBackend for AuthStoreBackend {
+    fn loaded_files(&self) -> Option<crate::conversion_marker::LoadedFiles<'_>> {
+        Some(crate::conversion_marker::LoadedFiles {
+            auth: self.auth_file.as_ref(),
+            quotas: self.quotas_file.as_ref(),
+        })
+    }
+
     fn login_memory_bytes(&self, user: &str) -> u64 {
         let auth = self.auth.read();
         let hash = auth.get(user).map_or(&self.decoy, |record| &record.hash);

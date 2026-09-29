@@ -119,6 +119,22 @@ pub(super) enum DeltaWalOp {
     },
 }
 
+/// Whether the delta log in `dir` records row versions, read from its
+/// header alone: what an open of the index would find, without opening it.
+/// An absent log, which an open starts as a headerless one, does not.
+pub fn delta_log_records_versions(dir: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    let file = match std::fs::File::open(dir.join(DELTA_LOG_FILE)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut head = Vec::with_capacity(DELTA_WAL_V3_MAGIC.len());
+    file.take(DELTA_WAL_V3_MAGIC.len() as u64)
+        .read_to_end(&mut head)?;
+    Ok(head == DELTA_WAL_V3_MAGIC)
+}
+
 impl DeltaWalFormat {
     fn detect(bytes: &[u8]) -> io::Result<(Self, &[u8])> {
         if bytes.starts_with(DELTA_WAL_V3_MAGIC) {
@@ -358,6 +374,37 @@ mod tests {
     // test module, shared with the other groups still to be extracted.
     use crate::vamana::tests::*;
     use crate::vamana::{DiskVamanaIndex, VamanaConfig, VamanaIndex};
+
+    /// The header alone answers what the open answers, in every shape a
+    /// log can be found in.
+    #[test]
+    fn the_header_says_what_the_open_says() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
+        idx.insert(7, &[1.0; 4]).unwrap();
+        drop(idx);
+        let log = tmp.path().join(DELTA_LOG_FILE);
+        let v3 = std::fs::read(&log).unwrap();
+        let shapes: [(&str, Option<&[u8]>); 5] = [
+            ("V3", Some(&v3)),
+            ("V2", Some(DELTA_WAL_V2_MAGIC)),
+            ("empty", Some(b"")),
+            ("absent", None),
+            ("V3 header only", Some(DELTA_WAL_V3_MAGIC)),
+        ];
+        for (shape, bytes) in shapes {
+            match bytes {
+                Some(b) => std::fs::write(&log, b).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&log);
+                }
+            }
+            let header = delta_log_records_versions(tmp.path()).unwrap();
+            let opened = DiskVamanaIndex::open(tmp.path()).unwrap().records_versions();
+            assert_eq!(header, opened, "{shape}");
+            assert_eq!(header, shape.starts_with("V3"), "{shape}");
+        }
+    }
 
     #[test]
     fn shutdown_wal_sync_is_fallible_and_typed() {

@@ -22,9 +22,10 @@ fn governor(bytes: u64) -> Arc<crate::memory::MemoryGovernor> {
 /// durable rather than inheriting flat's ephemeral default and writing to a
 /// scratch root none of them is asking about.
 fn flat(memory: &Arc<crate::memory::MemoryGovernor>) -> Vindex {
-    Vindex::new_with_governor(
+    Vindex::new_at(
         VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(4, QuantKind::F32))),
         0,
+        IndexGeneration::LEGACY,
         memory.clone(),
     )
     .with_persistence(super::Persistence::Durable)

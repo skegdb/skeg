@@ -1143,7 +1143,24 @@ impl VLog {
         dir: &Path,
         tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
     ) -> Result<Self> {
-        Self::open_shared_mode(dir, MAX_SEGMENT_SIZE, tenant_disk, false).await
+        Self::open_shared_mode(dir, MAX_SEGMENT_SIZE, tenant_disk, false, None).await
+    }
+
+    /// [`VLog::open_with_shared_disk`] with the store's exclusive lock
+    /// already held by the caller, who took it before deciding to open: the
+    /// store is never unlocked between that decision and this open. Taking
+    /// the lock again here would fail - `flock` belongs to the open file
+    /// description, and a second one conflicts even within one process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IO failure.
+    pub async fn open_with_shared_disk_locked(
+        dir: &Path,
+        tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
+        lock: skeg_platform::DirLock,
+    ) -> Result<Self> {
+        Self::open_shared_mode(dir, MAX_SEGMENT_SIZE, tenant_disk, false, Some(lock)).await
     }
 
     /// Open with an explicit max segment size, using a fresh (per-`VLog`) disk
@@ -1159,6 +1176,7 @@ impl VLog {
             max_seg_size,
             Arc::new(Mutex::new(AHashMap::new())),
             false,
+            None,
         )
         .await
     }
@@ -1194,7 +1212,7 @@ impl VLog {
                 format!("read-only open of a missing store: {}", dir.display()),
             )));
         }
-        Self::open_shared_mode(dir, MAX_SEGMENT_SIZE, tenant_disk, true).await
+        Self::open_shared_mode(dir, MAX_SEGMENT_SIZE, tenant_disk, true, None).await
     }
 
     /// Open sharing `tenant_disk` across a shard set, so the disk quota is global
@@ -1216,6 +1234,7 @@ impl VLog {
         max_seg_size: u64,
         tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
         read_only: bool,
+        held: Option<skeg_platform::DirLock>,
     ) -> Result<Self> {
         if !read_only {
             std::fs::create_dir_all(dir)?;
@@ -1240,8 +1259,9 @@ impl VLog {
         // milliseconds into considerably more than half a second.
         const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
         const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
-        let store_lock = Arc::new(
-            crate::dir_lock_retry::acquire_before(
+        let store_lock = Arc::new(match held {
+            Some(lock) => lock,
+            None => crate::dir_lock_retry::acquire_before(
                 || {
                     if read_only {
                         skeg_platform::DirLock::acquire_shared(dir)
@@ -1255,7 +1275,7 @@ impl VLog {
                 LOCK_POLL,
             )
             .await?,
-        );
+        });
         let seg_ids = list_segments(dir)?;
         if read_only && seg_ids.is_empty() {
             return Err(Error::Io(std::io::Error::new(

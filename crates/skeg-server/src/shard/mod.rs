@@ -99,6 +99,8 @@ mod inspect_kernels;
 mod payload_cache_tests;
 #[cfg(test)]
 mod settle_tests;
+#[cfg(test)]
+mod legacy_store_tests;
 #[cfg(all(test, feature = "diag-timing"))]
 mod diag_job_tests;
 mod recovery;
@@ -475,9 +477,25 @@ impl Vindex {
         true
     }
 
-    /// An index whose incarnation is not known: the pre-generation one. Used
-    /// by the tests that build a `Vindex` by hand, where there is no
-    /// catalogue to have recorded anything else.
+    /// False when this copy cannot take a write safely: registered before
+    /// generations, or logging its delta in a format without row versions.
+    fn takes_writes(&self) -> bool {
+        !self.generation.is_legacy() && self.backend.records_versions()
+    }
+
+    fn writable(&self, name: &str) -> Result<(), ShardError> {
+        if self.takes_writes() {
+            Ok(())
+        } else {
+            Err(ShardError::IndexNeedsConversion {
+                index: name.to_owned(),
+            })
+        }
+    }
+
+    /// An index of this server, at a fixed generation. Used by the tests that
+    /// build a `Vindex` by hand, where there is no catalogue to have minted
+    /// one; a test that wants the pre-generation index asks `new_at` for it.
     #[cfg(test)]
     fn new(backend: VectorBackend, kind: u8) -> Self {
         Self::new_with_governor(
@@ -493,7 +511,7 @@ impl Vindex {
         kind: u8,
         governor: Arc<crate::memory::MemoryGovernor>,
     ) -> Self {
-        Self::new_at(backend, kind, IndexGeneration::LEGACY, governor)
+        Self::new_at(backend, kind, IndexGeneration::new(1), governor)
     }
 
     fn new_at(
@@ -1169,6 +1187,13 @@ impl VectorBackend {
         }
     }
 
+    fn records_versions(&self) -> bool {
+        match self {
+            VectorBackend::Flat(_) => true,
+            VectorBackend::Disk(i) => i.records_versions(),
+        }
+    }
+
     /// Heap this index holds: for the disk backend the delta plus any flush
     /// staging, which a flush gives back; for the flat backend everything,
     /// which nothing gives back.
@@ -1435,9 +1460,18 @@ pub enum ShardError {
     /// copies belong together . The remedy is
     /// in the message because the native wire carries only this text.
     #[error(
-        "vindex '{index}' predates index generations: its copies cannot be certified as one index; recreate it"
+        "vindex '{index}' predates index generations: its copies cannot be certified as one index; {}",
+        crate::shard::legacy_remedy!()
     )]
     IndexPredatesGenerations { index: String },
+    /// The copy was written by an older server: registered before index
+    /// generations, or with a delta log that records no row versions. A
+    /// write to it could be lost on replay, so it takes none, maintenance
+    /// included, until it is converted offline into a new store.
+    #[error(
+        "vindex '{index}' was written by an older skeg and takes no writes; convert it offline into a new store"
+    )]
+    IndexNeedsConversion { index: String },
 }
 
 impl ShardError {
@@ -1458,7 +1492,8 @@ impl ShardError {
             | ShardError::IndexIncomplete { .. }
             | ShardError::ShardsDisagree { .. }
             | ShardError::IndexInconsistent { .. }
-            | ShardError::IndexPredatesGenerations { .. } => 2,
+            | ShardError::IndexPredatesGenerations { .. }
+            | ShardError::IndexNeedsConversion { .. } => 2,
             ShardError::Busy => 1,
             ShardError::Admission(a) => match a.retryability() {
                 crate::admission::Retryability::Retryable => 1,
@@ -1508,7 +1543,8 @@ impl ShardError {
             | ShardError::IndexIncomplete { .. }
             | ShardError::ShardsDisagree { .. }
             | ShardError::IndexInconsistent { .. }
-            | ShardError::IndexPredatesGenerations { .. } => ShardOutcome::Fault(self),
+            | ShardError::IndexPredatesGenerations { .. }
+            | ShardError::IndexNeedsConversion { .. } => ShardOutcome::Fault(self),
             ShardError::Busy
             | ShardError::Admission(_)
             | ShardError::InvalidRequest(_)
@@ -2840,6 +2876,16 @@ impl std::fmt::Display for IndexGeneration {
         write!(f, "g{:032x}", self.0)
     }
 }
+
+/// What an operator can do about an index recorded before generations. One
+/// text for every report that names one: this build opens a store holding
+/// such an index only read-only, so no remedy recreates it in that store.
+macro_rules! legacy_remedy {
+    () => {
+        "a store holding it opens only read-only: load its rows from their source into a new store"
+    };
+}
+pub(crate) use legacy_remedy;
 
 /// A generation no earlier incarnation of any name can have used.
 ///
@@ -4217,9 +4263,12 @@ fn report_copies_that_are_not_one_index(reports: &[ShardReady], n_shards: usize)
                 // Which shards hold it, as for copies that differ: a count
                 // does not say which shard to look at or recreate.
                 copies = %describe_copies(&copies),
-                "this index predates index generations and is held by more than \
-                 one shard: nothing tells its copies apart, so every search of \
-                 it is refused. Recreate it to search it."
+                concat!(
+                    "this index predates index generations and is held by more than \
+                     one shard: nothing tells its copies apart, so every search of \
+                     it is refused; ",
+                    crate::shard::legacy_remedy!()
+                )
             ),
             CopiesVerdict::NotOneIndex { copies: held_by } => tracing::warn!(
                 state = "INDEX_INCONSISTENT",
@@ -4231,9 +4280,12 @@ fn report_copies_that_are_not_one_index(reports: &[ShardReady], n_shards: usize)
                 // configurations differ and prints one of them names
                 // neither what differs nor which copy to look at.
                 copies = %describe_copies(&copies),
-                "the shards hold copies of different incarnations or \
-                 configurations under this name: every search of it is \
-                 refused. Recreate it."
+                concat!(
+                    "the shards hold copies of different incarnations or \
+                     configurations under this name: every search of it is \
+                     refused. Recreate it; if a copy predates generations, ",
+                    crate::shard::legacy_remedy!()
+                )
             ),
         }
     }
@@ -4584,6 +4636,10 @@ struct ShardSetInner {
     /// set; the default comes from `vsearch_deadline()`.
     vsearch_deadline_ms: std::sync::atomic::AtomicU64,
     n: usize,
+    /// What an offline conversion declared for the settings the data
+    /// directory does not hold, if this store is one's destination. The
+    /// server serves it only as declared.
+    conversion: Option<crate::conversion_marker::Security>,
     /// Serve mode: every shard refuses mutations (`worker::process`). Kept
     /// here so the server can say so (`SKEG.CAPABILITIES` `access_mode`).
     read_only: bool,
@@ -4771,6 +4827,69 @@ async fn join_shard_workers(
     }
 }
 
+/// The exclusive store lock of every `shard-N` directory already under
+/// `base_dir`, by shard, taken before a writable open decides anything. A
+/// lock still being released by a store closed in this process is waited for
+/// briefly, as the value log does; a store open elsewhere is refused.
+fn lock_existing_shards(base_dir: &Path) -> std::io::Result<HashMap<usize, skeg_platform::DirLock>> {
+    const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+    const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+    let mut locks = HashMap::new();
+    let entries = match std::fs::read_dir(base_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(locks),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix("shard-"))
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        let lock = loop {
+            match skeg_platform::DirLock::acquire_exclusive(&entry.path()) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(LOCK_POLL);
+                }
+                other => break other?,
+            }
+        };
+        locks.insert(id, lock);
+    }
+    Ok(locks)
+}
+
+/// Test probes on the path of a writable open, run once each by the next
+/// open that reaches `path`: the store's root after its preflight and layout
+/// and before its shards start, and a shard's directory before it opens its
+/// value log - the window a writable open must hold the store through.
+#[cfg(test)]
+pub(crate) type OpenProbe = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+pub(crate) static OPEN_PROBES: Mutex<Vec<OpenProbe>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn open_probe(at: &Path) {
+    let probe = {
+        let mut probes = OPEN_PROBES.lock();
+        let i = probes.iter().position(|(p, _)| p == at);
+        i.map(|i| probes.remove(i).1)
+    };
+    if let Some(probe) = probe {
+        probe();
+    }
+}
+
 /// Set of shards. Cheap to clone - clones share the same worker threads.
 #[derive(Clone)]
 pub struct ShardSet {
@@ -4778,6 +4897,12 @@ pub struct ShardSet {
 }
 
 impl ShardSet {
+    /// What the conversion that produced this store declared for its
+    /// authentication and quotas; `None` for a store no conversion wrote.
+    pub(crate) fn conversion(&self) -> Option<&crate::conversion_marker::Security> {
+        self.inner.conversion.as_ref()
+    }
+
     fn sender(&self, shard: usize) -> Result<Sender<ShardMsg>, ShardError> {
         self.inner
             .senders
@@ -4938,6 +5063,22 @@ impl ShardSet {
         // the same loop below - one OS thread and one channel per shard - so a
         // caller asking for ten million is refused for the same reason a file
         // declaring ten million is, and by the same code.
+        // A writable open holds every existing shard before it judges the
+        // store, and hands each lock to its shard: what the checks below
+        // saw is what the shards open, and a store held elsewhere is refused
+        // before the layout or anything else is written. All or none: a
+        // lock that cannot be had releases the ones already taken.
+        let mut locks = if read_only {
+            HashMap::new()
+        } else {
+            lock_existing_shards(base_dir)?
+        };
+        // A conversion's destination first, in every mode: one that did not
+        // conclude is not a store at all, whatever else its files say.
+        let conversion = crate::conversion_marker::gate(base_dir)?;
+        if !read_only {
+            recovery::refuse_stores_needing_conversion(base_dir)?;
+        }
         let mode = if read_only {
             crate::layout_manifest::OpenMode::ReadOnly
         } else {
@@ -4951,6 +5092,8 @@ impl ShardSet {
         let n_shards = crate::layout_manifest::LayoutManifest::open_or_migrate(base_dir, mode)?
             .shard_count()
             .get();
+        #[cfg(test)]
+        open_probe(base_dir);
         let mut senders = Vec::with_capacity(n_shards);
         let mut handles = Vec::with_capacity(n_shards);
         // Readiness barrier: each shard reports its startup outcome once recovery
@@ -5056,6 +5199,7 @@ impl ShardSet {
             let disk_counter = disk_counter.clone();
             let routed = routed.clone();
             let ready_tx = ready_tx.clone();
+            let lock = locks.remove(&id);
             #[cfg(test)]
             let snapshot_tick = snapshot_tick.clone();
             let handle = std::thread::Builder::new()
@@ -5077,6 +5221,7 @@ impl ShardSet {
                         disk_counter,
                         in_flight,
                         routed,
+                        lock,
                         ready_tx,
                     )
                 })?;
@@ -5171,6 +5316,7 @@ impl ShardSet {
                     vsearch_deadline().as_millis() as u64,
                 ),
                 n: n_shards,
+                conversion,
                 read_only,
                 quota,
                 disk_counter,
@@ -6315,7 +6461,7 @@ mod tests {
         // Shard 1 now says something else about it, and no sidecar exists.
         write_registry(
             &dir.path().join("shard-1"),
-            &[("docs", 16, 1, super::IndexGeneration::LEGACY)],
+            &[("docs", 16, 1, super::IndexGeneration::new(2))],
         )
         .unwrap();
         let shards = ShardSet::open(dir.path(), 2)
@@ -7989,6 +8135,12 @@ mod tests {
             let shards = ShardSet::open(dir.path(), 1).unwrap();
             shards.vindex_create("lg", 64, 0, 1).await.unwrap();
             shards.vset("lg", 1, tvec(1), 0, None, None).await.unwrap();
+            // The blob exactly where the previous version would have put it.
+            shards
+                .set(&payload_key(0, "lg", 1), b"colour=red", Durability::Relaxed)
+                .await
+                .unwrap();
+            shards.shutdown().await.unwrap();
         }
         // Downgrade the catalogue to what the previous version wrote: same
         // entry, no generation. The index now predates generations.
@@ -8002,12 +8154,15 @@ mod tests {
         buf.push(entry.kind.unwrap_or(1));
         fs::write(sdir.join(VINDEX_REGISTRY), &buf).unwrap();
 
-        let shards = ShardSet::open(dir.path(), 1).unwrap();
-        // The blob exactly where the previous version would have put it.
-        shards
-            .set(&payload_key(0, "lg", 1), b"colour=red", Durability::Relaxed)
-            .await
-            .unwrap();
+        // A writable open refuses such a store; it is read read-only.
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            1,
+            true,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            0,
+        )
+        .unwrap();
         let hits = shards
             .vsearch("lg", tvec(1), 8, 0, 0, true, None)
             .await

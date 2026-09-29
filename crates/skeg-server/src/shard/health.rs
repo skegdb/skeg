@@ -263,15 +263,16 @@ impl ShardSet {
             CopiesVerdict::OneIndex => {}
             CopiesVerdict::Uncertified { copies } => out.push(format!(
                 "legacy_multi_shard_unadopted {copies} of {} shards; nothing \
-                 tells the copies apart, so every search of it is refused, \
-                 recreate it",
-                self.inner.n
+                 tells the copies apart, so every search of it is refused; {}",
+                self.inner.n,
+                crate::shard::legacy_remedy!()
             )),
             CopiesVerdict::NotOneIndex { copies } => out.push(format!(
                 "copies_are_not_one_index {copies} of {} shards; they differ \
                  in incarnation or configuration, so every search of it is \
-                 refused, recreate it",
-                self.inner.n
+                 refused; recreate it - if a copy predates generations, {}",
+                self.inner.n,
+                crate::shard::legacy_remedy!()
             )),
         }
         out.push(format!(
@@ -318,9 +319,9 @@ impl ShardSet {
             "reason {}",
             match (state, copies) {
                 ("CRITICAL", CopiesVerdict::Uncertified { .. }) =>
-                    "the copies of this index name no incarnation: nothing tells them apart, so every search of it is refused. Recreate it.",
+                    concat!("the copies of this index name no incarnation: nothing tells them apart, so every search of it is refused; ", crate::shard::legacy_remedy!()),
                 ("CRITICAL", CopiesVerdict::NotOneIndex { .. }) =>
-                    "the shards hold different incarnations or configurations under this name: every search of it is refused. Recreate it.",
+                    concat!("the shards hold different incarnations or configurations under this name: every search of it is refused. Recreate it; if a copy predates generations, ", crate::shard::legacy_remedy!()),
                 _ => match state {
                 "PARTIAL" =>
                     "the index is missing on at least one shard: part of the corpus cannot be searched at all",
@@ -433,14 +434,16 @@ impl ShardSet {
             CopiesVerdict::Uncertified { copies } => out.push(format!(
                 "held by {copies} of {} shards with no incarnation to compare \
                  (written before index generations): every search of it is \
-                 refused; recreate it",
-                self.inner.n
+                 refused; {}",
+                self.inner.n,
+                crate::shard::legacy_remedy!()
             )),
             CopiesVerdict::NotOneIndex { copies } => out.push(format!(
                 "{copies} of {} shards hold copies that differ in incarnation \
                  or configuration under this name: every search of it is \
-                 refused; recreate it",
-                self.inner.n
+                 refused; recreate it - if a copy predates generations, {}",
+                self.inner.n,
+                crate::shard::legacy_remedy!()
             )),
         }
         // Coordinator-side: a routed vindex's owner map must name shards that
@@ -519,6 +522,19 @@ mod tests {
         .unwrap()
     }
 
+    /// A store that holds an index from before generations opens read-only:
+    /// a writable open refuses it.
+    fn open_read_only(dir: &Path, shards: usize) -> ShardSet {
+        ShardSet::open_mode_with_workers(
+            dir,
+            shards,
+            true,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            0,
+        )
+        .unwrap()
+    }
+
     /// Rewrite every shard's registry in the pre-generation shape: what a
     /// store written before index generations holds.
     fn make_it_legacy(dir: &Path, shards: usize) {
@@ -540,7 +556,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         store_with_an_index(dir.path(), 2).await;
         make_it_legacy(dir.path(), 2);
-        let set = open(dir.path(), 2);
+        let set = open_read_only(dir.path(), 2);
         let health = set.health("lg").await.expect("health");
         assert!(
             health.iter().any(|l| l.starts_with("state CRITICAL")),
@@ -553,13 +569,13 @@ mod tests {
         assert!(
             named.contains("2 of 2 shards")
                 && named.contains("every search")
-                && named.contains("recreate it"),
+                && named.contains("load its rows from their source into a new store"),
             "{named}"
         );
         assert!(
-            health
-                .iter()
-                .any(|l| l.starts_with("reason ") && l.contains("every search")),
+            health.iter().any(|l| l.starts_with("reason ")
+                && l.contains("every search")
+                && l.contains("load its rows from their source into a new store")),
             "{health:?}"
         );
         let problems = set.check("lg").await.expect("check");
@@ -568,14 +584,26 @@ mod tests {
                 .iter()
                 .any(|p| p.contains("no incarnation to compare")
                     && p.contains("every search")
-                    && p.contains("recreate it")),
+                    && p.contains("load its rows from their source into a new store")),
             "{problems:?}"
         );
-        assert!(matches!(
-            set.vsearch_with_probe("lg", vec![0.05; 8], 5, 0, 0, false, None, 0)
-                .await,
-            Err(ShardError::IndexPredatesGenerations { .. })
-        ));
+        let refused = set
+            .vsearch_with_probe("lg", vec![0.05; 8], 5, 0, 0, false, None, 0)
+            .await;
+        let Err(e @ ShardError::IndexPredatesGenerations { .. }) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(e.to_string().contains("load its rows from their source into a new store"), "{e}");
+        // The store opens only read-only, so no remedy can be to recreate
+        // the index in it.
+        let said = health
+            .iter()
+            .chain(problems.iter())
+            .cloned()
+            .chain([e.to_string()]);
+        for line in said {
+            assert!(!line.to_lowercase().contains("recreate"), "{line}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -588,7 +616,7 @@ mod tests {
             if legacy {
                 make_it_legacy(dir.path(), shards);
             }
-            let set = open(dir.path(), shards);
+            let set = open_read_only(dir.path(), shards);
             let health = set.health("lg").await.expect("health");
             assert!(
                 !health.iter().any(|l| l.starts_with("legacy_multi_shard")),
@@ -618,14 +646,23 @@ mod tests {
             make_it_legacy(dir.path(), 2);
             // The capture is per thread, and the open happens on this one.
             let (counts, guard) = crate::admission::capture::counting();
-            let set = ShardSet::open_mode_with_workers(
+            let opened = ShardSet::open_mode_with_workers(
                 dir.path(),
                 2,
                 read_only,
                 skeg_vector::QuantKind::TurboQuant { bits: 2 },
                 0,
-            )
-            .unwrap();
+            );
+            // A writable open refuses the store before it says anything else.
+            let set = match (read_only, opened) {
+                (false, Err(e)) => {
+                    drop(guard);
+                    assert!(e.to_string().contains("convert it offline"), "{e}");
+                    continue;
+                }
+                (false, Ok(_)) => panic!("a writable open accepted a store that needs conversion"),
+                (true, opened) => opened.unwrap(),
+            };
             let lines = counts.warn_lines();
             drop(guard);
             let named = lines
@@ -633,6 +670,10 @@ mod tests {
                 .find(|l| l.contains("LEGACY_MULTI_SHARD_UNADOPTED"))
                 .unwrap_or_else(|| panic!("read_only {read_only}: {lines:?}"));
             assert!(named.contains("index=lg"), "{named}");
+            assert!(
+                named.contains("load its rows from their source into a new store") && !named.to_lowercase().contains("recreate"),
+                "{named}"
+            );
             assert!(
                 named.contains("shards=2") && named.contains("of=2"),
                 "{named}"
@@ -658,7 +699,7 @@ mod tests {
         write_legacy_registry_named(&dir.path().join("shard-0"), "lg", 8);
 
         let (counts, guard) = crate::admission::capture::counting();
-        let set = open(dir.path(), 2);
+        let set = open_read_only(dir.path(), 2);
         let lines = counts.warn_lines();
         drop(guard);
         let named = lines
@@ -680,7 +721,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         store_with_an_index(dir.path(), 2).await;
         write_legacy_registry_named(&dir.path().join("shard-0"), "lg", 8);
-        let set = open(dir.path(), 2);
+        let set = open_read_only(dir.path(), 2);
 
         assert!(matches!(
             set.vsearch_with_probe("lg", vec![0.05; 8], 5, 0, 0, false, None, 0)
@@ -718,7 +759,7 @@ mod tests {
         drop(set);
         write_legacy_registry_named(&dir.path().join("shard-0"), "lg", 8);
 
-        let set = open(dir.path(), 3);
+        let set = open_read_only(dir.path(), 3);
         let health = set.health("lg").await.expect("health");
         let line = health
             .iter()
@@ -869,7 +910,7 @@ mod tests {
         make_it_legacy(dir.path(), 2);
 
         let (counts, guard) = crate::admission::capture::counting();
-        let set = open(dir.path(), 2);
+        let set = open_read_only(dir.path(), 2);
         let lines = counts.warn_lines();
         drop(guard);
         let line = lines
@@ -895,7 +936,7 @@ mod tests {
                 make_it_legacy(dir.path(), shards);
             }
             let (counts, guard) = crate::admission::capture::counting();
-            let set = open(dir.path(), shards);
+            let set = open_read_only(dir.path(), shards);
             let lines = counts.warn_lines();
             drop(guard);
             assert!(
@@ -904,31 +945,5 @@ mod tests {
             );
             drop(set);
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_reports_read_the_present_not_the_open() {
-        // Recreating the index under the same name makes it an index like
-        // any other. A state remembered from the open would go on naming it
-        // for as long as the process lived.
-        let dir = tempfile::TempDir::new().unwrap();
-        store_with_an_index(dir.path(), 2).await;
-        make_it_legacy(dir.path(), 2);
-        let set = open(dir.path(), 2);
-        assert!(
-            set.health("lg")
-                .await
-                .unwrap()
-                .iter()
-                .any(|l| l.starts_with("legacy_multi_shard")),
-            "the store opened legacy"
-        );
-        set.vindex_drop("lg", 0).await.expect("drop");
-        set.vindex_create("lg", 8, 4, 1).await.expect("create");
-        let health = set.health("lg").await.expect("health");
-        assert!(
-            !health.iter().any(|l| l.starts_with("legacy_multi_shard")),
-            "{health:?}"
-        );
     }
 }

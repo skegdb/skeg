@@ -451,7 +451,7 @@ async fn read_only_batch_cannot_rotate_into_a_writable_segment() {
         v.flush().await.unwrap();
     }
     let before = list_segments(dir.path()).unwrap();
-    let reader = VLog::open_shared_mode(dir.path(), 512, new_shared_disk(), true)
+    let reader = VLog::open_shared_mode(dir.path(), 512, new_shared_disk(), true, None)
         .await
         .unwrap();
     let result = reader

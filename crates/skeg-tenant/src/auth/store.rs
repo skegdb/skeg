@@ -66,16 +66,35 @@ impl AuthStore {
     /// Returns `StoreError::Io` on read failure, or one of the format
     /// errors on a corrupt file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Ok(Self::open_identified(path)?.0)
+    }
+
+    /// [`AuthStore::open`], and the file the records were read from, still
+    /// open: it names the bytes read even if the path is replaced
+    /// meanwhile, and while it is held its inode cannot be reused. `None`
+    /// when no file existed.
+    ///
+    /// # Errors
+    ///
+    /// As [`AuthStore::open`].
+    pub fn open_identified(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, Option<std::fs::File>), StoreError> {
+        use std::io::Read;
         let path = path.as_ref().to_path_buf();
         let mut store = Self {
             path: path.clone(),
             by_user: HashMap::new(),
         };
-        if path.exists() {
-            let bytes = std::fs::read(&path)?;
-            store.parse_into(&bytes)?;
-        }
-        Ok(store)
+        let mut file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((store, None)),
+            Err(e) => return Err(e.into()),
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        store.parse_into(&bytes)?;
+        Ok((store, Some(file)))
     }
 
     fn parse_into(&mut self, bytes: &[u8]) -> Result<(), StoreError> {

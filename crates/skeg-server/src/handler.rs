@@ -332,7 +332,8 @@ fn shard_err_to_response(req_id: u64, e: &ShardError) -> Bytes {
         | ShardError::IndexIncomplete { .. }
         | ShardError::ShardsDisagree { .. }
         | ShardError::IndexInconsistent { .. }
-        | ShardError::IndexPredatesGenerations { .. } => {
+        | ShardError::IndexPredatesGenerations { .. }
+        | ShardError::IndexNeedsConversion { .. } => {
             warn!("shard error: {e}");
             (ErrCode::Internal, e.to_string())
         }

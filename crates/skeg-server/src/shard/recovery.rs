@@ -16,6 +16,89 @@ use super::{
     persist_registry_removing, read_registry, remove_vindex_dir,
 };
 
+/// Refuse a writable open of a store that holds a vindex this build cannot
+/// write safely: one registered before generations, or whose delta log
+/// records no row versions. Decided before the open writes anything - the
+/// layout, the value log, the caches and the blob reclamation all come
+/// after - from the registries and the head of each delta log, read only.
+/// Such a store is opened read-only, or converted into a new one.
+///
+/// A registered index is judged by its registry entry first: a legacy one is
+/// refused whatever its files look like. One whose directory is missing, or
+/// cannot be examined, is refused too, here and not at recovery - by then
+/// other shards have written. No crash leaves that state (a create writes
+/// the directory before the registry, a drop removes the entry before the
+/// files), so it is damage, and an unfinished catalogue operation does not
+/// excuse it. Every error reading what the check reads is the open's error,
+/// never "absent".
+pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Result<()> {
+    let shards = match std::fs::read_dir(base_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let refuse = |name: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "vindex '{name}' was written by an older skeg: this build does not open the \
+                 store for writing; open it read-only (--mode serve) or convert it offline \
+                 into a new store"
+            ),
+        )
+    };
+    for shard in shards {
+        let shard = shard?;
+        let is_shard = shard
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix("shard-"))
+            .is_some_and(|n| n.parse::<usize>().is_ok());
+        // Not following links: a shard is a directory of the store, and the
+        // layout check refuses anything else by that name.
+        if !is_shard || !shard.file_type()?.is_dir() {
+            continue;
+        }
+        let sdir = shard.path();
+        for entry in read_registry(&sdir)? {
+            if entry.generation.is_legacy() {
+                return Err(refuse(&entry.name));
+            }
+            let vdir = sdir.join(format!("vindex-{}", entry.name));
+            match std::fs::symlink_metadata(&vdir) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "vindex '{}' is registered on {} but {} is not its directory",
+                            entry.name,
+                            sdir.display(),
+                            vdir.display()
+                        ),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "vindex '{}' is registered on {} but its directory {} is missing",
+                            entry.name,
+                            sdir.display(),
+                            vdir.display()
+                        ),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+            if !skeg_vector::delta_log_records_versions(&vdir)? {
+                return Err(refuse(&entry.name));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reopen the disk-backed VINDEXes recorded in the registry, with the given
 /// tier-1 quantisation (`Int8` for the read-write path, configurable in serve
 /// mode). `mmap_tier` swaps the TurboQuant codes for a memory-mapped view

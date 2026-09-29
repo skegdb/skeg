@@ -182,11 +182,12 @@ pub(super) async fn reclaim_orphan_blobs(vlog: &VLog, live: &HashMap<String, Liv
                 // No such index here. Nothing on this shard can serve it, in
                 // any generation.
                 (None, _, _) => false,
-                // The pre-generation key, and the index that predates
-                // generations still reads it - for a row that is still live.
-                (Some((generation, rows)), None, _) => {
-                    generation.is_legacy() && rows.iter().any(|&(id, _)| id == key.id)
-                }
+                // An index that predates generations: which blob a row owns
+                // cannot be told - rows replayed from a log without versions
+                // carry none - so nothing under its name is collected. Its
+                // store is the conversion's to read, as it was left.
+                (Some((generation, _)), _, _) if generation.is_legacy() => true,
+                (Some(_), None, _) => false,
                 (Some((generation, rows)), Some(g), Some(version)) => {
                     *generation == g && rows.contains(&(key.id, version))
                 }

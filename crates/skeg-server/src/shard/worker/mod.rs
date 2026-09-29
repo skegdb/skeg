@@ -142,6 +142,9 @@ pub(super) fn run_shard(
     // reported as IDS to be deduplicated; everything else is reported as a
     // count. See `ShardReady`.
     routed: Arc<HashSet<String>>,
+    // The shard's store lock, when the opener took it before deciding to
+    // open - it is handed over, never released and taken again.
+    lock: Option<skeg_platform::DirLock>,
     // Reports the shard's startup outcome to `ShardSet::open`: `Ok` once recovery
     // is done and the request loop is about to run, `Err` if the store cannot be
     // opened (e.g. already locked by another process). `open` blocks on this and
@@ -175,10 +178,12 @@ pub(super) fn run_shard(
     };
 
     rt.block_on(async move {
-        let opened = if read_only {
-            VLog::open_read_only_with_shared_disk(&dir, disk_counter).await
-        } else {
-            VLog::open_with_shared_disk(&dir, disk_counter).await
+        #[cfg(test)]
+        crate::shard::open_probe(&dir);
+        let opened = match (read_only, lock) {
+            (true, _) => VLog::open_read_only_with_shared_disk(&dir, disk_counter).await,
+            (false, Some(lock)) => VLog::open_with_shared_disk_locked(&dir, disk_counter, lock).await,
+            (false, None) => VLog::open_with_shared_disk(&dir, disk_counter).await,
         };
         let vlog = match opened {
             Ok(v) => v,

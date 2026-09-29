@@ -126,7 +126,7 @@ pub use vamana::{
     DiskVamanaIndex, EntryCache, FinishOutcome, FinishResult, FlushBuilt, FlushJob, IndexMemory,
     IvfBuilt, IvfJob, LiveSample, MAX_L_BUILD, MAX_L_SEARCH, MaintenanceKind, PayloadRef,
     RunMergeBuilt, RunMergeJob, SearchPlan, SearchStats, SpeedAlreadySet, VamanaConfig,
-    VamanaIndex, build_phase_times_ns, configured_rerank_cache_budget_bytes,
+    VamanaIndex, build_phase_times_ns, configured_rerank_cache_budget_bytes, delta_log_records_versions,
     reset_build_phase_times, run_vacuum_debt, set_speed_enabled,
 };
 pub use visited::VisitedBitset;

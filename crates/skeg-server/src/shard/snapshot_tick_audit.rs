@@ -23,12 +23,14 @@ impl Fixture {
             // stamp, the memo and the retry - so the fixture says durable
             // rather than inheriting the ephemeral default flat implies and
             // writing to a scratch root nothing here is asking about.
-            let mut index = Vindex::new(
+            let mut index = Vindex::new_at(
                 VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(
                     4,
                     skeg_vector::QuantKind::F32,
                 ))),
                 0,
+                IndexGeneration::LEGACY,
+                crate::memory::MemoryGovernor::unlimited_for_tests(),
             )
             .with_persistence(super::Persistence::Durable);
             index

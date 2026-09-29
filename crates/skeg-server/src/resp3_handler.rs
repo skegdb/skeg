@@ -3542,7 +3542,16 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
             let public = public_vindex_name(tenant, index);
             Frame::Error(format!(
                 "ERR storage error: vindex '{public}' predates index generations: its \
-                 copies cannot be certified as one index; recreate it"
+                 copies cannot be certified as one index; {}",
+                crate::shard::legacy_remedy!()
+            ))
+        }
+        crate::shard::ShardError::IndexNeedsConversion { index } => {
+            warn!("shard error: {e}");
+            let public = public_vindex_name(tenant, index);
+            Frame::Error(format!(
+                "ERR storage error: vindex '{public}' was written by an older skeg and takes \
+                 no writes; convert it offline into a new store"
             ))
         }
         crate::shard::ShardError::IndexIncomplete { index, held, of } => {
@@ -5457,7 +5466,15 @@ mod tests {
             );
         }
         crate::shard::write_legacy_registry_named(&dir.path().join("shard-0"), "docs", 4);
-        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        // A writable open refuses such a store; it is read read-only.
+        let shards = ShardSet::open_mode_with_workers(
+            dir.path(),
+            1,
+            true,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            0,
+        )
+        .unwrap();
         let info = skeg_vindex_info(b"docs", &shards, tenant).await;
         assert_eq!(
             incarnation_of(&info),
@@ -9070,7 +9087,8 @@ mod tests {
         assert_eq!(
             legacy,
             "ERR storage error: vindex 'docs' predates index generations: its copies cannot \
-             be certified as one index; recreate it"
+             be certified as one index; a store holding it opens only read-only: load its \
+             rows from their source into a new store"
         );
     }
 
