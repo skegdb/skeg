@@ -25,9 +25,28 @@ async fn made(dir: &Path) {
     }
 }
 
-/// Every regular file under `dir` by path with its bytes: what "the source
-/// is unchanged" compares. Any error reading the tree fails the test.
-fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+/// Length and a digest of a file's bytes, read a block at a time: a value
+/// log segment is hundreds of megabytes, and holding every one in memory is
+/// what exhausts a small machine.
+fn digest(p: &Path) -> (u64, u64) {
+    use std::hash::Hasher;
+    use std::io::Read;
+    let mut f = std::fs::File::open(p).unwrap();
+    let (mut h, mut len, mut buf) = (std::collections::hash_map::DefaultHasher::new(), 0u64, vec![0u8; 1 << 20]);
+    loop {
+        let n = f.read(&mut buf).unwrap();
+        if n == 0 {
+            return (len, h.finish());
+        }
+        h.write(&buf[..n]);
+        len += n as u64;
+    }
+}
+
+/// Every regular file under `dir` by path with its length and a digest of
+/// its bytes: what "the source is unchanged" compares. Any error reading the
+/// tree, or an entry that is not a file or a directory, fails the test.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u64, u64)> {
     let mut out = std::collections::BTreeMap::new();
     for e in std::fs::read_dir(dir).unwrap() {
         let e = e.unwrap();
@@ -36,7 +55,7 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
             out.extend(files(&p));
         } else {
             assert!(kind.is_file(), "{} is not a file", p.display());
-            out.insert(p.clone(), std::fs::read(&p).unwrap());
+            out.insert(p.clone(), digest(&p));
         }
     }
     out

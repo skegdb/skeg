@@ -8,12 +8,31 @@ use std::path::Path;
 use skeg_core::{Durability, VLog, new_shared_disk};
 use skeg_platform::{DirLock, ExclusiveDirLock};
 
+/// Length and a digest of a file's bytes, read a block at a time: a value
+/// log segment is hundreds of megabytes, and holding every one in memory is
+/// what exhausts a small machine.
+fn digest(p: &Path) -> (u64, u64) {
+    use std::hash::Hasher;
+    use std::io::Read;
+    let mut f = std::fs::File::open(p).unwrap();
+    let (mut h, mut len, mut buf) = (std::collections::hash_map::DefaultHasher::new(), 0u64, vec![0u8; 1 << 20]);
+    loop {
+        let n = f.read(&mut buf).unwrap();
+        if n == 0 {
+            return (len, h.finish());
+        }
+        h.write(&buf[..n]);
+        len += n as u64;
+    }
+}
+
 /// One entry of a store as the invariance oracle sees it: a regular file
-/// by its bytes, a link by its target - kept as the bytes the filesystem
-/// holds, never through a lossy display - and never one for the other.
+/// by its length and a digest of its bytes, a link by its target - kept as
+/// the bytes the filesystem holds, never through a lossy display - and never
+/// one for the other.
 #[derive(Debug, PartialEq, Eq)]
 enum Entry {
-    File(Vec<u8>),
+    File(u64, u64),
     Symlink(Vec<u8>),
 }
 
@@ -31,7 +50,8 @@ fn files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Entry> {
         if kind.is_dir() {
             out.extend(files(&p));
         } else if kind.is_file() {
-            out.insert(p.clone(), Entry::File(std::fs::read(&p).unwrap()));
+            let (len, hash) = digest(&p);
+            out.insert(p.clone(), Entry::File(len, hash));
         } else if kind.is_symlink() {
             let target = std::fs::read_link(&p).unwrap();
             out.insert(p.clone(), Entry::Symlink(target.as_os_str().as_bytes().to_vec()));
