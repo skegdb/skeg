@@ -550,3 +550,40 @@ fn a_read_only_open_records_no_mutation_and_leaves_the_directory_as_it_was() {
     assert!(changes.is_empty(), "a read-only open changed the file system: {changes:?}");
     assert_eq!(on_disk(dir), before, "the directory is not as it was");
 }
+
+/// An index created empty is whole in every state a crash after its
+/// creation returns can leave: `CURRENT`, the base's graph and vectors, and a
+/// V3 delta log - each file with its bytes, each name in its directory,
+/// including the index's own name in the directory that holds it. The
+/// server commits the index to its registry right after: a registry naming
+/// an index a crash could have left half-made is a store that will not open.
+#[test]
+fn a_created_index_is_whole_in_every_state_a_crash_after_it_can_leave() {
+    use super::crash_model::explore;
+    let tmp = tempfile::tempdir().unwrap();
+    let rec = record(tmp.path());
+    let created = DiskVamanaIndex::create_empty(&tmp.path().join("v"), DIM, 64);
+    let trace = rec.finish();
+    created.unwrap();
+    let ops = trace.ops().unwrap_or_else(|e| panic!("{e}"));
+    let last = ops.len();
+    let report = explore(&trace.initial, &ops, 2_000_000, &mut |point, tree| {
+        if point != last {
+            return Ok(());
+        }
+        for f in ["v/CURRENT", "v/g0/graph.vmn", "v/g0/vectors.bin", "v/delta.log"] {
+            let Some(bytes) = tree.files.get(f) else {
+                return Err(format!("{f} missing"));
+            };
+            if bytes.is_empty() {
+                return Err(format!("{f} empty"));
+            }
+        }
+        if !tree.files["v/delta.log"].starts_with(b"SKWL\x03") {
+            return Err("the delta log is not V3".into());
+        }
+        Ok(())
+    });
+    assert!(report.complete, "the exploration stopped early: {report:?}");
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
+}

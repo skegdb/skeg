@@ -281,3 +281,37 @@ fn a_flush_after_an_uncertified_fold_waits_and_then_publishes_once() {
     }
     check_through(s, &dir, "flush after an uncertified fold");
 }
+
+/// A fold reclaims the tombstones of the rows it drops. A flush that
+/// compacts the WAL while the fold builds must not give them back: the
+/// compacted WAL records every tombstone, and replaying it on top of the new
+/// base put each one back - masking nothing, counted as dead rows, rewritten
+/// into the WAL, and triggering the next fold.
+#[test]
+#[ignore = "open: consolidate_finish replays every WAL tombstone when a flush replaced the WAL"]
+fn a_fold_keeps_the_tombstones_it_reclaimed_when_a_flush_compacts_the_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut s = Store::new(&dir);
+    for id in 0..20 {
+        s.del(id);
+    }
+    assert_eq!(s.idx.tombstone_count(), 20, "fixture: the deleted base rows are tombstoned");
+    let cjob = s.idx.consolidate_begin().unwrap().expect("something to fold");
+    // Written after the fold began: the flush takes them, and compacts the
+    // WAL while the fold is still building.
+    for i in 0..5 {
+        s.put(1000 + i);
+    }
+    let fjob = s.idx.flush_begin().unwrap().expect("rows the fold did not take");
+    let cbuilt = cjob.build(&dir).unwrap();
+    let fbuilt = fjob.build(&dir).unwrap();
+    s.idx.flush_finish(fbuilt).unwrap().expect_clean();
+    s.idx.consolidate_finish(cbuilt).unwrap().expect_clean();
+    assert_eq!(
+        s.idx.tombstone_count(),
+        0,
+        "tombstones of rows no layer holds any more, back after the fold"
+    );
+    check_through(s, &dir, "fold under a WAL compaction");
+}

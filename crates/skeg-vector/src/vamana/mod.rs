@@ -3475,8 +3475,13 @@ impl DiskVamanaIndex {
                 ),
             ));
         }
-        std::fs::create_dir_all(dir)?;
+        // Every file made durable, then every directory holding one, up to
+        // the one that holds this index's own name: the caller commits the
+        // index to its catalogue next, and a catalogue naming an index a
+        // crash could have left half-made is a store that does not open.
+        fsx::create_dir_all(dir)?;
         write_tier(dir, tier)?;
+        fsx::sync_file(&dir.join(TIER_FILE))?;
         // The base starts in the first generation slot; CURRENT points at it. A
         // consolidate later builds the other and flips the pointer atomically.
         //
@@ -3486,14 +3491,22 @@ impl DiskVamanaIndex {
         // cleanup below came to look for `gg0` - it rebuilt the name by hand
         // from a `Display` that already carried the `g`.
         let g0 = dir.join(Slot::G0.dir_name());
-        std::fs::create_dir_all(&g0)?;
+        fsx::create_dir_all(&g0)?;
         write_graph_vmn(&g0.join(GRAPH_FILE), 0, dim, 0, MAX_R, l_search, &[], &[])?;
+        fsx::sync_file(&g0.join(GRAPH_FILE))?;
         write_vectors_bin(
             &g0.join(VECTORS_FILE),
             &InMemoryVectorSource::new(Vec::new(), dim),
         )?;
+        fsx::sync_file(&g0.join(VECTORS_FILE))?;
+        fsx::sync_dir(&g0)?;
         set_current_slot(dir, Slot::G0)?;
         write_framed_wal(&dir.join(DELTA_LOG_FILE), &[])?;
+        fsx::sync_file(&dir.join(DELTA_LOG_FILE))?;
+        fsx::sync_dir(dir)?;
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fsx::sync_dir(parent)?;
+        }
         DiskVamanaIndex::open(dir)
     }
 

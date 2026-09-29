@@ -357,14 +357,15 @@ pub(super) fn encode_wal_record(format: DeltaWalFormat, op: &DeltaWalOp) -> Vec<
 
 /// Write a whole WAL from scratch. This is the ONE place a fresh file is
 /// created, so it is also where the format a store writes in is decided:
-/// everything written from now on is V3.
+/// everything written from now on is V3. Not synced: each caller makes the
+/// file and its name durable at the point its own protocol needs.
 pub(super) fn write_framed_wal(path: &Path, ops: &[DeltaWalOp]) -> io::Result<()> {
     const FORMAT: DeltaWalFormat = DeltaWalFormat::V3Versioned;
     let mut bytes = FORMAT.magic().to_vec();
     for op in ops {
         bytes.extend_from_slice(&encode_wal_record(FORMAT, op));
     }
-    std::fs::write(path, bytes)
+    super::fsx::write(path, &bytes)
 }
 
 #[cfg(test)]
