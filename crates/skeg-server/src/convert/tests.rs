@@ -47,9 +47,11 @@ fn shard(root: &Path, id: usize) -> PathBuf {
 }
 
 /// A source whose every file but the shards' lock files is a FIFO: opening
-/// one for reading blocks until a writer comes, so ANY read of the source -
-/// through any path, any API - hangs instead of passing unseen. Locking must
-/// finish without touching one.
+/// one for reading without `O_NONBLOCK` blocks until a writer comes, so a
+/// blocking open of any of them - through any path, any API - hangs instead
+/// of passing unseen. It does not see metadata calls, non-blocking opens or
+/// a reader that refuses non-regular files. Locking must finish without
+/// blocking on one.
 fn trapped_source(root: &Path, shards: usize) {
     let fifo = |p: &Path| {
         let made = std::process::Command::new("mkfifo").arg(p).status().unwrap();
@@ -279,4 +281,44 @@ async fn a_link_inside_the_source_is_not_a_way_in() {
     let locks = lock_source(d.path()).unwrap();
     assert!(locks.open(Path::new("alias/vindexes.registry")).is_err(), "through an inner link");
     assert!(locks.open(Path::new("shard-0/vindexes.registry")).is_ok(), "the plain path");
+}
+
+/// What is enumerated is what is locked and read: the directory the source's
+/// root was opened as, whatever its name points at afterwards. An alias
+/// repointed from a two-shard store to a one-shard store right after the
+/// root is opened: either both of the first store's shards are locked, or
+/// the source is refused - never one of them.
+#[test]
+fn the_shards_enumerated_are_those_of_the_root_held() {
+    let d = tempfile::TempDir::new().unwrap();
+    let (a, b) = (d.path().join("a"), d.path().join("b"));
+    for (root, n) in [(&a, 2), (&b, 1)] {
+        std::fs::create_dir(root).unwrap();
+        for id in 0..n {
+            std::fs::create_dir(shard(root, id)).unwrap();
+            std::fs::write(shard(root, id).join(skeg_platform::LOCK_FILE), b"").unwrap();
+        }
+    }
+    let alias = d.path().join("alias");
+    std::os::unix::fs::symlink(&a, &alias).unwrap();
+    let (repoint, target) = (alias.clone(), b.clone());
+    super::ROOT_OPENED.lock().push((
+        alias.clone(),
+        Box::new(move || {
+            std::fs::remove_file(&repoint).unwrap();
+            std::os::unix::fs::symlink(&target, &repoint).unwrap();
+        }),
+    ));
+    match lock_source(&alias) {
+        Ok(locks) => {
+            assert_eq!(locks.shards(), vec![0, 1], "the shards of the root held");
+            for id in 0..2 {
+                assert!(
+                    skeg_platform::DirLock::acquire_exclusive(&shard(&a, id)).is_err(),
+                    "shard-{id} of the root held is not locked"
+                );
+            }
+        }
+        Err(e) => eprintln!("refused, which is allowed: {e}"),
+    }
 }

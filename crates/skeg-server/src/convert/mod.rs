@@ -108,10 +108,12 @@ fn refused(root: &Path, what: impl std::fmt::Display) -> io::Error {
 /// listing the root.
 pub fn lock_source(root: &Path) -> io::Result<SourceLocks> {
     let dir = Dir::open(root)?;
+    #[cfg(test)]
+    root_opened(root);
     let mut ids = Vec::new();
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
+    // Listed from the root held, not by its path again: what is enumerated
+    // is what is then locked and read.
+    for (name, kind) in dir.entries()? {
         let Some(number) = name.to_str().and_then(|n| n.strip_prefix("shard-")) else {
             if name.as_encoded_bytes().starts_with(b"shard-") {
                 return Err(refused(root, format!("{} is not a shard's name", name.display())));
@@ -124,7 +126,7 @@ pub fn lock_source(root: &Path) -> io::Result<SourceLocks> {
             .ok()
             .filter(|id| id.to_string() == number)
             .ok_or_else(|| refused(root, format!("shard-{number} is not a shard's name")))?;
-        if !entry.file_type()?.is_dir() {
+        if kind != skeg_platform::Kind::Dir {
             return Err(refused(root, format!("shard-{id} is not a directory")));
         }
         ids.push(id);
@@ -170,9 +172,11 @@ pub fn lock_source(root: &Path) -> io::Result<SourceLocks> {
     // A store that declares its shard count is held to it; one from before
     // the manifest declares nothing.
     match locks.open(Path::new("LAYOUT")) {
-        Ok(mut f) => {
+        Ok(f) => {
+            // One byte past the encoding: enough to tell a file of the wrong
+            // size, never more than that read before it is validated.
             let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes)?;
+            f.take(crate::layout_manifest::ENCODED_LEN as u64 + 1).read_to_end(&mut bytes)?;
             let declared = crate::layout_manifest::LayoutManifest::decode(&bytes, root)?
                 .shard_count()
                 .get();
@@ -226,6 +230,25 @@ impl SourceLocks {
 pub(crate) enum SourceEvent {
     Locked(usize),
     Opened(PathBuf),
+}
+
+/// Test probe: run once by the next `lock_source` of a root named `path`,
+/// right after the root is opened and before anything else.
+#[cfg(test)]
+pub(crate) type RootProbe = (PathBuf, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+pub(crate) static ROOT_OPENED: parking_lot::Mutex<Vec<RootProbe>> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn root_opened(root: &Path) {
+    let probe = {
+        let mut probes = ROOT_OPENED.lock();
+        let i = probes.iter().position(|(p, _)| p == root);
+        i.map(|i| probes.remove(i).1)
+    };
+    if let Some(probe) = probe {
+        probe();
+    }
 }
 
 #[cfg(test)]

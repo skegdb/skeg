@@ -33,7 +33,7 @@ const MAGIC: &[u8; 8] = b"SKEGLAY1";
 const FORMAT_VERSION: u32 = 1;
 /// Fixed: 40 bytes of body plus a 4-byte checksum over exactly those 40.
 const BODY_LEN: usize = 40;
-const ENCODED_LEN: usize = BODY_LEN + 4;
+pub(crate) const ENCODED_LEN: usize = BODY_LEN + 4;
 /// No flags are defined yet. Any bit set is a store this build cannot honour.
 const KNOWN_FLAGS: u64 = 0;
 

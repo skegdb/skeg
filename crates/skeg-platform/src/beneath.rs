@@ -15,9 +15,21 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path};
 
-/// An open directory, the anchor of [`Dir::open_beneath`].
+/// An open directory, the anchor of [`Dir::open_beneath`] and
+/// [`Dir::entries`]: everything read through it is read from the directory
+/// opened, whatever its path names afterwards.
 #[derive(Debug)]
 pub struct Dir(File);
+
+/// What an entry of a directory is, read without following it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Dir,
+    File,
+    Symlink,
+    /// A FIFO, a socket, a device.
+    Other,
+}
 
 impl Dir {
     /// Open the directory at `path` (the path itself is resolved as given:
@@ -27,14 +39,67 @@ impl Dir {
     ///
     /// The open's error, or `path` not being a directory.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        if !file.metadata()?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!("{} is not a directory", path.display()),
-            ));
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        // `O_DIRECTORY`: anything else - a FIFO above all, whose open would
+        // wait for a writer - is refused by the open itself.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(path)?;
         Ok(Self(file))
+    }
+
+    /// The entries of this directory - `.` and `..` left out - each with
+    /// what it is, read from the directory held (never re-resolving its
+    /// path) and without following links.
+    ///
+    /// # Errors
+    ///
+    /// Any error reading the directory or examining an entry.
+    pub fn entries(&self) -> io::Result<Vec<(std::ffi::OsString, Kind)>> {
+        use std::os::unix::ffi::OsStringExt;
+        // Each enumeration opens the directory afresh, relative to the one
+        // held: a new open file description, so a position of its own. A
+        // duplicate of the held descriptor would share one position among
+        // every enumeration, and two at once would move each other.
+        let own = openat(&self.0, b".", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)?;
+        let fd = std::os::unix::io::IntoRawFd::into_raw_fd(own);
+        // SAFETY: `fd` is a valid, owned directory descriptor; on success the
+        // stream owns it and `closedir` below closes both.
+        let stream = unsafe { libc::fdopendir(fd) };
+        if stream.is_null() {
+            let e = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so `fd` is still ours to close.
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        let mut out = Vec::new();
+        let result = loop {
+            // `readdir` reports its errors through errno only.
+            // SAFETY: resetting this thread's errno.
+            unsafe { *errno_location() = 0 };
+            // SAFETY: `stream` is open; the entry stays valid until the next
+            // call on it, and is copied out before that.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                let e = io::Error::last_os_error();
+                break if e.raw_os_error() == Some(0) { Ok(()) } else { Err(e) };
+            }
+            // SAFETY: `d_name` is a NUL-terminated string inside the entry.
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes().to_vec();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            #[cfg(test)]
+            after_an_entry();
+            match kind_at(&self.0, &name) {
+                Ok(k) => out.push((std::ffi::OsString::from_vec(name), k)),
+                Err(e) => break Err(e),
+            }
+        };
+        // SAFETY: `stream` is open and closed exactly once.
+        unsafe { libc::closedir(stream) };
+        result.map(|()| out)
     }
 
     /// Open the regular file at `rel` beneath this directory for reading.
@@ -87,6 +152,51 @@ impl Dir {
         }
         Ok(file)
     }
+}
+
+/// Test probe: run once, by the next enumeration to read an entry, right
+/// after it read that entry - a place to park it mid-listing.
+#[cfg(test)]
+static AFTER_AN_ENTRY: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn after_an_entry() {
+    let probe = AFTER_AN_ENTRY.lock().unwrap().take();
+    if let Some(probe) = probe {
+        probe();
+    }
+}
+
+/// What `name` in `dir` is, without following it.
+fn kind_at(dir: &File, name: &[u8]) -> io::Result<Kind> {
+    let c = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: valid descriptor, NUL-terminated name, and a buffer `fstatat`
+    // fills entirely on success.
+    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), c.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: filled by the successful call above.
+    let mode = unsafe { st.assume_init() }.st_mode & libc::S_IFMT;
+    Ok(match mode {
+        libc::S_IFDIR => Kind::Dir,
+        libc::S_IFREG => Kind::File,
+        libc::S_IFLNK => Kind::Symlink,
+        _ => Kind::Other,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno slot.
+    unsafe { libc::__error() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno slot.
+    unsafe { libc::__errno_location() }
 }
 
 fn openat(dir: &File, name: &[u8], flags: libc::c_int) -> io::Result<File> {
@@ -159,5 +269,129 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let e = Dir::open(d.path()).unwrap().open_beneath(Path::new("a/fifo")).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+    }
+
+    /// A FIFO in place of the root is refused at once, not waited on.
+    #[test]
+    fn a_fifo_is_not_a_root() {
+        let d = tempfile::TempDir::new().unwrap();
+        let fifo = d.path().join("root");
+        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Dir::open(&p).is_err());
+        });
+        let refused = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if refused.is_err() {
+            // Release the opener blocked on the FIFO before failing.
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        }
+        assert_eq!(refused, Ok(true), "a FIFO root blocked the open or was taken");
+        // A root named through a link to a directory is still a root.
+        std::fs::create_dir(d.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("alias")).unwrap();
+        Dir::open(&d.path().join("alias")).expect("an alias of a directory");
+    }
+
+    #[test]
+    fn entries_are_read_from_the_directory_held_not_the_path() {
+        let d = tempfile::TempDir::new().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        for (dir, names) in [(&a, ["x", "y"].as_slice()), (&b, ["z"].as_slice())] {
+            std::fs::create_dir(dir).unwrap();
+            for n in names {
+                std::fs::write(dir.join(n), b"").unwrap();
+            }
+        }
+        std::fs::create_dir(a.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&b, a.join("link")).unwrap();
+        let alias = d.path().join("alias");
+        std::os::unix::fs::symlink(&a, &alias).unwrap();
+        let dir = Dir::open(&alias).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&b, &alias).unwrap();
+        let mut got: Vec<(String, Kind)> = dir
+            .entries()
+            .unwrap()
+            .into_iter()
+            .map(|(n, k)| (n.to_string_lossy().into_owned(), k))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("link".into(), Kind::Symlink),
+                ("sub".into(), Kind::Dir),
+                ("x".into(), Kind::File),
+                ("y".into(), Kind::File),
+            ],
+            "the directory opened, not the one the path names now"
+        );
+    }
+
+    fn many(n: usize) -> tempfile::TempDir {
+        let d = tempfile::TempDir::new().unwrap();
+        for i in 0..n {
+            std::fs::write(d.path().join(format!("entry-with-a-long-name-{i:05}")), b"").unwrap();
+        }
+        d
+    }
+
+    fn names(dir: &Dir) -> Vec<std::ffi::OsString> {
+        let mut v: Vec<_> = dir.entries().unwrap().into_iter().map(|(n, _)| n).collect();
+        v.sort();
+        v
+    }
+
+    /// Each enumeration has its own position in the directory: one parked
+    /// mid-listing while another runs to the end resumes where it was, and
+    /// both see every entry once. (Enough entries that a listing takes more
+    /// than one fill of the kernel's buffer.)
+    #[test]
+    fn an_enumeration_is_not_moved_by_another() {
+        const N: usize = 3000;
+        let d = many(N);
+        let dir = std::sync::Arc::new(Dir::open(d.path()).unwrap());
+        let (inner, seen) = (dir.clone(), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let record = seen.clone();
+        *AFTER_AN_ENTRY.lock().unwrap() = Some(Box::new(move || {
+            record.lock().unwrap().extend(names(&inner));
+        }));
+        let outer = names(&dir);
+        let inner = seen.lock().unwrap().clone();
+        for (which, got) in [("parked", &outer), ("run through", &inner)] {
+            let mut unique = got.clone();
+            unique.dedup();
+            assert_eq!(unique.len(), got.len(), "{which}: an entry twice");
+            assert_eq!(got.len(), N, "{which}: entries missing");
+        }
+        assert_eq!(names(&dir).len(), N, "and once more, in sequence");
+    }
+
+    #[test]
+    fn concurrent_enumerations_each_see_everything_once() {
+        const N: usize = 2000;
+        let d = many(N);
+        let dir = std::sync::Arc::new(Dir::open(d.path()).unwrap());
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10 {
+                        let got = names(&dir);
+                        let mut unique = got.clone();
+                        unique.dedup();
+                        assert_eq!((unique.len(), got.len()), (N, N));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("an enumeration saw a partial or repeated listing");
+        }
     }
 }
