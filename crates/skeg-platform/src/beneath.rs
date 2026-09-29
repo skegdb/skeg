@@ -91,7 +91,7 @@ impl Dir {
                 continue;
             }
             #[cfg(test)]
-            after_an_entry();
+            after_an_entry(&self.0);
             match kind_at(&self.0, &name) {
                 Ok(k) => out.push((std::ffi::OsString::from_vec(name), k)),
                 Err(e) => break Err(e),
@@ -154,14 +154,57 @@ impl Dir {
     }
 }
 
-/// Test probe: run once, by the next enumeration to read an entry, right
-/// after it read that entry - a place to park it mid-listing.
+/// Test probes, each armed for one directory (by its identity on the
+/// filesystem) and run once, by the next enumeration OF THAT DIRECTORY, right
+/// after it read an entry - a place to park it mid-listing. An enumeration of
+/// any other directory, in any other test, leaves it armed.
 #[cfg(test)]
-static AFTER_AN_ENTRY: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+type EntryProbe = ((u64, u64), Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+static AFTER_AN_ENTRY: std::sync::Mutex<Vec<EntryProbe>> = std::sync::Mutex::new(Vec::new());
+
+/// An armed probe; disarmed when dropped, if it has not run.
+#[cfg(test)]
+#[must_use]
+struct Armed((u64, u64));
 
 #[cfg(test)]
-fn after_an_entry() {
-    let probe = AFTER_AN_ENTRY.lock().unwrap().take();
+impl Drop for Armed {
+    fn drop(&mut self) {
+        AFTER_AN_ENTRY.lock().unwrap().retain(|(id, _)| *id != self.0);
+    }
+}
+
+#[cfg(test)]
+impl Armed {
+    fn is_armed(&self) -> bool {
+        AFTER_AN_ENTRY.lock().unwrap().iter().any(|(id, _)| *id == self.0)
+    }
+}
+
+#[cfg(test)]
+fn dir_identity(f: &File) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let m = f.metadata().unwrap();
+    (m.dev(), m.ino())
+}
+
+/// Arm a probe for the next enumeration of `dir`.
+#[cfg(test)]
+fn arm_after_an_entry(dir: &Dir, probe: impl FnOnce() + Send + 'static) -> Armed {
+    let id = dir_identity(&dir.0);
+    AFTER_AN_ENTRY.lock().unwrap().push((id, Box::new(probe)));
+    Armed(id)
+}
+
+#[cfg(test)]
+fn after_an_entry(dir: &File) {
+    let id = dir_identity(dir);
+    let probe = {
+        let mut probes = AFTER_AN_ENTRY.lock().unwrap();
+        let i = probes.iter().position(|(p, _)| *p == id);
+        i.map(|i| probes.remove(i).1)
+    };
     if let Some(probe) = probe {
         probe();
     }
@@ -358,10 +401,15 @@ mod tests {
         let dir = std::sync::Arc::new(Dir::open(d.path()).unwrap());
         let (inner, seen) = (dir.clone(), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
         let record = seen.clone();
-        *AFTER_AN_ENTRY.lock().unwrap() = Some(Box::new(move || {
+        let armed = arm_after_an_entry(&dir, move || {
             record.lock().unwrap().extend(names(&inner));
-        }));
+        });
+        // Another directory's enumeration does not take it.
+        let other = many(3);
+        names(&Dir::open(other.path()).unwrap());
+        assert!(armed.is_armed(), "an unrelated enumeration took the probe");
         let outer = names(&dir);
+        assert!(!armed.is_armed(), "the probe did not run in the listing it was armed for");
         let inner = seen.lock().unwrap().clone();
         for (which, got) in [("parked", &outer), ("run through", &inner)] {
             let mut unique = got.clone();
