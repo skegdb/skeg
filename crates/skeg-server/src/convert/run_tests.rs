@@ -1,0 +1,220 @@
+use std::path::Path;
+
+use super::*;
+use crate::conversion_marker::{CONVERTING, gate};
+
+/// Every regular file under `dir`, by path, with a digest of its bytes.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u64, u64)> {
+    use std::hash::Hasher;
+    use std::io::Read;
+    let mut out = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let (p, kind) = (e.path(), e.file_type().unwrap());
+        if kind.is_dir() {
+            out.extend(files(&p));
+        } else if kind.is_file() {
+            let mut f = std::fs::File::open(&p).unwrap();
+            let (mut h, mut len, mut buf) = (std::collections::hash_map::DefaultHasher::new(), 0u64, vec![0u8; 1 << 20]);
+            loop {
+                let n = f.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                h.write(&buf[..n]);
+                len += n as u64;
+            }
+            out.insert(p, (len, h.finish()));
+        }
+    }
+    out
+}
+
+fn unpack_072() -> tempfile::TempDir {
+    let d = tempfile::TempDir::new().unwrap();
+    let tgz = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store-0.7.2.tgz");
+    let st = std::process::Command::new("tar").arg("-xzf").arg(&tgz).arg("-C").arg(d.path()).status().unwrap();
+    assert!(st.success());
+    d
+}
+
+/// The whole path on a store 0.7.2 wrote: locked, digested, a destination
+/// made and marked, the conversion declared not implemented, the source
+/// verified - unchanged, byte for byte - and the destination left marked,
+/// refused by every open.
+#[test]
+fn a_run_goes_through_every_phase_and_leaves_nothing_activatable() {
+    let d = unpack_072();
+    let src = d.path().join("data");
+    let out = tempfile::TempDir::new().unwrap();
+    let dst = out.path().join("converted");
+    let untouched = files(&src);
+
+    let report = run(&src, &dst);
+    assert_eq!(report.stopped.0, Phase::Convert, "{report:?}");
+    assert!(report.stopped.1.contains("not implemented"), "{report:?}");
+    assert_eq!(report.source, SourceCheck::Unchanged, "{report:?}");
+    assert_eq!(report.destination, DestinationState::Marked { path: dst.clone(), certified: true });
+    assert_eq!(files(&src), untouched, "the source changed");
+    assert!(dst.join(CONVERTING).is_file(), "the destination is marked");
+    assert!(gate(&dst).is_err(), "the destination opens");
+    // The source is free again.
+    for shard in 0..8 {
+        drop(crate::convert::tests::acquire_eventually(&src.join(format!("shard-{shard}"))));
+    }
+}
+
+/// A small source - shards with their lock files and a few files - for the
+/// phases that read no rows: digesting the 0.7.2 fixture reads its eight
+/// preallocated segments whole, and one run of that is enough for the test
+/// that goes through every phase.
+fn small_source() -> tempfile::TempDir {
+    let d = tempfile::TempDir::new().unwrap();
+    for shard in 0..3 {
+        let s = d.path().join(format!("shard-{shard}"));
+        std::fs::create_dir_all(s.join("vindex-docs")).unwrap();
+        std::fs::write(s.join(skeg_platform::LOCK_FILE), b"").unwrap();
+        std::fs::write(s.join("vindexes.registry"), format!("registry {shard}")).unwrap();
+        std::fs::write(s.join("vindex-docs/delta.log"), b"log").unwrap();
+    }
+    d
+}
+
+/// A phase that fails stops every phase that depends on it: no lock, no read
+/// and no destination; no digest, no destination; a source holding a FIFO,
+/// no destination - with the source verified whenever it was digested.
+#[test]
+fn a_failed_phase_stops_the_ones_that_depend_on_it() {
+    let out = tempfile::TempDir::new().unwrap();
+
+    // Lock: a shard held elsewhere.
+    let d = small_source();
+    let src = d.path().to_path_buf();
+    let held = skeg_platform::DirLock::acquire_exclusive(&src.join("shard-2")).unwrap();
+    let dst = out.path().join("after-lock");
+    let r = run(&src, &dst);
+    assert_eq!(r.stopped.0, Phase::Lock, "{r:?}");
+    assert_eq!(r.source, SourceCheck::NotTaken);
+    assert_eq!(r.destination, DestinationState::None);
+    assert!(!dst.exists(), "a destination without the locks");
+    drop(held);
+
+    // Digest: a file of the source that cannot be read.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let d = small_source();
+        let src = d.path().to_path_buf();
+        let f = src.join("shard-1/vindexes.registry");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let dst = out.path().join("after-digest");
+        let r = run(&src, &dst);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(r.stopped.0, Phase::Digest, "{r:?}");
+        assert_eq!(r.source, SourceCheck::NotTaken);
+        assert!(!dst.exists(), "a destination for a source that could not be digested");
+    }
+
+    // Special: a FIFO in the source, refused before anything is written.
+    let d = small_source();
+    let src = d.path().to_path_buf();
+    assert!(std::process::Command::new("mkfifo").arg(src.join("shard-0/fifo")).status().unwrap().success());
+    let dst = out.path().join("after-special");
+    let r = run(&src, &dst);
+    assert_eq!(r.stopped.0, Phase::Special, "{r:?}");
+    assert!(r.stopped.1.contains("shard-0/fifo"), "the entry is named: {r:?}");
+    assert_eq!(r.source, SourceCheck::Unchanged, "{r:?}");
+    assert!(!dst.exists(), "a destination for a source that cannot be converted");
+
+    // Destination: inside the source.
+    let d = small_source();
+    let src = d.path().to_path_buf();
+    let dst = src.join("converted");
+    let r = run(&src, &dst);
+    assert_eq!(r.stopped.0, Phase::Destination, "{r:?}");
+    assert_eq!(r.source, SourceCheck::Unchanged, "{r:?}");
+    assert!(!dst.exists());
+}
+
+/// A source changed while held - by a writer that ignores the locks - is
+/// reported as changed, never as unchanged.
+#[test]
+fn a_source_changed_while_held_is_reported() {
+    let d = small_source();
+    let src = d.path().to_path_buf();
+    let out = tempfile::TempDir::new().unwrap();
+    let dst = out.path().join("converted");
+    let target = src.join("shard-0/vindexes.registry");
+    crate::convert::destination::PROBES.lock().push((
+        dst.clone(),
+        crate::convert::destination::Stage::Renamed,
+        Box::new(move || {
+            let mut b = std::fs::read(&target)?;
+            b.push(0);
+            std::fs::write(&target, b)
+        }),
+    ));
+    let r = run(&src, &dst);
+    assert_eq!(r.source, SourceCheck::Changed, "{r:?}");
+}
+
+/// What a failed creation left is reported from what it did: published and
+/// marked but not made durable; nothing, when it failed before its rename;
+/// nothing of its own, when another directory took the name first - which is
+/// left alone and never claimed; a hidden directory it could not remove.
+#[test]
+fn a_failed_destination_is_reported_as_far_as_it_got() {
+    use crate::convert::destination::{DestEvent, FAIL_SYNC, PROBES, Stage};
+    let out = tempfile::TempDir::new().unwrap();
+
+    // Published, then the parent's sync fails.
+    let d = small_source();
+    let dst = out.path().join("uncertified");
+    FAIL_SYNC.lock().push((dst.clone(), DestEvent::ParentSynced));
+    let r = run(d.path(), &dst);
+    assert_eq!(r.stopped.0, Phase::Destination, "{r:?}");
+    assert_eq!(r.destination, DestinationState::Marked { path: dst.clone(), certified: false });
+    assert_eq!(r.source, SourceCheck::Unchanged);
+    assert!(dst.join(CONVERTING).is_file() && gate(&dst).is_err(), "present and not activatable");
+
+    // Failed before its rename.
+    let d = small_source();
+    let dst = out.path().join("before-rename");
+    FAIL_SYNC.lock().push((dst.clone(), DestEvent::MarkerSynced));
+    let r = run(d.path(), &dst);
+    assert_eq!(r.destination, DestinationState::None, "{r:?}");
+    assert!(!dst.exists());
+
+    // Another directory took the name after the check: not ours, not claimed.
+    let d = small_source();
+    let dst = out.path().join("taken");
+    let taken = dst.clone();
+    PROBES.lock().push((dst.clone(), Stage::Checked, Box::new(move || std::fs::create_dir(&taken))));
+    let r = run(d.path(), &dst);
+    assert_eq!(r.destination, DestinationState::None, "{r:?}");
+    assert!(dst.is_dir() && !dst.join(CONVERTING).exists(), "the other directory, untouched");
+
+    // A hidden directory that could not be removed.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let d = small_source();
+        let sub = out.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let dst = sub.join("converted");
+        let lock_parent = sub.clone();
+        PROBES.lock().push((
+            dst.clone(),
+            Stage::MarkerWritten,
+            Box::new(move || {
+                std::fs::set_permissions(&lock_parent, std::fs::Permissions::from_mode(0o555))?;
+                Err(std::io::Error::other("stopped here"))
+            }),
+        ));
+        let r = run(d.path(), &dst);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let DestinationState::HiddenLeft(left) = &r.destination else {
+            panic!("the hidden directory left is not reported: {r:?}");
+        };
+        assert!(left.starts_with(&sub) && left.is_dir(), "{}", left.display());
+        assert!(!dst.exists());
+    }
+}

@@ -48,6 +48,8 @@ opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"], optional = true
 opentelemetry-otlp = { version = "0.32", features = ["grpc-tonic"], optional = true }
 tracing-opentelemetry = { version = "0.33", optional = true }
 
+# The digest of a conversion's source (`convert::digest`).
+sha2 = "0.10"
 [features]
 tenant-auth = ["dep:skeg-tenant"]
 # Per-request, per-shard search timings and maintenance job intervals into
@@ -91,7 +93,8 @@ futures-util = { workspace = true }
 libc = "0.2"
 # The slowloris gate opens a thousand sockets of its own, so the TEST process
 # needs the descriptor headroom too - the default soft limit is 256 on macOS.
-skeg-platform = { path = "../skeg-platform", version = "0.1.6" }
+# `testing`: the sync log a conversion's destination tests read.
+skeg-platform = { path = "../skeg-platform", version = "0.1.6", features = ["testing"] }
 # The crate itself, with failpoints on. An integration test is its own crate
 # and links the library through this entry, so `cargo test -p skeg-server`
 # builds the tested library WITH the failpoints while `cargo build` does not.

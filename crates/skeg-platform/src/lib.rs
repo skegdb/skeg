@@ -21,7 +21,9 @@ pub use file::{
     BUFFER_ALIGNMENT, MappedFile, PlatformFile, advise_sequential_file, read_bounded,
     read_small_bytes, read_small_file, release_page_cache, sync_dir, sync_reads_on_this_thread,
 };
-pub use beneath::{Dir, Kind};
+pub use beneath::{Dir, Kind, Stat, sync_file};
+#[cfg(any(test, feature = "testing"))]
+pub use beneath::sync_log;
 pub use lock::{DirLock, ExclusiveDirLock, LOCK_FILE};
 #[cfg(all(target_os = "linux", feature = "uring"))]
 pub use uring::UringBatchReader;

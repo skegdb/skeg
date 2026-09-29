@@ -21,6 +21,21 @@ use std::path::{Component, Path};
 #[derive(Debug)]
 pub struct Dir(File);
 
+/// What `stat` says of an entry, read without following it: the fields a
+/// digest of a tree records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub kind: Kind,
+    /// Permission and type bits.
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub mtime: (i64, u32),
+    pub ctime: (i64, u32),
+    pub nlink: u64,
+}
+
 /// What an entry of a directory is, read without following it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -47,6 +62,199 @@ impl Dir {
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(path)?;
         Ok(Self(file))
+    }
+
+    /// The directory named `name` beneath this one, opened without following
+    /// a link.
+    ///
+    /// # Errors
+    ///
+    /// A name that is not a plain name, a link or anything but a directory
+    /// (`ELOOP` / `ENOTDIR`), or the open's own error.
+    pub fn subdir(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+        plain(name)?;
+        Ok(Self(openat(
+            &self.0,
+            name.as_bytes(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )?))
+    }
+
+    /// What `name` beneath this directory is, without following it.
+    ///
+    /// # Errors
+    ///
+    /// A name that is not a plain name, or the `fstatat` error.
+    pub fn stat_at(&self, name: &std::ffi::OsStr) -> io::Result<Stat> {
+        plain(name)?;
+        stat_at(&self.0, name.as_bytes())
+    }
+
+    /// What this directory itself is.
+    ///
+    /// # Errors
+    ///
+    /// The `fstat` error.
+    pub fn stat(&self) -> io::Result<Stat> {
+        stat_at(&self.0, b"")
+    }
+
+    /// The target of the link `name` beneath this directory, as the bytes
+    /// the filesystem holds.
+    ///
+    /// # Errors
+    ///
+    /// A name that is not a plain name, not a link, or the `readlinkat` error.
+    pub fn read_link_at(&self, name: &std::ffi::OsStr) -> io::Result<Vec<u8>> {
+        plain(name)?;
+        let c = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))?;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+        // SAFETY: valid descriptor, NUL-terminated name, a buffer of the
+        // length given.
+        let n = unsafe {
+            libc::readlinkat(self.0.as_raw_fd(), c.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n == buf.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "a link target longer than PATH_MAX"));
+        }
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// This directory's identity on the filesystem: device and inode.
+    ///
+    /// # Errors
+    ///
+    /// The `fstat` error.
+    pub fn identity(&self) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = self.0.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+
+    /// The directory above this one, reached through this one's `..`: its
+    /// parent as the filesystem holds it, whatever path named this one.
+    ///
+    /// # Errors
+    ///
+    /// The open's error.
+    pub fn parent(&self) -> io::Result<Self> {
+        Ok(Self(openat(&self.0, b"..", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)?))
+    }
+
+    /// Create the directory `name` beneath this one.
+    ///
+    /// # Errors
+    ///
+    /// A name that is not a plain name, or the `mkdirat` error (an existing
+    /// entry of that name included).
+    pub fn mkdir(&self, name: &std::ffi::OsStr, mode: u32) -> io::Result<()> {
+        plain(name)?;
+        let c = cstr(name.as_bytes())?;
+        // SAFETY: valid descriptor and NUL-terminated name.
+        if unsafe { libc::mkdirat(self.0.as_raw_fd(), c.as_ptr(), mode as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Create the file `name` beneath this one for writing; it must not
+    /// exist, and a link in its place is refused.
+    ///
+    /// # Errors
+    ///
+    /// A name that is not a plain name, or the open's error (`EEXIST` for an
+    /// entry already there).
+    pub fn create_new(&self, name: &std::ffi::OsStr) -> io::Result<File> {
+        plain(name)?;
+        let c = cstr(name.as_bytes())?;
+        // SAFETY: valid descriptor, NUL-terminated name; `openat` returns a new
+        // descriptor we own, or -1.
+        let fd = unsafe {
+            libc::openat(
+                self.0.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just returned by `openat` and is owned by nothing else.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Make this directory's entries durable (`fsync` of the directory).
+    ///
+    /// # Errors
+    ///
+    /// The `fsync` error.
+    pub fn sync(&self) -> io::Result<()> {
+        // SAFETY: a valid descriptor.
+        if unsafe { libc::fsync(self.0.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(any(test, feature = "testing"))]
+        sync_log::record(&self.0);
+        Ok(())
+    }
+
+    /// Rename `from` to `to`, both beneath this directory, only if nothing is
+    /// named `to` - never replacing what is there, however it got there.
+    ///
+    /// # Errors
+    ///
+    /// Names that are not plain, `EEXIST` when `to` exists, or the rename's
+    /// own error.
+    pub fn rename_noreplace(&self, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> io::Result<()> {
+        plain(from)?;
+        plain(to)?;
+        let (f, t) = (cstr(from.as_bytes())?, cstr(to.as_bytes())?);
+        let fd = self.0.as_raw_fd();
+        #[cfg(target_os = "macos")]
+        // SAFETY: valid descriptors and NUL-terminated names.
+        let rc = unsafe { libc::renameatx_np(fd, f.as_ptr(), fd, t.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(target_os = "linux")]
+        // SAFETY: valid descriptors and NUL-terminated names.
+        let rc = unsafe { libc::renameat2(fd, f.as_ptr(), fd, t.as_ptr(), libc::RENAME_NOREPLACE) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Remove the file `name` beneath this directory.
+    ///
+    /// # Errors
+    ///
+    /// A name that is not plain, or the `unlinkat` error.
+    pub fn remove_file(&self, name: &std::ffi::OsStr) -> io::Result<()> {
+        self.unlink(name, 0)
+    }
+
+    /// Remove the empty directory `name` beneath this directory.
+    ///
+    /// # Errors
+    ///
+    /// A name that is not plain, or the `unlinkat` error.
+    pub fn remove_dir(&self, name: &std::ffi::OsStr) -> io::Result<()> {
+        self.unlink(name, libc::AT_REMOVEDIR)
+    }
+
+    fn unlink(&self, name: &std::ffi::OsStr, flags: libc::c_int) -> io::Result<()> {
+        plain(name)?;
+        let c = cstr(name.as_bytes())?;
+        // SAFETY: valid descriptor and NUL-terminated name.
+        if unsafe { libc::unlinkat(self.0.as_raw_fd(), c.as_ptr(), flags) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// The entries of this directory - `.` and `..` left out - each with
@@ -210,23 +418,112 @@ fn after_an_entry(dir: &File) {
     }
 }
 
+/// Make a file's data and metadata durable (`File::sync_all`).
+///
+/// # Errors
+///
+/// The sync's error.
+pub fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()?;
+    #[cfg(any(test, feature = "testing"))]
+    sync_log::record(file);
+    Ok(())
+}
+
+/// Every successful [`sync_file`] and [`Dir::sync`], by the identity of the
+/// resource synced, in order: what a test reads to see that a sync was made
+/// on the resource it names, which an event beside the call cannot show.
+#[cfg(any(test, feature = "testing"))]
+pub mod sync_log {
+    use std::fs::File;
+
+    static LOG: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn record(f: &File) {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = f.metadata() {
+            LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((m.dev(), m.ino()));
+        }
+    }
+
+    /// Where the log stands now: a test takes it before the work it
+    /// observes and reads only what came [`since`] - no clearing, which would
+    /// take entries from tests running beside it.
+    #[must_use]
+    pub fn mark() -> usize {
+        LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+
+    /// The syncs recorded since `mark` of the resources in `ids`, in the
+    /// order made. Entries from before the mark - of a file whose inode an
+    /// earlier fixture used - are not included.
+    #[must_use]
+    pub fn since(mark: usize, ids: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        LOG.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .skip(mark)
+            .filter(|id| ids.contains(id))
+            .copied()
+            .collect()
+    }
+}
+
+fn cstr(b: &[u8]) -> io::Result<CString> {
+    CString::new(b).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))
+}
+
+/// A single plain name: not empty, no separator, not `.` or `..`.
+fn plain(name: &std::ffi::OsStr) -> io::Result<()> {
+    let b = name.as_bytes();
+    if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a plain name", name.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// What `name` in `dir` is, without following it.
 fn kind_at(dir: &File, name: &[u8]) -> io::Result<Kind> {
+    Ok(stat_at(dir, name)?.kind)
+}
+
+/// `stat` of `name` in `dir` without following it; of `dir` itself for an
+/// empty name.
+fn stat_at(dir: &File, name: &[u8]) -> io::Result<Stat> {
     let c = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))?;
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: valid descriptor, NUL-terminated name, and a buffer `fstatat`
-    // fills entirely on success.
-    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), c.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+    let rc = if name.is_empty() {
+        // SAFETY: valid descriptor and a buffer `fstat` fills on success.
+        unsafe { libc::fstat(dir.as_raw_fd(), st.as_mut_ptr()) }
+    } else {
+        // SAFETY: valid descriptor, NUL-terminated name, and a buffer
+        // `fstatat` fills entirely on success.
+        unsafe { libc::fstatat(dir.as_raw_fd(), c.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) }
+    };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: filled by the successful call above.
-    let mode = unsafe { st.assume_init() }.st_mode & libc::S_IFMT;
-    Ok(match mode {
+    let st = unsafe { st.assume_init() };
+    let kind = match st.st_mode & libc::S_IFMT {
         libc::S_IFDIR => Kind::Dir,
         libc::S_IFREG => Kind::File,
         libc::S_IFLNK => Kind::Symlink,
         _ => Kind::Other,
+    };
+    #[allow(clippy::unnecessary_cast)]
+    Ok(Stat {
+        kind,
+        mode: st.st_mode as u32,
+        uid: st.st_uid as u32,
+        gid: st.st_gid as u32,
+        size: st.st_size as u64,
+        mtime: (st.st_mtime as i64, st.st_mtime_nsec as u32),
+        ctime: (st.st_ctime as i64, st.st_ctime_nsec as u32),
+        nlink: st.st_nlink as u64,
     })
 }
 
@@ -441,5 +738,43 @@ mod tests {
         for t in threads {
             t.join().expect("an enumeration saw a partial or repeated listing");
         }
+    }
+
+    #[test]
+    fn a_rename_never_replaces_what_is_there() {
+        let d = tempfile::TempDir::new().unwrap();
+        let dir = Dir::open(d.path()).unwrap();
+        let o = |s: &str| std::ffi::OsString::from(s);
+        dir.mkdir(&o("from"), 0o700).unwrap();
+        dir.mkdir(&o("empty-dir"), 0o700).unwrap();
+        std::fs::write(d.path().join("a-file"), b"kept").unwrap();
+        for to in ["empty-dir", "a-file"] {
+            let e = dir.rename_noreplace(&o("from"), &o(to)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{to}: {e}");
+        }
+        assert_eq!(std::fs::read(d.path().join("a-file")).unwrap(), b"kept");
+        dir.rename_noreplace(&o("from"), &o("to")).unwrap();
+        assert!(d.path().join("to").is_dir() && !d.path().join("from").exists());
+    }
+
+    #[test]
+    fn create_new_takes_nothing_already_named() {
+        let d = tempfile::TempDir::new().unwrap();
+        let dir = Dir::open(d.path()).unwrap();
+        let name = std::ffi::OsString::from("f");
+        drop(dir.create_new(&name).unwrap());
+        assert_eq!(dir.create_new(&name).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        std::os::unix::fs::symlink(d.path().join("f"), d.path().join("l")).unwrap();
+        assert!(dir.create_new(&std::ffi::OsString::from("l")).is_err(), "a link in its place");
+    }
+
+    #[test]
+    fn the_parent_is_the_directory_above_whatever_named_this_one() {
+        let d = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(d.path().join("a/b")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("a/b"), d.path().join("alias")).unwrap();
+        let via_alias = Dir::open(&d.path().join("alias")).unwrap();
+        let a = Dir::open(&d.path().join("a")).unwrap();
+        assert_eq!(via_alias.parent().unwrap().identity().unwrap(), a.identity().unwrap());
     }
 }

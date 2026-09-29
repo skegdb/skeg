@@ -122,6 +122,12 @@ panic = "abort"
 inherits = "release"
 debug = true
 
+# A conversion's digest hashes every byte of its source - gigabytes, for a
+# store's preallocated segments. Unoptimized, SHA-256 makes one test of it
+# take minutes; this optimizes that one crate in development and test builds.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [patch.crates-io]
 # Candidate adapters are vendored until their compatible registry versions ship.
 # vendor/SOURCES.json pins origin commits and every file; CI verifies it.

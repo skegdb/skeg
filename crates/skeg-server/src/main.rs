@@ -166,8 +166,72 @@ fn spawn_metrics_exporter(port: u16) -> Result<(), String> {
     }
 }
 
+/// `skeg convert --from <source> --to <destination>`: the exit code, 0 only
+/// for a conversion that concluded (none does yet), 1 for one that stopped,
+/// 2 for a command line that is not one.
+fn convert_main(args: &[std::ffi::OsString]) -> i32 {
+    let usage = "usage: skeg convert --from <source store> --to <new destination>";
+    let (mut from, mut to) = (None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match (a.to_str(), it.next()) {
+            (Some("--from"), Some(v)) if from.is_none() => from = Some(std::path::PathBuf::from(v)),
+            (Some("--to"), Some(v)) if to.is_none() => to = Some(std::path::PathBuf::from(v)),
+            _ => {
+                eprintln!("{usage}");
+                return 2;
+            }
+        }
+    }
+    let (Some(from), Some(to)) = (from, to) else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    let report = skeg_server::convert::run(&from, &to);
+    let (phase, why) = &report.stopped;
+    let phase = match phase {
+        skeg_server::convert::Phase::Lock => "lock",
+        skeg_server::convert::Phase::Digest => "digest",
+        skeg_server::convert::Phase::Special => "special entries",
+        skeg_server::convert::Phase::Destination => "destination",
+        skeg_server::convert::Phase::Convert => "convert",
+    };
+    eprintln!("skeg convert: FAILED");
+    eprintln!("stopped at: {phase}: {why}");
+    eprintln!(
+        "source: {}",
+        match &report.source {
+            skeg_server::convert::SourceCheck::NotTaken => "not verified (never digested)".to_owned(),
+            skeg_server::convert::SourceCheck::Unchanged => "unchanged".to_owned(),
+            skeg_server::convert::SourceCheck::Changed =>
+                "CHANGED while it was held: the second digest differs from the first".to_owned(),
+            skeg_server::convert::SourceCheck::Unverified(e) => format!("not verified: {e}"),
+        }
+    );
+    match &report.destination {
+        skeg_server::convert::DestinationState::None => eprintln!("destination: none created"),
+        skeg_server::convert::DestinationState::HiddenLeft(p) => eprintln!(
+            "destination: none at the final path; a hidden directory was left behind: {}",
+            p.display()
+        ),
+        skeg_server::convert::DestinationState::Marked { path, certified } => eprintln!(
+            "destination: {} - left marked CONVERTING; no server opens it{}",
+            path.display(),
+            if *certified { "" } else { " (its publication was not made durable)" }
+        ),
+    }
+    1
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Offline: its own path, before anything a server sets up - no listener,
+    // no store opened for writing, no maintenance. Its arguments are paths,
+    // taken as the OS gives them: a name that is not UTF-8 is still a name.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw.first().is_some_and(|a| a == "convert") {
+        std::process::exit(convert_main(&raw[1..]));
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{}", HELP);

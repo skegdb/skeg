@@ -17,11 +17,7 @@ async fn made(dir: &Path) {
     // once every shard is free, as it would be after the server process
     // exited.
     for id in 0..SHARDS {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while skeg_platform::DirLock::acquire_exclusive(&shard(dir, id)).is_err() {
-            assert!(std::time::Instant::now() < deadline, "shard-{id} never released");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        drop(acquire_eventually(&shard(dir, id)));
     }
 }
 
@@ -59,6 +55,27 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u64, u64)> {
         }
     }
     out
+}
+
+/// The lock of `dir`, once it is free. A lock released a moment ago can
+/// still be held briefly when another test spawns a process: the child gets
+/// a copy of the descriptor table, and the open file description behind the
+/// lock lives until the child's copy is closed at its exec (measured: 0 of
+/// 3000 relocks found it held with no spawning, 52 of 3000 with a thread
+/// spawning processes). A lock never released still fails the test here,
+/// and so does any error but a held lock: only `WouldBlock` is waited out.
+pub(crate) fn acquire_eventually(dir: &Path) -> skeg_platform::DirLock {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match skeg_platform::DirLock::acquire_exclusive(dir) {
+            Ok(l) => return l,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                assert!(std::time::Instant::now() < deadline, "{} never released: {e}", dir.display());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => panic!("{}: {e}", dir.display()),
+        }
+    }
 }
 
 fn shard(root: &Path, id: usize) -> PathBuf {
@@ -135,10 +152,7 @@ fn locking_reads_nothing_and_a_failure_midway_releases_what_it_took() {
     let root = d.path().to_path_buf();
     let e = within(d.path(), move || lock_source(&root)).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
-    drop(
-        skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), 0))
-            .expect("shard-0, taken before the failure, is released"),
-    );
+    drop(acquire_eventually(&shard(d.path(), 0)));
     drop(held);
 
     // And with every shard free: all locked, still nothing read.
@@ -167,10 +181,7 @@ async fn a_lock_that_cannot_be_had_opens_nothing_and_releases_the_rest() {
     );
     // Every lock taken before the failure was released.
     for id in (0..SHARDS).filter(|&id| id != 1) {
-        drop(
-            skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), id))
-                .unwrap_or_else(|e| panic!("shard-{id} still locked: {e}")),
-        );
+        drop(acquire_eventually(&shard(d.path(), id)));
     }
     drop(held);
     assert_eq!(files(d.path()), untouched, "the source changed");
@@ -187,10 +198,7 @@ async fn a_shard_without_its_lock_file_is_refused_and_nothing_is_created() {
     assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
     assert_eq!(files(d.path()), untouched, "a lock file was created or the source changed");
     for id in 0..2 {
-        drop(
-            skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), id))
-                .unwrap_or_else(|e| panic!("shard-{id} still locked: {e}")),
-        );
+        drop(acquire_eventually(&shard(d.path(), id)));
     }
 }
 
@@ -273,10 +281,7 @@ fn every_entry_named_like_a_shard_is_a_shard_or_a_refusal() {
         let root = d.path().to_path_buf();
         let e = within(d.path(), move || lock_source(&root)).expect_err(shape);
         assert!(e.to_string().contains(says), "{shape}: {e}");
-        drop(
-            skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), 0))
-                .unwrap_or_else(|e| panic!("{shape}: shard-0 still locked: {e}")),
-        );
+        drop(acquire_eventually(&shard(d.path(), 0)));
     }
 }
 
@@ -340,4 +345,14 @@ fn the_shards_enumerated_are_those_of_the_root_held() {
         }
         Err(e) => eprintln!("refused, which is allowed: {e}"),
     }
+}
+
+/// Only a held lock is waited out: a missing path fails at once.
+#[test]
+fn acquire_eventually_waits_only_for_a_held_lock() {
+    let d = tempfile::TempDir::new().unwrap();
+    let t = std::time::Instant::now();
+    let r = std::panic::catch_unwind(|| acquire_eventually(&d.path().join("missing")));
+    assert!(r.is_err(), "a missing path was locked");
+    assert!(t.elapsed() < std::time::Duration::from_millis(500), "a missing path was retried for {:?}", t.elapsed());
 }

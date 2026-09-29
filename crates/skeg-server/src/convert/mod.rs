@@ -270,5 +270,13 @@ pub(crate) fn events_of(root: &Path) -> Vec<SourceEvent> {
         .collect()
 }
 
+mod destination;
+mod digest;
+mod run;
+
+pub use destination::{Destination, DestinationError, Reached, create_destination};
+pub use digest::SourceDigest;
+pub use run::{DestinationState, Phase, Report, SourceCheck, run};
+
 #[cfg(test)]
 mod tests;
