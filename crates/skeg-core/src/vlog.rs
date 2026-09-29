@@ -1661,10 +1661,7 @@ impl VLog {
             .await?;
         let rec = decode_record(&buf)?;
         let value = Bytes::from(rec.value);
-        self.inner
-            .cache
-            .borrow_mut()
-            .insert_for(key, value.clone(), value.len(), tenant);
+        self.cache_if_current(key, &entry, &value, tenant);
         Ok(BoundedGet::Found(value))
     }
 
@@ -1712,12 +1709,36 @@ impl VLog {
         let rec = decode_record(&buf)?;
         let value = Bytes::from(rec.value);
         if populate_cache {
+            self.cache_if_current(key, &entry, &value, tenant);
+        }
+        Ok(Some(value))
+    }
+
+    /// Cache what a read found at `entry`, if `entry` is still the key's
+    /// copy. The read waited on IO: a write or a delete that completed
+    /// meanwhile has already updated the cache, and caching the older copy
+    /// over it would answer every later read with a value the index no
+    /// longer holds - a deleted key made readable again. The read itself may
+    /// return the copy it found; what it must not do is outlive its request.
+    fn cache_if_current(&self, key: &[u8], entry: &IndexEntry, value: &Bytes, tenant: u128) {
+        if self.inner.index.borrow().get(key) == Some(entry) {
             self.inner
                 .cache
                 .borrow_mut()
                 .insert_for(key, value.clone(), value.len(), tenant);
         }
-        Ok(Some(value))
+    }
+
+    /// Release `bytes` of `dtenant`'s disk charge: the copy a write or a
+    /// delete removed, taken from the index at its publication.
+    fn release_disk(&self, dtenant: u128, bytes: u64) {
+        let mut disk = self.inner.tenant_disk.lock();
+        if let Some(e) = disk.get_mut(&dtenant) {
+            *e = e.saturating_sub(bytes);
+            if *e == 0 {
+                disk.remove(&dtenant);
+            }
+        }
     }
 
     /// SET key = value at the given durability.
@@ -1768,6 +1789,13 @@ impl VLog {
         // Applied unconditionally, not only when `disk_limit`
         // is `Some`, so the counter is written in exactly one place: a call
         // with no limit still reserves, it just never has anything to refuse.
+        //
+        // The check projects the replacement (`- old + new`), so a write that
+        // shrinks a key fits at the limit. The counter takes only `+ new`
+        // here, and the replaced copy is released at publication: the copy
+        // current at the start may be replaced by a concurrent write of the
+        // same key before this one lands, and only one of them may release
+        // it. Until then the counter over-counts - never under.
         {
             let mut disk = self.inner.tenant_disk.lock();
             let cur = disk.get(&dtenant).copied().unwrap_or(0);
@@ -1777,11 +1805,7 @@ impl VLog {
             {
                 return Err(Error::DiskQuota);
             }
-            if projected == 0 {
-                disk.remove(&dtenant);
-            } else {
-                disk.insert(dtenant, projected);
-            }
+            disk.insert(dtenant, cur.saturating_add(new_disk));
         }
 
         let ts = self.next_ts();
@@ -1798,7 +1822,7 @@ impl VLog {
                 // contribution, not theirs).
                 let mut disk = self.inner.tenant_disk.lock();
                 let now = disk.get(&dtenant).copied().unwrap_or(0);
-                let refunded = now.saturating_sub(new_disk).saturating_add(old_disk);
+                let refunded = now.saturating_sub(new_disk);
                 if refunded == 0 {
                     disk.remove(&dtenant);
                 } else {
@@ -1815,8 +1839,12 @@ impl VLog {
              something else"
         );
 
-        if let Some(prev) = prev {
-            self.dec_live(prev.segment_id, prev.size);
+        // Publication, with no await from here: the copy this write
+        // replaces is the one current now, not the one it reserved against.
+        let replaced = { self.inner.index.borrow().get(key).copied() };
+        if let Some(replaced) = replaced {
+            self.release_disk(dtenant, u64::from(replaced.size));
+            self.dec_live(replaced.segment_id, replaced.size);
         }
         self.inc_live(seg_id, padded);
 
@@ -1988,15 +2016,20 @@ impl VLog {
         for ((key, _value), (_rel, padded)) in pairs.iter().zip(&member_rel) {
             last_new.insert(key, u64::from(*padded));
         }
-        let deltas: AHashMap<u128, i128> = {
+        // `deltas` projects the replacement, for the check; `added` is what
+        // the counter takes now. The replaced copies are released at
+        // publication, as `set_scoped` releases its own.
+        let (deltas, added) = {
             let index = self.inner.index.borrow();
             let mut deltas: AHashMap<u128, i128> = AHashMap::default();
+            let mut added: AHashMap<u128, i128> = AHashMap::default();
             for (key, new_size) in &last_new {
                 let dtenant = tenant_from_key(key);
                 let old = index.get(key).map_or(0, |e| u64::from(e.size));
                 *deltas.entry(dtenant).or_insert(0) += i128::from(*new_size) - i128::from(old);
+                *added.entry(dtenant).or_insert(0) += i128::from(*new_size);
             }
-            deltas
+            (deltas, added)
         };
         {
             let mut disk = self.inner.tenant_disk.lock();
@@ -2008,7 +2041,7 @@ impl VLog {
                     return Err(Error::DiskQuota);
                 }
             }
-            for (t, delta) in &deltas {
+            for (t, delta) in &added {
                 let cur = disk.get(t).copied().unwrap_or(0);
                 let updated = (i128::from(cur) + delta).max(0) as u64;
                 if updated == 0 {
@@ -2024,7 +2057,7 @@ impl VLog {
             // The write never happens: refund exactly the deltas just
             // reserved, relative to whatever the counter holds NOW (other
             // writers may have reserved concurrently in between).
-            self.refund_tenant_disk_deltas(&deltas);
+            self.refund_tenant_disk_deltas(&added);
             return Err(Error::InvalidRecord {
                 msg: "batch exceeds one segment",
             });
@@ -2035,7 +2068,7 @@ impl VLog {
         // records, which is what makes the header/member run contiguous for
         // recovery.
         if let Err(e) = self.maybe_rotate(blob_len).await {
-            self.refund_tenant_disk_deltas(&deltas);
+            self.refund_tenant_disk_deltas(&added);
             return Err(e);
         }
         let (committer, seg_id, reserved) = {
@@ -2058,7 +2091,7 @@ impl VLog {
         {
             Ok(v) => v,
             Err(e) => {
-                self.refund_tenant_disk_deltas(&deltas);
+                self.refund_tenant_disk_deltas(&added);
                 return Err(Error::Io(e));
             }
         };
@@ -2073,8 +2106,16 @@ impl VLog {
         self.inc_used(seg_id, header_padded, false);
         // Now durable: apply each member to the index + live-byte bookkeeping.
         // Same steps as `set_scoped`, minus the per-key durability wait
-        // (already paid once) and minus the disk accounting, which the
-        // reservation above already settled.
+        // (already paid once).
+        // The copies the batch replaces are the ones current now, released as
+        // `set_scoped` releases its own: a concurrent write of one of these
+        // keys may have replaced its copy while the batch committed.
+        for key in last_new.keys() {
+            let replaced = self.inner.index.borrow().get(key).map(|e| u64::from(e.size));
+            if let Some(bytes) = replaced {
+                self.release_disk(tenant_from_key(key), bytes);
+            }
+        }
         let mut index = self.inner.index.borrow_mut();
         let mut cache = self.inner.cache.borrow_mut();
         for ((key, _value), (rel, padded)) in pairs.iter().zip(&member_rel) {
@@ -2139,29 +2180,26 @@ impl VLog {
         // removal from the index are one instant to a snapshot.
         let _publication = self.inner.publication.read().await;
 
-        let prev = { self.inner.index.borrow().get(key).copied() };
-        let Some(prev) = prev else {
+        if self.inner.index.borrow().get(key).is_none() {
             return Ok(false);
-        };
+        }
 
         let ts = self.next_ts();
         self.append_raw(key, b"", RecordKind::Tombstone, ts, durability)
             .await?;
-        self.dec_live(prev.segment_id, prev.size);
-
+        // What the delete removes is the copy current now: a write of the
+        // same key may have replaced `prev` while the tombstone committed,
+        // or another delete removed it, and released its bytes already.
+        let current = { self.inner.index.borrow().get(key).copied() };
+        let Some(prev) = current else {
+            self.inner.cache.borrow_mut().remove(key);
+            return Ok(true);
+        };
         self.inner.index.borrow_mut().remove(key);
+        self.dec_live(prev.segment_id, prev.size);
         self.inner.cache.borrow_mut().remove(key);
         // Disk quota: release the deleted record's bytes, key-derived tenant.
-        {
-            let dtenant = tenant_from_key(key);
-            let mut disk = self.inner.tenant_disk.lock();
-            if let Some(e) = disk.get_mut(&dtenant) {
-                *e = e.saturating_sub(u64::from(prev.size));
-                if *e == 0 {
-                    disk.remove(&dtenant);
-                }
-            }
-        }
+        self.release_disk(tenant_from_key(key), u64::from(prev.size));
         Ok(true)
     }
 
@@ -3791,6 +3829,9 @@ mod lock_handoff_tests;
 #[cfg(test)]
 #[path = "vlog_reclaim_damage_tests.rs"]
 mod reclaim_damage_tests;
+#[cfg(test)]
+#[path = "vlog_race_tests.rs"]
+mod race_tests;
 
 #[cfg(test)]
 mod tests {
