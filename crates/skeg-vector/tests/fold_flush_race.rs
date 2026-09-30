@@ -282,17 +282,11 @@ fn a_flush_after_an_uncertified_fold_waits_and_then_publishes_once() {
     check_through(s, &dir, "flush after an uncertified fold");
 }
 
-/// A fold reclaims the tombstones of the rows it drops. A flush that
-/// compacts the WAL while the fold builds must not give them back: the
-/// compacted WAL records every tombstone, and replaying it on top of the new
-/// base put each one back - masking nothing, counted as dead rows, rewritten
-/// into the WAL, and triggering the next fold.
-#[test]
-#[ignore = "open: consolidate_finish replays every WAL tombstone when a flush replaced the WAL"]
-fn a_fold_keeps_the_tombstones_it_reclaimed_when_a_flush_compacts_the_wal() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("v");
-    let mut s = Store::new(&dir);
+/// A fold running while a flush compacts the WAL: rows deleted before the
+/// fold began, the fold's base, and rows written after its begin that the
+/// flush takes.
+fn fold_under_a_wal_compaction(dir: &Path) -> Store {
+    let mut s = Store::new(dir);
     for id in 0..20 {
         s.del(id);
     }
@@ -304,14 +298,93 @@ fn a_fold_keeps_the_tombstones_it_reclaimed_when_a_flush_compacts_the_wal() {
         s.put(1000 + i);
     }
     let fjob = s.idx.flush_begin().unwrap().expect("rows the fold did not take");
+    let cbuilt = cjob.build(dir).unwrap();
+    let fbuilt = fjob.build(dir).unwrap();
+    s.idx.flush_finish(fbuilt).unwrap().expect_clean();
+    s.idx.consolidate_finish(cbuilt).unwrap().expect_clean();
+    s
+}
+
+/// No deleted row comes back: the live rows, their versions and vectors are
+/// the model's, on the live object, after a reopen, and after further
+/// deletes, a fold and a reopen.
+#[test]
+fn a_fold_under_a_wal_compaction_brings_no_deleted_row_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let s = fold_under_a_wal_compaction(&dir);
+    check_through(s, &dir, "fold under a WAL compaction");
+}
+
+/// The fold reclaims the tombstones of the rows it drops; the compacted WAL
+/// must not give them back, live or on a reopen. They mask nothing - no
+/// layer holds those rows - but each is counted as a dead row, rewritten
+/// into every compaction and weighs on the next fold's trigger.
+#[test]
+fn a_fold_under_a_wal_compaction_keeps_the_tombstones_it_reclaimed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let s = fold_under_a_wal_compaction(&dir);
+    let live = s.idx.tombstone_count();
+    drop(s);
+    let reopened = DiskVamanaIndex::open(&dir).unwrap().tombstone_count();
+    assert_eq!((live, reopened), (0, 0), "tombstones of rows no layer holds (live, reopened)");
+}
+
+/// The tombstones that do mask something stay: rows of the fold's base
+/// deleted AFTER its begin are in the new base, and only their tombstones,
+/// carried by the WAL the flush compacted, keep them out - live, on a
+/// reopen, and after a further fold.
+#[test]
+fn a_fold_under_a_wal_compaction_keeps_the_deletes_made_after_its_begin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut s = Store::new(&dir);
+    for id in 0..20 {
+        s.del(id);
+    }
+    let cjob = s.idx.consolidate_begin().unwrap().expect("something to fold");
+    for id in 30..36 {
+        s.del(id);
+    }
+    // Written and deleted after the begin: the delete masks the insert.
+    s.put(2000);
+    s.del(2000);
+    s.put(1000);
+    let fjob = s.idx.flush_begin().unwrap().expect("rows the fold did not take");
     let cbuilt = cjob.build(&dir).unwrap();
     let fbuilt = fjob.build(&dir).unwrap();
     s.idx.flush_finish(fbuilt).unwrap().expect_clean();
+    // Appended to the compacted WAL before the fold finishes: an insert and
+    // the delete that masks it, both in the suffix it replays.
+    s.put(4000);
+    s.del(4000);
     s.idx.consolidate_finish(cbuilt).unwrap().expect_clean();
-    assert_eq!(
-        s.idx.tombstone_count(),
-        0,
-        "tombstones of rows no layer holds any more, back after the fold"
-    );
-    check_through(s, &dir, "fold under a WAL compaction");
+    assert!(s.idx.tombstone_count() >= 6, "the deletes made after the begin");
+    check_through(s, &dir, "deletes after the fold's begin");
+}
+
+/// A flush still in flight when the fold finishes: its run is not published
+/// yet, and the rule keeps every tombstone - nothing is dropped on a guess.
+#[test]
+fn a_fold_finishing_under_a_flush_in_flight_keeps_every_tombstone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut s = fold_under_a_wal_compaction(&dir);
+    for id in 20..23 {
+        s.del(id);
+    }
+    let cjob = s.idx.consolidate_begin().unwrap().expect("something to fold");
+    s.put(3000);
+    let first = s.idx.flush_begin().unwrap().expect("a row to flush");
+    let built = first.build(&dir).unwrap();
+    s.idx.flush_finish(built).unwrap().expect_clean();
+    s.put(3001);
+    let in_flight = s.idx.flush_begin().unwrap().expect("a row to flush");
+    let cbuilt = cjob.build(&dir).unwrap();
+    s.idx.consolidate_finish(cbuilt).unwrap().expect_clean();
+    assert_eq!(s.idx.tombstone_count(), 3, "the rule keeps what a flush in flight may need");
+    let fbuilt = in_flight.build(&dir).unwrap();
+    s.idx.flush_finish(fbuilt).unwrap().expect_clean();
+    check_through(s, &dir, "a fold under a flush in flight");
 }

@@ -17,6 +17,7 @@ use crate::VectorVersion;
 
 use super::build::{build_disk_graph, disk_build_config};
 use super::reclaim::{Pending, TombstoneKeep, may_drop_folded_wal, tombstone_keep};
+
 use super::format::{GRAPH_FILE, HEADER_LEN, save_segment};
 use super::wal::{
     DELTA_LOG_FILE, DeltaWalFormat, DeltaWalOp, decode_wal, decode_wal_payload, write_framed_wal,
@@ -27,6 +28,14 @@ use super::{
     RUN_OK_FILE, RunMergeBuilt, RunMergeJob, Segment, VACUUM_MIN_ROWS, current_slot,
     install_base_generation, patch_fold_route, run_vacuum_debt,
 };
+
+/// Whether a tombstone for `id` still masks a layer: `base`, a served run,
+/// or a pending one (`pending`). One rule for every pruning.
+fn covers(base: &Segment, runs: &[Segment], pending: &AHashSet<u64>, id: u64) -> bool {
+    base.id_to_main_row.contains_key(&id)
+        || runs.iter().any(|run| run.id_to_main_row.contains_key(&id))
+        || pending.contains(&id)
+}
 
 impl DiskVamanaIndex {
     /// Build the L0 delta into a fresh immutable run and clear L0. A pure
@@ -206,23 +215,25 @@ impl DiskVamanaIndex {
     /// segments already hold, O(tombstones x (1 + runs)), plus one set of the
     /// pending runs' ids when there are any. No copy of the base's ids.
     fn prune_tombstones(&mut self) {
+        if let Some(pending) = self.pruning_by_coverage() {
+            let (base, runs) = (&self.base, &self.runs);
+            self.tombstones.retain(|id, _| covers(base, runs, &pending, *id));
+        }
+    }
+
+    /// The pending runs' ids when tombstones may be pruned by coverage;
+    /// `None` when every one must stay (see [`tombstone_keep`]).
+    fn pruning_by_coverage(&self) -> Option<AHashSet<u64>> {
         match tombstone_keep(&self.retiring, self.flush_slot.is_some(), !self.base_uncertified) {
-            TombstoneKeep::All => {}
-            TombstoneKeep::Covering => {
-                let pending: AHashSet<u64> = self
-                    .retiring
+            TombstoneKeep::All => None,
+            TombstoneKeep::Covering => Some(
+                self.retiring
                     .iter()
                     .filter_map(|(_, ids)| ids.as_deref())
                     .flatten()
                     .copied()
-                    .collect();
-                let (base, runs) = (&self.base, &self.runs);
-                self.tombstones.retain(|id, _| {
-                    base.id_to_main_row.contains_key(id)
-                        || runs.iter().any(|run| run.id_to_main_row.contains_key(id))
-                        || pending.contains(id)
-                });
-            }
+                    .collect(),
+            ),
         }
     }
 
@@ -708,6 +719,35 @@ impl DiskVamanaIndex {
         // documents: a reopen replays operations already folded in, their
         // values identical to the base's, and the cost is RAM until the next
         // flush.
+        // A WAL a flush compacted while the fold built is the whole current
+        // WAL: its deletes include every one from before the begin, which
+        // the fold applied and whose rows the new base no longer holds.
+        // Replayed and rewritten, each would come back as a tombstone that
+        // masks nothing - counted dead, rewritten by every compaction.
+        // Dropped by the rule `prune_tombstones` applies, on the layers as
+        // they are once the new base is in: a delete masking no layer, and
+        // no insert earlier in the suffix, goes.
+        let suffix_ops = if wal_replaced {
+            match self.pruning_by_coverage() {
+                Some(pending) => {
+                    let mut inserted = AHashSet::new();
+                    let (base, runs) = (&built.base, &self.runs);
+                    suffix_ops
+                        .into_iter()
+                        .filter(|op| match op {
+                            DeltaWalOp::Insert { id, .. } => {
+                                inserted.insert(*id);
+                                true
+                            }
+                            DeltaWalOp::Delete { id, .. } => inserted.contains(id) || covers(base, runs, &pending, *id),
+                        })
+                        .collect()
+                }
+                None => suffix_ops,
+            }
+        } else {
+            suffix_ops
+        };
         if may_drop_folded_wal(&self.retiring, !self.base_uncertified) {
             // Atomically, through the one path that rewrites this file. A
             // truncate-in-place here failed straight into the gap this whole
