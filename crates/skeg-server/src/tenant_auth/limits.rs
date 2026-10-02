@@ -42,20 +42,24 @@ impl LimitsStore {
             Err(e) => return Err(e),
         };
         if let Some(text) = text {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                let mut f = line.split_whitespace();
-                let (Some(t), Some(mv), Some(md), None) = (f.next(), f.next(), f.next(), f.next())
-                else {
-                    return Err(bad("malformed quota line"));
-                };
-                let tid = t
-                    .parse::<u128>()
-                    .map_err(|_| bad("bad tenant id"))?
-                    .to_le_bytes();
-                by_tenant.insert(tid, (parse_opt(mv)?, parse_opt(md)?));
-            }
+            by_tenant = parse_limits(&text)?;
         }
         Ok((Self { path, by_tenant }, identity))
+    }
+
+    /// The limits `file` holds, read through that descriptor - never by
+    /// opening `path` again; the decoding is [`open_identified`]'s.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_identified`].
+    ///
+    /// [`open_identified`]: LimitsStore::open_identified
+    pub(crate) fn read_open(path: impl AsRef<Path>, file: &mut std::fs::File) -> io::Result<Self> {
+        use std::io::Read;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(Self { path: path.as_ref().to_path_buf(), by_tenant: parse_limits(&text)? })
     }
 
     /// Limits for `tenant` (both `None` if untracked).
@@ -101,6 +105,19 @@ impl LimitsStore {
         self.by_tenant = next;
         Ok(())
     }
+}
+
+fn parse_limits(text: &str) -> io::Result<HashMap<[u8; 16], Limits>> {
+    let mut by_tenant = HashMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut f = line.split_whitespace();
+        let (Some(t), Some(mv), Some(md), None) = (f.next(), f.next(), f.next(), f.next()) else {
+            return Err(bad("malformed quota line"));
+        };
+        let tid = t.parse::<u128>().map_err(|_| bad("bad tenant id"))?.to_le_bytes();
+        by_tenant.insert(tid, (parse_opt(mv)?, parse_opt(md)?));
+    }
+    Ok(by_tenant)
 }
 
 fn bad(msg: &str) -> io::Error {

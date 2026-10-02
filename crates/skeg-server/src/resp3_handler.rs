@@ -3981,6 +3981,10 @@ async fn kv_del(
             return anon_forgery_error();
         }
     }
+    // Every key before the first delete: a reserved one refuses them all.
+    if args.iter().any(|key| crate::shard::is_reserved_key(scope_key(tenant, key).as_bytes())) {
+        return shard_error(&crate::shard::reserved_key_refused(), tenant);
+    }
     let mut count: i64 = 0;
     for key in args {
         let k = scope_key(tenant, key);
@@ -9227,5 +9231,24 @@ mod tests {
                 "{what}: no path on the wire: {message}"
             );
         }
+    }
+
+    /// A DEL naming a reserved key among plain ones deletes none of them: the
+    /// refusal comes before the first delete.
+    #[tokio::test]
+    async fn a_del_naming_a_reserved_key_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        shards.set(b"a", b"1", DEFAULT_DURABILITY).await.unwrap();
+        shards.set(b"b", b"2", DEFAULT_DURABILITY).await.unwrap();
+        let mut reserved = vec![0u8; 16];
+        reserved.extend_from_slice(b"\0vpdocs");
+        reserved.extend_from_slice(&7u64.to_le_bytes());
+        let keys = [Bytes::from_static(b"a"), Bytes::from(reserved), Bytes::from_static(b"b")];
+        let f = kv_del(&keys, &shards, TenantId::ZERO, None).await;
+        assert!(matches!(&f, Frame::Error(e) if e.contains("reserved")), "{f:?}");
+        assert_eq!(shards.get(b"a").await.unwrap().as_deref(), Some(&b"1"[..]));
+        assert_eq!(shards.get(b"b").await.unwrap().as_deref(), Some(&b"2"[..]));
+        shards.shutdown().await.unwrap();
     }
 }

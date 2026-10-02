@@ -13,8 +13,9 @@ use skeg_vector::{DiskVamanaIndex, QuantKind};
 
 use super::{
     IdentityCatalogue, ReopenFailure, VectorBackend, VectorEntry, Vindex, VindexSet, clear_scratch,
-    persist_registry_removing, read_registry, remove_vindex_dir,
+    persist_registry_removing, read_registry,
 };
+use super::registry::VINDEX_REGISTRY;
 
 /// Refuse a writable open of a store that holds a vindex this build cannot
 /// write safely: one registered before generations, or whose delta log
@@ -63,6 +64,7 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
             continue;
         }
         let sdir = shard.path();
+        refuse_a_missing_registry(&sdir, &intents)?;
         registries.push((read_registry(&sdir)?, sdir));
     }
     // What the open will remove, decided as the open decides it.
@@ -117,6 +119,51 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
     Ok(())
 }
 
+/// Test probe: per shard and resolved name, where `sync_log` stood before
+/// and after the registry was brought in line - the span a test reads to
+/// see the resolution itself certify it, whatever else the open syncs.
+#[cfg(test)]
+pub(crate) static CERTIFIED: parking_lot::Mutex<Vec<(std::path::PathBuf, String, usize, usize)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// A shard with no registry file is an empty shard only if it holds no
+/// index. One holding an index directory that no pending catalogue
+/// operation names has lost its catalogue: read as empty, the open would
+/// serve none of its indexes and collect their payloads as orphans. It is
+/// refused, and nothing adopts the directories - a registry is what says
+/// which of them are indexes, at which generation and tier.
+///
+/// A directory an intent names is the open's to resolve: a create a crash cut
+/// short before its first registry was written leaves exactly that.
+fn refuse_a_missing_registry(
+    sdir: &Path,
+    intents: &[(crate::catalog_intent::Op, String)],
+) -> std::io::Result<()> {
+    match std::fs::metadata(sdir.join(VINDEX_REGISTRY)) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    for entry in std::fs::read_dir(sdir)? {
+        let name = entry?.file_name();
+        let Some(index) = name.to_str().and_then(|n| n.strip_prefix("vindex-")) else {
+            continue;
+        };
+        if !intents.iter().any(|(_, n)| n == index) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} holds vindex '{index}' but no {VINDEX_REGISTRY}: its catalogue is \
+                     missing, and a writable open would serve none of its indexes and collect \
+                     their payloads; restore {VINDEX_REGISTRY}",
+                    sdir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Reopen the disk-backed VINDEXes recorded in the registry, with the given
 /// tier-1 quantisation (`Int8` for the read-write path, configurable in serve
 /// mode). `mmap_tier` swaps the TurboQuant codes for a memory-mapped view
@@ -160,6 +207,8 @@ pub(super) fn recover_vindexes(
     // open at all rather than serve around a half-state.
     debug_assert!(!read_only || in_flight.is_empty());
     for name in in_flight {
+        #[cfg(test)]
+        let certifying = skeg_platform::sync_log::mark();
         if read_registry(dir)?.iter().any(|e| &e.name == name) {
             tracing::warn!(
                 shard = shard_id,
@@ -167,8 +216,26 @@ pub(super) fn recover_vindexes(
                 "resolving an unfinished catalogue operation by removing the index"
             );
             persist_registry_removing(dir, &RwLock::new(IdentityCatalogue::new()), Some(name))?;
-            remove_vindex_dir(dir, name);
+        } else {
+            // Already absent: what removed it may be a rename published and
+            // never made durable - a drop that reported exactly that. Its
+            // absence is not its certification; this sync is.
+            super::registry::certify_registry(dir)?;
         }
+        #[cfg(test)]
+        CERTIFIED.lock().push((dir.to_path_buf(), name.clone(), certifying, skeg_platform::sync_log::mark()));
+        // Whether or not an entry was left: a create a crash cut short
+        // before its first registry leaves the directory alone, and the
+        // name is being removed everywhere. A removal that fails is not a
+        // resolution: the open fails, and the intent - cleared only once
+        // every shard is ready - stays to explain the directory and to have
+        // the next open try again.
+        super::remove_vindex_dirs(dir, name).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("shard {shard_id}: resolving the unfinished catalogue operation on '{name}': {e}"),
+            )
+        })?;
         // Recorded whether or not the entry was still there. A crash between
         // that removal and the caller's blob sweep leaves exactly the state
         // where it is not, and a sweep conditional on it would then find

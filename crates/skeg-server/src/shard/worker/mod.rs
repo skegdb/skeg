@@ -42,8 +42,8 @@ use tracing::error;
 use super::{
     COMPACTION_INTERVAL, IdentityCatalogue, MAX_INFLIGHT_PER_SHARD, SNAPSHOT_INTERVAL,
     ShardMsg, ShardReady, ShardReq, ShardResp, VectorEntry, VindexSet, VsearchPool,
-    collect_live_rows, idle_maint_interval, maintenance_tick, reclaim_orphan_blobs,
-    recover_vindexes, snapshot_and_payload_indexes, sweep_payload_blobs, unscope_key,
+    collect_live_rows, idle_maint_interval, maintenance_tick,
+    recover_vindexes, snapshot_and_payload_indexes, count_dropped_index_blobs, unscope_key,
     warm_payload_indexes,
 };
 
@@ -62,6 +62,8 @@ pub(super) struct WorkerCx<'a> {
     /// walk holds that lock for its whole duration, and a probe that
     /// waited on it would stall this shard's runtime.
     pub(super) catalogue: &'a RwLock<IdentityCatalogue>,
+    /// The blob namespaces this shard certified (see `shard::provenance`).
+    pub(super) provenance: &'a parking_lot::Mutex<crate::shard::provenance::Provenance>,
     pub(super) dir: &'a Path,
     pub(super) vsearch_pool: Option<&'a VsearchPool>,
     pub(super) quota: &'a Arc<crate::quota::TenantVectorQuota>,
@@ -225,6 +227,7 @@ pub(super) fn run_shard(
         let vindexes: Arc<RwLock<VindexSet>> = vindexes;
         // Nothing else runs on this shard yet, so the per-index reads
         // below contend with no one.
+        let provenance = Arc::new(parking_lot::Mutex::new(crate::shard::provenance::Provenance::load(&dir)));
         let catalogue: Arc<RwLock<IdentityCatalogue>> = Arc::new(RwLock::new(
             vindexes
                 .read()
@@ -238,7 +241,7 @@ pub(super) fn run_shard(
         // leave behind exactly the blobs a completed drop reclaims, and a later
         // index reusing the name and id would serve one of them.
         for name in resolved {
-            if let Err(e) = sweep_payload_blobs(&vlog, unscope_key(&name).0, &name).await {
+            if let Err(e) = count_dropped_index_blobs(&vlog, unscope_key(&name).0, &name).await {
                 error!("shard {shard_id}: reclaiming blobs of resolved '{name}': {e}");
             }
         }
@@ -277,16 +280,20 @@ pub(super) fn run_shard(
                     report.counts.push((name.clone(), rows.len() as u64));
                 }
             }
-            let reclaimed = reclaim_orphan_blobs(&vlog, &live).await;
-            if reclaimed > 0 {
-                skeg_telemetry::add_counter(
-                    skeg_telemetry::Counter::PayloadBlobsReclaimedAtOpen,
-                    reclaimed,
-                );
-                tracing::info!(
+            let (kept, collected) =
+                crate::shard::blobs::collect_unclaimed_blobs(&vlog, &live, &provenance).await;
+            if collected > 0 {
+                skeg_telemetry::add_counter(skeg_telemetry::Counter::PayloadBlobsReclaimedAtOpen, collected);
+                tracing::info!(shard = shard_id, collected, "collected payload blobs of certified namespaces no live row names");
+            }
+            crate::shard::blobs::compact_provenance(&vlog, &live, &provenance);
+            if kept > 0 {
+                skeg_telemetry::add_counter(skeg_telemetry::Counter::PayloadBlobsKeptAtOpen, kept);
+                tracing::warn!(
                     shard = shard_id,
-                    reclaimed,
-                    "reclaimed payload blobs no live row names"
+                    kept,
+                    "keys of a payload blob's shape no live row names are kept: their provenance \
+                     cannot be told"
                 );
             }
         }
@@ -472,6 +479,7 @@ pub(super) fn run_shard(
                     let vlog = vlog.clone();
                     let vindexes = vindexes.clone();
                     let catalogue = catalogue.clone();
+                    let provenance = provenance.clone();
                     let dir = dir.clone();
                     let quota = quota.clone();
                     let memory_task = memory.clone();
@@ -488,6 +496,7 @@ pub(super) fn run_shard(
                                 vlog: &vlog,
                                 vindexes: &vindexes,
                                 catalogue: &catalogue,
+                                provenance: &provenance,
                                 dir: &dir,
                                 vsearch_pool: vsearch_pool.as_deref(),
                                 quota: &quota,
@@ -622,6 +631,7 @@ fn is_mutation(req: &ShardReq) -> bool {
         req,
         ShardReq::Set(..)
             | ShardReq::SetMany(..)
+            | ShardReq::SetConverted(..)
             | ShardReq::Append(..)
             | ShardReq::Del(..)
             | ShardReq::EraseTenant { .. }
@@ -665,6 +675,8 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         ShardReq::EraseTenant { .. }
         | ShardReq::ErasePrefix { .. }
         | ShardReq::Reclaim
+        | ShardReq::SetConverted(..)
+        | ShardReq::Contents
         | ShardReq::CountTenantKeys(_)
         | ShardReq::Vget { .. }
         | ShardReq::SampleVectors { .. }
@@ -826,6 +838,8 @@ async fn process(
             .await
         }
         ShardReq::LiveIds { name } => crate::shard::worker::vector::on_live_ids(cx, name).await,
+        ShardReq::SetConverted(key, value) => crate::shard::conversion::on_set_converted(cx, key, value).await,
+        ShardReq::Contents => crate::shard::conversion::on_contents(cx).await,
         ShardReq::PayloadBlobs { tenant, name } => {
             crate::shard::worker::tenant::on_payload_blobs(cx, tenant, name).await
         }

@@ -400,12 +400,14 @@ async fn vdel_of_folded_row_does_not_publish_unadmitted_shadow_heap() {
         entry.clone(),
     )]));
     let catalogue = RwLock::new(IdentityCatalogue::default());
+    let provenance = parking_lot::Mutex::new(super::provenance::Provenance::load(dir.path()));
     let quota = Arc::new(crate::quota::TenantVectorQuota::new());
     let _response = worker::vector::on_vdel(
         worker::WorkerCx {
             vlog: &vlog,
             vindexes: &indexes,
             catalogue: &catalogue,
+            provenance: &provenance,
             dir: dir.path(),
             vsearch_pool: None,
             quota: &quota,

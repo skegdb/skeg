@@ -227,6 +227,9 @@ impl ShardSet {
         // ONE generation for the whole fan-out. Every shard records the same
         // incarnation, so a blob key means the same thing wherever the row
         // ends up - including after a reshard moves it.
+        #[cfg(test)]
+        let generation = super::provenance::take_forced(&name).unwrap_or_else(mint_generation);
+        #[cfg(not(test))]
         let generation = mint_generation();
         match self
             .broadcast(&name, || ShardReq::VindexCreate {

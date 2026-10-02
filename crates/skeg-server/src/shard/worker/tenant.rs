@@ -83,7 +83,8 @@ pub(in crate::shard) async fn on_erase_tenant(
     }
 
     // Now the KV sweep over the whole tenant prefix.
-    match sweep_prefix(vlog, &tenant.to_le_bytes(), durability).await {
+    // The tenant asked for all of itself to go: its payload blobs too.
+    match sweep_prefix(vlog, &tenant.to_le_bytes(), durability, false).await {
         Ok(erased) => ShardResp::Erased {
             vindexes: dropped,
             keys: erased,
@@ -110,7 +111,12 @@ pub(in crate::shard) async fn on_erase_prefix(
     // keys namespaced under the subject.
     let mut prefix = tenant.to_le_bytes().to_vec();
     prefix.extend_from_slice(&subject);
-    match sweep_prefix(vlog, &prefix, durability).await {
+    // A subject is the user's: under a payload marker there are only keys
+    // no user operation may delete, and a shorter subject spares them.
+    if super::super::is_reserved_key(&prefix) {
+        return ShardResp::Refused(super::super::reserved_key_refused());
+    }
+    match sweep_prefix(vlog, &prefix, durability, true).await {
         Ok(erased) => ShardResp::Erased {
             vindexes: 0,
             keys: erased,

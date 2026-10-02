@@ -200,6 +200,19 @@ impl SourceLocks {
         self.shards.iter().map(|(id, _)| *id).collect()
     }
 
+    /// The path of shard `id` as the source was named, and a handle on the
+    /// lock held on it, for a reader that opens the shard by path.
+    pub(crate) fn shard_held(&self, id: usize) -> io::Result<(PathBuf, skeg_platform::DirLock)> {
+        let (_, lock) = self
+            .shards
+            .iter()
+            .find(|(s, _)| *s == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("shard-{id} is not held")))?;
+        let path = self.named.join(format!("shard-{id}"));
+        let shared = lock.shared_for_dir(&path)?;
+        Ok((path, shared))
+    }
+
     /// Open the regular file at `rel`, a plain path beneath the source's
     /// root, for reading.
     ///
@@ -270,13 +283,29 @@ pub(crate) fn events_of(root: &Path) -> Vec<SourceEvent> {
         .collect()
 }
 
+mod declare;
 mod destination;
 mod digest;
+mod copy;
+#[cfg(test)]
+pub(crate) mod test_store;
 mod run;
+// Read by the conversion's verification; nothing outside the tests calls it
+// until the copy does.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod source072;
 
+pub use copy::{Carried, Converted, RoutedCarried};
+pub use declare::{CheckedFile, DeclareError, DeclareOutcome, DeclareReached, declare, headline};
 pub use destination::{Destination, DestinationError, Reached, check_destination, create_destination};
 pub use digest::{Change, SourceDigest, differences};
-pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, Phase, Report, SourceCheck, run};
+pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, Outcome, Phase, Report, SourceCheck, run};
+
+/// A converted destination of eight shards preallocates its segments
+/// (~4 GiB): the tests that make one take turns, so a test machine's disk
+/// holds one at a time.
+#[cfg(test)]
+pub(crate) static DESTINATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests;

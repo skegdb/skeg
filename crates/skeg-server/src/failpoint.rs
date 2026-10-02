@@ -72,6 +72,19 @@ pub enum WriteFailpoint {
     DropBlobSweep,
     /// Removing a dropped vindex's directory, after the drop is committed.
     DropDirRemove,
+    /// The directory sync that certifies a vindex registry, AFTER its rename
+    /// published it. Keyed by the shard directory; fires once.
+    RegistryDirSync,
+    /// The same sync, failing every time until disarmed.
+    RegistryDirSyncPersistent,
+    /// Publishing a namespace's certification: the registry's temporary is
+    /// written and synced, not yet renamed into place. Keyed by the index.
+    ProvenancePublish,
+    /// The directory sync after that rename. Keyed by the index.
+    ProvenanceDirSync,
+    /// One record the converter carries into its destination. Keyed by the
+    /// record's key, as text.
+    ConvertedRecordWrite,
 }
 
 impl WriteFailpoint {
@@ -91,6 +104,11 @@ impl WriteFailpoint {
             WriteFailpoint::VdelBlobDelete => 1 << 8,
             WriteFailpoint::DropBlobSweep => 1 << 9,
             WriteFailpoint::DropDirRemove => 1 << 10,
+            WriteFailpoint::RegistryDirSync => 1 << 11,
+            WriteFailpoint::RegistryDirSyncPersistent => 1 << 12,
+            WriteFailpoint::ProvenancePublish => 1 << 13,
+            WriteFailpoint::ProvenanceDirSync => 1 << 14,
+            WriteFailpoint::ConvertedRecordWrite => 1 << 15,
         }
     }
 }

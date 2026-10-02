@@ -10,7 +10,7 @@
 //! decision, so an operator cannot start the wrong one. `skeg-server-tenant`
 //! remains as a compatibility shim that re-exports this module.
 
-mod limits;
+pub(crate) mod limits;
 
 use std::error::Error;
 use std::path::Path;

@@ -382,7 +382,8 @@ pub enum Counter {
     /// either a filter that misses a row until its postings are rebuilt, or a
     /// blob the next open collects.
     PayloadPostCommitFailures = 46,
-    /// Payload blobs collected at open because no live row named them.
+    /// Payload blobs collected at open because no live row named them, in a
+    /// namespace the shard certified as the engine's.
     ///
     /// A steady non-zero value across restarts means writes are dying between
     /// their staging and their commit, or post-commit reclamation keeps
@@ -576,10 +577,14 @@ pub enum Counter {
     /// another base). The index serves without the router until maintenance
     /// rebuilds it; the reason is in the log line and in the index's verdict.
     IvfSidecarRejected = 75,
+    /// Keys of a payload blob's shape no live row names, found and KEPT at
+    /// open because no certification proves the engine wrote them (history,
+    /// imports): the disk not collecting costs. Each open adds what it found.
+    PayloadBlobsKeptAtOpen = 76,
 }
 
 impl Counter {
-    pub const COUNT: usize = 76;
+    pub const COUNT: usize = 77;
     pub const ALL: [Counter; Self::COUNT] = [
         Counter::CacheHits,
         Counter::CacheMisses,
@@ -657,6 +662,7 @@ impl Counter {
         Counter::ScratchNotRemovedAtOpen,
         Counter::PayloadIndexWriteFailures,
         Counter::IvfSidecarRejected,
+        Counter::PayloadBlobsKeptAtOpen,
     ];
 
     #[inline]
@@ -738,6 +744,7 @@ impl Counter {
             Counter::ScratchNotRemovedAtOpen => "skeg_scratch_not_removed_at_open_total",
             Counter::PayloadIndexWriteFailures => "skeg_payload_index_write_failures_total",
             Counter::IvfSidecarRejected => "skeg_vindex_ivf_sidecar_rejected_total",
+            Counter::PayloadBlobsKeptAtOpen => "skeg_payload_blobs_kept_at_open_total",
         }
     }
 }

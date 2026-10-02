@@ -201,10 +201,8 @@ impl Dir {
     ///
     /// The `fsync` error.
     pub fn sync(&self) -> io::Result<()> {
-        crate::file::sync_dir_fd(&self.0)?;
-        #[cfg(any(test, feature = "testing"))]
-        sync_log::record(&self.0);
-        Ok(())
+        // Recorded in `sync_log` by `sync_dir_fd` itself.
+        crate::file::sync_dir_fd(&self.0)
     }
 
     /// Rename `from` to `to`, both beneath this directory, only if nothing is
@@ -226,6 +224,26 @@ impl Dir {
         // SAFETY: valid descriptors and NUL-terminated names.
         let rc = unsafe { libc::renameat2(fd, f.as_ptr(), fd, t.as_ptr(), libc::RENAME_NOREPLACE) };
         if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Rename `from` to `to`, both beneath this directory, replacing `to` if
+    /// it exists - atomically, one name or the other. For a file whose new
+    /// version must take the old one's place; `rename_noreplace` is the one
+    /// for a name that must not be taken from anyone.
+    ///
+    /// # Errors
+    ///
+    /// Names that are not plain, or the rename's own error.
+    pub fn rename_replacing(&self, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> io::Result<()> {
+        plain(from)?;
+        plain(to)?;
+        let (f, t) = (cstr(from.as_bytes())?, cstr(to.as_bytes())?);
+        let fd = self.0.as_raw_fd();
+        // SAFETY: valid descriptors and NUL-terminated names.
+        if unsafe { libc::renameat(fd, f.as_ptr(), fd, t.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -432,7 +450,8 @@ pub fn sync_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// Every successful [`sync_file`] and [`Dir::sync`], by the identity of the
+/// Every successful [`sync_file`], [`Dir::sync`] and directory sync
+/// (`crate::file::sync_dir_fd`), by the identity of the
 /// resource synced, in order: what a test reads to see that a sync was made
 /// on the resource it names, which an event beside the call cannot show.
 #[cfg(any(test, feature = "testing"))]
@@ -441,7 +460,7 @@ pub mod sync_log {
 
     static LOG: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
-    pub(super) fn record(f: &File) {
+    pub(crate) fn record(f: &File) {
         use std::os::unix::fs::MetadataExt;
         if let Ok(m) = f.metadata() {
             LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((m.dev(), m.ino()));
@@ -742,6 +761,27 @@ mod tests {
         for t in threads {
             t.join().expect("an enumeration saw a partial or repeated listing");
         }
+    }
+
+    #[test]
+    fn a_replacing_rename_takes_the_old_name_and_never_leaves_a_link_followed() {
+        let d = tempfile::TempDir::new().unwrap();
+        let dir = Dir::open(d.path()).unwrap();
+        let o = |s: &str| std::ffi::OsString::from(s);
+        std::fs::write(d.path().join("new"), b"new").unwrap();
+        std::fs::write(d.path().join("old"), b"old").unwrap();
+        dir.rename_replacing(&o("new"), &o("old")).unwrap();
+        assert_eq!(std::fs::read(d.path().join("old")).unwrap(), b"new");
+        assert!(!d.path().join("new").exists());
+        // The name is replaced, not what a link there points to.
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("target"), b"untouched").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("target"), d.path().join("link")).unwrap();
+        std::fs::write(d.path().join("next"), b"next").unwrap();
+        dir.rename_replacing(&o("next"), &o("link")).unwrap();
+        assert_eq!(std::fs::read(outside.path().join("target")).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(d.path().join("link")).unwrap(), b"next");
+        assert!(dir.rename_replacing(&o("a/b"), &o("c")).is_err(), "a name, not a path");
     }
 
     #[test]

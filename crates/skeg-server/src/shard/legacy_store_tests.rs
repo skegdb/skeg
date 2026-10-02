@@ -340,16 +340,15 @@ async fn a_store_written_by_072_reads_and_is_left_as_it_was() {
     assert!(changed.is_empty(), "a read-only open changed {changed:?}");
 }
 
-// ── The open's reclamation ────────────────────────────────────────────────
+// ── The open's count of unclaimed blobs ───────────────────────────────────
 //
-// A writable open never reaches it with such an index resident: the store
-// is refused first. The rule holds on its own anyway: under a name whose
-// index predates generations, which blob a row owns cannot be told - the
-// rows a V2 log replays carry no versions - so every blob under that name
-// is kept, whatever its shape. The current index's garbage still goes.
+// Nothing is collected on a key's shape: every blob below is kept. What the
+// open counts as unclaimed is what no live row names - never a blob under a
+// name whose index predates generations (which blob a row owns cannot be
+// told: rows a V2 log replays carry no versions).
 
 #[tokio::test]
-async fn the_reclamation_keeps_every_blob_a_legacy_index_may_own() {
+async fn the_open_keeps_every_blob_and_counts_the_unclaimed() {
     use std::collections::{BTreeSet, HashMap};
     use super::{IndexGeneration, payload_blob_key, payload_key};
     let d = TempDir::new().unwrap();
@@ -370,9 +369,10 @@ async fn the_reclamation_keeps_every_blob_a_legacy_index_may_own() {
         ("docs".to_owned(), (IndexGeneration::LEGACY, BTreeSet::from([(9u64, 0u64)]))),
         ("cur".to_owned(), (current, BTreeSet::from([(1u64, 1u64)]))),
     ]);
-    super::reclaim_orphan_blobs(&vlog, &live).await;
-    for (what, key, kept) in blobs {
-        assert_eq!(vlog.get(&key).await.unwrap().is_some(), kept, "{what}");
+    let unclaimed = blobs.iter().filter(|(_, _, claimed)| !claimed).count() as u64;
+    assert_eq!(super::blobs::count_unclaimed_blobs(&vlog, &live), unclaimed);
+    for (what, key, _) in blobs {
+        assert!(vlog.get(&key).await.unwrap().is_some(), "{what}: kept");
     }
 }
 
@@ -664,36 +664,75 @@ async fn an_unconcluded_destination_gets_no_lock_file() {
 // ── A catalogue that went missing ──────────────────────────────────────────
 
 /// A shard whose registry is gone still holds its indexes' directories and
-/// their payload blobs. An open that cannot see the registry cannot tell
-/// those blobs are owned, and must not collect them: put the registry back
-/// and every payload is still there - whether the open was refused or not.
+/// their payload blobs. Opened writable, it would serve none of them and
+/// collect every blob as an orphan: the open is refused before anything is
+/// written - and with the registry put back, every payload is still there.
+/// On one shard as on all of them.
 #[tokio::test]
-#[ignore = "open: a shard without its registry collects every payload blob at a writable open"]
-async fn an_open_without_the_registry_collects_no_payload() {
+async fn a_shard_without_its_registry_is_refused_before_any_write() {
+    for missing in [vec![0usize, 1], vec![1]] {
+        let d = TempDir::new().unwrap();
+        made(d.path(), SHARDS, "docs").await;
+        let held = |dir: &Path| {
+            let dir = dir.to_path_buf();
+            async move {
+                let s = ShardSet::open(&dir, SHARDS).unwrap();
+                let n = s.payload_blobs_held(0, "docs").await.unwrap();
+                s.shutdown().await.unwrap();
+                n
+            }
+        };
+        let before = held(d.path()).await;
+        assert_eq!(before, 40, "fixture: one blob per row written with a payload");
+        let registry = |shard: usize| d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY);
+        for &shard in &missing {
+            std::fs::rename(registry(shard), registry(shard).with_extension("aside")).unwrap();
+        }
+        let files = every_file(d.path());
+        let Err(e) = ShardSet::open(d.path(), SHARDS) else {
+            panic!("{missing:?}: a store missing its registry opened for writing");
+        };
+        assert!(e.to_string().contains(VINDEX_REGISTRY) && e.to_string().contains("docs"), "{e}");
+        assert_eq!(differences(&files, &every_file(d.path())), Vec::<String>::new(), "{missing:?}: written before refusing");
+        for &shard in &missing {
+            std::fs::rename(registry(shard).with_extension("aside"), registry(shard)).unwrap();
+        }
+        assert_eq!(held(d.path()).await, before, "{missing:?}: payloads lost");
+    }
+}
+
+/// A shard with no registry and no index is a store with nothing in it yet:
+/// it opens.
+#[tokio::test]
+async fn a_shard_with_no_registry_and_no_index_opens() {
+    let d = TempDir::new().unwrap();
+    for shard in 0..SHARDS {
+        std::fs::create_dir(d.path().join(format!("shard-{shard}"))).unwrap();
+    }
+    let s = ShardSet::open(d.path(), SHARDS).unwrap();
+    s.vindex_create("docs", DIM, 0, 1).await.unwrap();
+    s.shutdown().await.unwrap();
+}
+
+/// A create a crash cut short before any registry was written leaves the
+/// index's directory and its intent: the open undoes it - directory
+/// included, or the next open would find an index nothing catalogues - and
+/// the store opens again after.
+#[tokio::test]
+async fn an_unfinished_first_create_is_undone_without_its_registry() {
     let d = TempDir::new().unwrap();
     made(d.path(), SHARDS, "docs").await;
-    let held = |dir: &Path| {
-        let dir = dir.to_path_buf();
-        async move {
-            let s = ShardSet::open(&dir, SHARDS).unwrap();
-            let n = s.payload_blobs_held(0, "docs").await.unwrap();
-            s.shutdown().await.unwrap();
-            n
-        }
-    };
-    let before = held(d.path()).await;
-    assert_eq!(before, 40, "fixture: one blob per row written with a payload");
-    let registry = |shard: usize| d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY);
     for shard in 0..SHARDS {
-        std::fs::rename(registry(shard), registry(shard).with_extension("aside")).unwrap();
+        std::fs::remove_file(d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY)).unwrap();
     }
-    if let Ok(s) = ShardSet::open(d.path(), SHARDS) {
-        s.shutdown().await.unwrap();
-    }
+    crate::catalog_intent::record(d.path(), crate::catalog_intent::Op::Create, "docs").unwrap();
+    let s = ShardSet::open(d.path(), SHARDS).unwrap();
+    s.shutdown().await.unwrap();
     for shard in 0..SHARDS {
-        std::fs::rename(registry(shard).with_extension("aside"), registry(shard)).unwrap();
+        assert!(!d.path().join(format!("shard-{shard}")).join("vindex-docs").exists(), "shard {shard}: left behind");
     }
-    assert_eq!(held(d.path()).await, before, "payloads collected by an open that could not see their index");
+    let s = ShardSet::open(d.path(), SHARDS).unwrap();
+    s.shutdown().await.unwrap();
 }
 
 /// A drop refused on every shard leaves its index, and the open keeps it: its
@@ -712,4 +751,216 @@ async fn a_settled_drop_is_judged_whatever_lies_beyond_the_shards() {
         panic!("a kept index without its directory opened");
     };
     assert_eq!(differences(&before, &every_file(d.path())), Vec::<String>::new(), "written before refusing");
+}
+
+/// A first create that fails its registry commit is undone: the shard that
+/// wrote the directory removes it, since no catalogue names it, and the
+/// store opens again. If the directory will not go, nothing adopts it: with
+/// no registry on that shard, the next writable open is refused, naming it,
+/// until it is dealt with by hand.
+#[tokio::test]
+async fn a_create_that_fails_its_first_registry_leaves_nothing_unresolved() {
+    use crate::failpoint::{WriteFailpoint, arm_at, disarm_at};
+    for dir_stays in [false, true] {
+        let d = TempDir::new().unwrap();
+        let s = ShardSet::open(d.path(), SHARDS).unwrap();
+        let shard1 = d.path().join("shard-1");
+        let blocked = shard1.join(format!("{VINDEX_REGISTRY}.tmp"));
+        std::fs::create_dir(&blocked).unwrap();
+        if dir_stays {
+            arm_at(WriteFailpoint::DropDirRemove, "docs");
+        }
+        assert!(s.vindex_create("docs", DIM, 0, 1).await.is_err(), "the commit failed");
+        if dir_stays {
+            disarm_at(WriteFailpoint::DropDirRemove, "docs");
+        }
+        assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the undo is done");
+        s.shutdown().await.unwrap();
+        std::fs::remove_dir(&blocked).unwrap();
+        assert_eq!(shard1.join("vindex-docs").exists(), dir_stays, "dir_stays={dir_stays}");
+        match ShardSet::open(d.path(), SHARDS) {
+            Ok(s) if !dir_stays => s.shutdown().await.unwrap(),
+            Err(e) if dir_stays => assert!(e.to_string().contains("docs"), "{e}"),
+            Ok(_) => panic!("an index directory nothing catalogues was opened over"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// A registry whose rename published it but whose directory sync failed is
+/// on disk all the same: a CREATE that hit that is not "not committed". Its
+/// undo has to remove what the disk now records - entry and directory - and
+/// the store opens again after, with no index nothing resolves.
+#[tokio::test]
+async fn a_create_whose_registry_is_published_but_not_certified_is_undone_on_disk() {
+    use crate::failpoint::{WriteFailpoint, arm_at};
+    let d = TempDir::new().unwrap();
+    let s = ShardSet::open(d.path(), SHARDS).unwrap();
+    s.vindex_create("keep", DIM, 0, 1).await.unwrap();
+    let shard1 = d.path().join("shard-1");
+    arm_at(WriteFailpoint::RegistryDirSync, &shard1.display().to_string());
+    assert!(s.vindex_create("docs", DIM, 0, 1).await.is_err(), "the create reports the failure");
+    s.shutdown().await.unwrap();
+    let s = ShardSet::open(d.path(), SHARDS).unwrap_or_else(|e| panic!("the store no longer opens: {e}"));
+    s.shutdown().await.unwrap();
+    for shard in 0..SHARDS {
+        let sdir = d.path().join(format!("shard-{shard}"));
+        let names: Vec<String> = read_registry(&sdir).unwrap().into_iter().map(|e| e.name).collect();
+        assert!(!names.contains(&"docs".to_owned()), "shard {shard} still lists the undone create");
+        assert!(names.contains(&"keep".to_owned()), "shard {shard} lost an index");
+        assert!(!sdir.join("vindex-docs").exists(), "shard {shard}: directory left");
+    }
+}
+
+/// The same failure in a DROP: the registry no longer lists the index, so
+/// the process must not go on serving it, and the drop is not certified, so
+/// its intent stays for the next open to finish.
+#[tokio::test]
+async fn a_drop_whose_registry_is_published_but_not_certified_stays_dropped() {
+    use crate::failpoint::{WriteFailpoint, arm_at};
+    let d = TempDir::new().unwrap();
+    made(d.path(), SHARDS, "docs").await;
+    let s = ShardSet::open(d.path(), SHARDS).unwrap();
+    let shard1 = d.path().join("shard-1");
+    arm_at(WriteFailpoint::RegistryDirSync, &shard1.display().to_string());
+    let dropped = s.vindex_drop("docs", 0).await;
+    assert!(dropped.is_err(), "an uncertified drop is reported");
+    let listed = s.vindex_list().await.unwrap().into_iter().any(|r| r.name == "docs");
+    assert!(!listed, "the dropped index is still listed");
+    for id in 0..50u64 {
+        assert!(s.vget("docs", id).await.unwrap_or(None).is_none(), "row {id} of the dropped index is still served");
+    }
+    assert!(!crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the drop's intent is gone before it is certified");
+    s.shutdown().await.unwrap();
+    let s = ShardSet::open(d.path(), SHARDS).unwrap_or_else(|e| panic!("the store no longer opens: {e}"));
+    s.shutdown().await.unwrap();
+    for shard in 0..SHARDS {
+        let sdir = d.path().join(format!("shard-{shard}"));
+        let names: Vec<String> = read_registry(&sdir).unwrap().into_iter().map(|e| e.name).collect();
+        assert!(!names.contains(&"docs".to_owned()), "shard {shard} lists the dropped index");
+        assert!(!sdir.join("vindex-docs").exists(), "shard {shard}: directory left");
+    }
+    assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the next open finished the drop");
+}
+
+/// Resolving an unfinished create removes its directory; a removal that
+/// fails is not a resolution. The open fails and the intent stays, so the
+/// directory is never left without the record that explains it; once the
+/// fault is gone, the next open finishes the job.
+#[tokio::test]
+async fn a_resolution_that_cannot_remove_the_directory_keeps_its_intent() {
+    use crate::failpoint::{WriteFailpoint, arm_at, disarm_at};
+    let d = TempDir::new().unwrap();
+    made(d.path(), SHARDS, "unfinished").await;
+    for shard in 0..SHARDS {
+        std::fs::remove_file(d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY)).unwrap();
+    }
+    crate::catalog_intent::record(d.path(), crate::catalog_intent::Op::Create, "unfinished").unwrap();
+    arm_at(WriteFailpoint::DropDirRemove, "unfinished");
+    let opened = ShardSet::open(d.path(), SHARDS);
+    disarm_at(WriteFailpoint::DropDirRemove, "unfinished");
+    match opened {
+        Ok(s) => {
+            s.shutdown().await.unwrap();
+            panic!("opened with the directory of an unfinished create not removed");
+        }
+        Err(e) => assert!(e.to_string().contains("unfinished"), "{e}"),
+    }
+    assert!(!crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the intent was dropped");
+    let s = ShardSet::open(d.path(), SHARDS).unwrap_or_else(|e| panic!("{e}"));
+    s.shutdown().await.unwrap();
+    for shard in 0..SHARDS {
+        assert!(!d.path().join(format!("shard-{shard}")).join("vindex-unfinished").exists(), "shard {shard}");
+    }
+    assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty());
+}
+
+/// A drop whose registry was published but not certified leaves its intent;
+/// the next open finishes it - and finishing includes certifying: the
+/// registry no longer naming the index is what the uncertified rename left,
+/// not proof that it is durable. The shard's directory is synced by the
+/// resolution whether or not the entry was still there.
+#[tokio::test]
+async fn resolving_a_drop_the_registry_already_omits_certifies_it() {
+    use crate::failpoint::{WriteFailpoint, arm_at};
+    use std::os::unix::fs::MetadataExt;
+    let d = TempDir::new().unwrap();
+    made(d.path(), SHARDS, "certify").await;
+    let s = ShardSet::open(d.path(), SHARDS).unwrap();
+    let shard1 = d.path().join("shard-1");
+    arm_at(WriteFailpoint::RegistryDirSync, &shard1.display().to_string());
+    assert!(s.vindex_drop("certify", 0).await.is_err(), "fixture: an uncertified drop");
+    s.shutdown().await.unwrap();
+    let names: Vec<String> = read_registry(&shard1).unwrap().into_iter().map(|e| e.name).collect();
+    assert!(!names.contains(&"certify".to_owned()), "fixture: the published registry omits it");
+    assert!(!crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "fixture: the intent stays");
+    let m = std::fs::metadata(&shard1).unwrap();
+    let s = ShardSet::open(d.path(), SHARDS).unwrap();
+    s.shutdown().await.unwrap();
+    // Within the resolution itself: the open syncs the shard directory
+    // elsewhere too, which would certify by coincidence of order.
+    let (from, to) = super::recovery::CERTIFIED
+        .lock()
+        .iter()
+        .find(|(dir, name, ..)| *dir == shard1 && name == "certify")
+        .map(|(_, _, from, to)| (*from, *to))
+        .expect("the resolution ran on shard-1");
+    let id = [(m.dev(), m.ino())];
+    let synced = skeg_platform::sync_log::since(from, &id).len() - skeg_platform::sync_log::since(to, &id).len();
+    assert!(synced > 0, "the resolution finished the drop without syncing the shard directory the rename was left in");
+    assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty());
+}
+
+/// A second DROP of a name whose first DROP was published but not
+/// certified: the name is gone from the catalogue, so the shard answers "not
+/// found" - and the coordinator then clears the intent. That intent is the
+/// debt of certifying the registry; it may only go once the shard directory
+/// has been synced, here, by this drop.
+#[tokio::test]
+async fn a_retried_drop_certifies_before_its_intent_goes() {
+    use crate::failpoint::{WriteFailpoint, arm_at};
+    use std::os::unix::fs::MetadataExt;
+    let d = TempDir::new().unwrap();
+    made(d.path(), SHARDS, "retried").await;
+    let s = ShardSet::open(d.path(), SHARDS).unwrap();
+    let shard1 = d.path().join("shard-1");
+    arm_at(WriteFailpoint::RegistryDirSync, &shard1.display().to_string());
+    assert!(s.vindex_drop("retried", 0).await.is_err(), "fixture: an uncertified drop");
+    assert!(!crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "fixture: its intent stays");
+    let m = std::fs::metadata(&shard1).unwrap();
+    let id = [(m.dev(), m.ino())];
+    let mark = skeg_platform::sync_log::mark();
+    let retried = s.vindex_drop("retried", 0).await;
+    let synced = !skeg_platform::sync_log::since(mark, &id).is_empty();
+    let pending = !crate::catalog_intent::pending(d.path()).unwrap().is_empty();
+    assert!(synced || pending, "the intent went with the registry of shard-1 never certified");
+    assert!(synced, "the retry did not certify shard-1's registry");
+    assert!(matches!(retried, Err(super::ShardError::NotFound { .. })), "the retry: {retried:?}");
+    assert!(!pending, "certified, and the intent is still there");
+    s.shutdown().await.unwrap();
+}
+
+/// The same, with the certifying sync failing every time: the retry cannot
+/// certify, so it fails and the intent stays; once the fault is gone, the
+/// next open certifies and clears it.
+#[tokio::test]
+async fn a_retried_drop_that_cannot_certify_keeps_its_intent() {
+    use crate::failpoint::{WriteFailpoint, arm_at, disarm_at};
+    let d = TempDir::new().unwrap();
+    made(d.path(), SHARDS, "stuck").await;
+    let s = ShardSet::open(d.path(), SHARDS).unwrap();
+    let key = d.path().join("shard-1").display().to_string();
+    arm_at(WriteFailpoint::RegistryDirSyncPersistent, &key);
+    assert!(s.vindex_drop("stuck", 0).await.is_err(), "fixture: an uncertified drop");
+    let retried = s.vindex_drop("stuck", 0).await;
+    assert!(
+        matches!(retried, Err(ref e) if !matches!(e, super::ShardError::NotFound { .. })),
+        "a retry that cannot certify must be a storage error, not success or not-found: {retried:?}"
+    );
+    assert!(!crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the intent went uncertified");
+    s.shutdown().await.unwrap();
+    disarm_at(WriteFailpoint::RegistryDirSyncPersistent, &key);
+    let s = ShardSet::open(d.path(), SHARDS).unwrap();
+    s.shutdown().await.unwrap();
+    assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the next open did not finish it");
 }

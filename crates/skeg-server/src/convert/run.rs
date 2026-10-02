@@ -8,18 +8,23 @@
 //! 3. **refuse** a source holding entries a store never writes (links, FIFOs,
 //!    sockets, devices), before anything is written;
 //! 4. **create** the destination, marked `CONVERTING`;
-//! 5. **convert** - not implemented yet: this build always stops here,
-//!    declaring it, with the destination left marked, which no open takes;
+//! 5. **convert** - read what the source holds, write it into the
+//!    destination, verify it after a reopen ([`super::copy`]); damage or
+//!    ambiguity is INCOMPLETE and writes nothing or publishes nothing;
 //! 6. **verify** the source: digested again and compared with the first
 //!    digest, whenever there was one, whatever failed after it. A difference
 //!    is reported by the entries whose listing differs; a destination the
-//!    run made keeps both listings (`SOURCE-LISTING.first`, `.second`).
+//!    run made keeps both listings (`SOURCE-LISTING.first`, `.second`);
+//! 7. **publish** - only a conversion VERIFIED of a source still unchanged:
+//!    report and manifest written, `CONVERTING` removed. Activation then
+//!    waits for the security declarations.
 //!
-//! A run that stops reports the phase that stopped it and why, what became
-//! of the source, and whether a destination was left (always marked).
+//! A run reports where it ended and why, its outcome, what became of the
+//! source, and what it left of the destination.
 
 use std::path::{Path, PathBuf};
 
+use super::copy::{self, Carried, Converted};
 use super::{Change, Destination, Reached, check_destination, create_destination, differences, lock_source};
 
 /// The phase a run stopped at.
@@ -30,6 +35,20 @@ pub enum Phase {
     Special,
     Destination,
     Convert,
+    Publish,
+}
+
+/// What a run achieved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// An error: I/O, a lock, a source that changed, a publication that
+    /// failed.
+    Failed,
+    /// Damage or ambiguity in the source, or a destination that did not read
+    /// back as the source: each said. Nothing published.
+    Incomplete(Vec<String>),
+    /// Carried, verified after a reopen, published.
+    Verified(Carried),
 }
 
 /// What became of the source.
@@ -58,13 +77,17 @@ pub enum DestinationState {
     /// At the final path, marked `CONVERTING` - no open takes it -
     /// `certified` when its publication was made durable.
     Marked { path: PathBuf, certified: bool },
+    /// Converted and published at the final path, `CONVERTING` gone; it
+    /// opens once its security is declared.
+    Published { path: PathBuf },
 }
 
 /// How a run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
-    /// Where it stopped, and why.
+    /// Where it ended, and why.
     pub stopped: (Phase, String),
+    pub outcome: Outcome,
     pub source: SourceCheck,
     pub destination: DestinationState,
     /// The listings of the source's two digests, kept in the destination
@@ -81,6 +104,7 @@ pub const LISTING_SECOND: &str = "SOURCE-LISTING.second";
 pub fn run(from: &Path, to: &Path) -> Report {
     let stop = |phase, why: String| Report {
         stopped: (phase, why),
+        outcome: Outcome::Failed,
         source: SourceCheck::NotTaken,
         destination: DestinationState::None,
         listings: Vec::new(),
@@ -165,23 +189,71 @@ pub fn run(from: &Path, to: &Path) -> Report {
             );
         }
     };
-    verify(
-        Report {
-            stopped: (
-                Phase::Convert,
-                "the conversion of rows is not implemented yet: the destination stays marked \
-                 CONVERTING and no server opens it"
-                    .to_owned(),
-            ),
-            source: SourceCheck::NotTaken,
-            destination: DestinationState::Marked {
-                path: destination.path().to_path_buf(),
-                certified: true,
-            },
-            listings: Vec::new(),
+    let marked = DestinationState::Marked { path: destination.path().to_path_buf(), certified: true };
+    // A runtime of its own, on a thread of its own: the caller may be running
+    // one already, and a runtime cannot block inside another.
+    let converted = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .and_then(|rt| rt.block_on(copy::convert(&locks, &destination)))
+            })
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("the conversion's thread panicked")))
+    });
+    let carried = match converted {
+        Err(e) => {
+            return verify(Report { destination: marked, ..stop(Phase::Convert, e.to_string()) }, Some(&destination));
+        }
+        Ok(Converted::Incomplete(why)) => {
+            return verify(
+                Report {
+                    destination: marked,
+                    outcome: Outcome::Incomplete(why.clone()),
+                    ..stop(Phase::Convert, format!("INCOMPLETE: {} records or files not decided", why.len()))
+                },
+                Some(&destination),
+            );
+        }
+        Ok(Converted::Verified(c)) => c,
+    };
+    #[cfg(test)]
+    converted_probe(from);
+    let report = verify(Report { destination: marked, ..stop(Phase::Publish, String::new()) }, Some(&destination));
+    if report.source != SourceCheck::Unchanged {
+        return Report {
+            stopped: (Phase::Publish, "the source is not known unchanged: nothing published".to_owned()),
+            ..report
+        };
+    }
+    let text = copy::report_text(&carried, &first.sha256);
+    match copy::publish(&destination, &first.sha256, &text) {
+        Ok(()) => Report {
+            stopped: (Phase::Publish, "converted, verified and published".to_owned()),
+            outcome: Outcome::Verified(carried),
+            destination: DestinationState::Published { path: destination.path().to_path_buf() },
+            ..report
         },
-        Some(&destination),
-    )
+        Err(e) => Report { stopped: (Phase::Publish, format!("publishing: {e}")), ..report },
+    }
+}
+
+/// A probe run once, for a source, after its rows are converted and before
+/// it is digested again: what a writer ignoring the locks would do then.
+#[cfg(test)]
+pub(crate) static CONVERTED_PROBES: parking_lot::Mutex<Vec<super::RootProbe>> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn converted_probe(from: &Path) {
+    let probe = {
+        let mut probes = CONVERTED_PROBES.lock();
+        probes.iter().position(|(p, _)| p == from).map(|i| probes.remove(i).1)
+    };
+    if let Some(probe) = probe {
+        probe();
+    }
 }
 
 /// Write one listing into the destination, through its directory's

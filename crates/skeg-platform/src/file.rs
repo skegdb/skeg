@@ -949,6 +949,28 @@ pub fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Open `path` for reading as a plain regular file: never through a link at
+/// its last component, never waiting on a FIFO, and nothing else accepted.
+///
+/// # Errors
+///
+/// `InvalidInput` for anything but a regular file, or the open's error
+/// (`ELOOP` for a link).
+pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// The first region of `file` at or after `from` that may hold data, as
 /// `(start, end)` with `end` exclusive; `None` when nothing but a hole is
 /// left. Whatever lies between `from` and `start` reads as zeros.
@@ -1011,12 +1033,12 @@ pub fn sync_dir_fd(d: &File) -> io::Result<()> {
         if ret < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
-    {
-        d.sync_all()
-    }
+    d.sync_all()?;
+    #[cfg(any(test, feature = "testing"))]
+    crate::beneath::sync_log::record(d);
+    Ok(())
 }
 
 /// Ask the kernel to drop `path`'s clean pages from the page cache.

@@ -1212,6 +1212,23 @@ impl VLog {
         Self::open_read_only_with_shared_disk(dir, new_shared_disk()).await
     }
 
+    /// Open read-only under a lock the caller already holds on `dir` - an
+    /// exclusive one included: a reader of a store its caller keeps every
+    /// writer out of. Nothing is written, as in any read-only open.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on I/O failure or if the directory does not exist.
+    pub async fn open_read_only_held(dir: &Path, lock: skeg_platform::DirLock) -> Result<Self> {
+        if !dir.is_dir() {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("read-only open of a missing store: {}", dir.display()),
+            )));
+        }
+        Self::open_shared_mode(dir, MAX_SEGMENT_SIZE, new_shared_disk(), true, Some(lock)).await
+    }
+
     /// Open read-only while sharing recovered tenant disk accounting across a
     /// shard set. Read-only handles take shared locks, never repair a torn
     /// tail, and reject every mutation.

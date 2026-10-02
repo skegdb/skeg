@@ -1,0 +1,23 @@
+{
+ "binaries_sha256": {
+  "dump": "f72746ddf04061271f7ae017dbe1eb98adb473bac57c3ac5d3eddface8407ec4",
+  "mkauth": "0ecefb0a4783cfa7c3ad82caa3f9c2989b8c9015fdeb5e3fe1600e1aecf60792",
+  "server": "7c4c34afaadc57a6ab9c279b469b525fd9975623b37c9f28d971cad1bbcdcc4d"
+ },
+ "confirmation_agreed": true,
+ "made_with": {
+  "mkauth_build": "cp mkauth072.rs crates/skeg-tenant/examples/ && cargo build --release --locked -p skeg-tenant --example mkauth072",
+  "server_build": "cargo build --release --locked -p skeg-server-tenant",
+  "skeg_072_commit": "6262c7be349e6e6bb1237ebcd2bbfe4ba44d880d"
+ },
+ "sha256": {
+  "confirm_dump": "df14680ac8d958848424114dba8eb91e232b93f62b1851f6bfd37844a13a3e1a",
+  "confirm_server": "6ad16f05b80ae7184ead3745ce51be9707a505a9a9c5bb97e1b2e6d5dfe21820",
+  "dump_source": "fcb37d4e0cbb9238bdb040784c5f2146a586f6dcc689e8a5d5a6d5b1c025e37d",
+  "expected": "5b98d196250bf332b254ef2835e639c15a5f84d9abf945edce6b89c7e7bab270",
+  "generator": "0be6a0f4244aa13164529a27d26d43025c5203ba4142cec995123886cff6e873",
+  "history": "b9c822fa28fe06ba3daa2455bbfdef29a6a97c5fad4ff2c689e85bdf45b6e0f9",
+  "mkauth_source": "ae765ee84ee8f512e8397d9309026d277b7b35e88ff88b45063adb810b2d65a1",
+  "store": "a5bf5a0e4dde6d5a5bce0a822ebf104b841d2b54e570838248d0ac8243311937"
+ }
+}

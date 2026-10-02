@@ -62,7 +62,73 @@ pub(super) struct RegistryEntry {
 pub(super) fn write_registry(
     dir: &Path,
     entries: &[(&str, usize, u8, IndexGeneration)],
-) -> std::io::Result<()> {
+) -> Result<(), RegistryWriteError> {
+    write_registry_io(dir, entries).map_err(|error| RegistryWriteError { error, published: false })?;
+    // From the rename, the new registry is what the directory names: a
+    // failure now is a publication not made durable, not a write that did
+    // not happen.
+    certify_registry(dir).map_err(|error| RegistryWriteError { error, published: true })
+}
+
+/// Make the registry the directory names now durable: a sync of the shard
+/// directory. The one way it is certified - after a rewrite, and wherever a
+/// registry that already omits a name must be shown durable before the
+/// record of that removal goes.
+pub(super) fn certify_registry(dir: &Path) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "failpoints"))]
+    {
+        use crate::failpoint::{WriteFailpoint, armed_at, disarm_at};
+        let key = dir.display().to_string();
+        if armed_at(WriteFailpoint::RegistryDirSyncPersistent, &key) {
+            return Err(std::io::Error::other("failpoint: registry directory sync refused"));
+        }
+        if armed_at(WriteFailpoint::RegistryDirSync, &key) {
+            disarm_at(WriteFailpoint::RegistryDirSync, &key);
+            return Err(std::io::Error::other("failpoint: registry directory sync refused"));
+        }
+    }
+    skeg_platform::sync_dir(dir)
+}
+
+/// A registry write that failed, and whether its rename had already published
+/// the new registry. Published means the directory names it now - a reader
+/// sees it, and only a crash before the directory reaches the disk can bring
+/// the old one back - so the operation it records has happened, uncertified;
+/// unpublished means the old registry is still the one in place.
+#[derive(Debug)]
+pub(super) struct RegistryWriteError {
+    pub(super) error: std::io::Error,
+    pub(super) published: bool,
+}
+
+impl RegistryWriteError {
+    /// The kind of the underlying error.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn kind(&self) -> std::io::ErrorKind {
+        self.error.kind()
+    }
+}
+
+impl std::fmt::Display for RegistryWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.published {
+            write!(f, "{} (the registry was published; its directory sync failed)", self.error)
+        } else {
+            write!(f, "{}", self.error)
+        }
+    }
+}
+
+impl From<RegistryWriteError> for std::io::Error {
+    fn from(e: RegistryWriteError) -> Self {
+        std::io::Error::new(e.error.kind(), e.to_string())
+    }
+}
+
+/// Everything up to and including the rename that publishes the registry.
+#[allow(clippy::cast_possible_truncation)] // index names are short, dims fit u32
+fn write_registry_io(dir: &Path, entries: &[(&str, usize, u8, IndexGeneration)]) -> std::io::Result<()> {
     let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
     // Refuse BEFORE publishing. The reader enforces the same bound, and a file
     // the writer is willing to produce but the reader will not accept is the
@@ -111,8 +177,7 @@ pub(super) fn write_registry(
         f.write_all(&buf)?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, dir.join(VINDEX_REGISTRY))?;
-    skeg_platform::sync_dir(dir)
+    std::fs::rename(&tmp, dir.join(VINDEX_REGISTRY))
 }
 
 /// Read the registry of on-disk vindexes.
@@ -290,7 +355,7 @@ pub(super) fn read_registry(dir: &Path) -> std::io::Result<Vec<RegistryEntry>> {
 pub(super) fn persist_registry(
     dir: &Path,
     catalogue: &RwLock<IdentityCatalogue>,
-) -> std::io::Result<()> {
+) -> Result<(), RegistryWriteError> {
     persist_registry_removing(dir, catalogue, None)
 }
 
@@ -300,7 +365,7 @@ pub(super) fn persist_registry_removing(
     dir: &Path,
     catalogue: &RwLock<IdentityCatalogue>,
     removing: Option<&str>,
-) -> std::io::Result<()> {
+) -> Result<(), RegistryWriteError> {
     use std::collections::BTreeMap;
     // A registry that will not parse must NOT be rewritten: the file is the
     // only record of what this shard is committed to, and a rewrite that
@@ -314,7 +379,7 @@ pub(super) fn persist_registry_removing(
                 error = %e,
                 "refusing to rewrite an unreadable vindex registry"
             );
-            return Err(e);
+            return Err(RegistryWriteError { error: e, published: false });
         }
     };
     let mut by_name: BTreeMap<String, (usize, u8, IndexGeneration)> = existing

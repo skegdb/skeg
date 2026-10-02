@@ -276,8 +276,10 @@ pub(in crate::shard) async fn on_vindex_create(
     generation: IndexGeneration,
 ) -> ShardResp {
     let WorkerCx {
+        vlog,
         vindexes,
         catalogue,
+        provenance,
         dir,
         memory,
         ..
@@ -377,13 +379,39 @@ pub(in crate::shard) async fn on_vindex_create(
                 return ShardResp::Done;
             };
             catalogue.write().insert(created_name.clone(), identity);
-            if created_disk && let Err(e) = persist_registry(dir, catalogue) {
-                // Not committed, so not held: out of both.
-                vindexes.write().remove(&created_name);
-                catalogue.write().remove(&created_name);
-                ShardResp::Err(format!("vindex registry not updated: {e}"))
-            } else {
-                ShardResp::Done
+            // Before the create answers, so before the index takes a write:
+            // a namespace is certified empty or not at all.
+            provenance.lock().certify(vlog, &created_name, generation);
+            if !created_disk {
+                return ShardResp::Done;
+            }
+            match persist_registry(dir, catalogue) {
+                // Published, not certified: the directory names the index
+                // now, and its files are on disk. Nothing is rolled back - an
+                // undo here would leave the registry naming an index this
+                // shard no longer has - so registry, catalogue and files stay
+                // in agreement, and the coordinator's undo of the failed
+                // create is an ordinary drop of it.
+                Err(e) if e.published => ShardResp::Err(format!("vindex registry not made durable: {e}")),
+                Err(e) => {
+                    // Not published, so not committed: out of both, and off
+                    // the disk. The directory is the one this create wrote -
+                    // the guard above refuses a name whose directory already
+                    // exists - and no catalogue names it: left, it is an index
+                    // directory nothing resolves, which an open without a
+                    // registry refuses over.
+                    vindexes.write().remove(&created_name);
+                    catalogue.write().remove(&created_name);
+                    if let Err(rm) = super::super::remove_vindex_dirs(dir, &created_name) {
+                        tracing::error!(
+                            index = %created_name,
+                            error = %rm,
+                            "a create that did not commit left its directory behind"
+                        );
+                    }
+                    ShardResp::Err(format!("vindex registry not updated: {e}"))
+                }
+                Ok(()) => ShardResp::Done,
             }
         }
         Err(e) => ShardResp::Err(e),
@@ -399,6 +427,7 @@ pub(in crate::shard) async fn on_vindex_drop(
 ) -> ShardResp {
     let WorkerCx {
         vlog,
+        provenance: cx_provenance,
         vindexes,
         catalogue,
         dir,
@@ -411,13 +440,17 @@ pub(in crate::shard) async fn on_vindex_drop(
         ..
     } = cx;
 
+    let provenance = cx_provenance;
     match drop_vindex(
         vlog, vindexes, catalogue, dir, quota, &name, tenant, credit, tier, mmap_tier, mmap_graph,
         read_only, memory,
     )
     .await
     {
-        Ok(true) => ShardResp::Done,
+        Ok(true) => {
+            crate::shard::blobs::collect_dropped_index_blobs(vlog, &name, provenance).await;
+            ShardResp::Done
+        }
         Ok(false) if require_present => ShardResp::Refused(ShardError::NotFound {
             index: name.clone(),
         }),

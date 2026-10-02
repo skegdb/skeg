@@ -1,0 +1,1650 @@
+{
+"ops": [
+{
+"op": "CREATE",
+"reply": "b'OK'",
+"tenant": "anon"
+},
+{
+"id": 0,
+"op": "VSET",
+"payload": "616e6f6e206e3d30",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f00000000000000000000003f"
+},
+{
+"id": 1,
+"op": "VSET",
+"payload": "616e6f6e206e3d31",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6f12833a000000000000003f"
+},
+{
+"id": 2,
+"op": "VSET",
+"payload": "616e6f6e206e3d32",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6f12033b000000000000003f"
+},
+{
+"id": 3,
+"op": "VSET",
+"payload": "616e6f6e206e3d33",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fa69b443b000000000000003f"
+},
+{
+"id": 4,
+"op": "VSET",
+"payload": "616e6f6e206e3d34",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6f12833b000000000000003f"
+},
+{
+"id": 5,
+"op": "VSET",
+"payload": "616e6f6e206e3d35",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f0ad7a33b000000000000003f"
+},
+{
+"id": 6,
+"op": "VSET",
+"payload": "616e6f6e206e3d36",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fa69bc43b000000000000003f"
+},
+{
+"id": 7,
+"op": "VSET",
+"payload": "616e6f6e206e3d37",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f4260e53b000000000000003f"
+},
+{
+"id": 8,
+"op": "VSET",
+"payload": "616e6f6e206e3d38",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6f12033c000000000000003f"
+},
+{
+"id": 9,
+"op": "VSET",
+"payload": "616e6f6e206e3d39",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fbc74133c000000000000003f"
+},
+{
+"id": 10,
+"op": "VSET",
+"payload": "616e6f6e206e3d3130",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f0ad7233c000000000000003f"
+},
+{
+"id": 11,
+"op": "VSET",
+"payload": "616e6f6e206e3d3131",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f5839343c000000000000003f"
+},
+{
+"id": 12,
+"op": "VSET",
+"payload": "616e6f6e206e3d3132",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fa69b443c000000000000003f"
+},
+{
+"id": 13,
+"op": "VSET",
+"payload": "616e6f6e206e3d3133",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803ff4fd543c000000000000003f"
+},
+{
+"id": 14,
+"op": "VSET",
+"payload": "616e6f6e206e3d3134",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f4260653c000000000000003f"
+},
+{
+"id": 15,
+"op": "VSET",
+"payload": "616e6f6e206e3d3135",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f8fc2753c000000000000003f"
+},
+{
+"id": 16,
+"op": "VSET",
+"payload": "616e6f6e206e3d3136",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6f12833c000000000000003f"
+},
+{
+"id": 17,
+"op": "VSET",
+"payload": "616e6f6e206e3d3137",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f96438b3c000000000000003f"
+},
+{
+"id": 18,
+"op": "VSET",
+"payload": "616e6f6e206e3d3138",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fbc74933c000000000000003f"
+},
+{
+"id": 19,
+"op": "VSET",
+"payload": "616e6f6e206e3d3139",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fe3a59b3c000000000000003f"
+},
+{
+"id": 20,
+"op": "VSET",
+"payload": "616e6f6e206e3d3230",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f0ad7a33c000000000000003f"
+},
+{
+"id": 21,
+"op": "VSET",
+"payload": "616e6f6e206e3d3231",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f3108ac3c000000000000003f"
+},
+{
+"id": 22,
+"op": "VSET",
+"payload": "616e6f6e206e3d3232",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f5839b43c000000000000003f"
+},
+{
+"id": 23,
+"op": "VSET",
+"payload": "616e6f6e206e3d3233",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f7f6abc3c000000000000003f"
+},
+{
+"id": 24,
+"op": "VSET",
+"payload": "616e6f6e206e3d3234",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fa69bc43c000000000000003f"
+},
+{
+"id": 25,
+"op": "VSET",
+"payload": "616e6f6e206e3d3235",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fcdcccc3c000000000000003f"
+},
+{
+"id": 26,
+"op": "VSET",
+"payload": "616e6f6e206e3d3236",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803ff4fdd43c000000000000003f"
+},
+{
+"id": 27,
+"op": "VSET",
+"payload": "616e6f6e206e3d3237",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f1b2fdd3c000000000000003f"
+},
+{
+"id": 28,
+"op": "VSET",
+"payload": "616e6f6e206e3d3238",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f4260e53c000000000000003f"
+},
+{
+"id": 29,
+"op": "VSET",
+"payload": "616e6f6e206e3d3239",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6891ed3c000000000000003f"
+},
+{
+"id": 30,
+"op": "VSET",
+"payload": "616e6f6e206e3d3330",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f8fc2f53c000000000000003f"
+},
+{
+"id": 31,
+"op": "VSET",
+"payload": "616e6f6e206e3d3331",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fb6f3fd3c000000000000003f"
+},
+{
+"id": 32,
+"op": "VSET",
+"payload": "616e6f6e206e3d3332",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6f12033d000000000000003f"
+},
+{
+"id": 33,
+"op": "VSET",
+"payload": "616e6f6e206e3d3333",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f022b073d000000000000003f"
+},
+{
+"id": 34,
+"op": "VSET",
+"payload": "616e6f6e206e3d3334",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f96430b3d000000000000003f"
+},
+{
+"id": 35,
+"op": "VSET",
+"payload": "616e6f6e206e3d3335",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f295c0f3d000000000000003f"
+},
+{
+"id": 36,
+"op": "VSET",
+"payload": "616e6f6e206e3d3336",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fbc74133d000000000000003f"
+},
+{
+"id": 37,
+"op": "VSET",
+"payload": "616e6f6e206e3d3337",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f508d173d000000000000003f"
+},
+{
+"id": 38,
+"op": "VSET",
+"payload": "616e6f6e206e3d3338",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fe3a51b3d000000000000003f"
+},
+{
+"id": 39,
+"op": "VSET",
+"payload": "616e6f6e206e3d3339",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f77be1f3d000000000000003f"
+},
+{
+"op": "CONSOLIDATE",
+"reply": "b'OK'",
+"tenant": "anon"
+},
+{
+"id": 0,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f000000000ad7233c0000003f"
+},
+{
+"id": 1,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6f12833a0ad7233c0000003f"
+},
+{
+"id": 2,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6f12033b0ad7233c0000003f"
+},
+{
+"id": 3,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fa69b443b0ad7233c0000003f"
+},
+{
+"id": 4,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6f12833b0ad7233c0000003f"
+},
+{
+"id": 5,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f0ad7a33b0ad7233c0000003f"
+},
+{
+"id": 6,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fa69bc43b0ad7233c0000003f"
+},
+{
+"id": 7,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f4260e53b0ad7233c0000003f"
+},
+{
+"id": 8,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f6f12033c0ad7233c0000003f"
+},
+{
+"id": 9,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fbc74133c0ad7233c0000003f"
+},
+{
+"id": 10,
+"op": "VDEL",
+"reply": "1",
+"tenant": "anon"
+},
+{
+"id": 11,
+"op": "VDEL",
+"reply": "1",
+"tenant": "anon"
+},
+{
+"id": 12,
+"op": "VDEL",
+"reply": "1",
+"tenant": "anon"
+},
+{
+"id": 13,
+"op": "VDEL",
+"reply": "1",
+"tenant": "anon"
+},
+{
+"id": 14,
+"op": "VDEL",
+"reply": "1",
+"tenant": "anon"
+},
+{
+"id": 40,
+"op": "VSET",
+"payload": "616e6f6e206c6174653d3430",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f0ad7233d0ad7a33c0000003f"
+},
+{
+"id": 41,
+"op": "VSET",
+"payload": "616e6f6e206c6174653d3431",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f9eef273d0ad7a33c0000003f"
+},
+{
+"id": 42,
+"op": "VSET",
+"payload": "616e6f6e206c6174653d3432",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f31082c3d0ad7a33c0000003f"
+},
+{
+"id": 43,
+"op": "VSET",
+"payload": "616e6f6e206c6174653d3433",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fc520303d0ad7a33c0000003f"
+},
+{
+"id": 44,
+"op": "VSET",
+"payload": "616e6f6e206c6174653d3434",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f5839343d0ad7a33c0000003f"
+},
+{
+"id": 45,
+"op": "VSET",
+"payload": "616e6f6e206c6174653d3435",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fec51383d0ad7a33c0000003f"
+},
+{
+"id": 46,
+"op": "VSET",
+"payload": "616e6f6e206c6174653d3436",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f7f6a3c3d0ad7a33c0000003f"
+},
+{
+"id": 47,
+"op": "VSET",
+"payload": "616e6f6e206c6174653d3437",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f1283403d0ad7a33c0000003f"
+},
+{
+"id": 48,
+"op": "VSET",
+"payload": "616e6f6e206c6174653d3438",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803fa69b443d0ad7a33c0000003f"
+},
+{
+"id": 49,
+"op": "VSET",
+"payload": "616e6f6e206c6174653d3439",
+"reply": "b'OK'",
+"tenant": "anon",
+"vector": "0000803f39b4483d0ad7a33c0000003f"
+},
+{
+"key": "736861726564",
+"op": "SET",
+"reply": "True",
+"tenant": "anon",
+"value": "616e6f6e20736861726564"
+},
+{
+"key": "6d696e65",
+"op": "SET",
+"reply": "True",
+"tenant": "anon",
+"value": "616e6f6e206f6e6c79"
+},
+{
+"key": "676f6e65",
+"op": "SET",
+"reply": "True",
+"tenant": "anon",
+"value": "78"
+},
+{
+"key": "676f6e65",
+"op": "DEL",
+"reply": "1",
+"tenant": "anon"
+},
+{
+"op": "CREATE",
+"reply": "b'OK'",
+"tenant": "alice"
+},
+{
+"id": 0,
+"op": "VSET",
+"payload": "616c696365206e3d30",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f000000000000803e0000003f"
+},
+{
+"id": 1,
+"op": "VSET",
+"payload": "616c696365206e3d31",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6f12833a0000803e0000003f"
+},
+{
+"id": 2,
+"op": "VSET",
+"payload": "616c696365206e3d32",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6f12033b0000803e0000003f"
+},
+{
+"id": 3,
+"op": "VSET",
+"payload": "616c696365206e3d33",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fa69b443b0000803e0000003f"
+},
+{
+"id": 4,
+"op": "VSET",
+"payload": "616c696365206e3d34",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6f12833b0000803e0000003f"
+},
+{
+"id": 5,
+"op": "VSET",
+"payload": "616c696365206e3d35",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f0ad7a33b0000803e0000003f"
+},
+{
+"id": 6,
+"op": "VSET",
+"payload": "616c696365206e3d36",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fa69bc43b0000803e0000003f"
+},
+{
+"id": 7,
+"op": "VSET",
+"payload": "616c696365206e3d37",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f4260e53b0000803e0000003f"
+},
+{
+"id": 8,
+"op": "VSET",
+"payload": "616c696365206e3d38",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6f12033c0000803e0000003f"
+},
+{
+"id": 9,
+"op": "VSET",
+"payload": "616c696365206e3d39",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fbc74133c0000803e0000003f"
+},
+{
+"id": 10,
+"op": "VSET",
+"payload": "616c696365206e3d3130",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f0ad7233c0000803e0000003f"
+},
+{
+"id": 11,
+"op": "VSET",
+"payload": "616c696365206e3d3131",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f5839343c0000803e0000003f"
+},
+{
+"id": 12,
+"op": "VSET",
+"payload": "616c696365206e3d3132",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fa69b443c0000803e0000003f"
+},
+{
+"id": 13,
+"op": "VSET",
+"payload": "616c696365206e3d3133",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803ff4fd543c0000803e0000003f"
+},
+{
+"id": 14,
+"op": "VSET",
+"payload": "616c696365206e3d3134",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f4260653c0000803e0000003f"
+},
+{
+"id": 15,
+"op": "VSET",
+"payload": "616c696365206e3d3135",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f8fc2753c0000803e0000003f"
+},
+{
+"id": 16,
+"op": "VSET",
+"payload": "616c696365206e3d3136",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6f12833c0000803e0000003f"
+},
+{
+"id": 17,
+"op": "VSET",
+"payload": "616c696365206e3d3137",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f96438b3c0000803e0000003f"
+},
+{
+"id": 18,
+"op": "VSET",
+"payload": "616c696365206e3d3138",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fbc74933c0000803e0000003f"
+},
+{
+"id": 19,
+"op": "VSET",
+"payload": "616c696365206e3d3139",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fe3a59b3c0000803e0000003f"
+},
+{
+"id": 20,
+"op": "VSET",
+"payload": "616c696365206e3d3230",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f0ad7a33c0000803e0000003f"
+},
+{
+"id": 21,
+"op": "VSET",
+"payload": "616c696365206e3d3231",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f3108ac3c0000803e0000003f"
+},
+{
+"id": 22,
+"op": "VSET",
+"payload": "616c696365206e3d3232",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f5839b43c0000803e0000003f"
+},
+{
+"id": 23,
+"op": "VSET",
+"payload": "616c696365206e3d3233",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f7f6abc3c0000803e0000003f"
+},
+{
+"id": 24,
+"op": "VSET",
+"payload": "616c696365206e3d3234",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fa69bc43c0000803e0000003f"
+},
+{
+"id": 25,
+"op": "VSET",
+"payload": "616c696365206e3d3235",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fcdcccc3c0000803e0000003f"
+},
+{
+"id": 26,
+"op": "VSET",
+"payload": "616c696365206e3d3236",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803ff4fdd43c0000803e0000003f"
+},
+{
+"id": 27,
+"op": "VSET",
+"payload": "616c696365206e3d3237",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f1b2fdd3c0000803e0000003f"
+},
+{
+"id": 28,
+"op": "VSET",
+"payload": "616c696365206e3d3238",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f4260e53c0000803e0000003f"
+},
+{
+"id": 29,
+"op": "VSET",
+"payload": "616c696365206e3d3239",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6891ed3c0000803e0000003f"
+},
+{
+"id": 30,
+"op": "VSET",
+"payload": "616c696365206e3d3330",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f8fc2f53c0000803e0000003f"
+},
+{
+"id": 31,
+"op": "VSET",
+"payload": "616c696365206e3d3331",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fb6f3fd3c0000803e0000003f"
+},
+{
+"id": 32,
+"op": "VSET",
+"payload": "616c696365206e3d3332",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6f12033d0000803e0000003f"
+},
+{
+"id": 33,
+"op": "VSET",
+"payload": "616c696365206e3d3333",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f022b073d0000803e0000003f"
+},
+{
+"id": 34,
+"op": "VSET",
+"payload": "616c696365206e3d3334",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f96430b3d0000803e0000003f"
+},
+{
+"id": 35,
+"op": "VSET",
+"payload": "616c696365206e3d3335",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f295c0f3d0000803e0000003f"
+},
+{
+"id": 36,
+"op": "VSET",
+"payload": "616c696365206e3d3336",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fbc74133d0000803e0000003f"
+},
+{
+"id": 37,
+"op": "VSET",
+"payload": "616c696365206e3d3337",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f508d173d0000803e0000003f"
+},
+{
+"id": 38,
+"op": "VSET",
+"payload": "616c696365206e3d3338",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fe3a51b3d0000803e0000003f"
+},
+{
+"id": 39,
+"op": "VSET",
+"payload": "616c696365206e3d3339",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f77be1f3d0000803e0000003f"
+},
+{
+"op": "CONSOLIDATE",
+"reply": "b'OK'",
+"tenant": "alice"
+},
+{
+"id": 0,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f00000000b81e853e0000003f"
+},
+{
+"id": 1,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6f12833ab81e853e0000003f"
+},
+{
+"id": 2,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6f12033bb81e853e0000003f"
+},
+{
+"id": 3,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fa69b443bb81e853e0000003f"
+},
+{
+"id": 4,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6f12833bb81e853e0000003f"
+},
+{
+"id": 5,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f0ad7a33bb81e853e0000003f"
+},
+{
+"id": 6,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fa69bc43bb81e853e0000003f"
+},
+{
+"id": 7,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f4260e53bb81e853e0000003f"
+},
+{
+"id": 8,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f6f12033cb81e853e0000003f"
+},
+{
+"id": 9,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fbc74133cb81e853e0000003f"
+},
+{
+"id": 10,
+"op": "VDEL",
+"reply": "1",
+"tenant": "alice"
+},
+{
+"id": 11,
+"op": "VDEL",
+"reply": "1",
+"tenant": "alice"
+},
+{
+"id": 12,
+"op": "VDEL",
+"reply": "1",
+"tenant": "alice"
+},
+{
+"id": 13,
+"op": "VDEL",
+"reply": "1",
+"tenant": "alice"
+},
+{
+"id": 14,
+"op": "VDEL",
+"reply": "1",
+"tenant": "alice"
+},
+{
+"id": 40,
+"op": "VSET",
+"payload": "616c696365206c6174653d3430",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f0ad7233d713d8a3e0000003f"
+},
+{
+"id": 41,
+"op": "VSET",
+"payload": "616c696365206c6174653d3431",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f9eef273d713d8a3e0000003f"
+},
+{
+"id": 42,
+"op": "VSET",
+"payload": "616c696365206c6174653d3432",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f31082c3d713d8a3e0000003f"
+},
+{
+"id": 43,
+"op": "VSET",
+"payload": "616c696365206c6174653d3433",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fc520303d713d8a3e0000003f"
+},
+{
+"id": 44,
+"op": "VSET",
+"payload": "616c696365206c6174653d3434",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f5839343d713d8a3e0000003f"
+},
+{
+"id": 45,
+"op": "VSET",
+"payload": "616c696365206c6174653d3435",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fec51383d713d8a3e0000003f"
+},
+{
+"id": 46,
+"op": "VSET",
+"payload": "616c696365206c6174653d3436",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f7f6a3c3d713d8a3e0000003f"
+},
+{
+"id": 47,
+"op": "VSET",
+"payload": "616c696365206c6174653d3437",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f1283403d713d8a3e0000003f"
+},
+{
+"id": 48,
+"op": "VSET",
+"payload": "616c696365206c6174653d3438",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803fa69b443d713d8a3e0000003f"
+},
+{
+"id": 49,
+"op": "VSET",
+"payload": "616c696365206c6174653d3439",
+"reply": "b'OK'",
+"tenant": "alice",
+"vector": "0000803f39b4483d713d8a3e0000003f"
+},
+{
+"key": "736861726564",
+"op": "SET",
+"reply": "True",
+"tenant": "alice",
+"value": "616c69636520736861726564"
+},
+{
+"key": "6d696e65",
+"op": "SET",
+"reply": "True",
+"tenant": "alice",
+"value": "616c696365206f6e6c79"
+},
+{
+"key": "676f6e65",
+"op": "SET",
+"reply": "True",
+"tenant": "alice",
+"value": "78"
+},
+{
+"key": "676f6e65",
+"op": "DEL",
+"reply": "1",
+"tenant": "alice"
+},
+{
+"op": "CREATE",
+"reply": "b'OK'",
+"tenant": "bob"
+},
+{
+"id": 0,
+"op": "VSET",
+"payload": "626f62206e3d30",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f000000000000003f0000003f"
+},
+{
+"id": 1,
+"op": "VSET",
+"payload": "626f62206e3d31",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6f12833a0000003f0000003f"
+},
+{
+"id": 2,
+"op": "VSET",
+"payload": "626f62206e3d32",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6f12033b0000003f0000003f"
+},
+{
+"id": 3,
+"op": "VSET",
+"payload": "626f62206e3d33",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fa69b443b0000003f0000003f"
+},
+{
+"id": 4,
+"op": "VSET",
+"payload": "626f62206e3d34",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6f12833b0000003f0000003f"
+},
+{
+"id": 5,
+"op": "VSET",
+"payload": "626f62206e3d35",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f0ad7a33b0000003f0000003f"
+},
+{
+"id": 6,
+"op": "VSET",
+"payload": "626f62206e3d36",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fa69bc43b0000003f0000003f"
+},
+{
+"id": 7,
+"op": "VSET",
+"payload": "626f62206e3d37",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f4260e53b0000003f0000003f"
+},
+{
+"id": 8,
+"op": "VSET",
+"payload": "626f62206e3d38",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6f12033c0000003f0000003f"
+},
+{
+"id": 9,
+"op": "VSET",
+"payload": "626f62206e3d39",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fbc74133c0000003f0000003f"
+},
+{
+"id": 10,
+"op": "VSET",
+"payload": "626f62206e3d3130",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f0ad7233c0000003f0000003f"
+},
+{
+"id": 11,
+"op": "VSET",
+"payload": "626f62206e3d3131",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f5839343c0000003f0000003f"
+},
+{
+"id": 12,
+"op": "VSET",
+"payload": "626f62206e3d3132",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fa69b443c0000003f0000003f"
+},
+{
+"id": 13,
+"op": "VSET",
+"payload": "626f62206e3d3133",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803ff4fd543c0000003f0000003f"
+},
+{
+"id": 14,
+"op": "VSET",
+"payload": "626f62206e3d3134",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f4260653c0000003f0000003f"
+},
+{
+"id": 15,
+"op": "VSET",
+"payload": "626f62206e3d3135",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f8fc2753c0000003f0000003f"
+},
+{
+"id": 16,
+"op": "VSET",
+"payload": "626f62206e3d3136",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6f12833c0000003f0000003f"
+},
+{
+"id": 17,
+"op": "VSET",
+"payload": "626f62206e3d3137",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f96438b3c0000003f0000003f"
+},
+{
+"id": 18,
+"op": "VSET",
+"payload": "626f62206e3d3138",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fbc74933c0000003f0000003f"
+},
+{
+"id": 19,
+"op": "VSET",
+"payload": "626f62206e3d3139",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fe3a59b3c0000003f0000003f"
+},
+{
+"id": 20,
+"op": "VSET",
+"payload": "626f62206e3d3230",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f0ad7a33c0000003f0000003f"
+},
+{
+"id": 21,
+"op": "VSET",
+"payload": "626f62206e3d3231",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f3108ac3c0000003f0000003f"
+},
+{
+"id": 22,
+"op": "VSET",
+"payload": "626f62206e3d3232",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f5839b43c0000003f0000003f"
+},
+{
+"id": 23,
+"op": "VSET",
+"payload": "626f62206e3d3233",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f7f6abc3c0000003f0000003f"
+},
+{
+"id": 24,
+"op": "VSET",
+"payload": "626f62206e3d3234",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fa69bc43c0000003f0000003f"
+},
+{
+"id": 25,
+"op": "VSET",
+"payload": "626f62206e3d3235",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fcdcccc3c0000003f0000003f"
+},
+{
+"id": 26,
+"op": "VSET",
+"payload": "626f62206e3d3236",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803ff4fdd43c0000003f0000003f"
+},
+{
+"id": 27,
+"op": "VSET",
+"payload": "626f62206e3d3237",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f1b2fdd3c0000003f0000003f"
+},
+{
+"id": 28,
+"op": "VSET",
+"payload": "626f62206e3d3238",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f4260e53c0000003f0000003f"
+},
+{
+"id": 29,
+"op": "VSET",
+"payload": "626f62206e3d3239",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6891ed3c0000003f0000003f"
+},
+{
+"id": 30,
+"op": "VSET",
+"payload": "626f62206e3d3330",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f8fc2f53c0000003f0000003f"
+},
+{
+"id": 31,
+"op": "VSET",
+"payload": "626f62206e3d3331",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fb6f3fd3c0000003f0000003f"
+},
+{
+"id": 32,
+"op": "VSET",
+"payload": "626f62206e3d3332",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6f12033d0000003f0000003f"
+},
+{
+"id": 33,
+"op": "VSET",
+"payload": "626f62206e3d3333",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f022b073d0000003f0000003f"
+},
+{
+"id": 34,
+"op": "VSET",
+"payload": "626f62206e3d3334",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f96430b3d0000003f0000003f"
+},
+{
+"id": 35,
+"op": "VSET",
+"payload": "626f62206e3d3335",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f295c0f3d0000003f0000003f"
+},
+{
+"id": 36,
+"op": "VSET",
+"payload": "626f62206e3d3336",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fbc74133d0000003f0000003f"
+},
+{
+"id": 37,
+"op": "VSET",
+"payload": "626f62206e3d3337",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f508d173d0000003f0000003f"
+},
+{
+"id": 38,
+"op": "VSET",
+"payload": "626f62206e3d3338",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fe3a51b3d0000003f0000003f"
+},
+{
+"id": 39,
+"op": "VSET",
+"payload": "626f62206e3d3339",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f77be1f3d0000003f0000003f"
+},
+{
+"op": "CONSOLIDATE",
+"reply": "b'OK'",
+"tenant": "bob"
+},
+{
+"id": 0,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f000000005c8f023f0000003f"
+},
+{
+"id": 1,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6f12833a5c8f023f0000003f"
+},
+{
+"id": 2,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6f12033b5c8f023f0000003f"
+},
+{
+"id": 3,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fa69b443b5c8f023f0000003f"
+},
+{
+"id": 4,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6f12833b5c8f023f0000003f"
+},
+{
+"id": 5,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f0ad7a33b5c8f023f0000003f"
+},
+{
+"id": 6,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fa69bc43b5c8f023f0000003f"
+},
+{
+"id": 7,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f4260e53b5c8f023f0000003f"
+},
+{
+"id": 8,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f6f12033c5c8f023f0000003f"
+},
+{
+"id": 9,
+"op": "VSET",
+"payload": null,
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fbc74133c5c8f023f0000003f"
+},
+{
+"id": 10,
+"op": "VDEL",
+"reply": "1",
+"tenant": "bob"
+},
+{
+"id": 11,
+"op": "VDEL",
+"reply": "1",
+"tenant": "bob"
+},
+{
+"id": 12,
+"op": "VDEL",
+"reply": "1",
+"tenant": "bob"
+},
+{
+"id": 13,
+"op": "VDEL",
+"reply": "1",
+"tenant": "bob"
+},
+{
+"id": 14,
+"op": "VDEL",
+"reply": "1",
+"tenant": "bob"
+},
+{
+"id": 40,
+"op": "VSET",
+"payload": "626f62206c6174653d3430",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f0ad7233db81e053f0000003f"
+},
+{
+"id": 41,
+"op": "VSET",
+"payload": "626f62206c6174653d3431",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f9eef273db81e053f0000003f"
+},
+{
+"id": 42,
+"op": "VSET",
+"payload": "626f62206c6174653d3432",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f31082c3db81e053f0000003f"
+},
+{
+"id": 43,
+"op": "VSET",
+"payload": "626f62206c6174653d3433",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fc520303db81e053f0000003f"
+},
+{
+"id": 44,
+"op": "VSET",
+"payload": "626f62206c6174653d3434",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f5839343db81e053f0000003f"
+},
+{
+"id": 45,
+"op": "VSET",
+"payload": "626f62206c6174653d3435",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fec51383db81e053f0000003f"
+},
+{
+"id": 46,
+"op": "VSET",
+"payload": "626f62206c6174653d3436",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f7f6a3c3db81e053f0000003f"
+},
+{
+"id": 47,
+"op": "VSET",
+"payload": "626f62206c6174653d3437",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f1283403db81e053f0000003f"
+},
+{
+"id": 48,
+"op": "VSET",
+"payload": "626f62206c6174653d3438",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803fa69b443db81e053f0000003f"
+},
+{
+"id": 49,
+"op": "VSET",
+"payload": "626f62206c6174653d3439",
+"reply": "b'OK'",
+"tenant": "bob",
+"vector": "0000803f39b4483db81e053f0000003f"
+},
+{
+"key": "736861726564",
+"op": "SET",
+"reply": "True",
+"tenant": "bob",
+"value": "626f6220736861726564"
+},
+{
+"key": "6d696e65",
+"op": "SET",
+"reply": "True",
+"tenant": "bob",
+"value": "626f62206f6e6c79"
+},
+{
+"key": "676f6e65",
+"op": "SET",
+"reply": "True",
+"tenant": "bob",
+"value": "78"
+},
+{
+"key": "676f6e65",
+"op": "DEL",
+"reply": "1",
+"tenant": "bob"
+}
+],
+"tenants": {
+"alice": "d25de3d02a34a1c9fa6ad23d9a94bb48",
+"anon": "00000000000000000000000000000000",
+"bob": "e5b8490fc4c00314764981c5659a5e01"
+}
+}

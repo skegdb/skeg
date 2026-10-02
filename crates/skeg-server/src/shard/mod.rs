@@ -70,10 +70,15 @@
 //! is widened further than that.
 
 mod blobs;
+mod conversion;
+pub(crate) mod provenance;
+#[cfg(test)]
+mod provenance_tests;
+pub(crate) use conversion::ShardContents;
 use std::collections::BTreeMap;
 
 use blobs::{
-    collect_live_rows, count_payload_blobs, reclaim_orphan_blobs, sweep_payload_blobs, sweep_prefix,
+    collect_live_rows, count_payload_blobs, count_dropped_index_blobs, sweep_prefix,
 };
 mod health;
 mod index_lock;
@@ -1961,6 +1966,11 @@ impl ReopenFailure {
 // ── Channel protocol ──────────────────────────────────────────────────────────
 
 enum ShardReq {
+    /// A record the converter carries from its source, the reserved
+    /// namespace included; only a store opened for conversion sends it.
+    SetConverted(Bytes, Bytes),
+    /// Everything the shard holds, for the converter's verification.
+    Contents,
     /// Observe readiness without loading anything or using process-global telemetry.
     /// Run one maintenance tick for the index with a flush threshold of one
     /// row: a test's deterministic flush, off the idle timer. Answers
@@ -2618,6 +2628,7 @@ fn load_routers(
 
 enum ShardResp {
     Value(Option<Bytes>),
+    Contents(Box<ShardContents>),
     Done,
     Existed(bool),
     /// What an `EraseTenant` removed on the answering shard.
@@ -2797,6 +2808,23 @@ impl Drop for VsearchPool {
 const PAYLOAD_MARKER: &[u8; 3] = b"\x00vp";
 /// Marker of a blob keyed by incarnation and row version.
 const PAYLOAD_MARKER_V2: &[u8; 3] = b"\x00vq";
+
+/// Whether `key` lies in the namespace payload blobs are kept in: bytes
+/// 16..19 one of the payload markers, whatever tenant precedes them and
+/// whatever follows. No user KV operation creates, overwrites or deletes such
+/// a key.
+pub(crate) fn is_reserved_key(key: &[u8]) -> bool {
+    key.get(16..19).is_some_and(|m| m == PAYLOAD_MARKER || m == PAYLOAD_MARKER_V2)
+}
+
+/// The refusal of a user KV write to a reserved key.
+pub(crate) fn reserved_key_refused() -> ShardError {
+    ShardError::InvalidRequest(
+        "ERR the key lies in the reserved payload namespace (bytes 16..19 are a payload \
+         marker): no KV command writes or deletes it"
+            .to_owned(),
+    )
+}
 /// Payload durability is matched to the VECTOR it annotates. The vector lands in
 /// the in-RAM delta + a raw (un-fsync'd) WAL append - i.e. `Relaxed` (survives a
 /// process crash via the OS buffer; the durable checkpoint is `consolidate`). So
@@ -2935,7 +2963,7 @@ fn mint_generation() -> IndexGeneration {
 /// A legacy-generation index writes here too. What it also does is READ the
 /// pre-generation key when this one misses, which is how a store written
 /// before any of this keeps answering (see [`read_payload_blob`]).
-fn payload_blob_key(
+pub(crate) fn payload_blob_key(
     tenant: u128,
     generation: IndexGeneration,
     name: &str,
@@ -4343,8 +4371,14 @@ async fn drop_vindex(
             // process-lifetime answer without synchronous filesystem work.
             let listed = catalogue.read().contains_key(name);
             if !listed {
-                // Not catalogued means not held by this live shard.
+                // Not catalogued means not held by this live shard. It may be
+                // gone because an earlier drop of it published a registry it
+                // could not certify - and the caller clears the drop's intent
+                // on this answer. The registry is certified first, so that
+                // intent never goes with the removal it records undurable.
                 catalogue.write().remove(name);
+                registry::certify_registry(dir)
+                    .map_err(|e| format!("vindex registry not made durable: {e}"))?;
                 return Ok(false);
             }
             // Listed. Reopening is worth attempting because only the open index
@@ -4373,8 +4407,15 @@ async fn drop_vindex(
             // first, files after - but nothing to roll back, because nothing
             // was taken out of the resident map. A failed commit leaves the
             // store exactly as it was.
-            persist_registry_removing(dir, catalogue, Some(name))
-                .map_err(|e| format!("vindex registry not updated: {e}"))?;
+            // Published counts as committed even when it is not certified:
+            // the registry no longer names the index. The drop goes on, and
+            // is reported failed at the end so its intent stays for the next
+            // open to certify.
+            let uncertified = match persist_registry_removing(dir, catalogue, Some(name)) {
+                Ok(()) => None,
+                Err(e) if e.published => Some(e),
+                Err(e) => return Err(format!("vindex registry not updated: {e}")),
+            };
             catalogue.write().remove(name);
             remove_vindex_dir(dir, name);
             // The quota is deliberately NOT credited: only the open index knows
@@ -4387,7 +4428,10 @@ async fn drop_vindex(
                 "dropped a committed vindex that would not open: its vector \
                  quota cannot be credited and must be rebuilt"
             );
-            sweep_payload_blobs(vlog, tenant, name).await?;
+            count_dropped_index_blobs(vlog, tenant, name).await?;
+            if let Some(e) = uncertified {
+                return Err(format!("vindex registry not made durable: {e}"));
+            }
             return Ok(true);
         }
     };
@@ -4398,6 +4442,7 @@ async fn drop_vindex(
     // waits on a build.
     let mut guard = arc.write_async().await;
     let was_disk = matches!(guard.backend, VectorBackend::Disk(_));
+    let mut uncertified = None;
     let fragment = guard.backend.len() as u64;
     if was_disk {
         // COMMIT FIRST, then delete, and change NOTHING the client can observe
@@ -4419,10 +4464,19 @@ async fn drop_vindex(
         //
         // The rewrite drops the entry because the index is out of the resident
         // map; putting it back is what makes the rollback complete.
-        if let Err(e) = persist_registry_removing(dir, catalogue, Some(name)) {
-            drop(guard);
-            vindexes.write().insert(name.to_owned(), arc);
-            return Err(format!("vindex registry not updated: {e}"));
+        //
+        // A rewrite that published but could not certify is a commit all
+        // the same - the registry no longer names the index - so it goes on
+        // as one, and is reported failed at the end: the intent stays, and
+        // the next open certifies the drop.
+        match persist_registry_removing(dir, catalogue, Some(name)) {
+            Ok(()) => {}
+            Err(e) if e.published => uncertified = Some(e),
+            Err(e) => {
+                drop(guard);
+                vindexes.write().insert(name.to_owned(), arc);
+                return Err(format!("vindex registry not updated: {e}"));
+            }
         }
     }
     guard.dropped = true;
@@ -4458,12 +4512,15 @@ async fn drop_vindex(
     // already forgotten the index, inviting a retry of something that has
     // happened. A blob left behind is reclaimable garbage, like an orphan
     // directory - and unlike a drop the caller now believes did not occur.
-    if let Err(e) = sweep_payload_blobs(vlog, tenant, name).await {
+    if let Err(e) = count_dropped_index_blobs(vlog, tenant, name).await {
         tracing::error!(
             index = name,
             error = %e,
             "vindex dropped but its payload blobs were not reclaimed"
         );
+    }
+    if let Some(e) = uncertified {
+        return Err(format!("vindex registry not made durable: {e}"));
     }
     Ok(true)
 }
@@ -4543,14 +4600,26 @@ fn clear_scratch(dir: &Path) {
 /// an orphan directory - reclaimable, protected from being overwritten by a
 /// same-named create, and owed an ORPHAN line in HEALTH.
 fn remove_vindex_dir(dir: &Path, name: &str) {
+    if let Err(e) = remove_vindex_dirs(dir, name) {
+        tracing::error!(
+            error = %e,
+            "vindex dropped from the registry but its directory could not \
+             be removed: it is now an orphan and must be reclaimed by hand"
+        );
+    }
+}
+
+/// Remove `name`'s directories, in both roots, saying whether they went.
+///
+/// Both roots, because a name dies in one place and its artifacts must not
+/// outlive it in the other. An index is durable or ephemeral, never both, so
+/// one of these two is always a no-op - and which one it is is not a question
+/// this has to answer correctly to be correct.
+fn remove_vindex_dirs(dir: &Path, name: &str) -> std::io::Result<()> {
     #[cfg(any(test, feature = "failpoints"))]
     if crate::failpoint::armed_at(crate::failpoint::WriteFailpoint::DropDirRemove, name) {
-        return;
+        return Err(std::io::Error::other("failpoint: vindex directory removal refused"));
     }
-    // Both roots, because a name dies in one place and its artifacts must
-    // not outlive it in the other. An index is durable or ephemeral, never
-    // both, so one of these two is always a no-op - and which one it is is
-    // not a question this has to answer correctly to be correct.
     for vdir in [
         payload_dir(dir, name, Persistence::Durable),
         payload_dir(dir, name, Persistence::Ephemeral),
@@ -4558,16 +4627,10 @@ fn remove_vindex_dir(dir: &Path, name: &str) {
         match std::fs::remove_dir_all(&vdir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::error!(
-                    dir = %vdir.display(),
-                    error = %e,
-                    "vindex dropped from the registry but its directory could not \
-                     be removed: it is now an orphan and must be reclaimed by hand"
-                );
-            }
+            Err(e) => return Err(std::io::Error::new(e.kind(), format!("{}: {e}", vdir.display()))),
         }
     }
+    Ok(())
 }
 
 // ── ShardSet ──────────────────────────────────────────────────────────────────
@@ -4617,7 +4680,18 @@ type VsearchHit = (u64, f32, Option<Bytes>, u64);
 /// has been written again since I read it".
 type OwnerMap = ahash::AHashMap<u64, (u8, Option<u8>, u64)>;
 
+/// Which conversion state an open requires.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    /// An ordinary open: a conversion that did not conclude is refused.
+    Gate,
+    /// The converter's: only a conversion in progress is accepted.
+    Converting,
+}
+
 struct ShardSetInner {
+    /// Opened by the converter on its destination.
+    converting: bool,
     /// Empty once shutdown starts. Calls clone one sender under this short
     /// lock and never hold the guard across an await.
     senders: Mutex<Vec<Sender<ShardMsg>>>,
@@ -5066,6 +5140,48 @@ impl ShardSet {
         mmap_graph: bool,
         memory: Arc<crate::memory::MemoryGovernor>,
     ) -> std::io::Result<Self> {
+        Self::open_with(
+            base_dir, n_shards, read_only, tier, workers, mmap_tier, mmap_graph, memory, Activation::Gate,
+        )
+    }
+
+    /// The converter's open of the destination it is writing: refused
+    /// unless the conversion is in progress there (`CONVERTING`, no
+    /// manifest), where every other open is refused. Only the converter
+    /// calls it, holding the source's locks; the shards' own locks are taken
+    /// as by any open. A store opened so may write the converted records of
+    /// the reserved namespace ([`ShardSet::set_converted`]).
+    ///
+    /// # Errors
+    ///
+    /// Not a conversion in progress, or any error of an ordinary open.
+    pub(crate) fn open_for_conversion(base_dir: &Path, n_shards: usize, read_only: bool) -> std::io::Result<Self> {
+        let memory = Arc::new(crate::memory::MemoryGovernor::from_env().map_err(std::io::Error::other)?);
+        Self::open_with(
+            base_dir,
+            n_shards,
+            read_only,
+            crate::DEFAULT_RW_TIER,
+            0,
+            false,
+            false,
+            memory,
+            Activation::Converting,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with(
+        base_dir: &Path,
+        n_shards: usize,
+        read_only: bool,
+        tier: QuantKind,
+        workers: usize,
+        mmap_tier: bool,
+        mmap_graph: bool,
+        memory: Arc<crate::memory::MemoryGovernor>,
+        activation: Activation,
+    ) -> std::io::Result<Self> {
         // The store declares its own shape, and this is the ONE place that
         // asks. A caller's `n_shards` is a request, not an authority: if the
         // manifest disagrees, or the directories disagree with the manifest,
@@ -5085,7 +5201,13 @@ impl ShardSet {
         // A conversion's destination first, in every mode, and before any
         // lock (taking one creates a shard's missing lock file): one that did
         // not conclude is not a store at all, and nothing is written into it.
-        let conversion = crate::conversion_marker::gate(base_dir)?;
+        let conversion = match activation {
+            Activation::Gate => crate::conversion_marker::gate(base_dir)?,
+            Activation::Converting => {
+                crate::conversion_marker::require_converting(base_dir)?;
+                None
+            }
+        };
         let mut locks = if read_only {
             HashMap::new()
         } else {
@@ -5324,6 +5446,7 @@ impl ShardSet {
         }
         let set = Self {
             inner: Arc::new(ShardSetInner {
+                converting: activation == Activation::Converting,
                 senders: Mutex::new(senders),
                 handles: Mutex::new(handles),
                 shutdown_result: std::sync::OnceLock::new(),
@@ -7208,6 +7331,7 @@ mod tests {
         let vindexes: RwLock<VindexSet> =
             RwLock::new(HashMap::from([("idx-evict".to_owned(), entry)]));
         let catalogue: RwLock<IdentityCatalogue> = RwLock::new(HashMap::new());
+        let provenance = parking_lot::Mutex::new(provenance::Provenance::load(dir.path()));
         let quota = Arc::new(crate::quota::TenantVectorQuota::new());
         let vdir = dir.path().join("vindex-idx-evict");
 
@@ -7217,6 +7341,7 @@ mod tests {
                     vlog: &vlog,
                     vindexes: &vindexes,
                     catalogue: &catalogue,
+                    provenance: &provenance,
                     dir: dir.path(),
                     vsearch_pool: None,
                     quota: &quota,
@@ -8151,12 +8276,14 @@ mod tests {
             let shards = ShardSet::open(dir.path(), 1).unwrap();
             shards.vindex_create("lg", 64, 0, 1).await.unwrap();
             shards.vset("lg", 1, tvec(1), 0, None, None).await.unwrap();
-            // The blob exactly where the previous version would have put it.
-            shards
-                .set(&payload_key(0, "lg", 1), b"colour=red", Durability::Relaxed)
-                .await
-                .unwrap();
             shards.shutdown().await.unwrap();
+        }
+        // The blob exactly where the previous version would have put it -
+        // written past the KV path, which refuses that namespace.
+        {
+            let vlog = VLog::open(&dir.path().join("shard-0")).await.unwrap();
+            vlog.set(&payload_key(0, "lg", 1), b"colour=red", Durability::Relaxed).await.unwrap();
+            vlog.flush().await.unwrap();
         }
         // Downgrade the catalogue to what the previous version wrote: same
         // entry, no generation. The index now predates generations.

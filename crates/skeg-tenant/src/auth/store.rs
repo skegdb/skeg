@@ -97,6 +97,27 @@ impl AuthStore {
         Ok((store, Some(file)))
     }
 
+    /// The store `file` holds, read through that descriptor - never by
+    /// opening `path` again. For a caller that has already opened and
+    /// checked the file itself; the decoding is [`open_identified`]'s.
+    ///
+    /// # Errors
+    ///
+    /// As [`AuthStore::open`].
+    ///
+    /// [`open_identified`]: AuthStore::open_identified
+    pub fn read_open(path: impl AsRef<Path>, file: &mut std::fs::File) -> Result<Self, StoreError> {
+        use std::io::Read;
+        let mut store = Self {
+            path: path.as_ref().to_path_buf(),
+            by_user: HashMap::new(),
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        store.parse_into(&bytes)?;
+        Ok(store)
+    }
+
     fn parse_into(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
         if bytes.len() < 16 || &bytes[0..8] != MAGIC {
             return Err(StoreError::BadMagic);

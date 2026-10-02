@@ -39,11 +39,12 @@ fn unpack_072() -> tempfile::TempDir {
 }
 
 /// The whole path on a store 0.7.2 wrote: locked, digested, a destination
-/// made and marked, the conversion declared not implemented, the source
-/// verified - unchanged, byte for byte - and the destination left marked,
-/// refused by every open.
+/// made and marked, the rows converted and verified, the source verified -
+/// unchanged, byte for byte - and the conversion published, its manifest
+/// declaring nothing yet: no open takes it until the security is declared.
 #[test]
-fn a_run_goes_through_every_phase_and_leaves_nothing_activatable() {
+fn a_run_converts_and_publishes_and_activation_waits_for_the_declarations() {
+    let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
     let d = unpack_072();
     let src = d.path().join("data");
     let out = tempfile::TempDir::new().unwrap();
@@ -51,17 +52,70 @@ fn a_run_goes_through_every_phase_and_leaves_nothing_activatable() {
     let untouched = files(&src);
 
     let report = run(&src, &dst);
-    assert_eq!(report.stopped.0, Phase::Convert, "{report:?}");
-    assert!(report.stopped.1.contains("not implemented"), "{report:?}");
+    assert_eq!(report.stopped.0, Phase::Publish, "{report:?}");
+    let Outcome::Verified(carried) = &report.outcome else { panic!("{report:?}") };
+    assert_eq!((carried.indexes, carried.rows, carried.payloads), (1, 210, 210), "{report:?}");
     assert_eq!(report.source, SourceCheck::Unchanged, "{report:?}");
-    assert_eq!(report.destination, DestinationState::Marked { path: dst.clone(), certified: true });
+    assert_eq!(report.destination, DestinationState::Published { path: dst.clone() });
     assert_eq!(files(&src), untouched, "the source changed");
-    assert!(dst.join(CONVERTING).is_file(), "the destination is marked");
-    assert!(gate(&dst).is_err(), "the destination opens");
+    assert!(!dst.join(CONVERTING).exists(), "still marked");
+    assert!(dst.join(crate::conversion_marker::CONVERTED).is_file(), "no manifest");
+    let refused = gate(&dst).expect_err("opens with nothing declared");
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
     // The source is free again.
     for shard in 0..8 {
         drop(crate::convert::tests::acquire_eventually(&src.join(format!("shard-{shard}"))));
     }
+}
+
+/// A source changed after its rows were converted - by a writer ignoring
+/// the locks - is not published: the second digest differs, the destination
+/// stays marked.
+#[test]
+fn a_source_changed_during_the_conversion_is_not_published() {
+    let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
+    let d = unpack_072();
+    let src = d.path().join("data");
+    let out = tempfile::TempDir::new().unwrap();
+    let dst = out.path().join("converted");
+    let touched = src.join("shard-3/vindexes.registry");
+    let probe_target = touched.clone();
+    CONVERTED_PROBES.lock().push((
+        src.clone(),
+        Box::new(move || {
+            let mut b = std::fs::read(&probe_target).unwrap();
+            b.push(0);
+            std::fs::write(&probe_target, b).unwrap();
+        }),
+    ));
+    let report = run(&src, &dst);
+    assert_eq!(report.outcome, Outcome::Failed, "{report:?}");
+    assert!(matches!(&report.source, SourceCheck::Changed(c) if c.iter().any(|(p, _)| p.ends_with("shard-3/vindexes.registry"))), "{report:?}");
+    assert_eq!(report.destination, DestinationState::Marked { path: dst.clone(), certified: true });
+    assert!(dst.join(CONVERTING).is_file(), "published");
+    assert!(!dst.join(crate::conversion_marker::CONVERTED).exists(), "published");
+}
+
+/// One record of the concurrent KV write failing - the others in flight
+/// around it may land - fails the run: no VERIFIED, the destination left
+/// marked CONVERTING, refused by every open.
+#[test]
+fn a_kv_write_failing_in_the_batch_leaves_nothing_activatable() {
+    let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
+    let d = unpack_072();
+    let src = d.path().join("data");
+    let out = tempfile::TempDir::new().unwrap();
+    let dst = out.path().join("converted");
+    crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::ConvertedRecordWrite, "plain-key");
+    let report = run(&src, &dst);
+    crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::ConvertedRecordWrite, "plain-key");
+    assert!(crate::failpoint::fired_at(crate::failpoint::WriteFailpoint::ConvertedRecordWrite, "plain-key"));
+    assert_eq!(report.outcome, Outcome::Failed, "{report:?}");
+    assert_eq!(report.stopped.0, Phase::Convert, "{report:?}");
+    assert_eq!(report.destination, DestinationState::Marked { path: dst.clone(), certified: true });
+    assert!(dst.join(CONVERTING).is_file());
+    assert!(!dst.join(crate::conversion_marker::CONVERTED).exists());
+    assert!(gate(&dst).is_err(), "the destination opens");
 }
 
 /// A small source - shards with their lock files and a few files - for the

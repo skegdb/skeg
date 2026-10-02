@@ -26,7 +26,10 @@ pub const CONVERTED: &str = "CONVERTED";
 pub const CONVERTED_TMP: &str = "CONVERTED.tmp";
 const MAGIC: &str = "SKCV1";
 /// A manifest is a handful of short lines; anything larger is not one.
-const MAX_BYTES: u64 = 64 * 1024;
+/// The largest manifest written or read: one bound for both, so nothing is
+/// published that the reader refuses.
+pub const MANIFEST_MAX_BYTES: u64 = 64 * 1024;
+const MAX_BYTES: u64 = MANIFEST_MAX_BYTES;
 
 /// How one external setting reaches the converted store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +83,14 @@ impl Manifest {
             encode_declared(&self.security.auth)?,
             encode_declared(&self.security.quotas)?,
         );
-        Ok(format!("{body}crc {:08x}\n", crc32c::crc32c(body.as_bytes())).into_bytes())
+        let bytes = format!("{body}crc {:08x}\n", crc32c::crc32c(body.as_bytes())).into_bytes();
+        if bytes.len() as u64 > MANIFEST_MAX_BYTES {
+            return Err(invalid(format!(
+                "the manifest would be {} bytes, larger than the {MANIFEST_MAX_BYTES} a reader accepts",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
     }
 
     /// A manifest from its bytes.
@@ -128,6 +138,29 @@ impl Manifest {
             security: Security { auth, quotas },
         })
     }
+}
+
+/// The converter's own open of its destination: a conversion begun
+/// (`CONVERTING` present) and not concluded (neither `CONVERTED` nor its
+/// temporary). Anything else is not a destination being written.
+///
+/// # Errors
+///
+/// `CONVERTING` absent, a manifest or its temporary present, or the checks'
+/// own errors.
+pub(crate) fn require_converting(root: &Path) -> io::Result<()> {
+    let refuse = |why: &str| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a conversion in progress: {why}", root.display()))
+    };
+    if !present(&root.join(CONVERTING))? {
+        return Err(refuse("no CONVERTING marker"));
+    }
+    for marker in [CONVERTED, CONVERTED_TMP] {
+        if present(&root.join(marker))? {
+            return Err(refuse(&format!("{marker} is present")));
+        }
+    }
+    Ok(())
 }
 
 /// The store's conversion state, read before an open writes or reads

@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use skeg_core::Durability;
 
-use super::super::{ShardResp, disk_quota_refused};
+use super::super::{ShardResp, disk_quota_refused, is_reserved_key, reserved_key_refused};
 use super::WorkerCx;
 
 pub(in crate::shard) async fn on_get(cx: WorkerCx<'_>, key: Bytes, tenant: u128) -> ShardResp {
@@ -26,6 +26,9 @@ pub(in crate::shard) async fn on_set(
 ) -> ShardResp {
     let WorkerCx { vlog, .. } = cx;
 
+    if is_reserved_key(&key) {
+        return ShardResp::Refused(reserved_key_refused());
+    }
     let needed = val.len() as u64;
     match vlog
         .tenant(tenant)
@@ -48,6 +51,10 @@ pub(in crate::shard) async fn on_set_many(
 ) -> ShardResp {
     let WorkerCx { vlog, .. } = cx;
 
+    // Every key before any write: one reserved key refuses the batch whole.
+    if pairs.iter().any(|(k, _)| is_reserved_key(k)) {
+        return ShardResp::Refused(reserved_key_refused());
+    }
     // The sum of the batch's own values: not the exact padded
     // on-disk total (which `set_many_with_disk_limit` computes
     // internally, net of what each key already held), but an honest
@@ -77,6 +84,9 @@ pub(in crate::shard) async fn on_append(
 ) -> ShardResp {
     let WorkerCx { vlog, .. } = cx;
 
+    if is_reserved_key(&key) {
+        return ShardResp::Refused(reserved_key_refused());
+    }
     // The size of the increment, not the resulting value: the exact
     // combined length lives inside `append_scoped`, which this call
     // site does not see, and the increment is still an honest answer
@@ -97,6 +107,9 @@ pub(in crate::shard) async fn on_append(
 pub(in crate::shard) async fn on_del(cx: WorkerCx<'_>, key: Bytes, dur: Durability) -> ShardResp {
     let WorkerCx { vlog, .. } = cx;
 
+    if is_reserved_key(&key) {
+        return ShardResp::Refused(reserved_key_refused());
+    }
     match vlog.del(&key, dur).await {
         Ok(b) => ShardResp::Existed(b),
         Err(e) => ShardResp::Err(e.to_string()),

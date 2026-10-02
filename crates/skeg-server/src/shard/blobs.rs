@@ -21,17 +21,17 @@ use super::{
 /// One parser, so "what does this key say" has a single answer. The sweep, the
 /// count and the open-time collection all ask it; three hand-rolled length
 /// arithmetics would be three chances to reclaim a key that is not garbage.
-struct BlobKey<'a> {
-    tenant: u128,
+pub(super) struct BlobKey<'a> {
+    pub(super) tenant: u128,
     /// `None` for the pre-generation key, which names no incarnation.
-    generation: Option<IndexGeneration>,
-    name: &'a [u8],
-    id: u64,
+    pub(super) generation: Option<IndexGeneration>,
+    pub(super) name: &'a [u8],
+    pub(super) id: u64,
     /// `None` for the pre-generation key, which names no copy of the row.
-    version: Option<u64>,
+    pub(super) version: Option<u64>,
 }
 
-fn parse_payload_blob_key(key: &[u8]) -> Option<BlobKey<'_>> {
+pub(super) fn parse_payload_blob_key(key: &[u8]) -> Option<BlobKey<'_>> {
     if key.len() <= 16 + PAYLOAD_MARKER.len() {
         return None;
     }
@@ -126,97 +126,144 @@ pub(super) fn collect_live_rows(vindexes: &RwLock<VindexSet>) -> HashMap<String,
         .collect()
 }
 
-/// Delete every payload blob no live row on this shard names.
+/// Count the keys of a payload blob's shape that no live row on this shard
+/// names - and keep them.
 ///
-/// Three kinds of garbage end up here, and they are the same kind of garbage:
+/// The engine leaves blobs nothing will read: staged for a write whose
+/// commit never landed, superseded by an overwrite whose reclamation did not
+/// run, left by an earlier incarnation of a name or by an index the shard no
+/// longer has. None can be served: a lookup is keyed by the index's
+/// generation and the row's live version.
 ///
-/// - a blob STAGED for a write whose commit never landed. Prepare-before-
-///   commit is what makes the pair atomic, and its price is exactly this: a
-///   blob at a version no row ever took.
-/// - a blob a committed overwrite SUPERSEDED, whose post-commit reclamation
-///   did not run - because the process died, or because reporting the failure
-///   would have lied to the client.
-/// - a blob of an earlier INCARNATION of a name, or of an index this shard no
-///   longer has, left by a drop whose sweep did not finish.
-///
-/// None of them can ever be read: a payload lookup is keyed by the index's
-/// generation and the row's live version. Which is why they are collected
-/// HERE, at open, once, and not by any request path - the store is quiescent,
-/// the registry has just been read, and every live row's version is in hand.
+/// They are not collected, because the shape of a key does not say who wrote
+/// it. Until user KV writes to this namespace were refused, a user could
+/// write a key of exactly this shape - and generation included, the shape is
+/// all the store records. Deleting what matches would delete such a record
+/// silently. So the store keeps them and says how many: the cost of not
+/// collecting, counted at every open.
 ///
 /// # Cost
 ///
-/// One pass over the WHOLE keyspace of the shard, unconditional and with no
-/// ceiling - the same shape `count_tenant_keys` and the DROP sweep already
-/// declare, but this one runs at every open rather than when an operator asks
-/// for it. It is proportional to the number of KV keys the shard holds, not to
-/// the number of blobs or of orphans, so a store with a large keyspace and no
-/// vindexes pays for it too.
-///
-/// Measured 2026-09-03 in release on macOS arm64 with the pass isolated behind
-/// an env var: at 20k blobs the difference is UNDER THE NOISE (best of
-/// three, 2,81 s with against 3,02 s without) and at 80k a single pair gives
-/// +220 ms on a 14,1 s open. Neither of those opens is anywhere near the
-/// 14 ms / 2,1 s cold-start budget to begin with - the cost is dominated by
-/// pre-existing vLog recovery - which is the reason the pass does not show up,
-/// not a reason to think it is free. Do not extrapolate from these two points:
-/// they were taken on a store whose open is already an order of magnitude over
-/// budget, and the slope has not been measured.
-///
-/// If it ever does hurt, the answer is the same one the DROP sweep's bench
-/// records: an index on blob keys, not a return to walking `live_ids` - that
-/// path cannot see an index which will not open.
-pub(super) async fn reclaim_orphan_blobs(vlog: &VLog, live: &HashMap<String, LiveRows>) -> u64 {
-    let victims: Vec<Vec<u8>> = {
-        let mut v = Vec::new();
-        vlog.for_each_key(|k| {
-            let Some(key) = parse_payload_blob_key(k) else {
-                return;
-            };
-            // A vindex name is a Rust `String`, so a blob key whose name
-            // bytes are not UTF-8 names no resident index - the same answer
-            // the byte-for-byte lookup this replaced would give, reached one
-            // step earlier.
-            let named = std::str::from_utf8(key.name).ok().and_then(|n| live.get(n));
-            let alive = match (named, key.generation, key.version) {
-                // No such index here. Nothing on this shard can serve it, in
-                // any generation.
-                (None, _, _) => false,
-                // An index that predates generations: which blob a row owns
-                // cannot be told - rows replayed from a log without versions
-                // carry none - so nothing under its name is collected. Its
-                // store is the conversion's to read, as it was left.
-                (Some((generation, _)), _, _) if generation.is_legacy() => true,
-                (Some(_), None, _) => false,
-                (Some((generation, rows)), Some(g), Some(version)) => {
-                    *generation == g && rows.contains(&(key.id, version))
-                }
-                (Some(_), Some(_), None) => false,
-            };
-            if !alive {
-                v.push(k.to_vec());
-            }
-        });
-        v
-    };
+/// One pass over the whole keyspace of the shard, at every writable open,
+/// proportional to the number of KV keys the shard holds.
+#[cfg(test)]
+pub(super) fn count_unclaimed_blobs(vlog: &VLog, live: &HashMap<String, LiveRows>) -> u64 {
+    let mut kept = 0u64;
+    vlog.for_each_key(|k| {
+        if parse_payload_blob_key(k).is_some_and(|key| !claimed(&key, live)) {
+            kept += 1;
+        }
+    });
+    kept
+}
+
+/// Is this blob one a live row on this shard names?
+fn claimed(key: &BlobKey<'_>, live: &HashMap<String, LiveRows>) -> bool {
+    let named = std::str::from_utf8(key.name).ok().and_then(|n| live.get(n));
+    match (named, key.generation, key.version) {
+        (None, _, _) => false,
+        // An index from before generations: which blob a row owns cannot be
+        // told, and its store is the conversion's to read.
+        (Some((generation, _)), _, _) if generation.is_legacy() => true,
+        (Some(_), None, _) | (Some(_), Some(_), None) => false,
+        (Some((generation, rows)), Some(g), Some(version)) => *generation == g && rows.contains(&(key.id, version)),
+    }
+}
+
+/// Is this blob in a namespace the shard certified?
+fn certified(key: &BlobKey<'_>, provenance: &super::provenance::Provenance) -> bool {
+    key.generation.is_some_and(|g| provenance.certifies(key.name, g.get()))
+}
+
+async fn delete_all(vlog: &VLog, victims: &[Vec<u8>]) -> u64 {
     let results: Vec<_> = stream::iter(victims.iter())
         .map(|key| vlog.del(key, PAYLOAD_DURABILITY))
         .buffer_unordered(ERASE_CONCURRENCY)
         .collect()
         .await;
-    let mut reclaimed = 0u64;
+    let mut deleted = 0u64;
     for r in results {
         match r {
-            Ok(true) => reclaimed += 1,
+            Ok(true) => deleted += 1,
             Ok(false) => {}
-            // Best effort by design: this runs inside the readiness barrier
-            // and it is a reclamation, not a repair. A blob that will not go
-            // is disk, not a wrong answer, and refusing to open over it would
-            // trade a leak for an outage.
-            Err(e) => tracing::error!(error = %e, "reclaiming an orphaned payload blob failed"),
+            // A collection, not a repair: a blob that will not go is disk.
+            Err(e) => tracing::error!(error = %e, "collecting a payload blob failed"),
         }
     }
-    reclaimed
+    deleted
+}
+
+/// At open, in the readiness barrier - nothing is in flight, no write has
+/// staged a blob yet: of the blobs no live row names, collect those of a
+/// certified namespace; keep and count the rest. `(kept, collected)`.
+pub(super) async fn collect_unclaimed_blobs(
+    vlog: &VLog,
+    live: &HashMap<String, LiveRows>,
+    provenance: &parking_lot::Mutex<super::provenance::Provenance>,
+) -> (u64, u64) {
+    let (mut kept, mut victims) = (0u64, Vec::new());
+    {
+        let p = provenance.lock();
+        vlog.for_each_key(|k| {
+            let Some(key) = parse_payload_blob_key(k) else {
+                return;
+            };
+            if claimed(&key, live) {
+                return;
+            }
+            if certified(&key, &p) {
+                victims.push(k.to_vec());
+            } else {
+                kept += 1;
+            }
+        });
+    }
+    let collected = delete_all(vlog, &victims).await;
+    (kept, collected)
+}
+
+/// After a committed drop: the dropped index's blobs, in every certified
+/// generation of its name - none of which a live index holds any more.
+pub(super) async fn collect_dropped_index_blobs(
+    vlog: &VLog,
+    name: &str,
+    provenance: &parking_lot::Mutex<super::provenance::Provenance>,
+) -> u64 {
+    // The collection failing is the state the next open's collection is for.
+    crate::fp_at!(crate::failpoint::WriteFailpoint::DropBlobSweep, name, 0);
+    let victims: Vec<Vec<u8>> = {
+        let p = provenance.lock();
+        let mut v = Vec::new();
+        vlog.for_each_key(|k| {
+            if parse_payload_blob_key(k).is_some_and(|key| key.name == name.as_bytes() && certified(&key, &p))
+            {
+                v.push(k.to_vec());
+            }
+        });
+        v
+    };
+    delete_all(vlog, &victims).await
+}
+
+/// Keep in the registry the namespaces still used: one a live index holds,
+/// or one some key of the shard is in. The rest certify nothing any more.
+pub(super) fn compact_provenance(
+    vlog: &VLog,
+    live: &HashMap<String, LiveRows>,
+    provenance: &parking_lot::Mutex<super::provenance::Provenance>,
+) {
+    let mut present = std::collections::BTreeSet::new();
+    vlog.for_each_key(|k| {
+        if let Some(key) = parse_payload_blob_key(k)
+            && let Some(g) = key.generation
+        {
+            present.insert((key.name.to_vec(), g.get()));
+        }
+    });
+    provenance.lock().compact(|e| {
+        live.get(&e.name).is_some_and(|(g, _)| g.get() == e.generation)
+            || present.contains(&(e.name.as_bytes().to_vec(), e.generation))
+    });
 }
 
 /// Payload blobs the shard holds for `(tenant, name)`, every generation
@@ -231,62 +278,33 @@ pub(super) fn count_payload_blobs(vlog: &VLog, tenant: u128, name: &str) -> u64 
     n
 }
 
-/// Delete every payload blob belonging to exactly this vindex.
+/// Count the keys of a payload blob's shape for exactly this vindex - every
+/// generation - that a drop leaves behind, and keep them.
 ///
-/// Without this, a recreated index reusing the same name and id resurfaces a
-/// stale blob under the same reserved key.
+/// A dropped index's blobs are not served again: a recreated index has a new
+/// generation, and lookups are keyed by it. They are not deleted, because a
+/// key's shape does not say who wrote it (see [`count_unclaimed_blobs`]);
+/// the count is the disk the drop could not give back.
 ///
 /// Selected by EXACT name, not by prefix. Nothing separates the name from the
 /// fixed-width tail that follows it, so `starts_with` on the name would also
-/// take the blobs of every index whose name this one prefixes - dropping `ev`
-/// would eat `ev2`. Requiring the key to be the head plus exactly the tail is
-/// what makes it exact, and it is checked for both key shapes: the
-/// pre-generation one and the generation-and-version one.
-///
-/// EVERY generation of the name, not only the live one. A blob left by an
-/// earlier incarnation is precisely what this is for - the generation stops it
-/// being SERVED, and the sweep is what stops it being stored for ever.
-///
-/// Enumerating keys rather than the index's own `live_ids` is deliberate: it
-/// needs no open index, so the orphan path reclaims blobs too, and it catches
-/// blobs an earlier partial failure left behind. Deletes run
-/// `buffer_unordered` so they share the group committer's flushes - awaiting
-/// each in turn put one record per batch and paid a flush per key (~1.4 ms
-/// each, ~14 s per 10k).
-pub(super) async fn sweep_payload_blobs(
+/// take the blobs of every index whose name this one prefixes - counting `ev`
+/// would count `ev2`.
+pub(super) async fn count_dropped_index_blobs(
     vlog: &VLog,
     tenant: u128,
     name: &str,
 ) -> Result<u64, String> {
-    // The sweep runs AFTER the catalogue has stopped naming the index, so its
-    // failure is the state the generation exists to survive: blobs on disk
-    // with nothing left to remove them. Modelled here rather than by taking
-    // permissions off something, because the sweep is a KV walk and there is
-    // no file to take them off.
-    crate::fp_at!(crate::failpoint::WriteFailpoint::DropBlobSweep, name, Ok(0));
-    let victims: Vec<Vec<u8>> = {
-        let mut v = Vec::new();
-        vlog.for_each_key(|k| {
-            if is_payload_blob_key(k, tenant, name) {
-                v.push(k.to_vec());
-            }
-        });
-        v
-    };
-    let results: Vec<_> = stream::iter(victims.iter())
-        .map(|key| vlog.del(key, PAYLOAD_DURABILITY))
-        .buffer_unordered(ERASE_CONCURRENCY)
-        .collect()
-        .await;
-    let mut deleted = 0u64;
-    for r in results {
-        match r {
-            Ok(true) => deleted += 1,
-            Ok(false) => {}
-            Err(e) => return Err(format!("vindex drop payload failed: {e}")),
+    let mut kept = 0u64;
+    vlog.for_each_key(|k| {
+        if is_payload_blob_key(k, tenant, name) {
+            kept += 1;
         }
+    });
+    if kept > 0 {
+        tracing::warn!(index = name, tenant, kept, "a dropped index's payload blobs are kept: their provenance cannot be told");
     }
-    Ok(deleted)
+    Ok(kept)
 }
 
 /// Delete every live KV key that starts with `prefix`, concurrently. Returns
@@ -302,15 +320,20 @@ pub(super) async fn sweep_payload_blobs(
 ///
 /// Logical only: `del` tombstones, it does not reclaim the value bytes. Follow
 /// with a `Reclaim` when the bytes must physically leave the disk.
+///
+/// `keep_reserved` spares the keys of the payload namespace
+/// ([`super::is_reserved_key`]): a user's erase of a subject never reaches
+/// them.
 pub(super) async fn sweep_prefix(
     vlog: &VLog,
     prefix: &[u8],
     durability: Durability,
+    keep_reserved: bool,
 ) -> Result<u64, String> {
     let victims: Vec<Vec<u8>> = {
         let mut v = Vec::new();
         vlog.for_each_key(|k| {
-            if k.starts_with(prefix) {
+            if k.starts_with(prefix) && !(keep_reserved && super::is_reserved_key(k)) {
                 v.push(k.to_vec());
             }
         });

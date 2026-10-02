@@ -1,0 +1,28 @@
+{
+ "binaries_sha256": {
+  "dump": "3e7af9e2948cc2c7eca8a2dc64b4c94ac9deb8f238baf2175912cdfda2603148",
+  "server": "5d18b0d526e6a7e27a9f4af49ac50d9febcdbe35f547c8de702c47f9942b4995"
+ },
+ "confirmation_agreed": true,
+ "disagreements": [],
+ "made_with": {
+  "archive": "COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --no-acls -czf <tgz> data",
+  "cargo_lock_sha256": "3535c6e7588ab13b851f5e7b8c126ee4ca7ebb005d47588549ef0bfce21936b2",
+  "dump_build": "cp dump072.rs crates/skeg-server/examples/ && cargo build --release --locked --example dump072 -p skeg-server",
+  "rustc": "1.96.0 (ac68faa20 2026-05-25)",
+  "server_build": "cargo build --release --locked --bin skeg-resp3",
+  "skeg_072_commit": "6262c7be349e6e6bb1237ebcd2bbfe4ba44d880d",
+  "skeg_072_tag": "v0.7.2"
+ },
+ "reconfirmed": "the dump rebuilt from this source (rows compared by bits, limits documented) re-read the archived store: output identical to .confirm-072.tsv",
+ "sha256": {
+  "confirm_dump": "45fef6f63820359080155fb17d200b3da252062e2cb1d97bf522e68d5cac5007",
+  "confirm_server": "1959f7444d55b8feb88c23943d72241f4e7ef3fb1b0d6994c41fd9a6ace83886",
+  "dump_source": "7d5f2c5c7703aeb54980688d0e4ab2b9ae30fd09015cf8cf523cbb3fcbe8f23f",
+  "expected": "f24e5b6a1853d8da364af9ebb9bc30746be83d445a4862eecdf35ff842828aa7",
+  "generator": "3f80fffa5ccae05f120323fe4c5048e34a7be274d3f0dfde3cb6fb68284aebb1",
+  "history": "125ca81d8f2dbc0255bd7544eb368a67c07a2b108890183412e252ed71266d39",
+  "store": "486e641f32ab8f8d405029f8fd522566a5da9e36a57d9ab2519b243825ecc8d3"
+ },
+ "unsupported_optional": []
+}

@@ -170,18 +170,29 @@ fn spawn_metrics_exporter(port: u16) -> Result<(), String> {
 /// for a conversion that concluded (none does yet), 1 for one that stopped,
 /// 2 for a command line that is not one.
 fn convert_main(args: &[std::ffi::OsString]) -> i32 {
-    let usage = "usage: skeg convert --from <source store> --to <new destination>";
-    let (mut from, mut to) = (None, None);
+    let usage = "usage: skeg convert --from <source store> --to <new destination>\n       \
+                 skeg convert --declare-auth <none|FILE> --declare-quotas <none|FILE> --to <converted store>";
+    let (mut from, mut to, mut auth, mut quotas) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match (a.to_str(), it.next()) {
             (Some("--from"), Some(v)) if from.is_none() => from = Some(std::path::PathBuf::from(v)),
             (Some("--to"), Some(v)) if to.is_none() => to = Some(std::path::PathBuf::from(v)),
+            (Some("--declare-auth"), Some(v)) if auth.is_none() => auth = Some(declared(v)),
+            (Some("--declare-quotas"), Some(v)) if quotas.is_none() => quotas = Some(declared(v)),
             _ => {
                 eprintln!("{usage}");
                 return 2;
             }
         }
+    }
+    // Declarations: both, every time, and on a store already converted.
+    if auth.is_some() || quotas.is_some() {
+        let (None, Some(to), Some(auth), Some(quotas)) = (from, to, auth, quotas) else {
+            eprintln!("{usage}");
+            return 2;
+        };
+        return declare_main(&to, skeg_server::conversion_marker::Security { auth, quotas });
     }
     let (Some(from), Some(to)) = (from, to) else {
         eprintln!("{usage}");
@@ -195,9 +206,42 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
         skeg_server::convert::Phase::Special => "special entries",
         skeg_server::convert::Phase::Destination => "destination",
         skeg_server::convert::Phase::Convert => "convert",
+        skeg_server::convert::Phase::Publish => "publish",
     };
-    eprintln!("skeg convert: FAILED");
-    eprintln!("stopped at: {phase}: {why}");
+    let (verdict, code) = match &report.outcome {
+        skeg_server::convert::Outcome::Verified(_) => ("VERIFIED", 0),
+        skeg_server::convert::Outcome::Incomplete(_) => ("INCOMPLETE", 3),
+        skeg_server::convert::Outcome::Failed => ("FAILED", 1),
+    };
+    eprintln!("skeg convert: {verdict}");
+    eprintln!("ended at: {phase}: {why}");
+    match &report.outcome {
+        skeg_server::convert::Outcome::Incomplete(why) => {
+            // A routed index can leave hundreds of thousands: the first ones
+            // say what kind, the count says how many.
+            const SHOWN: usize = 20;
+            for w in why.iter().take(SHOWN) {
+                eprintln!("not decided: {w}");
+            }
+            if why.len() > SHOWN {
+                eprintln!("... and {} more not decided", why.len() - SHOWN);
+            }
+        }
+        skeg_server::convert::Outcome::Verified(c) => {
+            eprintln!(
+                "carried: {} indexes, {} rows, {} payloads, {} kv records ({} in the reserved payload namespace)",
+                c.indexes, c.rows, c.payloads, c.kv, c.reserved_kv
+            );
+            for r in &c.routed {
+                eprintln!(
+                    "routing changed: index {} was routed (router epoch {}); {} ids, {} identical copies \
+                     collapsed; now placed by hash - query recall and cost may differ",
+                    r.name, r.epoch, r.ids, r.copies_collapsed
+                );
+            }
+        }
+        skeg_server::convert::Outcome::Failed => {}
+    }
     eprintln!(
         "source: {}",
         match &report.source {
@@ -230,6 +274,12 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
             path.display(),
             if *certified { "" } else { " (its publication was not made durable)" }
         ),
+        skeg_server::convert::DestinationState::Published { path } => eprintln!(
+            "destination: {} - converted and published; it opens once its security is declared: \
+             skeg convert --declare-auth <none|FILE> --declare-quotas <none|FILE> --to {}",
+            path.display(),
+            path.display()
+        ),
     }
     if report.listings.is_empty() {
         eprintln!("source listings: not kept");
@@ -238,7 +288,58 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
             eprintln!("source listing: {}", p.display());
         }
     }
-    1
+    code
+}
+
+/// A declaration as given: `none`, or a file - taken as the OS gives it; a
+/// path the manifest cannot hold is refused by the update, not converted.
+fn declared(v: &std::ffi::OsStr) -> skeg_server::conversion_marker::Declared {
+    if v == "none" {
+        skeg_server::conversion_marker::Declared::None
+    } else {
+        skeg_server::conversion_marker::Declared::External(std::path::PathBuf::from(v))
+    }
+}
+
+/// `skeg convert --declare-auth … --declare-quotas … --to <store>`.
+fn declare_main(to: &std::path::Path, wanted: skeg_server::conversion_marker::Security) -> i32 {
+    use skeg_server::convert::DeclareReached;
+    let show = |d: &skeg_server::conversion_marker::Declared| match d {
+        skeg_server::conversion_marker::Declared::None => "none".to_owned(),
+        skeg_server::conversion_marker::Declared::Undeclared => "undeclared".to_owned(),
+        skeg_server::conversion_marker::Declared::External(p) => p.display().to_string(),
+    };
+    let reached = |r: DeclareReached| match r {
+        DeclareReached::Unchanged => "unchanged: the declarations in force are the ones before",
+        DeclareReached::PublishedUncertified => {
+            "published, NOT certified: the new declarations are in force, and a crash before the \
+             store's directory reaches the disk may bring the old ones back; run the same command again"
+        }
+        DeclareReached::Certified => "certified",
+    };
+    match skeg_server::convert::declare(to, &wanted) {
+        Ok(done) => {
+            eprintln!("skeg convert: {} in {}", skeg_server::convert::headline(DeclareReached::Certified), to.display());
+            eprintln!("authentication: {} -> {}", show(&done.before.auth), show(&done.after.auth));
+            eprintln!("quotas: {} -> {}", show(&done.before.quotas), show(&done.after.quotas));
+            for f in &done.files {
+                eprintln!("checked {}: {} (device {}, inode {})", f.what, f.path.display(), f.identity.0, f.identity.1);
+            }
+            if done.removed_leftover {
+                eprintln!("removed CONVERTED.tmp left by an earlier update that was not published");
+            }
+            eprintln!("state: {}", reached(DeclareReached::Certified));
+            0
+        }
+        Err(e) => {
+            eprintln!("skeg convert: {} in {}: {}", skeg_server::convert::headline(e.reached), to.display(), e.error);
+            eprintln!("state: {}", reached(e.reached));
+            if e.tmp_left {
+                eprintln!("CONVERTED.tmp could not be removed: the next update removes it");
+            }
+            1
+        }
+    }
 }
 
 #[tokio::main]

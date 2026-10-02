@@ -178,6 +178,25 @@ impl ExclusiveDirLock {
     }
 }
 
+impl ExclusiveDirLock {
+    /// A second handle on this lock, for a reader of `dir` while the lock is
+    /// held: the descriptor duplicated, so it is the same lock, and closing
+    /// the copy releases nothing. Proven to be `dir`'s as [`Self::for_dir`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::for_dir`], or the duplication's.
+    pub fn shared_for_dir(&self, dir: &Path) -> io::Result<DirLock> {
+        if identity(&std::fs::metadata(dir.join(LOCK_FILE))?) != identity(&self.lock._file.metadata()?) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("the lock handed to this open is not the lock of {}", dir.display()),
+            ));
+        }
+        Ok(DirLock { _file: self.lock._file.try_clone()? })
+    }
+}
+
 fn identity(m: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (m.dev(), m.ino())

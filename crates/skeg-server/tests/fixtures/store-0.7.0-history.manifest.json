@@ -1,0 +1,33 @@
+{
+ "binaries_sha256": {
+  "dump": "a90185e311a8ead232b0a98dca2922e598277a0b8d5a35e8f2c43767297cf4e1",
+  "server": "aebdc1246b8928b69192133bf0febf896b39b8bd12a7510449e794b3c0f5f33b"
+ },
+ "confirmation_agreed": true,
+ "disagreements": [],
+ "made_with": {
+  "archive": "COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --no-acls -czf <tgz> data",
+  "dump": {
+   "build": "cp dump072.rs crates/skeg-server/examples/ && cargo build --release --locked --example dump072 -p skeg-server",
+   "cargo_lock_sha256": "3535c6e7588ab13b851f5e7b8c126ee4ca7ebb005d47588549ef0bfce21936b2",
+   "skeg_072_commit": "6262c7be349e6e6bb1237ebcd2bbfe4ba44d880d"
+  },
+  "rustc": "1.96.0 (ac68faa20 2026-05-25)",
+  "server_build": "cargo build --release --locked --bin skeg-resp3",
+  "writer": {
+   "cargo_lock_sha256": "cce2131de3d8c79ac1ccc6116a6c96d8b255f6c2e93fa6d13d6d0f5ba2ef424d",
+   "commit": "bdcf541dbe78e9ad2bf547e83d5db9102a9ecc25",
+   "tag": "v0.7.0"
+  }
+ },
+ "sha256": {
+  "confirm_dump": "08a1f8a8625a3b2fdf3989658b2976789963f5bb56e41e9c9b771012f95cb5c6",
+  "confirm_server": "1959f7444d55b8feb88c23943d72241f4e7ef3fb1b0d6994c41fd9a6ace83886",
+  "dump_source": "b6ef16047b5b63807da3a6e0e420ff7fc8a36a3899c1b361cb277b2a93f1c758",
+  "expected": "4215a4c21fac8840cb19ca41d66cc4c209dbcf51f95c496260ff20e93847453b",
+  "generator": "aa7474ccf132493f090d237d21d7a6947bafa681f6151bd6c1440b6fd91b38c5",
+  "history": "33b3cac6b864704dc280f4ab7bddaa06c9ec494e438eddb711b2236f5119cd71",
+  "store": "b0ce9f0361e3f313f2bb8a06fef8dc2d134febf3ef600a8b13f292c56a35738c"
+ },
+ "unsupported_optional": []
+}
