@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             user,
             TenantId::from_name(user),
             hash_password(format!("{user}-smoke-only").as_bytes())?,
-        );
+        )?;
     }
     store.save()?;
     for byte in std::fs::read(path)? {

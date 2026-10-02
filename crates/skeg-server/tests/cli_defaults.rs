@@ -1090,7 +1090,7 @@ fn the_next_command_logs_in_on_the_connection_it_then_uses() {
     let auth_path = dir.path().join("auth.kdb");
     let mut store = AuthStore::open(&auth_path).expect("open the auth store");
     let hash = hash_password_with(b"pw", Argon2Params::default()).expect("hash");
-    store.upsert("u", TenantId::from_name("acme"), hash);
+    store.upsert("u", TenantId::from_name("acme"), hash).unwrap();
     store.save().expect("save the auth store");
 
     let (_guard, lines) = summary_at(

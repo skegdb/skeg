@@ -177,11 +177,29 @@ mod tests {
         let mut store = AuthStore::open(&path).unwrap();
         let hash = hash_password_with(b"pw", Argon2Params::default()).unwrap();
         for (user, tenant) in users {
-            // upsert returns the prior record (None for a new user); ignore it.
-            store.upsert(*user, TenantTenantId::from_name(tenant), hash.clone());
+            store.upsert(*user, TenantTenantId::from_name(tenant), hash.clone()).unwrap();
         }
         store.save().unwrap();
         path
+    }
+
+    /// An auth file binding a user to tenant id zero - the anonymous owner of
+    /// every stored key - is refused: the server does not start with it.
+    #[test]
+    fn an_auth_file_with_a_zero_tenant_id_is_refused() {
+        let dir = TempDir::new().unwrap();
+        // The API writes no zero id: one user's id bytes patched, then the
+        // record's crc (4 bytes at 16, over the record after it).
+        let path = write_auth(dir.path(), &[("z", "x")]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[20..36].fill(0);
+        let crc = crc32c::crc32c(&bytes[20..]);
+        bytes[16..20].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let Err(e) = AuthStoreBackend::open(&path, false, None) else {
+            panic!("a backend bound tenant zero");
+        };
+        assert!(e.to_string().contains("tenant id zero"), "{e}");
     }
 
     #[test]

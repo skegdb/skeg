@@ -43,6 +43,8 @@ pub enum StoreError {
     BadCrc(usize),
     #[error("user already exists: {0}")]
     DuplicateUser(String),
+    #[error("user {0} is bound to tenant id zero, the anonymous owner of every stored key: no tenant has it")]
+    ZeroTenant(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,10 +163,14 @@ impl AuthStore {
                 return Err(StoreError::BadCrc(idx));
             }
 
+            let tenant = TenantId::from_bytes(tid);
+            if tenant.is_zero() {
+                return Err(StoreError::ZeroTenant(user));
+            }
             self.by_user.insert(
                 user,
                 AuthRecord {
-                    tenant: TenantId::from_bytes(tid),
+                    tenant,
                     hash: PasswordHash(hash),
                 },
             );
@@ -173,14 +179,22 @@ impl AuthStore {
     }
 
     /// Add or update a user. Returns the prior record if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::ZeroTenant` for tenant id zero, the anonymous
+    /// owner of every stored key; nothing is stored.
     pub fn upsert(
         &mut self,
         user: impl Into<String>,
         tenant: TenantId,
         hash: PasswordHash,
-    ) -> Option<AuthRecord> {
-        self.by_user
-            .insert(user.into(), AuthRecord { tenant, hash })
+    ) -> Result<Option<AuthRecord>, StoreError> {
+        let user = user.into();
+        if tenant.is_zero() {
+            return Err(StoreError::ZeroTenant(user));
+        }
+        Ok(self.by_user.insert(user, AuthRecord { tenant, hash }))
     }
 
     /// Insert a user, refusing to overwrite an existing one.
@@ -195,6 +209,9 @@ impl AuthStore {
         hash: PasswordHash,
     ) -> Result<(), StoreError> {
         let user = user.into();
+        if tenant.is_zero() {
+            return Err(StoreError::ZeroTenant(user));
+        }
         if self.by_user.contains_key(&user) {
             return Err(StoreError::DuplicateUser(user));
         }
@@ -363,6 +380,34 @@ mod tests {
         assert!(s.is_empty());
     }
 
+    /// The file of one user whose tenant id is zero: the API writes none, so
+    /// the bytes are patched - the id, then the record's crc.
+    pub(crate) fn file_with_a_zero_tenant(path: &std::path::Path) {
+        let mut s = AuthStore::open(path).unwrap();
+        s.upsert("z", TenantId::from_name("x"), mk_hash(b"pw")).unwrap();
+        s.save().unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[20..36].fill(0);
+        let crc = crc32c::crc32c(&bytes[20..]);
+        bytes[16..20].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// No tenant id is zero: zero is the anonymous owner of every stored key
+    /// (`skeg_core::keyspace`). Neither insert nor upsert takes it, and a file
+    /// naming it is refused when read.
+    #[test]
+    fn a_zero_tenant_id_is_refused_on_insert_upsert_and_when_the_file_is_read() {
+        let d = tempdir().unwrap();
+        let path = d.path().join("auth.kdb");
+        let mut s = AuthStore::open(&path).unwrap();
+        assert!(matches!(s.insert("z", TenantId::ZERO, mk_hash(b"pw")), Err(StoreError::ZeroTenant(u)) if u == "z"));
+        assert!(matches!(s.upsert("z", TenantId::ZERO, mk_hash(b"pw")), Err(StoreError::ZeroTenant(u)) if u == "z"));
+        assert!(s.get("z").is_none(), "a refused upsert stored the user");
+        file_with_a_zero_tenant(&path);
+        assert!(matches!(AuthStore::open(&path), Err(StoreError::ZeroTenant(u)) if u == "z"));
+    }
+
     #[test]
     fn upsert_save_reopen_roundtrip() {
         let d = tempdir().unwrap();
@@ -370,7 +415,7 @@ mod tests {
         let alice = TenantId::from_name("alice");
         {
             let mut s = AuthStore::open(&path).unwrap();
-            s.upsert("alice", alice, mk_hash(b"hunter2"));
+            s.upsert("alice", alice, mk_hash(b"hunter2")).unwrap();
             s.save().unwrap();
         }
         let s2 = AuthStore::open(&path).unwrap();
@@ -385,7 +430,7 @@ mod tests {
         let d = tempdir().unwrap();
         let path = d.path().join("auth.kdb");
         let mut s = AuthStore::open(&path).unwrap();
-        s.upsert("alice", TenantId::from_name("alice"), mk_hash(b"hunter2"));
+        s.upsert("alice", TenantId::from_name("alice"), mk_hash(b"hunter2")).unwrap();
         s.save().unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(
@@ -416,7 +461,7 @@ mod tests {
             path: PathBuf::from("/tmp/skeg_auth_unused.kdb"),
             by_user: HashMap::new(),
         };
-        s.upsert("alice", alice, mk_hash(b"hunter2"));
+        s.upsert("alice", alice, mk_hash(b"hunter2")).unwrap();
         let decoy = mk_hash(b"decoy-not-used");
         let t = s.verify_login("alice", b"hunter2", &decoy).unwrap();
         assert_eq!(t, alice);
@@ -429,7 +474,7 @@ mod tests {
             path: PathBuf::from("/tmp/skeg_auth_unused.kdb"),
             by_user: HashMap::new(),
         };
-        s.upsert("alice", alice, mk_hash(b"hunter2"));
+        s.upsert("alice", alice, mk_hash(b"hunter2")).unwrap();
         let decoy = mk_hash(b"decoy-not-used");
         let e = s.verify_login("alice", b"wrong", &decoy).unwrap_err();
         assert!(matches!(e, PasswordError::VerifyFailed));
@@ -452,7 +497,7 @@ mod tests {
         let path = d.path().join("auth.kdb");
         {
             let mut s = AuthStore::open(&path).unwrap();
-            s.upsert("alice", TenantId::from_name("alice"), mk_hash(b"x"));
+            s.upsert("alice", TenantId::from_name("alice"), mk_hash(b"x")).unwrap();
             s.save().unwrap();
         }
         // Flip a byte inside the record body (after header) to corrupt CRC.
