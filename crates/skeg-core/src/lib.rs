@@ -190,6 +190,7 @@ pub(crate) mod dir_lock_retry;
 pub mod failpoint;
 pub mod group_commit;
 pub mod index;
+pub mod keyspace;
 pub mod record;
 pub mod segment;
 mod segment_lookup;
