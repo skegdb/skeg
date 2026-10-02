@@ -53,6 +53,34 @@ pub(crate) struct SourceContent {
     pub routed: Vec<RoutedCarried>,
 }
 
+/// Whose the old layout's long keys are. The old layout stored an
+/// anonymous key raw and a tenant's as `T ‖ k`: a key of sixteen bytes or
+/// more whose first sixteen are not zero is either, and nothing in the store
+/// says which. The operator's declaration does, for the whole store; without
+/// one, such a key leaves the conversion incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixedKeys {
+    Undeclared,
+    /// Each is the key, after its prefix, of the tenant the prefix names.
+    Tenant,
+    /// Each is the anonymous subject's, whole.
+    Anonymous,
+}
+
+/// A source key's destination in the owner-prefixed key space, or `None`
+/// when only a declaration can say. A key shorter than an owner, or whose
+/// first sixteen bytes are zero, is the anonymous subject's and kept whole -
+/// the zeros are part of it, never taken for its owner.
+fn destination_key(key: &[u8], prefixed: PrefixedKeys) -> Option<Vec<u8>> {
+    use skeg_core::keyspace::{OWNER_LEN, stored};
+    let anonymous = key.len() < OWNER_LEN || key[..OWNER_LEN] == [0u8; OWNER_LEN];
+    match (anonymous, prefixed) {
+        (true, _) | (false, PrefixedKeys::Anonymous) => Some(stored(0, key)),
+        (false, PrefixedKeys::Tenant) => Some(key.to_vec()),
+        (false, PrefixedKeys::Undeclared) => None,
+    }
+}
+
 /// What was carried, once verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Carried {
@@ -66,6 +94,8 @@ pub struct Carried {
     pub reserved_kv: usize,
     /// Indexes the source routed, now placed by hash.
     pub routed: Vec<RoutedCarried>,
+    /// The declaration the conversion ran under, and how many keys it decided.
+    pub prefixed: (PrefixedKeys, usize),
 }
 
 /// A routed index of the source, carried to a destination placed by hash.
@@ -327,7 +357,12 @@ fn storage(what: &str, e: ShardError) -> io::Error {
 }
 
 /// Write `content` into the destination, which is marked `CONVERTING`.
-pub(crate) async fn write(dest: &Destination, n: usize, content: &SourceContent) -> io::Result<()> {
+pub(crate) async fn write(
+    dest: &Destination,
+    n: usize,
+    content: &SourceContent,
+    kv: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> io::Result<()> {
     let s = ShardSet::open_for_conversion(dest.path(), n, false)?;
     let result = async {
         // The records first: an index created after them certifies its blob
@@ -335,7 +370,7 @@ pub(crate) async fn write(dest: &Destination, n: usize, content: &SourceContent)
         // taken for the engine's.
         // Concurrently: each write is durable, and the group committer folds
         // the ones in flight into one sync instead of one sync per record.
-        let written: Vec<_> = stream::iter(&content.kv)
+        let written: Vec<_> = stream::iter(kv)
             .map(|(key, value)| s.set_converted(key, value))
             .buffer_unordered(256)
             .collect()
@@ -372,14 +407,19 @@ pub(crate) async fn write(dest: &Destination, n: usize, content: &SourceContent)
 /// source holds: every row by bits, every payload, every KV record, and
 /// nothing else - each key the destination holds is a carried record or the
 /// payload blob of a carried row.
-pub(crate) async fn verify(dest: &Destination, n: usize, content: &SourceContent) -> io::Result<Vec<String>> {
+pub(crate) async fn verify(
+    dest: &Destination,
+    n: usize,
+    content: &SourceContent,
+    kv: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> io::Result<Vec<String>> {
     let s = ShardSet::open_for_conversion(dest.path(), n, true)?;
-    let result = verify_open(&s, content).await;
+    let result = verify_open(&s, content, kv).await;
     s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
     result
 }
 
-async fn verify_open(s: &ShardSet, content: &SourceContent) -> io::Result<Vec<String>> {
+async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>) -> io::Result<Vec<String>> {
     let mut wrong = Vec::new();
     for (name, ix) in &content.indexes {
         for (id, v) in &ix.rows {
@@ -390,7 +430,7 @@ async fn verify_open(s: &ShardSet, content: &SourceContent) -> io::Result<Vec<St
         }
     }
     let shards = s.contents().await.map_err(|e| storage("listing the destination", e))?;
-    let mut expected_keys: BTreeSet<Vec<u8>> = content.kv.keys().cloned().collect();
+    let mut expected_keys: BTreeSet<Vec<u8>> = kv.keys().cloned().collect();
     let mut held_rows: BTreeMap<String, BTreeMap<u64, Option<Bytes>>> = BTreeMap::new();
     let mut held_keys = BTreeSet::new();
     let n = shards.len();
@@ -405,13 +445,22 @@ async fn verify_open(s: &ShardSet, content: &SourceContent) -> io::Result<Vec<St
                 }
                 rows.insert(*id, payload.clone());
                 if payload.is_some() {
-                    expected_keys.insert(crate::shard::payload_blob_key(
+                    let key = crate::shard::payload_blob_key(
                         index_tenant(&ix.name).unwrap_or(0),
                         crate::shard::IndexGeneration::new(ix.generation),
                         &ix.name,
                         *id,
                         *version,
-                    ));
+                    );
+                    // One key, two writes: whichever came last is what the
+                    // destination holds. Refused by name, never settled.
+                    if kv.contains_key(&key) {
+                        wrong.push(format!(
+                            "a KV record and the payload of row {id} of {} have one destination key",
+                            ix.name
+                        ));
+                    }
+                    expected_keys.insert(key);
                 }
             }
         }
@@ -437,7 +486,7 @@ async fn verify_open(s: &ShardSet, content: &SourceContent) -> io::Result<Vec<St
     for key in held_keys.symmetric_difference(&expected_keys) {
         wrong.push(format!("a key {} the source does not account for", if held_keys.contains(key) { "held" } else { "missing" }));
     }
-    for (key, value) in &content.kv {
+    for (key, value) in kv {
         let back = s.get(key).await.map_err(|e| storage("reading a KV record back", e))?;
         if back.as_deref() != Some(value.as_slice()) {
             wrong.push("a KV record reads back different".to_owned());
@@ -498,7 +547,24 @@ pub(crate) fn report_text(c: &Carried, source_listing_sha256: &[u8; 32]) -> Stri
         c.payloads,
         c.kv,
         c.reserved_kv
-    ) + &routed_lines(c)
+    ) + &prefixed_line(c)
+        + &routed_lines(c)
+}
+
+/// The keys only the operator's declaration decided.
+fn prefixed_line(c: &Carried) -> String {
+    match c.prefixed {
+        (_, 0) => "keys decided by a declaration 0 (none needed one)\n".to_owned(),
+        (PrefixedKeys::Tenant, n) => format!(
+            "keys decided by a declaration {n}: declared the tenant's their prefix names \
+             (--declare-prefixed-keys tenant)\n"
+        ),
+        (PrefixedKeys::Anonymous, n) => format!(
+            "keys decided by a declaration {n}: declared the anonymous subject's, whole \
+             (--declare-prefixed-keys anonymous)\n"
+        ),
+        (PrefixedKeys::Undeclared, n) => format!("keys decided by a declaration {n}\n"),
+    }
 }
 
 /// What changed for an index the source routed.
@@ -516,16 +582,52 @@ fn routed_lines(c: &Carried) -> String {
         .collect()
 }
 
+/// Records by destination key, and how many only the declaration decided.
+type DestinationKv = (BTreeMap<Vec<u8>, Vec<u8>>, usize);
+
+/// Every record's destination key, before anything is written, and how many
+/// only the declaration decided; or why not every one can be decided.
+pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) -> Result<DestinationKv, Vec<String>> {
+    let mut kv = BTreeMap::new();
+    let (mut undeclared, mut declared) = (Vec::new(), 0usize);
+    for (key, value) in &content.kv {
+        match destination_key(key, prefixed) {
+            Some(to) => {
+                declared += usize::from(destination_key(key, PrefixedKeys::Undeclared).is_none());
+                if kv.insert(to, value.clone()).is_some() {
+                    return Err(vec![format!("two records have one destination key ({})", hex(key))]);
+                }
+            }
+            None => undeclared.push(key),
+        }
+    }
+    if !undeclared.is_empty() {
+        return Err(vec![format!(
+            "{} key{} of sixteen bytes or more begin with a non-zero prefix (first: {}): the old layout does \
+             not say whether each is an anonymous key or a tenant's; declare it with \
+             --declare-prefixed-keys tenant|anonymous",
+            undeclared.len(),
+            if undeclared.len() == 1 { "" } else { "s" },
+            hex(undeclared[0])
+        )]);
+    }
+    Ok((kv, declared))
+}
+
 /// Read, write, verify. Damage, ambiguity or a destination that does not read
 /// back as the source is INCOMPLETE; an I/O failure is an error.
-pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination) -> io::Result<Converted> {
+pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: PrefixedKeys) -> io::Result<Converted> {
     let n = locks.shards().len();
     let content = match read_source(locks).await? {
         Ok(c) => c,
         Err(undecided) => return Ok(Converted::Incomplete(undecided)),
     };
-    write(dest, n, &content).await?;
-    let wrong = verify(dest, n, &content).await?;
+    let (kv, declared) = match destination_kv(&content, prefixed) {
+        Ok(d) => d,
+        Err(why) => return Ok(Converted::Incomplete(why)),
+    };
+    write(dest, n, &content, &kv).await?;
+    let wrong = verify(dest, n, &content, &kv).await?;
     if !wrong.is_empty() {
         return Ok(Converted::Incomplete(wrong));
     }
@@ -533,9 +635,10 @@ pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination) -> io::Resu
         indexes: content.indexes.len(),
         rows: content.indexes.values().map(|ix| ix.rows.len()).sum(),
         payloads: content.payloads.len(),
-        kv: content.kv.len(),
-        reserved_kv: content.kv.keys().filter(|k| crate::shard::is_reserved_key(k)).count(),
+        kv: kv.len(),
+        reserved_kv: kv.keys().filter(|k| crate::shard::is_reserved_key(k)).count(),
         routed: content.routed.clone(),
+        prefixed: (prefixed, declared),
     }))
 }
 
@@ -550,3 +653,7 @@ mod routed_tests;
 #[cfg(test)]
 #[path = "tenant_tests.rs"]
 mod tenant_tests;
+
+#[cfg(test)]
+#[path = "keyspace_tests.rs"]
+mod keyspace_tests;

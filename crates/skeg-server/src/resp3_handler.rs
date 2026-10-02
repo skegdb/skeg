@@ -182,12 +182,10 @@ fn scope_vindex_or_reject(tenant: TenantId, raw_name: &str) -> Result<String, Fr
     Ok(scoped_vindex_name(tenant, raw_name))
 }
 
-/// Bytes that have been confirmed to carry the tenant scope (or to be
-/// part of the anonymous `ZERO` namespace). Constructed only via
-/// `scope_key`; every shard call site goes through `.as_bytes()`, so
-/// a future refactor that forgets the prefix step would fail to type-
-/// check rather than silently leak data between tenants. This is the
-/// defense-in-depth wrapper for multi-tenancy phase 1.
+/// A key in its stored form: `owner(16) ‖ key`, the owner the connection's
+/// tenant, sixteen zero bytes for the anonymous one (`skeg_core::keyspace`).
+/// Constructed only via `scope_key`; every shard call site goes through
+/// `.as_bytes()`, so a path that forgets the owner does not type-check.
 #[derive(Debug, Clone)]
 struct ScopedKey {
     bytes: Bytes,
@@ -199,78 +197,17 @@ impl ScopedKey {
         &self.bytes
     }
 
-    /// The owning tenant id as a `u128`, for per-tenant cache accounting. `0`
-    /// for the unscoped (anonymous) default, matching `VLog`'s tenant 0 path.
+    /// The owning tenant id as a `u128`, for per-tenant cache accounting: the
+    /// same owner the key's first sixteen bytes name, `0` for the anonymous.
     fn accounting_tenant(&self) -> u128 {
         tenant_u128(self.tenant)
     }
-
-    /// Cheap runtime check the prefix invariant still holds. Called at
-    /// shard call sites; cost is a single byte-slice compare per op.
-    fn assert_invariant(&self) {
-        if !self.tenant.is_zero() {
-            debug_assert!(
-                self.bytes.len() >= TenantId::LEN
-                    && &self.bytes[..TenantId::LEN] == self.tenant.as_bytes(),
-                "ScopedKey invariant violated for tenant={}: byte prefix \
-                 does not match the tenant id. Bug in scope_key \
-                 or someone built a ScopedKey by hand.",
-                self.tenant,
-            );
-        }
-    }
 }
 
-/// Prefix `key` with the tenant id when the connection is non-anonymous.
-/// Returns the original key bytes when `tenant` is `ZERO`, so single-tenant
-/// traffic keeps byte-identical wire and disk semantics.
+/// The stored form of `key` for `tenant`. The owner is in the key, whatever
+/// tenants are bound: the anonymous subject's `T ‖ k` is never T's `k`.
 fn scope_key(tenant: TenantId, key: &Bytes) -> ScopedKey {
-    let bytes = if tenant.is_zero() {
-        key.clone()
-    } else {
-        let mut v = Vec::with_capacity(TenantId::LEN + key.len());
-        v.extend_from_slice(tenant.as_bytes());
-        v.extend_from_slice(key);
-        Bytes::from(v)
-    };
-    let k = ScopedKey { bytes, tenant };
-    k.assert_invariant();
-    k
-}
-
-/// Reject an anonymous (ZERO) request whose key begins with bytes that
-/// match a real bound tenant id. Without this check an anon client could
-/// craft `<tenant_id 16B><target_key>` to read or overwrite an
-/// authenticated tenant's scoped key (TenantId::from_name is a public
-/// non-secret hash). Single-tenant deployments (`tenant_backend == None`)
-/// skip the check, so byte-layout stays identical to the pre-tenancy
-/// path.
-fn anon_key_collides_with_tenant(
-    tenant: TenantId,
-    key: &[u8],
-    ctx: Option<&Arc<dyn TenantBackend>>,
-) -> bool {
-    if !tenant.is_zero() || key.len() < TenantId::LEN {
-        return false;
-    }
-    let Some(ctx) = ctx else {
-        return false;
-    };
-    let mut prefix = [0u8; TenantId::LEN];
-    prefix.copy_from_slice(&key[..TenantId::LEN]);
-    let candidate = TenantId::from_bytes(prefix);
-    if candidate.is_zero() {
-        return false;
-    }
-    ctx.has_tenant(candidate)
-}
-
-fn anon_forgery_error() -> Frame {
-    Frame::Error(
-        "ERR key prefix collides with a bound tenant id; \
-         authenticate with HELLO 2|3 AUTH to use scoped keys"
-            .into(),
-    )
+    ScopedKey { bytes: Bytes::from(skeg_core::keyspace::stored(tenant_u128(tenant), key)), tenant }
 }
 
 /// How much spare decoder capacity to reserve before the next socket read.
@@ -1389,7 +1326,6 @@ async fn dispatch_command(
                 std::slice::from_ref(&key),
                 shards,
                 *tenant,
-                tenant_backend,
                 read_admission,
             )
             .await
@@ -1398,10 +1334,10 @@ async fn dispatch_command(
         Command::Append { key, value } => {
             kv_append(&[key, value], shards, *tenant, tenant_backend).await
         }
-        Command::Del { keys } => kv_del(&keys, shards, *tenant, tenant_backend).await,
-        Command::Exists { keys } => kv_exists(&keys, shards, *tenant, tenant_backend).await,
+        Command::Del { keys } => kv_del(&keys, shards, *tenant).await,
+        Command::Exists { keys } => kv_exists(&keys, shards, *tenant).await,
         Command::Mget { keys } => {
-            kv_mget(&keys, shards, *tenant, tenant_backend, read_admission).await
+            kv_mget(&keys, shards, *tenant, read_admission).await
         }
         Command::Mset { pairs } => {
             let args: Vec<Bytes> = pairs.into_iter().flat_map(|(k, v)| [k, v]).collect();
@@ -1413,7 +1349,6 @@ async fn dispatch_command(
                 shards,
                 1,
                 *tenant,
-                tenant_backend,
             )
             .await
         }
@@ -1423,12 +1358,11 @@ async fn dispatch_command(
                 shards,
                 -1,
                 *tenant,
-                tenant_backend,
             )
             .await
         }
         Command::IncrBy { key, delta } => {
-            kv_incrby_apply(&key, delta, shards, *tenant, tenant_backend).await
+            kv_incrby_apply(&key, delta, shards, *tenant).await
         }
         Command::DecrBy { key, delta } => {
             // DECRBY semantics: subtract delta. Negating without underflow
@@ -1437,7 +1371,7 @@ async fn dispatch_command(
                 Some(v) => v,
                 None => return Frame::Error("ERR value out of range".into()),
             };
-            kv_incrby_apply(&key, signed, shards, *tenant, tenant_backend).await
+            kv_incrby_apply(&key, signed, shards, *tenant).await
         }
         Command::Select { db } => kv_select_db(db),
         Command::SkegStats => skeg_stats(shards).await,
@@ -3583,11 +3517,7 @@ async fn kv_incrby_apply(
     delta: i64,
     shards: &ShardSet,
     tenant: TenantId,
-    ctx: Option<&Arc<dyn TenantBackend>>,
 ) -> Frame {
-    if anon_key_collides_with_tenant(tenant, key, ctx) {
-        return anon_forgery_error();
-    }
     let k = scope_key(tenant, key);
     incr_apply(k.as_bytes(), delta, shards, k.accounting_tenant()).await
 }
@@ -3892,18 +3822,10 @@ async fn kv_get(
     args: &[Bytes],
     shards: &ShardSet,
     tenant: TenantId,
-    ctx: Option<&Arc<dyn TenantBackend>>,
     admission: Option<&mut ReadAdmission<'_>>,
 ) -> Frame {
     if args.len() != 1 {
         return Frame::Error("ERR wrong number of arguments for 'GET'".into());
-    }
-    // BEFORE the size probe, not after: the probe reaches the index with the
-    // scoped key, and an anonymous connection naming another tenant's scoped
-    // key would learn from a refusal-vs-null whether that key exists. The
-    // forgery check is what stops it, so it has to come first.
-    if anon_key_collides_with_tenant(tenant, &args[0], ctx) {
-        return anon_forgery_error();
     }
     match fetch_within_budget(args, shards, tenant, admission).await {
         Ok(mut values) => match values.pop().flatten() {
@@ -3922,9 +3844,6 @@ async fn kv_set(
 ) -> Frame {
     if args.len() != 2 {
         return Frame::Error("ERR wrong number of arguments for 'SET'".into());
-    }
-    if anon_key_collides_with_tenant(tenant, &args[0], ctx) {
-        return anon_forgery_error();
     }
     let k = scope_key(tenant, &args[0]);
     // Disk quota from the pluggable backend; `None` skips enforcement.
@@ -3951,9 +3870,6 @@ async fn kv_append(
     if args.len() != 2 {
         return Frame::Error("ERR wrong number of arguments for 'APPEND'".into());
     }
-    if anon_key_collides_with_tenant(tenant, &args[0], ctx) {
-        return anon_forgery_error();
-    }
     let k = scope_key(tenant, &args[0]);
     let disk_limit = ctx.and_then(|b| b.limits(tenant).max_disk_bytes);
     match shards
@@ -3971,15 +3887,9 @@ async fn kv_del(
     args: &[Bytes],
     shards: &ShardSet,
     tenant: TenantId,
-    ctx: Option<&Arc<dyn TenantBackend>>,
 ) -> Frame {
     if args.is_empty() {
         return Frame::Error("ERR wrong number of arguments for 'DEL'".into());
-    }
-    for key in args {
-        if anon_key_collides_with_tenant(tenant, key, ctx) {
-            return anon_forgery_error();
-        }
     }
     // Every key before the first delete: a reserved one refuses them all.
     if args.iter().any(|key| crate::shard::is_reserved_key(scope_key(tenant, key).as_bytes())) {
@@ -4001,15 +3911,9 @@ async fn kv_exists(
     args: &[Bytes],
     shards: &ShardSet,
     tenant: TenantId,
-    ctx: Option<&Arc<dyn TenantBackend>>,
 ) -> Frame {
     if args.is_empty() {
         return Frame::Error("ERR wrong number of arguments for 'EXISTS'".into());
-    }
-    for key in args {
-        if anon_key_collides_with_tenant(tenant, key, ctx) {
-            return anon_forgery_error();
-        }
     }
     // Counted from the index, not from the values. `EXISTS k1 ... kn` used
     // to fetch every value in full and then throw them away - the same
@@ -4035,17 +3939,10 @@ async fn kv_mget(
     args: &[Bytes],
     shards: &ShardSet,
     tenant: TenantId,
-    ctx: Option<&Arc<dyn TenantBackend>>,
     admission: Option<&mut ReadAdmission<'_>>,
 ) -> Frame {
     if args.is_empty() {
         return Frame::Error("ERR wrong number of arguments for 'MGET'".into());
-    }
-    // Every key, before any of them is looked up: see `kv_get`.
-    for key in args {
-        if anon_key_collides_with_tenant(tenant, key, ctx) {
-            return anon_forgery_error();
-        }
     }
     match fetch_within_budget(args, shards, tenant, admission).await {
         Ok(values) => Frame::Array(
@@ -4066,11 +3963,6 @@ async fn kv_mset(
 ) -> Frame {
     if args.is_empty() || args.len() % 2 != 0 {
         return Frame::Error("ERR wrong number of arguments for 'MSET'".into());
-    }
-    for chunk in args.chunks(2) {
-        if anon_key_collides_with_tenant(tenant, &chunk[0], ctx) {
-            return anon_forgery_error();
-        }
     }
     // Scope every key up front (the owned keys back the borrows below), then
     // hand the whole set to `mset`, which writes ONE atomic batch - and
@@ -4105,13 +3997,9 @@ async fn kv_incr_by(
     shards: &ShardSet,
     sign: i64,
     tenant: TenantId,
-    ctx: Option<&Arc<dyn TenantBackend>>,
 ) -> Frame {
     if args.len() != 1 {
         return Frame::Error("ERR wrong number of arguments for 'INCR/DECR'".into());
-    }
-    if anon_key_collides_with_tenant(tenant, &args[0], ctx) {
-        return anon_forgery_error();
     }
     let k = scope_key(tenant, &args[0]);
     incr_apply(k.as_bytes(), sign, shards, k.accounting_tenant()).await
@@ -4138,6 +4026,10 @@ async fn incr_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: u128) ->
         Err(e) => shard_error(&e, TenantId::ZERO),
     }
 }
+
+#[cfg(test)]
+#[path = "resp3_keyspace_tests.rs"]
+mod keyspace_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6386,7 +6278,6 @@ mod tests {
             &shards,
             TenantId::ZERO,
             None,
-            None,
         )
         .await;
         match resp {
@@ -6412,7 +6303,7 @@ mod tests {
         .await;
         assert!(matches!(resp, Frame::Simple(ref s) if s == "OK"));
         for (k, v) in [("a", "1"), ("b", "2"), ("c", "3")] {
-            let r = kv_get(&args(&[k]), &shards, TenantId::ZERO, None, None).await;
+            let r = kv_get(&args(&[k]), &shards, TenantId::ZERO, None).await;
             assert!(matches!(r, Frame::Bulk(ref b) if &b[..] == v.as_bytes()));
         }
     }
@@ -6430,15 +6321,11 @@ mod tests {
     async fn a_thousand_refused_msets_move_the_counter_not_the_log() {
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 4).unwrap();
-        // Two keys that route apart, found rather than hard-coded.
-        let a = (0u32..10_000)
-            .map(|i| format!("lga{i}"))
-            .find(|k| crate::shard::shard_for(k.as_bytes(), 4) == 0)
-            .expect("a key on shard 0");
-        let b = (0u32..10_000)
-            .map(|i| format!("lgb{i}"))
-            .find(|k| crate::shard::shard_for(k.as_bytes(), 4) == 1)
-            .expect("a key on shard 1");
+        // Two keys that route apart, found rather than hard-coded: by their
+        // stored form, which is what routes.
+        let on = |k: &str| crate::shard::shard_for(&skeg_core::keyspace::stored(0, k.as_bytes()), 4);
+        let a = (0u32..10_000).map(|i| format!("lga{i}")).find(|k| on(k) == 0).expect("a key on shard 0");
+        let b = (0u32..10_000).map(|i| format!("lgb{i}")).find(|k| on(k) == 1).expect("a key on shard 1");
 
         let (counts, _guard) = crate::admission::capture::counting();
         let before = skeg_telemetry::counter_value(skeg_telemetry::Counter::CrossSlotRefused);
@@ -6649,17 +6536,17 @@ mod tests {
         let r = kv_append(&args(&["doc", "cde"]), &shards, TenantId::ZERO, None).await;
         assert!(matches!(r, Frame::Integer(5)), "new length after append");
 
-        let g = kv_get(&args(&["doc"]), &shards, TenantId::ZERO, None, None).await;
+        let g = kv_get(&args(&["doc"]), &shards, TenantId::ZERO, None).await;
         assert!(matches!(g, Frame::Bulk(ref b) if &b[..] == b"abcde"));
     }
 
     #[tokio::test]
     async fn incr_starts_at_one_for_missing_key() {
         let (_dir, shards) = fresh_shards().await;
-        let resp = kv_incr_by(&args(&["counter"]), &shards, 1, TenantId::ZERO, None).await;
+        let resp = kv_incr_by(&args(&["counter"]), &shards, 1, TenantId::ZERO).await;
         assert!(matches!(resp, Frame::Integer(1)));
         // Stored as a UTF-8 integer, GET-readable.
-        let g = kv_get(&args(&["counter"]), &shards, TenantId::ZERO, None, None).await;
+        let g = kv_get(&args(&["counter"]), &shards, TenantId::ZERO, None).await;
         assert!(matches!(g, Frame::Bulk(ref b) if &b[..] == b"1"));
     }
 
@@ -6667,9 +6554,9 @@ mod tests {
     async fn incr_decr_round_trip() {
         let (_dir, shards) = fresh_shards().await;
         for _ in 0..5 {
-            let _ = kv_incr_by(&args(&["c"]), &shards, 1, TenantId::ZERO, None).await;
+            let _ = kv_incr_by(&args(&["c"]), &shards, 1, TenantId::ZERO).await;
         }
-        let r = kv_incr_by(&args(&["c"]), &shards, -1, TenantId::ZERO, None).await;
+        let r = kv_incr_by(&args(&["c"]), &shards, -1, TenantId::ZERO).await;
         assert!(matches!(r, Frame::Integer(4)));
     }
 
@@ -6677,9 +6564,9 @@ mod tests {
     async fn incrby_applies_signed_delta() {
         let (_dir, shards) = fresh_shards().await;
         let key = Bytes::from_static(b"c");
-        let r = kv_incrby_apply(&key, 42, &shards, TenantId::ZERO, None).await;
+        let r = kv_incrby_apply(&key, 42, &shards, TenantId::ZERO).await;
         assert!(matches!(r, Frame::Integer(42)));
-        let r = kv_incrby_apply(&key, -10, &shards, TenantId::ZERO, None).await;
+        let r = kv_incrby_apply(&key, -10, &shards, TenantId::ZERO).await;
         assert!(matches!(r, Frame::Integer(32)));
     }
 
@@ -6693,7 +6580,7 @@ mod tests {
             None,
         )
         .await;
-        let r = kv_incr_by(&args(&["bad"]), &shards, 1, TenantId::ZERO, None).await;
+        let r = kv_incr_by(&args(&["bad"]), &shards, 1, TenantId::ZERO).await;
         assert!(matches!(r, Frame::Error(ref e) if e.contains("not an integer")));
     }
 
@@ -6702,7 +6589,7 @@ mod tests {
         let (_dir, shards) = fresh_shards().await;
         let max = i64::MAX.to_string();
         let _ = kv_set(&args(&["big", &max]), &shards, TenantId::ZERO, None).await;
-        let r = kv_incr_by(&args(&["big"]), &shards, 1, TenantId::ZERO, None).await;
+        let r = kv_incr_by(&args(&["big"]), &shards, 1, TenantId::ZERO).await;
         assert!(matches!(r, Frame::Error(ref e) if e.contains("overflow")));
     }
 
@@ -6770,14 +6657,14 @@ mod tests {
         let _ = kv_set(&args(&["k", "alice-value"]), &shards, alice, None).await;
         let _ = kv_set(&args(&["k", "bob-value"]), &shards, bob, None).await;
 
-        let r_alice = kv_get(&args(&["k"]), &shards, alice, None, None).await;
+        let r_alice = kv_get(&args(&["k"]), &shards, alice, None).await;
         assert!(matches!(r_alice, Frame::Bulk(ref b) if &b[..] == b"alice-value"));
-        let r_bob = kv_get(&args(&["k"]), &shards, bob, None, None).await;
+        let r_bob = kv_get(&args(&["k"]), &shards, bob, None).await;
         assert!(matches!(r_bob, Frame::Bulk(ref b) if &b[..] == b"bob-value"));
 
         // And the anonymous (ZERO) view must not see either: ZERO writes
         // are unprefixed and the scoped writes carry a non-zero prefix.
-        let r_anon = kv_get(&args(&["k"]), &shards, TenantId::ZERO, None, None).await;
+        let r_anon = kv_get(&args(&["k"]), &shards, TenantId::ZERO, None).await;
         assert!(matches!(r_anon, Frame::Null));
     }
 
@@ -6790,11 +6677,11 @@ mod tests {
         let _ = kv_set(&args(&["k", "bv"]), &shards, bob, None).await;
 
         // Alice deletes her own "k"; Bob's "k" must survive.
-        let d = kv_del(&args(&["k"]), &shards, alice, None).await;
+        let d = kv_del(&args(&["k"]), &shards, alice).await;
         assert!(matches!(d, Frame::Integer(1)));
-        let r_bob = kv_get(&args(&["k"]), &shards, bob, None, None).await;
+        let r_bob = kv_get(&args(&["k"]), &shards, bob, None).await;
         assert!(matches!(r_bob, Frame::Bulk(ref b) if &b[..] == b"bv"));
-        let r_alice = kv_get(&args(&["k"]), &shards, alice, None, None).await;
+        let r_alice = kv_get(&args(&["k"]), &shards, alice, None).await;
         assert!(matches!(r_alice, Frame::Null));
     }
 
@@ -6807,14 +6694,14 @@ mod tests {
         let bob = tid_from_name("bob");
 
         for _ in 0..3 {
-            let _ = kv_incr_by(&args(&["hits"]), &shards, 1, alice, None).await;
+            let _ = kv_incr_by(&args(&["hits"]), &shards, 1, alice).await;
         }
         for _ in 0..5 {
-            let _ = kv_incr_by(&args(&["hits"]), &shards, 1, bob, None).await;
+            let _ = kv_incr_by(&args(&["hits"]), &shards, 1, bob).await;
         }
-        let r = kv_get(&args(&["hits"]), &shards, alice, None, None).await;
+        let r = kv_get(&args(&["hits"]), &shards, alice, None).await;
         assert!(matches!(r, Frame::Bulk(ref b) if &b[..] == b"3"));
-        let r = kv_get(&args(&["hits"]), &shards, bob, None, None).await;
+        let r = kv_get(&args(&["hits"]), &shards, bob, None).await;
         assert!(matches!(r, Frame::Bulk(ref b) if &b[..] == b"5"));
     }
 
@@ -9234,21 +9121,22 @@ mod tests {
     }
 
     /// A DEL naming a reserved key among plain ones deletes none of them: the
-    /// refusal comes before the first delete.
+    /// refusal comes before the first delete. A user key that begins with a
+    /// payload marker is reserved: stored under its owner, it is that
+    /// owner's blob key.
     #[tokio::test]
     async fn a_del_naming_a_reserved_key_deletes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.set(b"a", b"1", DEFAULT_DURABILITY).await.unwrap();
-        shards.set(b"b", b"2", DEFAULT_DURABILITY).await.unwrap();
-        let mut reserved = vec![0u8; 16];
-        reserved.extend_from_slice(b"\0vpdocs");
+        let _ = kv_set(&args(&["a", "1"]), &shards, TenantId::ZERO, None).await;
+        let _ = kv_set(&args(&["b", "2"]), &shards, TenantId::ZERO, None).await;
+        let mut reserved = b"\0vpdocs".to_vec();
         reserved.extend_from_slice(&7u64.to_le_bytes());
         let keys = [Bytes::from_static(b"a"), Bytes::from(reserved), Bytes::from_static(b"b")];
-        let f = kv_del(&keys, &shards, TenantId::ZERO, None).await;
+        let f = kv_del(&keys, &shards, TenantId::ZERO).await;
         assert!(matches!(&f, Frame::Error(e) if e.contains("reserved")), "{f:?}");
-        assert_eq!(shards.get(b"a").await.unwrap().as_deref(), Some(&b"1"[..]));
-        assert_eq!(shards.get(b"b").await.unwrap().as_deref(), Some(&b"2"[..]));
+        assert!(matches!(kv_get(&args(&["a"]), &shards, TenantId::ZERO, None).await, Frame::Bulk(ref v) if &v[..] == b"1"));
+        assert!(matches!(kv_get(&args(&["b"]), &shards, TenantId::ZERO, None).await, Frame::Bulk(ref v) if &v[..] == b"2"));
         shards.shutdown().await.unwrap();
     }
 }

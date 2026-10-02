@@ -34,8 +34,12 @@ const FORMAT_VERSION: u32 = 1;
 /// Fixed: 40 bytes of body plus a 4-byte checksum over exactly those 40.
 const BODY_LEN: usize = 40;
 pub(crate) const ENCODED_LEN: usize = BODY_LEN + 4;
-/// No flags are defined yet. Any bit set is a store this build cannot honour.
-const KNOWN_FLAGS: u64 = 0;
+/// The store's keys are owner-prefixed (`skeg_core::keyspace`): every user
+/// key is `owner(16) ‖ key`, the anonymous owner zero. A store without it was
+/// written with the anonymous keys raw, and is never reread under the prefix.
+pub const KEYSPACE_OWNER_PREFIX: u64 = 1;
+/// Any other bit set is a store this build cannot honour.
+const KNOWN_FLAGS: u64 = KEYSPACE_OWNER_PREFIX;
 
 /// The largest shard count this build will act on.
 ///
@@ -74,6 +78,14 @@ pub enum OpenMode {
 
 fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn old_key_space(what: &str) -> io::Error {
+    invalid(format!(
+        "{what} was written before the owner-prefixed key space: its anonymous keys \
+         are stored raw, and this build does not open it for writing; convert it \
+         offline into a new store (skeg convert)"
+    ))
 }
 
 /// A shard count that has been checked: non-zero, and within [`MAX_SHARDS`].
@@ -118,6 +130,12 @@ impl LayoutManifest {
         self.shard_count
     }
 
+    /// Whether the store's keys are owner-prefixed. `false` for a store
+    /// written before the flag, which no writable open accepts.
+    pub fn owner_prefixed_keys(&self) -> bool {
+        self.feature_flags & KEYSPACE_OWNER_PREFIX != 0
+    }
+
     pub fn store_uuid(&self) -> [u8; 16] {
         self.store_uuid
     }
@@ -141,6 +159,9 @@ impl LayoutManifest {
             Ok(bytes) => {
                 let m = Self::decode(&bytes, root)?;
                 m.check_directories(root, mode)?;
+                if matches!(mode, OpenMode::ReadWrite { .. }) && !m.owner_prefixed_keys() {
+                    return Err(old_key_space(&path.display().to_string()));
+                }
                 if let OpenMode::ReadWrite { requested_shards } = mode
                     && requested_shards != m.shard_count
                 {
@@ -191,7 +212,9 @@ impl LayoutManifest {
                                 requested_shards
                             )));
                         }
-                        found
+                        // Shards and no manifest: written before the
+                        // owner-prefixed key space. Converted, not adopted.
+                        return Err(old_key_space(&root.display().to_string()));
                     }
                     // An empty root is a new store, and only a new store.
                     Err(e) if e.kind() == io::ErrorKind::NotFound => requested_shards,
@@ -201,7 +224,7 @@ impl LayoutManifest {
                     format_version: FORMAT_VERSION,
                     shard_count,
                     store_uuid: fresh_uuid()?,
-                    feature_flags: 0,
+                    feature_flags: KEYSPACE_OWNER_PREFIX,
                 };
                 m.write_atomic(root)?;
                 Ok(m)

@@ -102,6 +102,13 @@ pub const LISTING_SECOND: &str = "SOURCE-LISTING.second";
 /// Run a conversion of `from` into `to`.
 #[must_use]
 pub fn run(from: &Path, to: &Path) -> Report {
+    run_with(from, to, copy::PrefixedKeys::Undeclared)
+}
+
+/// As [`run`], with the operator's declaration of whose the old layout's
+/// long keys are (see [`copy::PrefixedKeys`]).
+#[must_use]
+pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys) -> Report {
     let stop = |phase, why: String| Report {
         stopped: (phase, why),
         outcome: Outcome::Failed,
@@ -198,7 +205,7 @@ pub fn run(from: &Path, to: &Path) -> Report {
                 tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
-                    .and_then(|rt| rt.block_on(copy::convert(&locks, &destination)))
+                    .and_then(|rt| rt.block_on(copy::convert(&locks, &destination, prefixed)))
             })
             .join()
             .unwrap_or_else(|_| Err(std::io::Error::other("the conversion's thread panicked")))

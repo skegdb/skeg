@@ -52,6 +52,18 @@ fn key_on_shard(prefix: &str, shard: usize, n: usize) -> Vec<u8> {
     panic!("no key with prefix {prefix:?} routes to shard {shard} of {n}");
 }
 
+/// As `key_on_shard`, for a key a client sends anonymously over the wire:
+/// what routes is its stored form, owner zero.
+fn wire_key_on_shard(prefix: &str, shard: usize, n: usize) -> Vec<u8> {
+    for i in 0u32..100_000 {
+        let k = format!("{prefix}{i}").into_bytes();
+        if shard_for(&skeg_core::keyspace::stored(0, &k), n) == shard {
+            return k;
+        }
+    }
+    panic!("no wire key with prefix {prefix:?} routes to shard {shard} of {n}");
+}
+
 fn scoped(tenant: u128, raw: &[u8]) -> Vec<u8> {
     let mut k = tenant.to_le_bytes().to_vec();
     k.extend_from_slice(raw);
@@ -359,8 +371,8 @@ async fn the_resp3_wire_answers_a_cross_shard_mset_with_the_redis_crossslot_line
         let _ = server.run_resp3().await;
     });
 
-    let a = key_on_shard("wa", 0, N);
-    let b = key_on_shard("wb", 1, N);
+    let a = wire_key_on_shard("wa", 0, N);
+    let b = wire_key_on_shard("wb", 1, N);
 
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     send_command(&mut stream, &[b"MSET", &a, b"1", &b, b"2"]).await;
@@ -385,8 +397,8 @@ async fn the_resp3_wire_answers_a_cross_shard_mset_with_the_redis_crossslot_line
     );
 
     // A same-shard MSET on the same connection still works.
-    let c = key_on_shard("wc", 2, N);
-    let d = key_on_shard("wd", 2, N);
+    let c = wire_key_on_shard("wc", 2, N);
+    let d = wire_key_on_shard("wd", 2, N);
     send_command(&mut stream, &[b"MSET", &c, b"1", &d, b"2"]).await;
     assert_eq!(read_line(&mut stream).await, "+OK");
 }
@@ -395,19 +407,13 @@ async fn the_resp3_wire_answers_a_cross_shard_mset_with_the_redis_crossslot_line
 
 /// `conformance/validate.py` pins the server's shard count so the CROSSSLOT
 /// cases mean the same thing on every machine. The keys in those cases are
-/// literals, so this asserts what the literals rely on: with that many
-/// shards, one pair spans shards and the other does not.
+/// literals a client sends anonymously, so this asserts what the literals
+/// rely on, on their stored form: with that many shards, one pair spans
+/// shards and the other does not.
 #[test]
 fn the_conformance_case_keys_route_the_way_the_cases_assume() {
     const CONFORMANCE_SHARDS: usize = 4;
-    assert_ne!(
-        shard_for(b"cf:xs:1", CONFORMANCE_SHARDS),
-        shard_for(b"cf:xs:2", CONFORMANCE_SHARDS),
-        "kv.mset.crossslot sends these two and expects CROSSSLOT"
-    );
-    assert_eq!(
-        shard_for(b"cf:ss:1", CONFORMANCE_SHARDS),
-        shard_for(b"cf:ss:2", CONFORMANCE_SHARDS),
-        "kv.mset.same.slot sends these two and expects +OK"
-    );
+    let on = |k: &[u8]| shard_for(&skeg_core::keyspace::stored(0, k), CONFORMANCE_SHARDS);
+    assert_ne!(on(b"cf:xs:1"), on(b"cf:xs:2"), "kv.mset.crossslot sends these two and expects CROSSSLOT");
+    assert_eq!(on(b"cf:ss:1"), on(b"cf:ss:4"), "kv.mset.same.slot sends these two and expects +OK");
 }

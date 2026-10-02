@@ -482,7 +482,7 @@ async fn an_index_whose_files_cannot_be_read_is_refused_before_any_write() {
 async fn a_busy_shard_leaves_a_store_without_its_layout_untouched() {
     let d = TempDir::new().unwrap();
     made(d.path(), SHARDS, "docs").await;
-    // A store from before the layout manifest: a writable open migrates it.
+    // A store from before the layout manifest: a writable open refuses it.
     std::fs::remove_file(d.path().join("LAYOUT")).unwrap();
     let held = skeg_platform::DirLock::acquire_exclusive(&d.path().join("shard-1")).unwrap();
     let untouched = every_file(d.path());
@@ -493,9 +493,15 @@ async fn a_busy_shard_leaves_a_store_without_its_layout_untouched() {
     let changed = differences(&untouched, &every_file(d.path()));
     assert!(changed.is_empty(), "a refused open changed {changed:?}");
     // The refused open released the shards it had taken: once the other
-    // holder lets go, the store opens.
+    // holder lets go, the next open gets past the locks to the store's own
+    // refusal (the old key space), and still changes nothing.
     drop(held);
-    ShardSet::open(d.path(), SHARDS).unwrap().shutdown().await.unwrap();
+    let Err(e) = ShardSet::open(d.path(), SHARDS) else {
+        panic!("opened a store of the old key space for writing");
+    };
+    assert!(e.to_string().contains("key space"), "{e}");
+    let changed = differences(&untouched, &every_file(d.path()));
+    assert!(changed.is_empty(), "a refused open changed {changed:?}");
 }
 
 #[tokio::test]
@@ -706,8 +712,9 @@ async fn a_shard_without_its_registry_is_refused_before_any_write() {
 #[tokio::test]
 async fn a_shard_with_no_registry_and_no_index_opens() {
     let d = TempDir::new().unwrap();
+    ShardSet::open(d.path(), SHARDS).unwrap().shutdown().await.unwrap();
     for shard in 0..SHARDS {
-        std::fs::create_dir(d.path().join(format!("shard-{shard}"))).unwrap();
+        let _ = std::fs::remove_file(d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY));
     }
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     s.vindex_create("docs", DIM, 0, 1).await.unwrap();

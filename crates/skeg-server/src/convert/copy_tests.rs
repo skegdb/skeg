@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use super::*;
 use crate::convert::{create_destination, lock_source, test_store};
+use skeg_core::keyspace::stored;
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}"))
@@ -24,7 +25,7 @@ fn unhex(s: &str) -> Vec<u8> {
 async fn converted(data: &Path, out: &Path) -> Converted {
     let locks = lock_source(data).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    convert(&locks, &dest).await.unwrap()
+    convert(&locks, &dest, PrefixedKeys::Undeclared).await.unwrap()
 }
 
 /// The destination as the store serves it: rows by bits, payloads, GETs.
@@ -88,7 +89,7 @@ async fn a_store_written_by_072_is_carried_and_verified() {
         assert_eq!(served.row("docs", id).await, want.as_ref().map(|w| w.0.clone()), "row {id}");
         assert_eq!(payloads.get(&("docs".to_owned(), id)).cloned(), want.map(|w| Some(w.1)), "payload {id}");
     }
-    assert_eq!(served.s.get(b"plain-key").await.unwrap().as_deref(), Some(&b"plain-value"[..]));
+    assert_eq!(served.s.get(&stored(0, b"plain-key")).await.unwrap().as_deref(), Some(&b"plain-value"[..]));
     served.s.shutdown().await.unwrap();
 }
 
@@ -159,11 +160,20 @@ async fn a_store_with_a_known_history_is_carried_as_its_history_says() {
         for r in records.iter().filter(|r| r["served_by_get"] == true && r["ambiguous"] != true) {
             let key = unhex(r["key"].as_str().unwrap());
             let value = unhex(r["value"].as_str().unwrap());
-            assert_eq!(served.s.get(&key).await.unwrap().as_deref(), Some(value.as_slice()), "{store}: {}", r["key"]);
+            // A 0.7 store with no tenant: every key the anonymous subject's, whole.
+            assert_eq!(served.s.get(&stored(0, &key)).await.unwrap().as_deref(), Some(value.as_slice()), "{store}: {}", r["key"]);
             kv += 1;
         }
         assert_eq!(carried.kv, kv, "{store}");
-        assert!(carried.reserved_kv > 0, "{store}: blob-shaped records carried");
+        // Blob-shaped records were there and GET read them; the anonymous
+        // subject's whole keys now, none of them in the reserved window.
+        let blob_shaped = records
+            .iter()
+            .filter(|r| r["served_by_get"] == true && r["ambiguous"] != true)
+            .filter(|r| crate::shard::is_reserved_key(&unhex(r["key"].as_str().unwrap())))
+            .count();
+        assert!(blob_shaped > 0, "{store}: no blob-shaped record to carry");
+        assert_eq!(carried.reserved_kv, 0, "{store}: anonymous history in the reserved window");
         served.s.shutdown().await.unwrap();
     }
 }
@@ -175,11 +185,13 @@ async fn the_verification_catches_a_destination_that_is_not_the_source() {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     type Tamper = fn(&ShardSet) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
     let tampers: [(&str, Tamper); 7] = [
-        ("a key too many", |s| Box::pin(async move { s.set_converted(b"extra", b"x").await.unwrap() })),
+        ("a key too many", |s| Box::pin(async move { s.set_converted(&stored(0, b"extra"), b"x").await.unwrap() })),
         ("a row too many, without a payload", |s| {
             Box::pin(async move { s.vset("docs", 9_999, vec![1.0, 0.0, 0.0, 0.0], 0, None, None).await.unwrap() })
         }),
-        ("a KV value changed", |s| Box::pin(async move { s.set_converted(b"plain-key", b"other").await.unwrap() })),
+        ("a KV value changed", |s| {
+            Box::pin(async move { s.set_converted(&stored(0, b"plain-key"), b"other").await.unwrap() })
+        }),
         ("a row one ulp off", |s| {
             Box::pin(async move {
                 let (v, p) = history_072(100).unwrap();
@@ -220,12 +232,13 @@ async fn the_verification_catches_a_destination_that_is_not_the_source() {
             // tamper puts +0.0 back.
             content.indexes.get_mut("docs").unwrap().rows.get_mut(&101).unwrap()[3] = (-0.0f32).to_bits();
         }
-        write(&dest, 8, &content).await.unwrap();
-        assert!(verify(&dest, 8, &content).await.unwrap().is_empty(), "{what}: the untampered write");
+        let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+        write(&dest, 8, &content, &kv).await.unwrap();
+        assert!(verify(&dest, 8, &content, &kv).await.unwrap().is_empty(), "{what}: the untampered write");
         let s = ShardSet::open_for_conversion(&to, 8, false).unwrap();
         tamper(&s).await;
         s.shutdown().await.unwrap();
-        let wrong = verify(&dest, 8, &content).await.unwrap();
+        let wrong = verify(&dest, 8, &content, &kv).await.unwrap();
         assert!(!wrong.is_empty(), "{what}: not caught");
     }
 }
@@ -283,7 +296,7 @@ async fn imported_reserved_records_survive_the_destinations_opens() {
     for round in 0..2 {
         let s = ShardSet::open_for_conversion(&to, 8, false).unwrap();
         for (k, v) in &reserved {
-            assert_eq!(s.get(k).await.unwrap().as_deref(), Some(v.as_slice()), "writable open {round}");
+            assert_eq!(s.get(&stored(0, k)).await.unwrap().as_deref(), Some(v.as_slice()), "writable open {round}");
         }
         s.shutdown().await.unwrap();
     }

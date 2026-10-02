@@ -295,11 +295,11 @@ mod run;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod source072;
 
-pub use copy::{Carried, Converted, RoutedCarried};
+pub use copy::{Carried, Converted, PrefixedKeys, RoutedCarried};
 pub use declare::{CheckedFile, DeclareError, DeclareOutcome, DeclareReached, declare, headline};
 pub use destination::{Destination, DestinationError, Reached, check_destination, create_destination};
 pub use digest::{Change, SourceDigest, differences};
-pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, Outcome, Phase, Report, SourceCheck, run};
+pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, Outcome, Phase, Report, SourceCheck, run, run_with};
 
 /// A converted destination of eight shards preallocates its segments
 /// (~4 GiB): the tests that make one take turns, so a test machine's disk

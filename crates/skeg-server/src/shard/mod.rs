@@ -4692,6 +4692,9 @@ enum Activation {
 struct ShardSetInner {
     /// Opened by the converter on its destination.
     converting: bool,
+    /// The store's keys are owner-prefixed (its `LAYOUT` says so). A store
+    /// without it opens only read-only, and its KV keys are not read at all.
+    owner_prefixed_keys: bool,
     /// Empty once shutdown starts. Calls clone one sender under this short
     /// lock and never hold the guard across an await.
     senders: Mutex<Vec<Sender<ShardMsg>>>,
@@ -5226,9 +5229,9 @@ impl ShardSet {
                 )?,
             }
         };
-        let n_shards = crate::layout_manifest::LayoutManifest::open_or_migrate(base_dir, mode)?
-            .shard_count()
-            .get();
+        let layout = crate::layout_manifest::LayoutManifest::open_or_migrate(base_dir, mode)?;
+        let owner_prefixed_keys = layout.owner_prefixed_keys();
+        let n_shards = layout.shard_count().get();
         #[cfg(test)]
         open_probe(base_dir);
         let mut senders = Vec::with_capacity(n_shards);
@@ -5447,6 +5450,7 @@ impl ShardSet {
         let set = Self {
             inner: Arc::new(ShardSetInner {
                 converting: activation == Activation::Converting,
+                owner_prefixed_keys,
                 senders: Mutex::new(senders),
                 handles: Mutex::new(handles),
                 shutdown_result: std::sync::OnceLock::new(),
@@ -6250,6 +6254,21 @@ pub struct ShardTenantView<'a> {
 }
 
 impl ShardTenantView<'_> {
+    /// Every KV access a protocol makes passes here: on a store of the old
+    /// key space it is refused, never answered by reading an old key under
+    /// the owner prefix.
+    fn key_space(&self) -> Result<(), ShardError> {
+        if self.shards.inner.owner_prefixed_keys {
+            Ok(())
+        } else {
+            Err(ShardError::InvalidRequest(
+                "ERR this store was written before the owner-prefixed key space: its KV \
+                 keys are not served; convert it (skeg convert)"
+                    .to_owned(),
+            ))
+        }
+    }
+
     /// Apply a disk-quota limit on this view's `set`. An over-limit set is
     /// rejected before anything is written.
     #[must_use]
@@ -6264,6 +6283,7 @@ impl ShardTenantView<'_> {
     ///
     /// Returns an error if the shard is unavailable or storage fails.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, ShardError> {
+        self.key_space()?;
         self.shards.get_scoped(key, self.tenant).await
     }
 
@@ -6278,6 +6298,7 @@ impl ShardTenantView<'_> {
         value: &[u8],
         durability: Durability,
     ) -> Result<(), ShardError> {
+        self.key_space()?;
         self.shards
             .set_scoped(key, value, durability, self.tenant, self.disk_limit)
             .await
@@ -6296,6 +6317,7 @@ impl ShardTenantView<'_> {
         value: &[u8],
         durability: Durability,
     ) -> Result<u64, ShardError> {
+        self.key_space()?;
         self.shards
             .append_scoped(key, value, durability, self.tenant, self.disk_limit)
             .await
@@ -6307,6 +6329,7 @@ impl ShardTenantView<'_> {
     ///
     /// Returns an error if any shard is unavailable or storage fails.
     pub async fn mget(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, ShardError> {
+        self.key_space()?;
         self.shards.mget_scoped(keys, self.tenant).await
     }
 
@@ -6317,6 +6340,7 @@ impl ShardTenantView<'_> {
     ///
     /// Returns an error if any shard is unavailable or storage fails.
     pub async fn value_sizes(&self, keys: &[Bytes]) -> Result<Vec<u32>, ShardError> {
+        self.key_space()?;
         self.shards.value_sizes_scoped(keys, self.tenant).await
     }
 
@@ -6331,6 +6355,7 @@ impl ShardTenantView<'_> {
         keys: &[Bytes],
         bounds: &[u32],
     ) -> Result<Vec<skeg_core::BoundedGet>, ShardError> {
+        self.key_space()?;
         self.shards
             .mget_bounded_scoped(keys, bounds, self.tenant)
             .await

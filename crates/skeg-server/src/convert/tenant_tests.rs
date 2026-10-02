@@ -73,7 +73,7 @@ async fn store(root: &Path, extra: &[(usize, Vec<u8>, Vec<u8>)]) {
 async fn convert_at(root: &Path, out: &Path) -> Converted {
     let locks = lock_source(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    convert(&locks, &dest).await.unwrap()
+    convert(&locks, &dest, PrefixedKeys::Tenant).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -101,7 +101,8 @@ async fn each_tenant_keeps_its_own_index_rows_payloads_and_records() {
             assert_eq!(s.vget(&name, id).await.unwrap(), Some(v(t, id)), "{name} {id}");
             assert_eq!(payloads.get(&(name.clone(), id)), Some(&Some(format!("{t:x} {id}").into_bytes())), "{name} {id}");
         }
-        assert_eq!(s.get(&kv_key(t, b"shared")).await.unwrap().as_deref(), Some(format!("kv of {t:x}").as_bytes()));
+        // Its own key, under its own owner: the tenant's by the declaration.
+        assert_eq!(s.get(&skeg_core::keyspace::stored(t, b"shared")).await.unwrap().as_deref(), Some(format!("kv of {t:x}").as_bytes()));
     }
     assert_eq!(payloads.len(), 18, "no row merged or added: {payloads:?}");
     s.shutdown().await.unwrap();
@@ -178,12 +179,12 @@ async fn a_multi_tenant_store_written_by_072_is_carried_tenant_by_tenant() {
             assert_eq!(payloads[&(name.clone(), id)], row["payload"].as_str().map(unhex), "{label} {id} payload");
         }
         assert_eq!(payloads.keys().filter(|(n, _)| *n == name).count(), rows.len(), "{label}: rows");
-        let prefix = if label == "anon" { Vec::new() } else { unhex(hex) };
+        let owner = if label == "anon" { 0 } else { u128::from_le_bytes(unhex(hex).try_into().unwrap()) };
         for (k, v) in e[label]["kv"].as_object().unwrap() {
-            let key = [prefix.clone(), unhex(k)].concat();
+            let key = skeg_core::keyspace::stored(owner, &unhex(k));
             assert_eq!(s.get(&key).await.unwrap(), Some(bytes::Bytes::from(unhex(v.as_str().unwrap()))), "{label} kv {k}");
         }
-        let gone = [prefix.clone(), b"gone".to_vec()].concat();
+        let gone = skeg_core::keyspace::stored(owner, b"gone");
         assert_eq!(s.get(&gone).await.unwrap(), None, "{label}: a deleted key came back");
     }
     assert_eq!(payloads.len(), 135, "rows merged or added");

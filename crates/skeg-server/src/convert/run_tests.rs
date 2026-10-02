@@ -106,10 +106,13 @@ fn a_kv_write_failing_in_the_batch_leaves_nothing_activatable() {
     let src = d.path().join("data");
     let out = tempfile::TempDir::new().unwrap();
     let dst = out.path().join("converted");
-    crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::ConvertedRecordWrite, "plain-key");
+    // Keyed by the record's destination key, as text: the anonymous owner's
+    // sixteen zeros, then the key.
+    let key = String::from_utf8_lossy(&skeg_core::keyspace::stored(0, b"plain-key")).into_owned();
+    crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::ConvertedRecordWrite, &key);
     let report = run(&src, &dst);
-    crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::ConvertedRecordWrite, "plain-key");
-    assert!(crate::failpoint::fired_at(crate::failpoint::WriteFailpoint::ConvertedRecordWrite, "plain-key"));
+    crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::ConvertedRecordWrite, &key);
+    assert!(crate::failpoint::fired_at(crate::failpoint::WriteFailpoint::ConvertedRecordWrite, &key));
     assert_eq!(report.outcome, Outcome::Failed, "{report:?}");
     assert_eq!(report.stopped.0, Phase::Convert, "{report:?}");
     assert_eq!(report.destination, DestinationState::Marked { path: dst.clone(), certified: true });

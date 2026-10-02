@@ -57,7 +57,7 @@ fn router() -> Vec<u8> {
 async fn convert_at(root: &Path, out: &Path) -> Converted {
     let locks = lock_source(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    convert(&locks, &dest).await.unwrap()
+    convert(&locks, &dest, PrefixedKeys::Undeclared).await.unwrap()
 }
 
 fn incomplete(c: Converted) -> Vec<String> {
@@ -101,10 +101,12 @@ async fn a_routed_index_is_carried_by_hash_one_row_per_id() {
         let v = s.vget("r", id).await.unwrap().unwrap();
         assert_eq!(v, routed_rows().into_iter().flatten().find(|(i, _)| *i == id).unwrap().1, "row {id}");
     }
-    assert_eq!(s.get(b"plain").await.unwrap().as_deref(), Some(&b"v"[..]));
+    // Anonymous keys, kept whole under the anonymous owner.
+    let anon = |k: &[u8]| skeg_core::keyspace::stored(0, k);
+    assert_eq!(s.get(&anon(b"plain")).await.unwrap().as_deref(), Some(&b"v"[..]));
     // The payload record a GET reached in the source is still a GET away.
     let pk1 = test_store::payload_key("r", 1);
-    assert_eq!(s.get(&pk1).await.unwrap().as_deref(), Some(&b"p1"[..]), "the KV observation of a copy's payload");
+    assert_eq!(s.get(&anon(&pk1)).await.unwrap().as_deref(), Some(&b"p1"[..]), "the KV observation of a copy's payload");
     s.shutdown().await.unwrap();
     let text = report_text(&carried, &[0; 32]);
     assert!(text.contains("index r was routed") && text.contains("placed by hash"), "{text}");

@@ -514,9 +514,8 @@ async fn dispatch(
 
         // Through the same preflight the RESP3 wire runs: the value's length
         // comes from the index, the reply is reserved for it, and only then
-        // is the value read. `TenantId::ZERO` because this
-        // listener has no tenant - `scope_key` leaves the key byte-identical
-        // for it, so the store sees exactly what it saw before.
+        // is the value read. `TenantId::ZERO` because this listener has no
+        // tenant: its keys are the anonymous subject's.
         skeg_proto::Op::Get => match decode_key_payload(payload) {
             Ok(key) => match crate::resp3_handler::fetch_within_budget(
                 std::slice::from_ref(&key),
@@ -536,7 +535,8 @@ async fn dispatch(
         },
 
         skeg_proto::Op::Set => match decode_set_payload(payload) {
-            Ok((key, val)) => match shards.set(&key, &val, DEFAULT_DURABILITY).await {
+            // The anonymous subject's key: owner zero, as GET reads it.
+            Ok((key, val)) => match shards.set(&skeg_core::keyspace::stored(0, &key), &val, DEFAULT_DURABILITY).await {
                 Ok(()) => {
                     if frame.header.flags.contains(Flags::NO_REPLY) {
                         None
@@ -550,7 +550,7 @@ async fn dispatch(
         },
 
         skeg_proto::Op::Del => match decode_key_payload(payload) {
-            Ok(key) => match shards.del(&key, DEFAULT_DURABILITY).await {
+            Ok(key) => match shards.del(&skeg_core::keyspace::stored(0, &key), DEFAULT_DURABILITY).await {
                 Ok(existed) => Some(encode_ok_bool(req_id, existed)),
                 Err(e) => Some(shard_err_to_response(req_id, &e)),
             },
@@ -809,6 +809,65 @@ mod tests {
             .expect("the response must parse")
             .expect("one whole frame");
         (frame, held)
+    }
+
+    /// The native wire has no tenant: its keys are the anonymous subject's.
+    /// A SET of the bytes of T's id followed by `k` stores the anonymous key,
+    /// never T's `k`, and GET and DEL reach that same key.
+    #[tokio::test]
+    async fn the_native_wire_reads_and_writes_the_anonymous_subjects_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        let t: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let spelled = [&t.to_le_bytes()[..], b"k"].concat();
+        native_roundtrip(&shards, skeg_proto::encode_set(1, &spelled, b"v", Flags::empty())).await;
+        assert_eq!(shards.get(&skeg_core::keyspace::stored(t, b"k")).await.unwrap(), None, "T's key");
+        assert_eq!(
+            shards.get(&skeg_core::keyspace::stored(0, &spelled)).await.unwrap().as_deref(),
+            Some(&b"v"[..])
+        );
+        let got = native_roundtrip(&shards, skeg_proto::encode_get(2, &spelled)).await;
+        assert!(got.payload.ends_with(b"v"), "{got:?}");
+        native_roundtrip(&shards, skeg_proto::encode_del(3, &spelled)).await;
+        assert_eq!(shards.get(&skeg_core::keyspace::stored(0, &spelled)).await.unwrap(), None);
+    }
+
+    /// A 0.7 store converted with its long keys declared anonymous, then
+    /// served: the native wire, whose keys are the anonymous subject's, reads
+    /// the key whole - sixteen zeros included - and nothing under a stripped
+    /// prefix.
+    #[test]
+    fn a_converted_store_serves_its_anonymous_history_over_the_native_wire() {
+        use crate::convert::{PrefixedKeys, test_store};
+        const N: usize = 2;
+        let t: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let spelled = [&t.to_le_bytes()[..], b"k"].concat();
+        let zeros = [&[0u8; 16][..], b"z"].concat();
+        let (src, out) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+        test_store::write(src.path(), N, &[]);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            test_store::put_routed(src.path(), N, &[(spelled.clone(), b"v".to_vec()), (zeros.clone(), b"zv".to_vec())]).await;
+            test_store::ensure_logs(src.path(), N).await;
+        });
+        let to = out.path().join("converted");
+        let report = crate::convert::run_with(src.path(), &to, PrefixedKeys::Anonymous);
+        assert!(matches!(report.outcome, crate::convert::Outcome::Verified(_)), "{:?}", report.outcome);
+        let none = crate::conversion_marker::Security {
+            auth: crate::conversion_marker::Declared::None,
+            quotas: crate::conversion_marker::Declared::None,
+        };
+        crate::convert::declare(&to, &none).unwrap();
+        rt.block_on(async {
+            let shards = ShardSet::open(&to, N).unwrap();
+            let got = native_roundtrip(&shards, skeg_proto::encode_get(1, &spelled)).await;
+            assert!(got.payload.ends_with(b"v"), "{got:?}");
+            let got = native_roundtrip(&shards, skeg_proto::encode_get(2, &zeros)).await;
+            assert!(got.payload.ends_with(b"zv"), "{got:?}");
+            let got = native_roundtrip(&shards, skeg_proto::encode_get(3, b"z")).await;
+            assert_eq!(err_message(&got), "key not found", "zeros taken for an owner");
+            shards.shutdown().await.unwrap();
+        });
     }
 
     /// A memory source that reports no ceiling, so the governor never refuses.
@@ -1132,7 +1191,7 @@ mod tests {
         let value = vec![7u8; 1 << 20];
         let keys: Vec<Vec<u8>> = (0..20u8).map(|i| vec![b'k', i]).collect();
         for k in &keys {
-            shards.set(k, &value, Durability::Relaxed).await.unwrap();
+            shards.set(&skeg_core::keyspace::stored(0, k), &value, Durability::Relaxed).await.unwrap();
         }
         let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
         let (frame, held) = native_roundtrip_held(&shards, skeg_proto::encode_mget(9, &refs)).await;

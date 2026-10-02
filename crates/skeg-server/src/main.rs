@@ -170,9 +170,10 @@ fn spawn_metrics_exporter(port: u16) -> Result<(), String> {
 /// for a conversion that concluded (none does yet), 1 for one that stopped,
 /// 2 for a command line that is not one.
 fn convert_main(args: &[std::ffi::OsString]) -> i32 {
-    let usage = "usage: skeg convert --from <source store> --to <new destination>\n       \
+    let usage = "usage: skeg convert --from <source store> --to <new destination> \
+                 [--declare-prefixed-keys tenant|anonymous]\n       \
                  skeg convert --declare-auth <none|FILE> --declare-quotas <none|FILE> --to <converted store>";
-    let (mut from, mut to, mut auth, mut quotas) = (None, None, None, None);
+    let (mut from, mut to, mut auth, mut quotas, mut prefixed) = (None, None, None, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match (a.to_str(), it.next()) {
@@ -180,6 +181,16 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
             (Some("--to"), Some(v)) if to.is_none() => to = Some(std::path::PathBuf::from(v)),
             (Some("--declare-auth"), Some(v)) if auth.is_none() => auth = Some(declared(v)),
             (Some("--declare-quotas"), Some(v)) if quotas.is_none() => quotas = Some(declared(v)),
+            (Some("--declare-prefixed-keys"), Some(v)) if prefixed.is_none() => {
+                prefixed = Some(match v.to_str() {
+                    Some("tenant") => skeg_server::convert::PrefixedKeys::Tenant,
+                    Some("anonymous") => skeg_server::convert::PrefixedKeys::Anonymous,
+                    _ => {
+                        eprintln!("{usage}");
+                        return 2;
+                    }
+                });
+            }
             _ => {
                 eprintln!("{usage}");
                 return 2;
@@ -188,7 +199,7 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
     }
     // Declarations: both, every time, and on a store already converted.
     if auth.is_some() || quotas.is_some() {
-        let (None, Some(to), Some(auth), Some(quotas)) = (from, to, auth, quotas) else {
+        let (None, None, Some(to), Some(auth), Some(quotas)) = (from, prefixed, to, auth, quotas) else {
             eprintln!("{usage}");
             return 2;
         };
@@ -198,7 +209,11 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("{usage}");
         return 2;
     };
-    let report = skeg_server::convert::run(&from, &to);
+    let report = skeg_server::convert::run_with(
+        &from,
+        &to,
+        prefixed.unwrap_or(skeg_server::convert::PrefixedKeys::Undeclared),
+    );
     let (phase, why) = &report.stopped;
     let phase = match phase {
         skeg_server::convert::Phase::Lock => "lock",
@@ -232,6 +247,13 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
                 "carried: {} indexes, {} rows, {} payloads, {} kv records ({} in the reserved payload namespace)",
                 c.indexes, c.rows, c.payloads, c.kv, c.reserved_kv
             );
+            match c.prefixed {
+                (_, 0) => eprintln!("keys decided by a declaration: none needed one"),
+                (skeg_server::convert::PrefixedKeys::Tenant, n) => {
+                    eprintln!("keys decided by a declaration: {n}, declared the tenant's their prefix names")
+                }
+                (_, n) => eprintln!("keys decided by a declaration: {n}, declared the anonymous subject's, whole"),
+            }
             for r in &c.routed {
                 eprintln!(
                     "routing changed: index {} was routed (router epoch {}); {} ids, {} identical copies \

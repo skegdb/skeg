@@ -134,10 +134,9 @@ pub trait TenantBackend: Send + Sync {
         64 * 1024 * 1024
     }
 
-    /// True if any record in the backing store is bound to `id`. Used
-    /// by the anonymous-prefix forgery defense in the RESP3 handler:
-    /// a `TenantId::ZERO` client cannot forge a key whose first 16
-    /// bytes match a real tenant id.
+    /// True if any record in the backing store is bound to `id`: what an
+    /// admin command names must exist. Never consulted to decide whose a
+    /// key is - the owner is in the stored key (`skeg_core::keyspace`).
     fn has_tenant(&self, id: TenantId) -> bool;
 
     /// The files this backend read its identities and its quotas from, held
