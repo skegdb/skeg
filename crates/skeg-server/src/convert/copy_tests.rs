@@ -25,7 +25,7 @@ fn unhex(s: &str) -> Vec<u8> {
 async fn converted(data: &Path, out: &Path) -> Converted {
     let locks = lock_source(data).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    convert(&locks, &dest, PrefixedKeys::Undeclared).await.unwrap()
+    convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap()
 }
 
 /// The destination as the store serves it: rows by bits, payloads, GETs.
@@ -35,7 +35,7 @@ struct Served {
 
 impl Served {
     fn open(out: &Path, n: usize) -> Self {
-        Self { s: ShardSet::open_for_conversion(out, n, true).unwrap() }
+        Self { s: ShardSet::open_for_conversion(out, n, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap() }
     }
 
     async fn row(&self, name: &str, id: u64) -> Option<Vec<u32>> {
@@ -138,6 +138,7 @@ async fn a_store_with_a_known_history_is_carried_as_its_history_says() {
         let carried = match converted(&data, &to).await {
             Converted::Verified(c) => c,
             Converted::Incomplete(why) => panic!("{store}: {why:?}"),
+            Converted::OutOfBudget(r) => panic!("{store}: {r}"),
         };
         let served = Served::open(&to, 8);
         let payloads = served.payloads().await;
@@ -233,12 +234,12 @@ async fn the_verification_catches_a_destination_that_is_not_the_source() {
             content.indexes.get_mut("docs").unwrap().rows.get_mut(&101).unwrap()[3] = (-0.0f32).to_bits();
         }
         let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-        write(&dest, 8, &content, &kv).await.unwrap();
-        assert!(verify(&dest, 8, &content, &kv).await.unwrap().is_empty(), "{what}: the untampered write");
-        let s = ShardSet::open_for_conversion(&to, 8, false).unwrap();
+        write(&locks, &dest, 8, &content, &kv, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap();
+        assert!(verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "{what}: the untampered write");
+        let s = ShardSet::open_for_conversion(&to, 8, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
         tamper(&s).await;
         s.shutdown().await.unwrap();
-        let wrong = verify(&dest, 8, &content, &kv).await.unwrap();
+        let wrong = verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap();
         assert!(!wrong.is_empty(), "{what}: not caught");
     }
 }
@@ -294,7 +295,7 @@ async fn imported_reserved_records_survive_the_destinations_opens() {
         .collect();
     assert!(!reserved.is_empty());
     for round in 0..2 {
-        let s = ShardSet::open_for_conversion(&to, 8, false).unwrap();
+        let s = ShardSet::open_for_conversion(&to, 8, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
         for (k, v) in &reserved {
             assert_eq!(s.get(&stored(0, k)).await.unwrap().as_deref(), Some(v.as_slice()), "writable open {round}");
         }
@@ -336,6 +337,7 @@ async fn a_damaged_record_before_valid_ones_leaves_the_conversion_incomplete() {
             assert!(why.iter().any(|w| w.contains("shard-0") && w.contains("damaged")), "{why:?}");
         }
         Converted::Verified(c) => panic!("verified with {} records", c.kv),
+        Converted::OutOfBudget(r) => panic!("{r}"),
     }
 }
 
@@ -350,5 +352,31 @@ async fn an_unreadable_last_record_leaves_the_conversion_incomplete() {
             assert!(why.iter().any(|w| w.contains("shard-0") && w.contains("indeterminate")), "{why:?}");
         }
         Converted::Verified(c) => panic!("verified with {} records", c.kv),
+        Converted::OutOfBudget(r) => panic!("{r}"),
     }
+}
+
+/// The floor's key tables are the destination's, shard by shard: a record on
+/// the shard its key routes to, a payload blob on its row's.
+#[test]
+fn the_floor_counts_each_key_on_the_shard_that_will_hold_it() {
+    const N: usize = 4;
+    let mut content = SourceContent::default();
+    let kv: BTreeMap<Vec<u8>, Vec<u8>> = (0..40u32).map(|i| (format!("k{i}").into_bytes(), b"v".to_vec())).collect();
+    for id in 0..30u64 {
+        content.payloads.insert(("docs".to_owned(), id), b"p".to_vec());
+    }
+    let (_, tables) = floor_of(&content, &kv, N).unwrap();
+    let mut want = vec![crate::convert::budget::KeyTable::default(); N];
+    for k in kv.keys() {
+        let t = &mut want[shard_for(k, N)];
+        t.keys += 1;
+        t.key_bytes += k.len() as u64;
+    }
+    for id in 0..30u64 {
+        let t = &mut want[shard_for(&id.to_le_bytes(), N)];
+        t.keys += 1;
+        t.key_bytes += (16 + 3 + 16 + 8 + 8 + "docs".len()) as u64;
+    }
+    assert_eq!(tables, want);
 }

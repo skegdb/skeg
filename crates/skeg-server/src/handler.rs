@@ -851,7 +851,7 @@ mod tests {
             test_store::ensure_logs(src.path(), N).await;
         });
         let to = out.path().join("converted");
-        let report = crate::convert::run_with(src.path(), &to, PrefixedKeys::Anonymous);
+        let report = crate::convert::run_with(src.path(), &to, PrefixedKeys::Anonymous, crate::convert::DEFAULT_BUDGET);
         assert!(matches!(report.outcome, crate::convert::Outcome::Verified(_)), "{:?}", report.outcome);
         let none = crate::conversion_marker::Security {
             auth: crate::conversion_marker::Declared::None,

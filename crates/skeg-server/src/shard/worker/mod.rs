@@ -42,7 +42,7 @@ use tracing::error;
 use super::{
     COMPACTION_INTERVAL, IdentityCatalogue, MAX_INFLIGHT_PER_SHARD, SNAPSHOT_INTERVAL,
     ShardMsg, ShardReady, ShardReq, ShardResp, VectorEntry, VindexSet, VsearchPool,
-    collect_live_rows, idle_maint_interval, maintenance_tick,
+    collect_live_rows, idle_maint_interval,
     recover_vindexes, snapshot_and_payload_indexes, count_dropped_index_blobs, unscope_key,
     warm_payload_indexes,
 };
@@ -88,11 +88,23 @@ pub(super) struct WorkerCx<'a> {
 /// one keeps this task waiting and the runtime free. Testing the lock here
 /// and taking it in the tick would prove nothing: a walk can take it in
 /// between.
+#[cfg(test)]
 pub(in crate::shard) async fn idle_maintenance_sweep(
     vindexes: &RwLock<VindexSet>,
     dir: &Path,
     shard_id: usize,
     prev: &mut HashMap<String, u64>,
+) {
+    idle_maintenance_sweep_of(vindexes, dir, shard_id, prev, false).await;
+}
+
+/// [`idle_maintenance_sweep`]; `flush_only` on a store a conversion writes.
+pub(in crate::shard) async fn idle_maintenance_sweep_of(
+    vindexes: &RwLock<VindexSet>,
+    dir: &Path,
+    shard_id: usize,
+    prev: &mut HashMap<String, u64>,
+    flush_only: bool,
 ) {
     let names: Vec<String> = vindexes.read().keys().cloned().collect();
     // A name no longer resident - dropped or evicted - keeps no stamp: the
@@ -116,7 +128,7 @@ pub(in crate::shard) async fn idle_maintenance_sweep(
         let vdir = dir.join(format!("vindex-{name}"));
         // A fold reopens the index: the new object has a stamp of its own,
         // so the next sweep does not take it for quiet.
-        maintenance_tick(&arc, &vdir, shard_id, idle).await;
+        super::maintenance_tick_of(&arc, &vdir, shard_id, idle, super::FLUSH_ROWS, flush_only).await;
     }
 }
 
@@ -129,6 +141,8 @@ pub(super) fn run_shard(
     dir: PathBuf,
     mut rx: Receiver<ShardMsg>,
     read_only: bool,
+    // The store a conversion is writing: its maintenance only flushes.
+    converting: bool,
     tier: QuantKind,
     workers: usize,
     mmap_tier: bool,
@@ -200,6 +214,11 @@ pub(super) fn run_shard(
                 return Err(msg);
             }
         };
+        // A conversion reads each value once: a cache would only hold memory
+        // its budget charges.
+        if converting {
+            vlog.set_cache_budget(super::CONVERSION_VALUE_CACHE);
+        }
 
         // Each request runs as its own task on the LocalSet, so concurrent
         // writes to this shard are batched into one group commit. `VLog` is
@@ -454,7 +473,7 @@ pub(super) fn run_shard(
                                     break;
                                 }
                             }
-                            idle_maintenance_sweep(&kvindexes, &kdir, shard_id, &mut prev).await;
+                            idle_maintenance_sweep_of(&kvindexes, &kdir, shard_id, &mut prev, converting).await;
                         }
                     });
                 }
@@ -491,6 +510,17 @@ pub(super) fn run_shard(
                         // hot path (the enum is `Copy`).
                         let op_kind = telemetry_op(&msg.req);
                         let t0 = std::time::Instant::now();
+                        // A converted write's credit stays here, beside its
+                        // request, until the write is done: unwrapped
+                        // rather than handled inside `process`, which would
+                        // box a second copy of its own future per write.
+                        let (req, credit) = unhold(msg.req);
+                        if credit.is_some() {
+                            crate::gate_at!(
+                                crate::failpoint::PlacementFailpoint::ConvertedWriteHeld,
+                                held_index(&req)
+                            );
+                        }
                         let resp = process(
                             crate::shard::worker::WorkerCx {
                                 vlog: &vlog,
@@ -506,11 +536,12 @@ pub(super) fn run_shard(
                                 mmap_graph,
                                 read_only,
                             },
-                            msg.req,
+                            req,
                             read_only,
                             Some(&msg.reply),
                         )
                         .await;
+                        drop(credit);
                         // VSearch is recorded once by the scatter in `vsearch`,
                         // not once per shard: it is the only op that fans out to
                         // every worker, so a per-shard tick multiplies the count
@@ -632,6 +663,7 @@ fn is_mutation(req: &ShardReq) -> bool {
         ShardReq::Set(..)
             | ShardReq::SetMany(..)
             | ShardReq::SetConverted(..)
+            | ShardReq::Held { .. }
             | ShardReq::Append(..)
             | ShardReq::Del(..)
             | ShardReq::EraseTenant { .. }
@@ -676,6 +708,7 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::ErasePrefix { .. }
         | ShardReq::Reclaim
         | ShardReq::SetConverted(..)
+        | ShardReq::Held { .. }
         | ShardReq::Contents
         | ShardReq::CountTenantKeys(_)
         | ShardReq::Vget { .. }
@@ -700,6 +733,22 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::IndexStats
         | ShardReq::TenantCacheBytes(_)
         | ShardReq::Stats => None,
+    }
+}
+
+/// A converted write and its credit apart; any other request as it is.
+fn unhold(req: ShardReq) -> (ShardReq, Option<crate::memory::MemoryReservation>) {
+    match req {
+        ShardReq::Held { req, credit } => (*req, Some(credit)),
+        req => (req, None),
+    }
+}
+
+/// The index a held write is for: the key its gate is armed under.
+fn held_index(req: &ShardReq) -> &str {
+    match req {
+        ShardReq::Vset { name, .. } | ShardReq::Vdel { name, .. } => name,
+        _ => "",
     }
 }
 
@@ -839,6 +888,8 @@ async fn process(
         }
         ShardReq::LiveIds { name } => crate::shard::worker::vector::on_live_ids(cx, name).await,
         ShardReq::SetConverted(key, value) => crate::shard::conversion::on_set_converted(cx, key, value).await,
+        // Unwrapped by the worker before it gets here.
+        ShardReq::Held { .. } => ShardResp::Err("a held request reached the handlers wrapped".to_owned()),
         ShardReq::Contents => crate::shard::conversion::on_contents(cx).await,
         ShardReq::PayloadBlobs { tenant, name } => {
             crate::shard::worker::tenant::on_payload_blobs(cx, tenant, name).await

@@ -74,7 +74,9 @@ mod conversion;
 pub(crate) mod provenance;
 #[cfg(test)]
 mod provenance_tests;
-pub(crate) use conversion::ShardContents;
+#[cfg(test)]
+mod conversion_tests;
+pub(crate) use conversion::{ShardContents, blob_key_bytes, row_write_bytes, tombstone_write_bytes};
 use std::collections::BTreeMap;
 
 use blobs::{
@@ -89,7 +91,9 @@ pub(crate) mod memory_report;
 mod payload_budget;
 #[cfg(test)]
 use maintenance::Rung;
-use maintenance::{MaintenanceOutcome, maintenance_tick, try_off_thread_maintenance};
+use maintenance::{MaintenanceOutcome, maintenance_tick_of, try_off_thread_maintenance};
+#[cfg(test)]
+use maintenance::maintenance_tick;
 // Seen by the tests through `use super::*`.
 #[cfg(test)]
 use maintenance::{
@@ -190,7 +194,11 @@ const IDLE_CONSOLIDATE_MIN: usize = 4096;
 /// Flush the delta (L0) into a run off-thread once it reaches this many rows.
 /// The server disables the engine's inline auto-flush and drives it here, so
 /// ingest never blocks on a run build.
-const FLUSH_ROWS: usize = 4096;
+pub(crate) const FLUSH_ROWS: usize = 4096;
+
+/// The value cache of a store opened for its conversion, per shard: one
+/// byte, which no entry fits.
+pub(crate) const CONVERSION_VALUE_CACHE: usize = 1;
 
 /// Fold the LSM runs into one (cheap, O(runs), base untouched) once the run
 /// count reaches this. Keeps per-query walk cost bounded under churn without
@@ -1300,6 +1308,20 @@ impl VectorBackend {
 /// latency).
 const SHARD_INBOX_CAPACITY: usize = 4096;
 
+/// What one shard's inbox can hold for `in_flight` requests queued at once.
+/// The channel keeps requests in blocks of 32 slots, and a block it has
+/// filled stays allocated for reuse after its requests are gone, so this is
+/// the shard's to hold for the run, not any one request's.
+// ponytail: 32 slots is tokio's block today, and its few words of header
+// stay inside the two spare blocks up to the inbox's capacity; the inbox
+// test at that capacity fails if the layout grows.
+pub(crate) fn inbox_bytes(in_flight: usize) -> Option<u64> {
+    const SLOTS: usize = 32;
+    let block = SLOTS.checked_mul(std::mem::size_of::<ShardMsg>())?;
+    let blocks = in_flight.min(SHARD_INBOX_CAPACITY).div_ceil(SLOTS).checked_add(2)?;
+    u64::try_from(blocks.checked_mul(block)?).ok()
+}
+
 /// Maximum requests a shard processes concurrently. The inbox bounds the
 /// *queue*; this bounds the *in-flight* request tasks. When both are full,
 /// `send` blocks and backpressure reaches the client.
@@ -1969,6 +1991,14 @@ enum ShardReq {
     /// A record the converter carries from its source, the reserved
     /// namespace included; only a store opened for conversion sends it.
     SetConverted(Bytes, Bytes),
+    /// A converted write and the run's credit for the buffers it holds. The
+    /// credit goes with the request, so it is released when the worker is
+    /// done with the write - or when the request is dropped unserved - and
+    /// never by a caller's future that may be gone first.
+    Held {
+        req: Box<ShardReq>,
+        credit: crate::memory::MemoryReservation,
+    },
     /// Everything the shard holds, for the converter's verification.
     Contents,
     /// Observe readiness without loading anything or using process-global telemetry.
@@ -2927,6 +2957,13 @@ pub(crate) use legacy_remedy;
 /// survive a restart, and a persisted counter that gets rolled back by a crash
 /// hands the next incarnation the previous one's namespace - which is the
 /// whole failure this exists to prevent.
+/// No version is left above the id's: a write cannot be ordered after it.
+pub(super) fn last_version_reached(name: &str, id: u64) -> ShardError {
+    ShardError::InvalidRequest(format!(
+        "ERR row {id} of '{name}' is at the last version there is: no later write can be ordered after it"
+    ))
+}
+
 fn mint_generation() -> IndexGeneration {
     use std::hash::{BuildHasher, Hasher};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2963,6 +3000,9 @@ fn mint_generation() -> IndexGeneration {
 /// A legacy-generation index writes here too. What it also does is READ the
 /// pre-generation key when this one misses, which is how a store written
 /// before any of this keeps answering (see [`read_payload_blob`]).
+/// The bytes of a blob key that are not the index name.
+pub(crate) const BLOB_KEY_FIXED: usize = 16 + PAYLOAD_MARKER_V2.len() + 16 + 8 + 8;
+
 pub(crate) fn payload_blob_key(
     tenant: u128,
     generation: IndexGeneration,
@@ -2970,7 +3010,7 @@ pub(crate) fn payload_blob_key(
     id: u64,
     version: u64,
 ) -> Vec<u8> {
-    let mut k = Vec::with_capacity(16 + PAYLOAD_MARKER_V2.len() + 16 + name.len() + 8 + 8);
+    let mut k = Vec::with_capacity(BLOB_KEY_FIXED + name.len());
     k.extend_from_slice(&tenant.to_le_bytes());
     k.extend_from_slice(PAYLOAD_MARKER_V2);
     k.extend_from_slice(&generation.get().to_le_bytes());
@@ -3037,7 +3077,7 @@ async fn read_payload_blob(
     }
 }
 
-fn payload_key(tenant: u128, name: &str, id: u64) -> Vec<u8> {
+pub(crate) fn payload_key(tenant: u128, name: &str, id: u64) -> Vec<u8> {
     let mut k = Vec::with_capacity(16 + 3 + name.len() + 8);
     k.extend_from_slice(&tenant.to_le_bytes());
     k.extend_from_slice(PAYLOAD_MARKER);
@@ -3272,6 +3312,8 @@ async fn ensure_payload_loaded(
         );
     }
 
+    // Timed as a maintenance job is, for a reader of the first open.
+    let mut rebuild = crate::diag_timing::JobTrace::start("payload-rebuild");
     // Reads in flight, because this path is latency-bound whenever the store is
     // cold.
     //
@@ -3387,6 +3429,8 @@ async fn ensure_payload_loaded(
         "the transferred payload reservation must cover the published delta"
     );
     skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadIndexRebuilds);
+    rebuild.finished();
+    rebuild.end("ran");
     Ok(true)
 }
 
@@ -5158,8 +5202,13 @@ impl ShardSet {
     /// # Errors
     ///
     /// Not a conversion in progress, or any error of an ordinary open.
-    pub(crate) fn open_for_conversion(base_dir: &Path, n_shards: usize, read_only: bool) -> std::io::Result<Self> {
-        let memory = Arc::new(crate::memory::MemoryGovernor::from_env().map_err(std::io::Error::other)?);
+    pub(crate) fn open_for_conversion(
+        base_dir: &Path,
+        n_shards: usize,
+        read_only: bool,
+        governor: Arc<crate::memory::MemoryGovernor>,
+    ) -> std::io::Result<Self> {
+        let memory = governor;
         Self::open_with(
             base_dir,
             n_shards,
@@ -5338,6 +5387,7 @@ impl ShardSet {
             let memory = memory.clone();
             let disk_counter = disk_counter.clone();
             let routed = routed.clone();
+            let converting = activation == Activation::Converting;
             let ready_tx = ready_tx.clone();
             let lock = locks.remove(&id);
             #[cfg(test)]
@@ -5350,6 +5400,7 @@ impl ShardSet {
                         dir,
                         rx,
                         read_only,
+                        converting,
                         tier,
                         workers,
                         mmap_tier,
@@ -5792,11 +5843,15 @@ impl ShardSet {
     /// off disk can never be reissued even if the allocator was seeded from a
     /// map that had not seen it. The result is strictly greater, so a user
     /// write always beats every copy of the row that already exists.
-    fn next_version(&self, name: &str, at_least: u64) -> u64 {
+    fn next_version(&self, name: &str, at_least: u64, id: u64) -> Result<u64, ShardError> {
         use std::sync::atomic::Ordering;
         let c = self.version_counter(name);
         c.fetch_max(at_least, Ordering::SeqCst);
-        c.fetch_add(1, Ordering::SeqCst) + 1
+        // Checked: at the last version there is no next one, and a counter
+        // that wrapped would hand out versions every copy beats.
+        c.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+            .map(|previous| previous + 1)
+            .map_err(|_| last_version_reached(name, id))
     }
 
     /// Raise the allocator's floor to a version seen on disk.

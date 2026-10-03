@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use tracing::error;
 
 use super::{
-    DELETE_PATCH_DEAD_DIVISOR, DELETE_PATCH_MIN_BASE, FLUSH_ROWS, IDLE_CONSOLIDATE_MIN,
+    DELETE_PATCH_DEAD_DIVISOR, DELETE_PATCH_MIN_BASE, IDLE_CONSOLIDATE_MIN,
     RUNS_MERGE_TRIGGER, VectorBackend, VectorEntry,
 };
 
@@ -46,13 +46,14 @@ use super::{
 /// it decides flush against consolidate against merge against patch, which
 /// makes it the code most likely to be read during a memory or latency
 /// incident. Inlined, it appeared in traces as `run_shard::{{closure}}::{{closure}}`.
+#[cfg(test)]
 pub(super) async fn maintenance_tick(
     arc: &VectorEntry,
     vdir: &Path,
     shard_id: usize,
     idle: bool,
 ) -> Option<Rung> {
-    maintenance_tick_at(arc, vdir, shard_id, idle, FLUSH_ROWS).await
+    maintenance_tick_at(arc, vdir, shard_id, idle, super::FLUSH_ROWS).await
 }
 
 /// The LSM state one tick decides from, read once under one lock.
@@ -203,12 +204,29 @@ pub(super) fn ladder_plan(s: &LsmState, flush_rows: usize) -> Vec<Rung> {
 /// loop's idle tracking asks; a flush or a patch is work too, and a test
 /// asserting which of them ran reads it here rather than from a process-wide
 /// counter another test may be moving.
+#[cfg(test)]
 pub(super) async fn maintenance_tick_at(
     arc: &VectorEntry,
     vdir: &Path,
     shard_id: usize,
     idle: bool,
     flush_rows: usize,
+) -> Option<Rung> {
+    maintenance_tick_of(arc, vdir, shard_id, idle, flush_rows, false).await
+}
+
+/// [`maintenance_tick_at`], and with `flush_only` nothing but the flush: the
+/// store a conversion is writing. A flush keeps every tombstone (its WAL
+/// rewrite emits each one); a merge, a patch or a fold may drop those of
+/// ids no layer holds, and a conversion's tombstones must reach its
+/// verification as the source held them.
+pub(super) async fn maintenance_tick_of(
+    arc: &VectorEntry,
+    vdir: &Path,
+    shard_id: usize,
+    idle: bool,
+    flush_rows: usize,
+    flush_only: bool,
 ) -> Option<Rung> {
     // Every lock this function and its callees take on the shard's runtime
     // is taken asynchronously: a search walk holding it on the pool keeps
@@ -229,6 +247,9 @@ pub(super) async fn maintenance_tick_at(
     let merge_due = state.merge_due();
 
     for rung in ladder_plan(&state, flush_rows) {
+        if flush_only && rung != Rung::Flush {
+            continue;
+        }
         let d = vdir.to_path_buf();
         match rung {
             Rung::RunsMerge => {

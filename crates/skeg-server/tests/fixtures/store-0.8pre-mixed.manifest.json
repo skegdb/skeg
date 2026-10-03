@@ -1,0 +1,21 @@
+{
+ "binaries_sha256": {
+  "skeg-08pre": "d77a4b4cc4e473a14dfecaa6d83e601da9b3d449aaf021657b51c13cdd6ea7a4",
+  "skeg-resp3-072": "5d18b0d526e6a7e27a9f4af49ac50d9febcdbe35f547c8de702c47f9942b4995"
+ },
+ "confirmation_agreed": true,
+ "confirmation_limits": "0.8-pre refuses a search on the legacy multi-shard index: its payloads are confirmed by the reader",
+ "confirmation_on_a_copy": "the confirming server opens a sparse copy; the store is packed as 0.8-pre left it (an open collects and snapshots)",
+ "made_with": {
+  "command": "python mixed_fixture.py <skeg-resp3 0.7.2> <skeg 0.8-pre> <out>",
+  "skeg_072": "skeg-resp3 at 0.7.2 (bin skeg-resp3-072-5d18b0d5)",
+  "skeg_08pre_commit": "7cc2783 (0fec286~1, before the conversion gate)"
+ },
+ "sha256": {
+  "confirm_server": "612c37767aaf79576148d94ce389e9679ae1efeae1d969915f71e38bb5659040",
+  "expected": "cd8be2c735443d8c6937a027889b4283943de8d32bcb1f9189c5fa75bed9270e",
+  "generator": "8ecc6a630e515c66b727750d4b0b6729030cababdf129038830d75edad9ec63d",
+  "history": "4cc1e206dd8949f8c6c8ce21f2546580cd4b7525fc15b0a1d306f04d5be571c1",
+  "store": "9dce5870586e9f0c4cc84261bf1b96df4e3ae78992aca6b7f65ef028cf2fabc3"
+ }
+}

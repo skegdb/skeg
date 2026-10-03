@@ -85,7 +85,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
-pub use wal::{PayloadRef, delta_log_records_versions};
+pub use wal::{PayloadRef, delta_log_records_versions, insert_record_bytes};
 use wal::{
     DELTA_LOG_FILE, DeltaWalFormat, DeltaWalOp, decode_wal, encode_wal_record, write_framed_wal,
 };

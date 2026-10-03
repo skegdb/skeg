@@ -1,0 +1,466 @@
+//! What only a conversion writes: an index of a generation it names, rows
+//! and tombstones at the versions the source held. Refused on any store not
+//! opened for its conversion; on one that is, read back by the shard and,
+//! for the tombstones, by the independent reader from the files.
+
+use bytes::Bytes;
+
+use super::*;
+
+const N: usize = 2;
+const G: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+
+/// Room for any one write these tests make, on the authority `s` was
+/// opened with.
+fn credit(s: &ShardSet) -> crate::memory::MemoryReservation {
+    s.inner.memory.try_reserve(1 << 20).unwrap()
+}
+
+fn converting_store() -> tempfile::TempDir {
+    let d = tempfile::TempDir::new().unwrap();
+    std::fs::write(d.path().join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+    d
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_not_being_converted_takes_no_generation_and_no_version() {
+    let d = tempfile::TempDir::new().unwrap();
+    let s = ShardSet::open(d.path(), N).unwrap();
+    s.vindex_create("docs", 2, 1, 1).await.unwrap();
+    assert!(s.vindex_create_converted("other", 2, 1, G, None).await.is_err());
+    assert!(s.vset_converted("docs", 1, vec![1.0, 0.0], 0, Some(7), None, credit(&s)).await.is_err());
+    assert!(s.vdel_converted("docs", 1, 0, 7, credit(&s)).await.is_err());
+    s.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversion_writes_the_generation_versions_and_tombstones_it_is_given() {
+    let d = converting_store();
+    {
+        let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+        s.vindex_create_converted("docs", 2, 1, G, Some(48)).await.unwrap();
+        s.vset_converted("docs", 1, vec![1.0, 0.0], 0, Some(7), Some(Bytes::from_static(b"p1")), credit(&s)).await.unwrap();
+        s.vset_converted("docs", 2, vec![0.0, 1.0], 0, Some(3), None, credit(&s)).await.unwrap();
+        // A tombstone of an id no layer holds, and one over a held row.
+        s.vdel_converted("docs", 9, 0, 5, credit(&s)).await.unwrap();
+        s.vset_converted("docs", 4, vec![1.0, 1.0], 0, Some(2), None, credit(&s)).await.unwrap();
+        s.vdel_converted("docs", 4, 0, 6, credit(&s)).await.unwrap();
+        s.shutdown().await.unwrap();
+    }
+    let s = ShardSet::open_for_conversion(d.path(), N, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+    let mut rows = BTreeMap::new();
+    for c in s.contents().await.unwrap() {
+        for ix in c.indexes {
+            assert_eq!((ix.name.as_str(), ix.generation), ("docs", G));
+            for (id, v, p) in ix.rows {
+                rows.insert(id, (v, p.map(|b| b.to_vec())));
+            }
+        }
+    }
+    s.shutdown().await.unwrap();
+    assert_eq!(rows, BTreeMap::from([(1, (7, Some(b"p1".to_vec()))), (2, (3, None))]));
+    // The tombstones, by the reader of the files.
+    let locks = crate::convert::lock_source(d.path()).unwrap();
+    let src = crate::convert::source072::read_vectors(&locks).unwrap();
+    assert!(src.whole(), "{:?}", src.defects);
+    let mut tombstones = BTreeMap::new();
+    for ix in &src.indexes {
+        assert_eq!((ix.generation, ix.base.dim), (G, 2));
+        let r = crate::convert::source072::replay_versioned(std::path::Path::new("x"), &ix.base, &ix.runs, &ix.wal).unwrap();
+        tombstones.extend(r.tombstones);
+    }
+    assert_eq!(tombstones, BTreeMap::from([(4, 6), (9, 5)]));
+}
+
+/// The engine opened for a conversion promises on the run's budget: one
+/// authority, so the converter and the engine cannot both take the same room.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_opened_for_a_conversion_promises_on_the_run_budget() {
+    let d = converting_store();
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
+    s.vindex_create_converted("docs", 64, 1, G, None).await.unwrap();
+    for id in 0..64 {
+        s.vset_converted("docs", id, vec![1.0; 64], 0, Some(1), Some(Bytes::from_static(b"p")), credit(&s)).await.unwrap();
+    }
+    let held = budget.reserved();
+    s.shutdown().await.unwrap();
+    assert!(held > 0, "rows written through the engine promised nothing on the run's budget");
+}
+
+/// A conversion reads every value once: the engine it opens keeps no value
+/// cache, so the floor it charges for one is nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_opened_for_a_conversion_caches_no_value() {
+    let d = converting_store();
+    let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+    s.set_converted(b"k", b"a value read back twice").await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(s.get(b"k").await.unwrap().as_deref(), Some(&b"a value read back twice"[..]));
+    }
+    let stats = s.stats().await.unwrap();
+    s.shutdown().await.unwrap();
+    let one_byte_each = (crate::shard::CONVERSION_VALUE_CACHE * N) as u64;
+    assert_eq!((stats.cache_budget, stats.cache_bytes), (one_byte_each, 0), "{stats:?}");
+}
+
+/// A row or a tombstone at the last version there is: the next write to the
+/// id has no version above it. It fails, said - never an overflow, a wrap
+/// to zero, or an OK on a write the engine then drops or ties.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_past_the_last_version_is_refused_and_changes_nothing() {
+    let d = converting_store();
+    let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+    s.vindex_create_converted("docs", 2, 1, G, None).await.unwrap();
+    s.vset_converted("docs", 1, vec![1.0, 0.0], 0, Some(u64::MAX), None, credit(&s)).await.unwrap();
+    s.vdel_converted("docs", 2, 0, u64::MAX, credit(&s)).await.unwrap();
+    for (what, r) in [
+        ("a write to the live row", s.vset("docs", 1, vec![0.0, 1.0], 0, None, None).await.err()),
+        ("a write to the deleted id", s.vset("docs", 2, vec![0.0, 1.0], 0, None, None).await.err()),
+        ("a delete of the live row", s.vdel("docs", 1, 0).await.err()),
+    ] {
+        let e = r.unwrap_or_else(|| panic!("{what}: accepted"));
+        assert!(e.to_string().contains("version"), "{what}: {e}");
+    }
+    assert_eq!(s.vget("docs", 1).await.unwrap(), Some(vec![1.0, 0.0]), "the row changed");
+    assert_eq!(s.vget("docs", 2).await.unwrap(), None, "the deleted id came back");
+    s.shutdown().await.unwrap();
+}
+
+/// A routed index's allocator past the last version: an error, never a
+/// counter wrapped to zero (or a panic on the add).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_allocator_at_the_last_version_refuses_the_next() {
+    let d = tempfile::TempDir::new().unwrap();
+    let s = ShardSet::open(d.path(), N).unwrap();
+    s.observe_version("r", u64::MAX - 1);
+    assert_eq!(s.next_version("r", 0, 7).unwrap(), u64::MAX);
+    let e = s.next_version("r", 0, 7).unwrap_err();
+    assert!(e.to_string().contains("last version"), "{e}");
+    s.shutdown().await.unwrap();
+}
+
+/// The maintenance of a store a conversion writes only flushes: a flush
+/// rewrites the log with every tombstone, while a merge or a fold may drop
+/// those of ids no layer holds - which a conversion's verification would
+/// then find missing. Over the same index, the full ladder does drop it: the
+/// test tells the two apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn maintenance_while_converting_keeps_a_tombstone_no_layer_holds() {
+    use skeg_vector::{DiskVamanaIndex, PayloadRef, QuantKind, VectorVersion};
+    const DIM: usize = 8;
+    const SMALL_FLUSH: usize = 512;
+    async fn after_ticks(flush_only: bool) -> u64 {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-t");
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(&vdir, DIM, 32, QuantKind::Int8).unwrap();
+        idx.set_auto_flush(false);
+        let arc: VectorEntry =
+            std::sync::Arc::new(index_lock::IndexLock::new("t", Vindex::new(VectorBackend::Disk(Box::new(idx)), 4)));
+        arc.write().backend.delete(999_999, VectorVersion::new(5)).unwrap();
+        let mut next = 0u64;
+        for _ in 0..12 {
+            {
+                let mut g = arc.write();
+                for _ in 0..SMALL_FLUSH + 20 {
+                    let v: Vec<f32> = (0..DIM).map(|k| ((next * 7 + k as u64) % 97) as f32 / 97.0).collect();
+                    g.backend.insert(next, &v, VectorVersion::new(1), PayloadRef::Unchanged).unwrap();
+                    next += 1;
+                }
+            }
+            for _ in 0..3 {
+                maintenance_tick_of(&arc, &vdir, 0, true, SMALL_FLUSH, flush_only).await;
+            }
+        }
+        arc.read().backend.version_of(999_999).get()
+    }
+    assert_eq!(after_ticks(true).await, 5, "a flush-only maintenance dropped the tombstone");
+    assert_eq!(after_ticks(false).await, 0, "the full ladder kept it: the test does not tell the two apart");
+}
+
+/// More than the engine's own promises grow by on any write here, so a
+/// release of it shows however the engine's promises moved.
+const IN_FLIGHT: u64 = 64 << 20;
+
+/// Until the run's reservations fall under `ceiling`: the shard releases a
+/// credit when it is done with the write, after a caller that gave up.
+async fn settles(budget: &crate::convert::budget::Budget, ceiling: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while budget.reserved() >= ceiling {
+        assert!(std::time::Instant::now() < deadline, "the credit was never released: {} reserved", budget.reserved());
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
+/// The credit of a converted write is the write's, not its caller's: a
+/// caller that gives up while the shard still holds the write leaves the
+/// credit reserved until the shard is done with it - row and tombstone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_converted_write_holds_its_credit_until_the_shard_is_done_with_it() {
+    use crate::failpoint::PlacementFailpoint::ConvertedWriteHeld as HELD;
+    use crate::failpoint::{arm_gate_at, fired_gate_at, release_gate_at, wait_reached};
+    let d = converting_store();
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
+    s.vindex_create_converted("held", 2, 1, G, None).await.unwrap();
+    s.vset_converted("held", 2, vec![0.0, 1.0], 0, Some(1), None, credit(&s)).await.unwrap();
+    for tombstone in [false, true] {
+        let before = budget.reserved();
+        let held = budget.charge("in flight", IN_FLIGHT).unwrap().into_reservation();
+        arm_gate_at(HELD, "held");
+        let caller = tokio::spawn({
+            let s = s.clone();
+            async move {
+                if tombstone {
+                    s.vdel_converted("held", 2, 0, 5, held).await
+                } else {
+                    s.vset_converted("held", 1, vec![1.0, 0.0], 0, Some(7), None, held).await
+                }
+            }
+        });
+        wait_reached(HELD, "held").await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(
+            budget.reserved() >= before + IN_FLIGHT,
+            "tombstone {tombstone}: the credit left with the caller while the shard held the write"
+        );
+        assert!(fired_gate_at(HELD, "held"));
+        release_gate_at(HELD, "held");
+        settles(&budget, before + IN_FLIGHT).await;
+    }
+    assert_eq!(s.vget("held", 1).await.unwrap(), Some(vec![1.0, 0.0]), "the row its caller left was not written");
+    assert_eq!(s.vget("held", 2).await.unwrap(), None, "the tombstone its caller left was not written");
+    s.shutdown().await.unwrap();
+}
+
+/// A converted write that fails has released its credit by the time its
+/// caller hears of the failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_converted_write_that_fails_has_released_its_credit_when_it_answers() {
+    use crate::failpoint::WriteFailpoint::VectorCommit;
+    let d = converting_store();
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
+    s.vindex_create_converted("failing", 2, 1, G, None).await.unwrap();
+    let before = budget.reserved();
+    crate::failpoint::arm_at(VectorCommit, "failing");
+    let held = budget.charge("in flight", IN_FLIGHT).unwrap().into_reservation();
+    let failed = s.vset_converted("failing", 1, vec![1.0, 0.0], 0, Some(7), Some(Bytes::from_static(b"p")), held).await;
+    assert!(crate::failpoint::fired_at(VectorCommit, "failing"));
+    crate::failpoint::disarm_at(VectorCommit, "failing");
+    assert!(failed.is_err());
+    assert!(budget.reserved() < before + IN_FLIGHT, "a failed write kept its credit: {}", budget.reserved());
+    // Refused before the shard is asked: the index is not there.
+    let held = budget.charge("in flight", IN_FLIGHT).unwrap().into_reservation();
+    assert!(s.vdel_converted("absent", 1, 0, 3, held).await.is_err());
+    assert!(budget.reserved() < before + IN_FLIGHT, "a refused tombstone kept its credit");
+    s.shutdown().await.unwrap();
+}
+
+/// A credit short of what the write holds by one byte is refused before
+/// anything is written; exactly what it holds is enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_converted_write_whose_credit_falls_short_is_refused_and_writes_nothing() {
+    let d = converting_store();
+    let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&g)).unwrap();
+    s.vindex_create_converted("short", 3, 1, G, None).await.unwrap();
+    let row = crate::shard::row_write_bytes("short", 3, Some(2)).unwrap();
+    let tomb = crate::shard::tombstone_write_bytes("short").unwrap();
+    let payload = || Some(Bytes::from_static(b"p1"));
+    let e = s.vset_converted("short", 1, vec![1.0; 3], 0, Some(7), payload(), g.try_reserve(row - 1).unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains("credit"), "{e}");
+    let e = s.vdel_converted("short", 2, 0, 7, g.try_reserve(tomb - 1).unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains("credit"), "{e}");
+    // A vector with room past its length holds that room.
+    let mut wide = Vec::with_capacity(4);
+    wide.extend([1.0f32; 3]);
+    let e = s.vset_converted("short", 1, wide, 0, Some(7), payload(), g.try_reserve(row).unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains("credit"), "{e}");
+    assert_eq!(s.vget("short", 1).await.unwrap(), None);
+    s.vset_converted("short", 1, vec![1.0; 3], 0, Some(7), payload(), g.try_reserve(row).unwrap()).await.unwrap();
+    s.vdel_converted("short", 2, 0, 7, g.try_reserve(tomb).unwrap()).await.unwrap();
+    assert_eq!(s.vget("short", 1).await.unwrap(), Some(vec![1.0; 3]));
+    s.shutdown().await.unwrap();
+}
+
+/// A credit is the destination's authority's or it is refused: one from
+/// another governor, however large, never covers a write - row or
+/// tombstone - and is released on its own governor. A clone of the
+/// destination's governor is that authority.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_converted_write_on_another_authoritys_credit_is_refused_and_writes_nothing() {
+    let d = converting_store();
+    let a = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let b = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&a)).unwrap();
+    s.vindex_create_converted("foreign", 2, 1, G, None).await.unwrap();
+    s.vset_converted("foreign", 2, vec![0.0, 1.0], 0, Some(1), None, a.try_reserve(1 << 20).unwrap()).await.unwrap();
+    let e = s.vset_converted("foreign", 1, vec![1.0, 0.0], 0, Some(7), None, b.try_reserve(1 << 20).unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains("authority"), "{e}");
+    let e = s.vdel_converted("foreign", 2, 0, 7, b.try_reserve(1 << 20).unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains("authority"), "{e}");
+    assert_eq!(b.reserved_bytes(), 0, "the refused credit was not released on its governor");
+    assert_eq!(s.vget("foreign", 1).await.unwrap(), None, "a row was written on a foreign credit");
+    assert_eq!(s.vget("foreign", 2).await.unwrap(), Some(vec![0.0, 1.0]), "a tombstone was written on a foreign credit");
+    let same = Arc::clone(&a);
+    s.vset_converted("foreign", 1, vec![1.0, 0.0], 0, Some(7), None, same.try_reserve(1 << 20).unwrap()).await.unwrap();
+    s.vdel_converted("foreign", 2, 0, 7, same.try_reserve(1 << 20).unwrap()).await.unwrap();
+    assert_eq!(s.vget("foreign", 1).await.unwrap(), Some(vec![1.0, 0.0]));
+    assert_eq!(s.vget("foreign", 2).await.unwrap(), None);
+    s.shutdown().await.unwrap();
+}
+
+/// The sizes a converted write is admitted against: never a panic or a
+/// wrap at the extremes, `None` instead; the blob key counted at the length
+/// of the key the shard builds; and sizing allocates nothing itself.
+#[test]
+fn the_write_sizes_refuse_what_does_not_fit_and_allocate_nothing() {
+    use crate::shard::{row_write_bytes, tombstone_write_bytes};
+    for (dim, payload) in [(usize::MAX, None), (usize::MAX / 4, None), (1, Some(usize::MAX)), (1, Some(usize::MAX / 2)), (usize::MAX / 8, Some(usize::MAX / 8))] {
+        assert_eq!(row_write_bytes("n", dim, payload), None, "dim {dim} payload {payload:?}");
+    }
+    for name in ["", "docs", "t/0123456789abcdef0123456789abcdef/a-rather-longer-index-name"] {
+        let key = payload_blob_key(u128::MAX, IndexGeneration::new(G), name, u64::MAX, u64::MAX).len();
+        let with = row_write_bytes(name, 3, Some(10)).unwrap();
+        let without = row_write_bytes(name, 3, None).unwrap();
+        let record = skeg_core::record::checked_padded_record_size(key, 10).unwrap();
+        assert_eq!(with - without, (key + record + 2 * 10) as u64, "{name}");
+        let tomb = tombstone_write_bytes(name).unwrap();
+        assert!(tomb >= (key + skeg_core::record::checked_padded_record_size(key, 0).unwrap()) as u64, "{name}");
+    }
+    let none = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let excess = crate::counting_allocator::excess_over(&none, || {
+        std::hint::black_box((row_write_bytes("docs", 128, Some(64)), tombstone_write_bytes("docs")));
+    });
+    assert_eq!(excess, 0, "sizing a write allocated {excess} bytes outside any credit");
+}
+
+const WATCH_CHILD: &str = "SKEG_TEST_CONVERTED_WRITE_WATCH";
+
+/// Converted rows and tombstones written each on the credit its sizing asks
+/// for, every thread of the process watched against the destination's
+/// authority: what a write holds that its credit does not cover - in the
+/// caller, the queue or the worker - is a deficit. The engine's own promises
+/// are on the same authority, as in a conversion.
+#[test]
+fn what_a_converted_write_holds_is_inside_its_credit_on_every_thread() {
+    if std::env::var_os(WATCH_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "shard::conversion_tests::what_a_converted_write_holds_is_inside_its_credit_on_every_thread",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(WATCH_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("WRITE-WATCH ").map(|(_, m)| m)).collect();
+        assert_eq!(seen.len(), 5, "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        for line in seen {
+            assert!(line.contains(" deficit=0 "), "{line}");
+        }
+        return;
+    }
+    // One write at a time, a few, and more than a shard's worker takes at
+    // once - each in a store of its own.
+    for (rows, at_once, payload, parked) in
+        [(64u64, 1usize, 300, false), (512, 7, 300, false), (4096, 1500, 300, false), (600, 600, 300, true), (600, 600, 16 << 10, true)]
+    {
+        let w = watched_writes(rows, at_once, payload, parked);
+        println!(
+            "WRITE-WATCH rows={rows} at_once={at_once} payload={payload} parked={parked} deficit={} unwatched={} credit={}",
+            w.deficit, w.unwatched, w.credit
+        );
+    }
+}
+
+/// `rows` rows and as many tombstones, `at_once` writes in flight: what
+/// the watch saw. Store, runtime and the writes' futures are made before it
+/// and are outside it, freed there or not. `parked` holds every row in its worker until all of
+/// them are there, before the engine has promised anything of its own: the
+/// writes' credits are then all the room there is.
+fn watched_writes(rows: u64, at_once: usize, payload: usize, parked: bool) -> crate::counting_allocator::Watched {
+    use crate::failpoint::PlacementFailpoint::ConvertedWriteHeld as HELD;
+    use crate::counting_allocator::ProcessWatch;
+    use futures_util::StreamExt;
+    const DIM: usize = 64;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let d = converting_store();
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let governor = budget.governor();
+    let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&governor)).unwrap();
+    rt.block_on(s.vindex_create_converted("watched", DIM as u32, 1, G, None)).unwrap();
+    // Every buffer a write carries is allocated after its credit, inside
+    // the watch: one made before it would be credit with nothing to cover.
+    let writes: Vec<_> = (0..rows)
+        .map(|id| {
+            let (s, governor) = (s.clone(), Arc::clone(&governor));
+            async move {
+                let p = (id % 2 == 0).then_some(payload);
+                let credit = governor.try_reserve(crate::shard::row_write_bytes("watched", DIM, p).unwrap()).unwrap();
+                let vector = vec![id as f32; DIM];
+                let blob = p.map(|n| Bytes::from(vec![b'x'; n]));
+                s.vset_converted("watched", id, vector, 0, Some(1), blob, credit).await.unwrap();
+                let credit = governor.try_reserve(crate::shard::tombstone_write_bytes("watched").unwrap()).unwrap();
+                s.vdel_converted("watched", id + 1_000_000, 0, 1, credit).await.unwrap();
+            }
+        })
+        .collect();
+    // Charged before the watch, as a conversion charges them before it
+    // writes: each shard's inbox for the writes queued at once, and the
+    // test's own driver of them.
+    let inboxes = budget.charge("inboxes", crate::shard::inbox_bytes(at_once).unwrap() * N as u64).unwrap();
+    // A driver's task is the future and a few words around it.
+    let driver = budget.charge("driver", (at_once * (std::mem::size_of_val(&writes[0]) + 128)) as u64).unwrap();
+    let all = futures_util::stream::iter(writes).buffer_unordered(at_once).collect::<Vec<()>>();
+    if parked {
+        crate::failpoint::arm_gate_at(HELD, "watched");
+    }
+    let watch = ProcessWatch::arm(&governor);
+    rt.block_on(async {
+        let release = async {
+            if parked {
+                crate::failpoint::wait_entries_at(HELD, "watched", rows).await;
+                crate::failpoint::release_gate_at(HELD, "watched");
+            }
+        };
+        futures_util::future::join(all, release).await
+    });
+    let seen = watch.finish();
+    drop((inboxes, driver));
+    rt.block_on(s.shutdown()).unwrap();
+    seen
+}
+
+/// A shard's inbox, created and then filled and drained three times with
+/// `queued` requests, holds no more than `inbox_bytes(queued)`: the blocks
+/// it fills and those it keeps for reuse.
+#[test]
+fn an_inbox_holds_no_more_than_its_bytes_for_the_requests_queued() {
+    for queued in [1usize, 31, 32, 33, 100, 600, SHARD_INBOX_CAPACITY] {
+        let mut msgs: Vec<ShardMsg> = (0..queued)
+            .map(|_| ShardMsg { req: ShardReq::Stats, reply: tokio::sync::oneshot::channel().0 })
+            .collect();
+        let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let credit = g.try_reserve(crate::shard::inbox_bytes(queued).unwrap()).unwrap();
+        let mut inbox = None;
+        let excess = crate::counting_allocator::excess_over(&g, || {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<ShardMsg>(SHARD_INBOX_CAPACITY);
+            for _ in 0..3 {
+                for m in msgs.drain(..) {
+                    assert!(tx.try_send(m).is_ok());
+                }
+                while let Ok(m) = rx.try_recv() {
+                    msgs.push(m);
+                }
+            }
+            inbox = Some((tx, rx));
+        });
+        drop((inbox, credit));
+        assert_eq!(excess, 0, "{queued} queued");
+    }
+}

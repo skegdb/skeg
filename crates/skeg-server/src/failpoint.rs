@@ -567,6 +567,10 @@ pub enum PlacementFailpoint {
     /// immediately before the wholesale `owners.insert(name, map)`. Every
     /// shard has been scanned; nothing is published yet.
     OwnerMapPublish,
+    /// The shard worker, holding a converted write and the credit for its
+    /// buffers, before it applies the write: a slow writer, with the caller
+    /// free to give up meanwhile.
+    ConvertedWriteHeld,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -659,6 +663,7 @@ impl PlacementFailpoint {
     const fn bit(self) -> u64 {
         match self {
             PlacementFailpoint::OwnerMapPublish => 1 << 0,
+            PlacementFailpoint::ConvertedWriteHeld => 1 << 1,
         }
     }
 }
@@ -980,6 +985,11 @@ mod placement_gate_state {
         PLACEMENT.wait_reached(fp.bit(), key, &fp).await;
     }
 
+    /// Wait until `wanted` tasks have entered this keyed gate.
+    pub async fn wait_entries_at(fp: PlacementFailpoint, key: &str, wanted: u64) {
+        PLACEMENT.wait_entries(fp.bit(), key, wanted, &fp).await;
+    }
+
     /// Let the parked site go on, and disarm it.
     pub fn release_gate_at(fp: PlacementFailpoint, key: &str) {
         PLACEMENT.release(fp.bit(), key);
@@ -995,7 +1005,7 @@ mod placement_gate_state {
 
 #[cfg(any(test, feature = "failpoints"))]
 pub use placement_gate_state::{
-    arm_gate_at, fired_gate_at, gate_at, release_gate_at, wait_reached,
+    arm_gate_at, fired_gate_at, gate_at, release_gate_at, wait_entries_at, wait_reached,
 };
 
 #[cfg(any(test, feature = "failpoints"))]

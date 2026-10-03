@@ -207,7 +207,7 @@ impl StoreReport {
 /// Whether `[from, to)` of the file holds only zero bytes.
 pub(crate) fn zeros(pf: &PlatformFile, from: u64, to: u64) -> io::Result<bool> {
     let mut at = from;
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; crate::segment::ZERO_CHECK];
     while at < to {
         let want = usize::try_from((to - at).min(buf.len() as u64)).expect("bounded by the buffer");
         let n = pf.pread_sync(at, &mut buf[..want])?;

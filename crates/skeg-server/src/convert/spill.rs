@@ -1,0 +1,407 @@
+//! An external sort on the run's budget: records sorted by key in a buffer
+//! that fits its charge, spilled to scratch runs when it is full, merged back
+//! in key order. Equal keys come out in the order they were pushed.
+//!
+//! Everything the sorter holds is sized when it is made, from its charge and
+//! the largest record it admits: the buffer, the merge's readers, heads and
+//! output slot, a writer, and the list of runs - which is compacted into one
+//! run whenever it fills, so it never grows with the data.
+//!
+//! The scratch is a directory of the sorter's own; a run is its own only once
+//! created. A run file is a sequence of tagged records and an end tag; a run
+//! cut short, or naming a record past what the sorter admits, is an error
+//! before anything is allocated for it.
+
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::budget::{Budget, Charge, Refusal};
+
+/// Read or write buffer of one run, at most; a small sorter takes an eighth
+/// of its charge.
+const BUF: u64 = 4 << 10;
+/// One run's reader during a merge, beyond its buffer and head: the file,
+/// the reader and its slots in the merge's vectors.
+const READER: u64 = 128;
+/// A record held whole (a head, the output slot): its two `Vec`s.
+const HELD: u64 = 48;
+/// The sorter itself, its scratch directory's path and the merge's vectors.
+const FIXED: u64 = 1 << 10;
+const TAG_RECORD: u8 = 1;
+const TAG_END: u8 = 0;
+
+type Record = (Vec<u8>, Vec<u8>);
+/// A record and the order it was pushed in: sorted in place by both, so equal
+/// keys keep that order without a stable sort's scratch.
+type Buffered = (Vec<u8>, Vec<u8>, u64);
+/// What one buffered record costs beyond its bytes: its slot, three times -
+/// a growing buffer holds the old allocation and the new one at once.
+const ENTRY: u64 = 3 * std::mem::size_of::<Buffered>() as u64;
+
+fn buf_size(charge: u64) -> u64 {
+    (charge / 8).clamp(64, BUF)
+}
+
+#[derive(Debug)]
+pub(crate) enum SpillError {
+    Refused(Refusal),
+    Io(io::Error),
+}
+
+impl From<io::Error> for SpillError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Distinguishes the sorters of one process.
+static SORTERS: AtomicU64 = AtomicU64::new(0);
+
+/// A sorter's own directory and the runs it created there, removed when
+/// their owner goes.
+#[derive(Debug)]
+struct Scratch {
+    dir: Option<PathBuf>,
+    runs: Vec<u64>,
+    next: u64,
+}
+
+impl Scratch {
+    /// A directory no one else has: created, never reused.
+    fn make(parent: &Path, capacity: usize) -> io::Result<Self> {
+        loop {
+            let n = SORTERS.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!("sort-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self { dir: Some(dir), runs: Vec::with_capacity(capacity), next: 0 }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn path(&self, run: u64) -> PathBuf {
+        self.dir.as_ref().expect("a scratch in use has its directory").join(format!("{run}.run"))
+    }
+
+    /// A new run file, the sorter's once created.
+    fn create(&mut self) -> io::Result<(u64, File)> {
+        self.next += 1;
+        let run = self.next;
+        let f = File::create_new(self.path(run))?;
+        Ok((run, f))
+    }
+
+    fn remove(&self, run: u64) -> io::Result<()> {
+        std::fs::remove_file(self.path(run))
+    }
+
+    /// Every run and the directory; the first failure, after trying all.
+    fn clear(&mut self) -> io::Result<()> {
+        let Some(dir) = self.dir.clone() else { return Ok(()) };
+        let mut first = None;
+        for run in std::mem::take(&mut self.runs) {
+            if let Err(e) = self.remove(run) {
+                first.get_or_insert(e);
+            }
+        }
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => self.dir = None,
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// The directory and its runs, handed to a new owner.
+    fn take(&mut self) -> Self {
+        Self { dir: self.dir.take(), runs: std::mem::take(&mut self.runs), next: self.next }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = self.clear();
+    }
+}
+
+/// How a sorter of a charge spends it.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    buf: u64,
+    fan_in: usize,
+    allowance: u64,
+}
+
+/// `None` when the charge cannot merge two runs of records up to `max`.
+fn shape(charge: u64, max: u64) -> Option<Shape> {
+    let buf = buf_size(charge);
+    let record = max.checked_add(HELD)?;
+    // A merge: per run a buffer, a head and its reader, and its number twice
+    // (a compaction keeps the old list until the new run is written);
+    // once a writer and the output slot; and the sorter's fixed part.
+    let per_run = buf.checked_add(record)?.checked_add(READER)?.checked_add(16)?;
+    let once = buf.checked_add(record)?.checked_add(FIXED)?;
+    let fan_in = charge.checked_sub(once)? / per_run;
+    if fan_in < 2 {
+        return None;
+    }
+    // While pushing: the buffer, a writer for a spill, the run numbers.
+    let numbers = fan_in.checked_mul(16)?;
+    let allowance = charge.checked_sub(buf)?.checked_sub(numbers)?.checked_sub(FIXED)?;
+    if allowance < max.checked_add(ENTRY)? {
+        return None;
+    }
+    Some(Shape { buf, fan_in: usize::try_from(fan_in).ok()?, allowance })
+}
+
+#[derive(Debug)]
+pub(crate) struct Sorter {
+    charge: Charge,
+    max: u64,
+    shape: Shape,
+    buf: Vec<Buffered>,
+    pushed: u64,
+    held: u64,
+    scratch: Scratch,
+}
+
+impl Sorter {
+    /// A sorter of `bytes` of the run's budget for records of at most `max`
+    /// bytes, key and value together, spilling into a directory of its own
+    /// under `dir`.
+    ///
+    /// # Errors
+    /// The budget cannot give `bytes`, or `bytes` cannot merge two runs of
+    /// such records; or the scratch directory cannot be made.
+    pub(crate) fn new(budget: &Budget, dir: &Path, bytes: u64, max: u64) -> Result<Self, SpillError> {
+        let shape = shape(bytes, max).ok_or_else(|| {
+            SpillError::Refused(Refusal::Exceeds {
+                what: format!("an external sort of {bytes} bytes merging records of up to {max} bytes"),
+                requested: max.saturating_add(HELD).saturating_mul(3).saturating_add(buf_size(bytes) * 3),
+                reserved: 0,
+                cap: bytes,
+            })
+        })?;
+        let charge = budget.charge("an external sort", bytes).map_err(SpillError::Refused)?;
+        let scratch = Scratch::make(dir, shape.fan_in)?;
+        Ok(Self { charge, max, shape, buf: Vec::new(), pushed: 0, held: 0, scratch })
+    }
+
+    /// # Errors
+    /// A record past what the sorter admits, or a scratch write.
+    pub(crate) fn push(&mut self, key: &[u8], value: &[u8]) -> Result<(), SpillError> {
+        let bytes = key.len() as u64 + value.len() as u64;
+        if bytes > self.max {
+            return Err(SpillError::Refused(Refusal::Exceeds {
+                what: format!("a record of {bytes} bytes in an external sort of records up to {}", self.max),
+                requested: bytes,
+                reserved: self.held,
+                cap: self.max,
+            }));
+        }
+        let cost = bytes + ENTRY;
+        if self.held + cost > self.shape.allowance {
+            self.spill()?;
+        }
+        self.buf.push((key.to_vec(), value.to_vec(), self.pushed));
+        self.pushed += 1;
+        self.held += cost;
+        Ok(())
+    }
+
+    fn spill(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let buf = sorted(std::mem::take(&mut self.buf));
+        self.held = 0;
+        let (run, f) = self.scratch.create()?;
+        self.scratch.runs.push(run);
+        write_run(f, buf.into_iter().map(|(k, v, _)| Ok((k, v))), self.shape.buf)?;
+        if self.scratch.runs.len() == self.shape.fan_in {
+            self.compact()?;
+        }
+        Ok(())
+    }
+
+    /// Every run merged into one: the list of runs never outgrows the
+    /// capacity it was made with.
+    // ponytail: merging all rewrites the oldest records at every compaction,
+    // I/O about N^2 / (charge * fan_in); rare at the charges a conversion
+    // gives, quadratic at a few KiB. Levelled merges if a sort ever runs
+    // on a small charge over a large corpus.
+    fn compact(&mut self) -> io::Result<()> {
+        // The list stays the scratch's until each old run is gone: a merge
+        // or a write that fails leaves every file to the cleanup.
+        let runs = self.scratch.runs.clone();
+        let mut merged = Merge::open(&self.scratch, &runs, self.shape, self.max)?;
+        let (run, f) = self.scratch.create()?;
+        self.scratch.runs.push(run);
+        write_run(f, std::iter::from_fn(|| merged.next_owned()), self.shape.buf)?;
+        drop(merged);
+        for r in runs {
+            self.scratch.remove(r)?;
+            self.scratch.runs.retain(|&x| x != r);
+        }
+        Ok(())
+    }
+
+    /// The records in key order.
+    ///
+    /// # Errors
+    /// A scratch write or read.
+    pub(crate) fn finish(mut self) -> Result<Merge, SpillError> {
+        if self.scratch.runs.is_empty() {
+            let buf = sorted(std::mem::take(&mut self.buf));
+            return Ok(Merge::memory(buf, self.charge, self.scratch.take()));
+        }
+        self.spill()?;
+        let runs = self.scratch.runs.clone();
+        let mut m = Merge::open(&self.scratch, &runs, self.shape, self.max)?;
+        m.owned = Some((self.scratch.take(), self.charge));
+        Ok(m)
+    }
+}
+
+fn sorted(mut buf: Vec<Buffered>) -> Vec<Buffered> {
+    buf.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+    buf
+}
+
+fn write_run(f: File, records: impl Iterator<Item = io::Result<Record>>, buf: u64) -> io::Result<()> {
+    let mut w = BufWriter::with_capacity(buf as usize, f);
+    for r in records {
+        let (k, v) = r?;
+        w.write_all(&[TAG_RECORD])?;
+        w.write_all(&u32::try_from(k.len()).map_err(io::Error::other)?.to_le_bytes())?;
+        w.write_all(&u32::try_from(v.len()).map_err(io::Error::other)?.to_le_bytes())?;
+        w.write_all(&k)?;
+        w.write_all(&v)?;
+    }
+    w.write_all(&[TAG_END])?;
+    w.flush()
+}
+
+#[derive(Debug)]
+struct RunReader {
+    r: BufReader<File>,
+    max: u64,
+}
+
+impl RunReader {
+    fn next(&mut self) -> io::Result<Option<Record>> {
+        let mut tag = [0u8; 1];
+        self.r.read_exact(&mut tag)?;
+        match tag[0] {
+            TAG_RECORD => {
+                let mut lens = [0u8; 8];
+                self.r.read_exact(&mut lens)?;
+                let k = u64::from(u32::from_le_bytes(lens[..4].try_into().expect("four bytes")));
+                let v = u64::from(u32::from_le_bytes(lens[4..].try_into().expect("four bytes")));
+                // Checked before anything is sized from them.
+                if k + v > self.max {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("a sort run names a record of {} bytes, past the {} it admits", k + v, self.max),
+                    ));
+                }
+                let mut key = vec![0u8; k as usize];
+                self.r.read_exact(&mut key)?;
+                let mut value = vec![0u8; v as usize];
+                self.r.read_exact(&mut value)?;
+                Ok(Some((key, value)))
+            }
+            TAG_END => Ok(None),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "a sort run holds an unknown tag")),
+        }
+    }
+}
+
+/// The merge of a sorter's runs, in key order; ties by run, then by order
+/// within the run. Records are lent: each borrow ends before the next, and
+/// before the merge - and with it the charge they are in.
+#[derive(Debug)]
+pub(crate) struct Merge {
+    heads: Vec<Option<Record>>,
+    readers: Vec<RunReader>,
+    memory: std::vec::IntoIter<Buffered>,
+    current: Option<Record>,
+    /// The scratch and the charge, when this merge is the sorter's last.
+    owned: Option<(Scratch, Charge)>,
+}
+
+impl Merge {
+    fn open(scratch: &Scratch, runs: &[u64], shape: Shape, max: u64) -> io::Result<Self> {
+        let mut readers = Vec::with_capacity(runs.len());
+        let mut heads = Vec::with_capacity(runs.len());
+        for &run in runs {
+            let mut r = RunReader { r: BufReader::with_capacity(shape.buf as usize, File::open(scratch.path(run))?), max };
+            heads.push(r.next()?);
+            readers.push(r);
+        }
+        Ok(Self { heads, readers, memory: Vec::new().into_iter(), current: None, owned: None })
+    }
+
+    fn memory(buf: Vec<Buffered>, charge: Charge, scratch: Scratch) -> Self {
+        Self {
+            heads: Vec::new(),
+            readers: Vec::new(),
+            memory: buf.into_iter(),
+            current: None,
+            owned: Some((scratch, charge)),
+        }
+    }
+
+    /// The next record, lent until the next call.
+    pub(crate) fn next(&mut self) -> Option<io::Result<(&[u8], &[u8])>> {
+        self.current = None;
+        match self.next_owned()? {
+            Ok(r) => {
+                let (k, v) = self.current.insert(r);
+                Some(Ok((k, v)))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Remove the scratch now, and say if it could not be.
+    ///
+    /// # Errors
+    /// A run or the directory could not be removed.
+    pub(crate) fn close(mut self) -> io::Result<()> {
+        self.readers.clear();
+        match self.owned.as_mut() {
+            Some((scratch, _)) => scratch.clear(),
+            None => Ok(()),
+        }
+    }
+
+    fn next_owned(&mut self) -> Option<io::Result<Record>> {
+        if self.readers.is_empty() {
+            return self.memory.next().map(|(k, v, _)| Ok((k, v)));
+        }
+        let mut best: Option<usize> = None;
+        for (i, h) in self.heads.iter().enumerate() {
+            if let Some((k, _)) = h
+                && best.is_none_or(|b| self.heads[b].as_ref().is_some_and(|(bk, _)| k < bk))
+            {
+                best = Some(i);
+            }
+        }
+        let i = best?;
+        let out = self.heads[i].take();
+        match self.readers[i].next() {
+            Ok(next) => self.heads[i] = next,
+            Err(e) => return Some(Err(e)),
+        }
+        out.map(Ok)
+    }
+}
+
+#[cfg(test)]
+#[path = "spill_tests.rs"]
+mod tests;

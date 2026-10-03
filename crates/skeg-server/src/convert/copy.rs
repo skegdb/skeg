@@ -24,12 +24,14 @@ use std::io;
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 
+use super::budget::{Budget, Floor, KeyTable, Refusal, floor_bytes};
 use super::source072::{self, Defect};
 use super::{Destination, SourceLocks};
-use crate::shard::{ShardError, ShardSet, shard_for};
+use crate::shard::{ShardError, ShardSet, row_write_bytes, shard_for, tombstone_write_bytes};
 
 /// The 0.7 payload blob key: tenant, marker, name, id.
 const BLOB_MARKER: &[u8] = b"\0vp";
+const BLOB_MARKER_V2: &[u8] = b"\0vq";
 /// The tier an index from the older registry, which records none, is
 /// created with: the one this build creates an index with by default.
 const DEFAULT_KIND: u8 = 4;
@@ -40,6 +42,16 @@ pub(crate) struct SourceIndex {
     pub dim: u32,
     pub kind: Option<u8>,
     pub rows: BTreeMap<u64, Vec<u32>>,
+    /// A current index's generation; zero for a legacy one, which is carried
+    /// into a new incarnation.
+    pub generation: u128,
+    /// A current index's row versions, and its tombstones with theirs: what
+    /// the destination must hold so that no later write goes below them.
+    pub versions: BTreeMap<u64, u64>,
+    pub tombstones: BTreeMap<u64, u64>,
+    /// What a current index's log says of a live row's payload: cleared, or
+    /// a blob at a version. The value log must agree.
+    pub declared: BTreeMap<u64, source072::PayloadRef>,
 }
 
 /// What the source holds, as 0.7 serves it.
@@ -96,6 +108,18 @@ pub struct Carried {
     pub routed: Vec<RoutedCarried>,
     /// The declaration the conversion ran under, and how many keys it decided.
     pub prefixed: (PrefixedKeys, usize),
+    /// The current indexes, carried as the incarnations they are.
+    pub current: Vec<CurrentCarried>,
+}
+
+/// A current index of the source, carried with its generation, its rows at
+/// their versions and its tombstones at theirs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentCarried {
+    pub name: String,
+    pub generation: u128,
+    pub rows: usize,
+    pub tombstones: usize,
 }
 
 /// A routed index of the source, carried to a destination placed by hash.
@@ -112,6 +136,8 @@ pub struct RoutedCarried {
 /// How the conversion of the rows ended, short of an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Converted {
+    /// The budget could not hold what the run needed.
+    OutOfBudget(Refusal),
     /// Carried and verified after a reopen.
     Verified(Carried),
     /// Not carried: what could not be decided, each said.
@@ -120,7 +146,7 @@ pub enum Converted {
 
 /// The tenant an index belongs to: none for a plain name; for a scoped one,
 /// the 16 bytes its 32 hex digits spell, little-endian, as 0.7 wrote them.
-fn index_tenant(name: &str) -> Result<u128, String> {
+pub(crate) fn index_tenant(name: &str) -> Result<u128, String> {
     let Some((hex, rest)) = name.split_once("::") else {
         return Ok(0);
     };
@@ -159,6 +185,20 @@ fn blob_of<'a>(key: &'a [u8], names: &BTreeSet<&str>) -> Option<(u128, &'a str, 
     let tenant = u128::from_le_bytes(key[..16].try_into().expect("16 bytes"));
     let id = u64::from_le_bytes(key[key.len() - 8..].try_into().expect("8 bytes"));
     Some((tenant, name, id))
+}
+
+/// `(tenant, generation, name, id, version)` of a 0.8 payload blob key:
+/// `tenant | \0vq | generation | name | id | version`, the name being what
+/// lies between the fixed head and the fixed tail.
+fn blob_v2_of(key: &[u8]) -> Option<(u128, u128, &str, u64, u64)> {
+    let head = 16 + BLOB_MARKER_V2.len() + 16;
+    if key.len() < head + 1 + 16 || &key[16..16 + BLOB_MARKER_V2.len()] != BLOB_MARKER_V2 {
+        return None;
+    }
+    let u128_at = |at: usize| u128::from_le_bytes(key[at..at + 16].try_into().expect("16 bytes"));
+    let u64_at = |at: usize| u64::from_le_bytes(key[at..at + 8].try_into().expect("8 bytes"));
+    let name = std::str::from_utf8(&key[head..key.len() - 16]).ok()?;
+    Some((u128_at(0), u128_at(16 + BLOB_MARKER_V2.len()), name, u64_at(key.len() - 16), u64_at(key.len() - 8)))
 }
 
 /// Read what the source holds. `Ok(Err(..))` lists what could not be
@@ -206,11 +246,60 @@ pub(crate) async fn read_source(locks: &SourceLocks) -> io::Result<Result<Source
             dim: ix.base.dim,
             kind,
             rows: BTreeMap::new(),
+            generation: ix.generation,
+            versions: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            declared: BTreeMap::new(),
         });
+        // One index on every shard: the same dim, kind and generation, or
+        // nothing decided - never the first copy's word.
         if entry.dim != ix.base.dim {
             undecided.push(format!("index {} has dim {} on shard-{} and {} elsewhere", ix.name, ix.base.dim, ix.shard, entry.dim));
         }
+        if entry.kind != kind {
+            undecided.push(format!("index {} has kind {kind:?} on shard-{} and {:?} elsewhere", ix.name, ix.shard, entry.kind));
+        }
+        if entry.generation != ix.generation {
+            undecided.push(format!(
+                "index {} has generation {:#x} on shard-{} and {:#x} elsewhere",
+                ix.name, ix.generation, ix.shard, entry.generation
+            ));
+        }
         let routed = routers.contains_key(&ix.name);
+        if ix.generation != 0 {
+            // A current index: its rows and tombstones at their versions.
+            if routed {
+                undecided.push(format!(
+                    "index {} is a routed current index: its version allocator is not carried by this build",
+                    ix.name
+                ));
+                continue;
+            }
+            let replayed = match source072::replay_versioned(&std::path::PathBuf::from(format!("shard-{}", ix.shard)), &ix.base, &ix.runs, &ix.wal) {
+                Ok(r) => r,
+                Err(d) => {
+                    undecided.push(defect_line(&d));
+                    continue;
+                }
+            };
+            for (id, (v, version)) in replayed.rows {
+                if shard_for(&id.to_le_bytes(), n) != ix.shard {
+                    undecided.push(format!("row {id} of {} is on shard-{}, where no read of it goes", ix.name, ix.shard));
+                } else {
+                    entry.rows.insert(id, v);
+                    entry.versions.insert(id, version);
+                }
+            }
+            entry.declared.extend(replayed.refs);
+            for (id, version) in replayed.tombstones {
+                if shard_for(&id.to_le_bytes(), n) != ix.shard {
+                    undecided.push(format!("a tombstone of {id} of {} is on shard-{}, where no write of it goes", ix.name, ix.shard));
+                } else {
+                    entry.tombstones.insert(id, version);
+                }
+            }
+            continue;
+        }
         for (id, v) in source072::replay(&ix.base.rows, &ix.wal) {
             if routed {
                 copies.entry(ix.name.clone()).or_default().entry(id).or_default().push((ix.shard, v));
@@ -272,7 +361,7 @@ pub(crate) async fn read_source(locks: &SourceLocks) -> io::Result<Result<Source
             ));
             continue;
         }
-        let vlog =skeg_core::vlog::VLog::open_read_only_held(&path, lock)
+        let vlog = skeg_core::vlog::VLog::open_read_only_held(&path, lock)
             .await
             .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
         let mut keys = vlog.keys();
@@ -285,7 +374,49 @@ pub(crate) async fn read_source(locks: &SourceLocks) -> io::Result<Result<Source
                 .ok_or_else(|| io::Error::other(format!("{}: a listed key has no value", path.display())))?
                 .to_vec();
             let reached = shard_for(&key, n) == shard;
-            if let Some((tenant, name, id)) = blob_of(&key, &names) {
+            if let Some((tenant, generation, name, id, version)) = blob_v2_of(&key) {
+                let index = content.indexes.get(name);
+                if generation == 0 {
+                    undecided.push(format!(
+                        "shard-{shard} holds a payload of row {id} of {name} at generation zero with version \
+                         {version}: a 0.8 build wrote into the legacy index"
+                    ));
+                    continue;
+                }
+                if let Some(ix) = index.filter(|ix| ix.generation == generation) {
+                    let owner = index_tenant(name).expect("an index read above");
+                    let current = ix.versions.get(&id) == Some(&version);
+                    if tenant != owner {
+                        undecided.push(format!(
+                            "shard-{shard} holds a payload of row {id} of {name} under tenant {tenant:#x}, and the \
+                             index is tenant {owner:#x}'s"
+                        ));
+                        continue;
+                    }
+                    if current && shard_for(&id.to_le_bytes(), n) == shard {
+                        payloads.insert((name.to_owned(), id), value.clone());
+                    } else {
+                        undecided.push(format!(
+                            "shard-{shard} holds a payload of row {id} of {name} at version {version}, which is not \
+                             the row's live version: an orphan blob"
+                        ));
+                        continue;
+                    }
+                } else if index.is_some() || !reached {
+                    undecided.push(format!(
+                        "shard-{shard} holds a payload of row {id} of {name} for generation {generation:#x}, \
+                         which no index of the source has"
+                    ));
+                    continue;
+                }
+            } else if let Some((tenant, name, id)) = blob_of(&key, &names) {
+                if content.indexes[name].generation != 0 {
+                    undecided.push(format!(
+                        "shard-{shard} holds a 0.7 payload key of row {id} of {name}, a current index whose \
+                         payloads no read takes from such a key"
+                    ));
+                    continue;
+                }
                 let on_its_shard = shard_for(&id.to_le_bytes(), n) == shard;
                 let live = content.indexes[name].rows.contains_key(&id);
                 let owner = index_tenant(name).expect("an index read above");
@@ -343,6 +474,24 @@ pub(crate) async fn read_source(locks: &SourceLocks) -> io::Result<Result<Source
             undecided.push(format!("payloads of row {id} of {name} differ between its copies"));
         }
     }
+    // A current index's log and value log must agree: a payload the log
+    // declares is there at the row's version; a row the log clears has none.
+    for (name, ix) in &content.indexes {
+        for (id, declared) in &ix.declared {
+            let held = payloads.contains_key(&(name.clone(), *id));
+            match declared {
+                source072::PayloadRef::Blob(v) if *v != ix.versions[id] || !held => undecided.push(format!(
+                    "the log declares the payload of row {id} of {name} at version {v} (the row is at {}) and no \
+                     blob there holds it",
+                    ix.versions[id]
+                )),
+                source072::PayloadRef::Cleared if held => undecided.push(format!(
+                    "the log clears the payload of row {id} of {name}, and a blob at the row's version holds one"
+                )),
+                _ => {}
+            }
+        }
+    }
     content.payloads = payloads;
     content.kv = kv;
     Ok(if undecided.is_empty() { Ok(content) } else { Err(undecided) })
@@ -356,15 +505,36 @@ fn storage(what: &str, e: ShardError) -> io::Error {
     io::Error::other(format!("{what}: {e}"))
 }
 
+/// Writes the destination is sent at once; each shard's inbox is charged
+/// for this many before it is opened.
+const WRITES_IN_FLIGHT: usize = 256;
+
+/// A writer's error as the run's: a refusal of memory stays one, so the
+/// run ends RESOURCES and not FAILED.
+fn write_failed(e: super::writer::WriteError) -> io::Error {
+    match e {
+        super::writer::WriteError::Refused(r) => io::Error::other(r),
+        super::writer::WriteError::Io(e) => e,
+    }
+}
+
 /// Write `content` into the destination, which is marked `CONVERTING`.
 pub(crate) async fn write(
+    locks: &SourceLocks,
     dest: &Destination,
     n: usize,
     content: &SourceContent,
     kv: &BTreeMap<Vec<u8>, Vec<u8>>,
+    budget: &Budget,
+    writer: Writer,
 ) -> io::Result<()> {
-    let s = ShardSet::open_for_conversion(dest.path(), n, false)?;
+    let governor = budget.governor();
+    let s = ShardSet::open_for_conversion(dest.path(), n, false, budget.governor())?;
+    let cap = budget.cap();
+    let routed: BTreeSet<String> = content.routed.iter().map(|r| r.name.clone()).collect();
+    let streamed = |name: &str| writer == Writer::Streaming && !routed.contains(name);
     let result = async {
+        let mut records = super::trace::phase("write-kv", Some(&governor));
         // The records first: an index created after them certifies its blob
         // namespace only if none of them is in it, so an import is never
         // taken for the engine's.
@@ -372,19 +542,71 @@ pub(crate) async fn write(
         // the ones in flight into one sync instead of one sync per record.
         let written: Vec<_> = stream::iter(kv)
             .map(|(key, value)| s.set_converted(key, value))
-            .buffer_unordered(256)
+            .buffer_unordered(WRITES_IN_FLIGHT)
             .collect()
             .await;
         for r in written {
             r.map_err(|e| storage("writing a KV record", e))?;
         }
+        records.add("records", kv.len() as u64);
+        records.ok();
+        drop(records);
+        let mut indexes = super::trace::phase("write-indexes", Some(&governor));
         for (name, ix) in &content.indexes {
             // A tenant's index keeps its scoped name, and its rows are that
             // tenant's writes: the payload blobs land under its tenant.
             let tenant = index_tenant(name).map_err(io::Error::other)?;
+            if ix.generation != 0 {
+                // A current index carried as the incarnation it is: its
+                // generation, each row at its version, each tombstone at
+                // its - so that no later write goes below what the source
+                // still represented.
+                s.vindex_create_converted(name, ix.dim, ix.kind.unwrap_or(DEFAULT_KIND), ix.generation, None)
+                    .await
+                    .map_err(|e| storage(&format!("creating index {name}"), e))?;
+                if streamed(name) {
+                    continue;
+                }
+                let shards = &s;
+                let rows: Vec<_> = stream::iter(&ix.rows)
+                    .map(|(id, v)| async move {
+                        let source = content.payloads.get(&(name.clone(), *id));
+                        let needs = row_write_bytes(name, v.len(), source.map(Vec::len));
+                        let credit = budget.charge_size("a converted row in flight", needs).map_err(io::Error::other)?;
+                        let payload = source.map(|p| Bytes::copy_from_slice(p));
+                        shards.vset_converted(name, *id, bits_to_f32(v), tenant, Some(ix.versions[id]), payload, credit.into_reservation())
+                            .await
+                            .map_err(|e| write_failed(super::writer::shard_error(&format!("writing rows of {name}"), e, cap)))
+                    })
+                    .buffer_unordered(WRITES_IN_FLIGHT)
+                    .collect()
+                    .await;
+                for r in rows {
+                    r?;
+                }
+                let tombstones: Vec<_> = stream::iter(&ix.tombstones)
+                    .map(|(id, version)| async move {
+                        let credit = budget
+                            .charge_size("a converted tombstone in flight", tombstone_write_bytes(name))
+                            .map_err(io::Error::other)?;
+                        shards.vdel_converted(name, *id, tenant, *version, credit.into_reservation())
+                            .await
+                            .map_err(|e| write_failed(super::writer::shard_error(&format!("writing tombstones of {name}"), e, cap)))
+                    })
+                    .buffer_unordered(WRITES_IN_FLIGHT)
+                    .collect()
+                    .await;
+                for r in tombstones {
+                    r?;
+                }
+                continue;
+            }
             s.vindex_create_scoped(name, ix.dim, ix.kind.unwrap_or(DEFAULT_KIND), DISK_BACKEND)
                 .await
                 .map_err(|e| storage(&format!("creating index {name}"), e))?;
+            if streamed(name) {
+                continue;
+            }
             let rows: Vec<(u64, Vec<f32>, Option<Bytes>)> = ix
                 .rows
                 .iter()
@@ -392,8 +614,43 @@ pub(crate) async fn write(
                 .collect();
             for chunk in rows.chunks(1024) {
                 for r in s.vmset(name, chunk.to_vec(), tenant, None).await {
-                    r.map_err(|e| storage(&format!("writing rows of {name}"), e))?;
+                    r.map_err(|e| write_failed(super::writer::shard_error(&format!("writing rows of {name}"), e, cap)))?;
                 }
+            }
+        }
+        indexes.ok();
+        drop(indexes);
+        if writer == Writer::Streaming {
+            let mut vectors = super::trace::phase("write-vectors-streamed", Some(&governor));
+            let plan = super::source072::plan::plan_vectors(locks, budget).map_err(|e| write_failed(e.into()))?;
+            if let Some(d) = plan.defects.first() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the plan found what the whole read did not: {d:?}")));
+            }
+            let stats = super::writer::WriterStats::default();
+            let scratch = dest.path().parent().unwrap_or(dest.path());
+            let r = super::writer::write_vectors(&s, locks, &plan, &routed, budget, scratch, &stats).await;
+            use std::sync::atomic::Ordering::Relaxed;
+            for (c, v) in [
+                ("source_shards", &stats.source_shards),
+                ("rows", &stats.rows),
+                ("tombstones", &stats.tombstones),
+                ("payloads", &stats.payloads),
+                ("payload_bytes", &stats.payload_bytes),
+                ("vector_bytes", &stats.vector_bytes),
+                ("credit_peak", &stats.credit_peak),
+                ("credit_left", &stats.credit),
+                ("producer_wait_us", &stats.producer_wait_us),
+                ("consumer_wait_us", &stats.consumer_wait_us),
+            ] {
+                vectors.add(c, v.load(Relaxed));
+            }
+            match r {
+                Ok(()) => vectors.ok(),
+                Err(super::writer::WriteError::Refused(r)) => {
+                    vectors.refused();
+                    return Err(io::Error::other(r));
+                }
+                Err(super::writer::WriteError::Io(e)) => return Err(e),
             }
         }
         Ok::<(), io::Error>(())
@@ -412,11 +669,64 @@ pub(crate) async fn verify(
     n: usize,
     content: &SourceContent,
     kv: &BTreeMap<Vec<u8>, Vec<u8>>,
+    budget: &Budget,
 ) -> io::Result<Vec<String>> {
-    let s = ShardSet::open_for_conversion(dest.path(), n, true)?;
+    let s = ShardSet::open_for_conversion(dest.path(), n, true, budget.governor())?;
     let result = verify_open(&s, content, kv).await;
     s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
-    result
+    let mut wrong = result?;
+    wrong.extend(verify_files(dest, content)?);
+    Ok(wrong)
+}
+
+/// The current indexes read back from the destination's files by the
+/// independent reader, not by the engine that wrote them: each one's
+/// generation on every shard, every row at its version, every tombstone at
+/// its.
+fn verify_files(dest: &Destination, content: &SourceContent) -> io::Result<Vec<String>> {
+    if content.indexes.values().all(|ix| ix.generation == 0) {
+        return Ok(Vec::new());
+    }
+    let locks = crate::convert::lock_source(dest.path())?;
+    let read = source072::read_vectors(&locks)?;
+    let mut wrong: Vec<String> = read.defects.iter().map(|d| format!("the destination reads back damaged: {}", defect_line(d))).collect();
+    // Per index: its generations, its rows' versions, its tombstones.
+    type Held = (BTreeSet<u128>, BTreeMap<u64, u64>, BTreeMap<u64, u64>);
+    let mut held: BTreeMap<&str, Held> = BTreeMap::new();
+    for ix in &read.indexes {
+        if content.indexes.get(&ix.name).is_none_or(|s| s.generation == 0) {
+            continue;
+        }
+        let entry = held.entry(ix.name.as_str()).or_default();
+        entry.0.insert(ix.generation);
+        match source072::replay_versioned(std::path::Path::new(&ix.name), &ix.base, &ix.runs, &ix.wal) {
+            Ok(r) => {
+                entry.1.extend(r.rows.into_iter().map(|(id, (_, v))| (id, v)));
+                entry.2.extend(r.tombstones);
+            }
+            Err(d) => wrong.push(format!("the destination reads back damaged: {}", defect_line(&d))),
+        }
+    }
+    for (name, ix) in content.indexes.iter().filter(|(_, ix)| ix.generation != 0) {
+        let Some((generations, versions, tombstones)) = held.get(name.as_str()) else {
+            wrong.push(format!("index {name} is not in the destination's files"));
+            continue;
+        };
+        if generations.iter().ne([ix.generation].iter()) {
+            wrong.push(format!("index {name} reads back with generations {generations:x?}, the source's {:#x}", ix.generation));
+        }
+        if versions != &ix.versions {
+            wrong.push(format!("index {name}: its rows read back at other versions than the source's"));
+        }
+        if tombstones != &ix.tombstones {
+            wrong.push(format!(
+                "index {name}: tombstones {} read back, the source held {}",
+                tombstones.len(),
+                ix.tombstones.len()
+            ));
+        }
+    }
+    Ok(wrong)
 }
 
 async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>) -> io::Result<Vec<String>> {
@@ -437,6 +747,16 @@ async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8
     for (at, shard) in shards.iter().enumerate() {
         held_keys.extend(shard.keys.iter().cloned());
         for ix in &shard.indexes {
+            if let Some(source) = content.indexes.get(&ix.name).filter(|s| s.generation != 0) {
+                if ix.generation != source.generation {
+                    wrong.push(format!("index {} has generation {:#x} on shard-{at}, the source's {:#x}", ix.name, ix.generation, source.generation));
+                }
+                for (id, version, _) in &ix.rows {
+                    if source.versions.get(id) != Some(version) {
+                        wrong.push(format!("row {id} of {} has version {version}, the source's {:?}", ix.name, source.versions.get(id)));
+                    }
+                }
+            }
             let rows = held_rows.entry(ix.name.clone()).or_default();
             for (id, version, payload) in &ix.rows {
                 // Placed by hash, a routed source's rows included.
@@ -548,6 +868,7 @@ pub(crate) fn report_text(c: &Carried, source_listing_sha256: &[u8; 32]) -> Stri
         c.kv,
         c.reserved_kv
     ) + &prefixed_line(c)
+        + &current_lines(c)
         + &routed_lines(c)
 }
 
@@ -565,6 +886,22 @@ fn prefixed_line(c: &Carried) -> String {
         ),
         (PrefixedKeys::Undeclared, n) => format!("keys decided by a declaration {n}\n"),
     }
+}
+
+/// What a current index carried keeps, and what it cannot.
+fn current_lines(c: &Carried) -> String {
+    c.current
+        .iter()
+        .map(|i| {
+            format!(
+                "index {} was a current index (generation {:#034x}): carried as that incarnation, {} rows at \
+                 their versions and {} tombstones at theirs - every version the source still represented, so \
+                 that no later write goes below one; a version the source's own maintenance had already \
+                 dropped is not represented and is not carried\n",
+                i.name, i.generation, i.rows, i.tombstones
+            )
+        })
+        .collect()
 }
 
 /// What changed for an index the source routed.
@@ -616,18 +953,120 @@ pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) ->
 
 /// Read, write, verify. Damage, ambiguity or a destination that does not read
 /// back as the source is INCOMPLETE; an I/O failure is an error.
-pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: PrefixedKeys) -> io::Result<Converted> {
+/// The engine's part outside its promises, for the destination this run
+/// writes: every shard's value cache, each shard's key index of the records
+/// and payload blobs it will hold, a row cache per segment the flushes can
+/// make, and the snapshot a reopen reads. `None` if a size overflows.
+fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) -> Option<(Floor, Vec<KeyTable>)> {
+    let flush = crate::shard::FLUSH_ROWS as u64;
+    let mut tables = vec![KeyTable::default(); n];
+    let mut add = |shard: usize, len: u64| -> Option<()> {
+        let t = &mut tables[shard];
+        t.keys = t.keys.checked_add(1)?;
+        t.key_bytes = t.key_bytes.checked_add(len)?;
+        Some(())
+    };
+    for k in kv.keys() {
+        add(shard_for(k, n), k.len() as u64)?;
+    }
+    // A blob key: tenant, marker, generation, name, id, version; on the
+    // shard its row is on.
+    for (name, id) in content.payloads.keys() {
+        add(shard_for(&id.to_le_bytes(), n), (16 + 3 + 16 + 8 + 8 + name.len()) as u64)?;
+    }
+    let n = n as u64;
+    // Per index and shard: the base, and a run per full flush; a shard's
+    // runs are at most its rows over the flush size, rounded up.
+    let mut segments = 0u64;
+    for ix in content.indexes.values() {
+        segments = segments.checked_add(n.checked_mul(2)?.checked_add(ix.rows.len() as u64 / flush)?)?;
+    }
+    // The snapshot a reopen reads whole: each key with its entry.
+    let mut recovery = 0u64;
+    for t in &tables {
+        recovery = recovery.checked_add(t.key_bytes)?.checked_add(t.keys.checked_mul(32)?)?;
+    }
+    let floor = Floor {
+        shards: n,
+        value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
+        segments,
+        row_cache_per_segment: skeg_vector::configured_rerank_cache_budget_bytes(),
+        recovery_scratch: recovery,
+    };
+    Some((floor, tables))
+}
+
+/// How the destination's vector rows are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writer {
+    /// From the source read whole, as everything else is.
+    Materialised,
+    /// Replayed from the source's files a row at a time
+    /// ([`super::writer`]), for every index placed by hash; a routed one is
+    /// still written from the whole read.
+    Streaming,
+}
+
+pub(crate) async fn convert(
+    locks: &SourceLocks,
+    dest: &Destination,
+    prefixed: PrefixedKeys,
+    budget: &Budget,
+    writer: Writer,
+) -> io::Result<Converted> {
     let n = locks.shards().len();
+    let governor = budget.governor();
+    let mut read = super::trace::phase("read-source", Some(&governor));
     let content = match read_source(locks).await? {
         Ok(c) => c,
         Err(undecided) => return Ok(Converted::Incomplete(undecided)),
     };
+    read.add("indexes", content.indexes.len() as u64);
+    read.add("rows", content.indexes.values().map(|ix| ix.rows.len() as u64).sum());
+    read.add("payloads", content.payloads.len() as u64);
+    read.add("kv", content.kv.len() as u64);
+    read.ok();
+    drop(read);
     let (kv, declared) = match destination_kv(&content, prefixed) {
         Ok(d) => d,
         Err(why) => return Ok(Converted::Incomplete(why)),
     };
-    write(dest, n, &content, &kv).await?;
-    let wrong = verify(dest, n, &content, &kv).await?;
+    // What the engine holds outside its own promises, charged before it is
+    // opened and held until the verification has closed it again.
+    let floor = match budget.charge_size("the engine's floor (caches, key index, recovery)", floor_of(&content, &kv, n).and_then(|(f, t)| floor_bytes(&f, &t))) {
+        Ok(c) => c,
+        Err(refused) => {
+            super::trace::refused(&refused);
+            return Ok(Converted::OutOfBudget(refused));
+        }
+    };
+    let inboxes = crate::shard::inbox_bytes(WRITES_IN_FLIGHT).and_then(|b| b.checked_mul(n as u64));
+    let inboxes = match budget.charge_size("the destination's inboxes", inboxes) {
+        Ok(c) => c,
+        Err(refused) => {
+            super::trace::refused(&refused);
+            return Ok(Converted::OutOfBudget(refused));
+        }
+    };
+    let mut written = super::trace::phase("write", Some(&governor));
+    if let Err(e) = write(locks, dest, n, &content, &kv, budget, writer).await {
+        return match e.get_ref().and_then(|inner| inner.downcast_ref::<Refusal>()) {
+            Some(refused) => {
+                written.refused();
+                super::trace::refused(refused);
+                Ok(Converted::OutOfBudget(refused.clone()))
+            }
+            None => Err(e),
+        };
+    }
+    written.ok();
+    drop(written);
+    let mut verified = super::trace::phase("verify", Some(&governor));
+    let wrong = verify(dest, n, &content, &kv, budget).await?;
+    verified.add("wrong", wrong.len() as u64);
+    verified.ok();
+    drop(verified);
+    drop((floor, inboxes));
     if !wrong.is_empty() {
         return Ok(Converted::Incomplete(wrong));
     }
@@ -639,6 +1078,17 @@ pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: P
         reserved_kv: kv.keys().filter(|k| crate::shard::is_reserved_key(k)).count(),
         routed: content.routed.clone(),
         prefixed: (prefixed, declared),
+        current: content
+            .indexes
+            .iter()
+            .filter(|(_, ix)| ix.generation != 0)
+            .map(|(name, ix)| CurrentCarried {
+                name: name.clone(),
+                generation: ix.generation,
+                rows: ix.rows.len(),
+                tombstones: ix.tombstones.len(),
+            })
+            .collect(),
     }))
 }
 
@@ -657,3 +1107,7 @@ mod tenant_tests;
 #[cfg(test)]
 #[path = "keyspace_tests.rs"]
 mod keyspace_tests;
+
+#[cfg(test)]
+#[path = "mixed_tests.rs"]
+mod mixed_tests;

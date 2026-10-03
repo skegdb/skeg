@@ -28,8 +28,8 @@ async fn store(root: &Path, kv: &[(Vec<u8>, Vec<u8>)]) {
 async fn convert_at(root: &Path, out: &Path, prefixed: PrefixedKeys) -> (Converted, Option<ShardSet>) {
     let locks = lock_source(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    let c = convert(&locks, &dest, prefixed).await.unwrap();
-    let s = matches!(c, Converted::Verified(_)).then(|| ShardSet::open_for_conversion(out, N, true).unwrap());
+    let c = convert(&locks, &dest, prefixed, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap();
+    let s = matches!(c, Converted::Verified(_)).then(|| ShardSet::open_for_conversion(out, N, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap());
     (c, s)
 }
 
@@ -92,8 +92,10 @@ async fn declared_tenant_the_key_is_the_tenants() {
     s.shutdown().await.unwrap();
 }
 
-/// A record whose destination key is the payload blob key a carried row
-/// gets: refused by name, never one written over the other.
+/// A record whose destination key would be the payload blob key a carried
+/// row gets: a 0.8 payload key of a generation no index of the source has.
+/// Refused by name while the source is read - before anything is written,
+/// so not even the temporary destination holds one over the other.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_landing_on_a_carried_payload_key_leaves_the_conversion_incomplete() {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
@@ -112,6 +114,9 @@ async fn a_record_landing_on_a_carried_payload_key_leaves_the_conversion_incompl
     test_store::put_routed(src.path(), N, &[(colliding, b"a user's record".to_vec())]).await;
     test_store::ensure_logs(src.path(), N).await;
     let (c, _) = convert_at(src.path(), &out.path().join("c"), PrefixedKeys::Tenant).await;
+    // Refused before the create that would have taken it.
+    crate::shard::provenance::take_forced(&name);
     let Converted::Incomplete(why) = c else { panic!("verified: {c:?}") };
-    assert!(why.iter().any(|w| w.contains("one destination key") && w.contains("row 1 of")), "{why:?}");
+    assert!(why.iter().any(|w| w.contains("no index of the source has") && w.contains("row 1 of")), "{why:?}");
+    assert!(!out.path().join("c").join("shard-0").join(format!("vindex-{name}")).exists(), "written before refusing");
 }

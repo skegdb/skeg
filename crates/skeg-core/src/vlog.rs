@@ -65,7 +65,7 @@ pub enum BoundedGet {
 /// cache, so this RAM cache is what keeps repeated reads off the SSD. A byte
 /// budget (not an entry count) keeps RAM bounded regardless of value size;
 /// 32 MiB/shard is a frugal default that holds ~8K typical embeddings.
-const CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+pub const CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
 /// A segment whose live-bytes ratio falls below this gets compacted.
 const COMPACTION_LIVE_RATIO: f64 = 0.5;
@@ -583,6 +583,113 @@ impl RecoveryWinners {
 /// not in keys because key length is not fixed: a million keys is a small
 /// summary or a huge one depending on what is in them.
 pub const MAX_TRACKED_TAIL_BYTES: usize = 64 << 20;
+
+/// What opening the store in a directory can hold, known before it is
+/// opened: a caller that has to reserve memory for the open reserves this.
+///
+/// From the files, without holding anything that grows with them: one pass
+/// over the snapshot through a small buffer ([`snapshot::stats`]), and the
+/// records recovery will read counted as they are read. A record counts as
+/// a key even when a later one supersedes it, so the keys are an upper
+/// bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenBound {
+    /// Keys the index can hold once open, at most.
+    pub keys: u64,
+    /// Their bytes, at most.
+    pub key_bytes: u64,
+    /// What recovery holds beside the index while it opens, at most: the
+    /// snapshot read whole and decoded, the tail's summary.
+    pub scratch: u64,
+    /// What the open store holds beside its index for as long as it is
+    /// open: its own structures and one open file per segment.
+    pub resident: u64,
+    /// Recovery will start from the snapshot. Otherwise it scans every
+    /// segment, and the bound is the scan's: every record of every segment.
+    pub from_snapshot: bool,
+}
+
+/// [`OpenBound::resident`]: a store's own structures, and each segment's.
+// ponytail: an allowance, measured at about 77 KiB for a store of one
+// segment, most of it one buffer the first read allocates; a caller's
+// allocator check fails if the structures outgrow it.
+const OPEN_FIXED: u64 = 256 << 10;
+const OPEN_PER_SEGMENT: u64 = 4 << 10;
+
+/// [`OpenBound`] of the store in `dir`.
+///
+/// Reads what recovery will read - the snapshot's file, then the segments
+/// past it, or every segment when recovery will not start from the snapshot
+/// - one window at a time, counting records and their keys without keeping
+/// any. Holds [`crate::segment::SCAN_WINDOW`] while it reads, more for a
+/// record larger than the scan's chunk.
+///
+/// # Errors
+///
+/// An I/O error listing, measuring or reading the segments or the snapshot.
+pub fn open_bound(dir: &Path) -> std::io::Result<OpenBound> {
+    let ids = list_segments(dir)?;
+    let resident = OPEN_FIXED.saturating_add(OPEN_PER_SEGMENT.saturating_mul(ids.len() as u64));
+    // Records and key bytes from `start` of segment `id` to where its records end.
+    let largest = std::cell::Cell::new(0u64);
+    let read = |id: u16, start: u64| -> std::io::Result<(u64, u64)> {
+        let pf = PlatformFile::open_read_only(&segment_path(dir, id))?;
+        let (mut records, mut keys) = (0u64, 0u64);
+        crate::segment::for_each_record_until(&pf, start, |_, rec| {
+            records += 1;
+            keys += rec.key.len() as u64;
+            largest.set(largest.get().max(padded_record_size(rec.key.len(), rec.value.len()) as u64));
+            std::ops::ControlFlow::Continue(())
+        })?;
+        Ok((records, keys))
+    };
+    // What recovery's own scan holds while it reads: its window, grown for
+    // the largest record it meets, and the buffer of the tail's zero check.
+    let windows = |largest: u64| (crate::segment::SCAN_WINDOW as u64).max(largest.saturating_mul(2)).saturating_add(crate::segment::ZERO_CHECK as u64);
+    let snap = snapshot::stats(dir)?;
+    // Read whole and decoded, whether or not recovery then uses it.
+    let decoded = snap.as_ref().map_or_else(
+        || snapshot::snapshot_path(dir).metadata().map_or(0, |m| m.len()),
+        |st| {
+            st.file_bytes
+                .saturating_add(st.entries.saturating_mul(std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64))
+                .saturating_add(st.key_bytes)
+        },
+    );
+    let scan = |scratch: u64| -> std::io::Result<OpenBound> {
+        let (mut keys, mut key_bytes) = (0u64, 0u64);
+        for &id in &ids {
+            let (r, k) = read(id, 0)?;
+            keys = keys.saturating_add(r);
+            key_bytes = key_bytes.saturating_add(k);
+        }
+        Ok(OpenBound { keys, key_bytes, scratch: scratch.saturating_add(windows(largest.get())), resident, from_snapshot: false })
+    };
+    let Some(st) = snap.filter(|st| st.segments.iter().all(|id| ids.binary_search(id).is_ok())) else {
+        return scan(decoded);
+    };
+    let (mut tail_keys, mut tail_key_bytes) = (0u64, 0u64);
+    for &id in ids.iter().filter(|id| **id >= st.hwm) {
+        let len = segment_path(dir, id).metadata()?.len();
+        let start = if id == st.hwm && st.hwm_offset <= len { st.hwm_offset } else { 0 };
+        let (r, k) = read(id, start)?;
+        tail_keys = tail_keys.saturating_add(r);
+        tail_key_bytes = tail_key_bytes.saturating_add(k);
+    }
+    // The tail's summary, as recovery charges it: past its ceiling recovery
+    // abandons it for the full scan.
+    let summary = tail_key_bytes.saturating_mul(2).saturating_add(tail_keys.saturating_mul(TAIL_SUMMARY_OVERHEAD as u64));
+    if summary > MAX_TRACKED_TAIL_BYTES as u64 {
+        return scan(decoded.saturating_add(MAX_TRACKED_TAIL_BYTES as u64));
+    }
+    Ok(OpenBound {
+        keys: st.entries.saturating_add(tail_keys),
+        key_bytes: st.key_bytes.saturating_add(tail_key_bytes),
+        scratch: decoded.saturating_add(summary).saturating_add(windows(largest.get())),
+        resident,
+        from_snapshot: true,
+    })
+}
 
 /// What summarising one key of the tail costs beyond the key's own bytes: the
 /// `Vec` and the winning record in the table (~56 bytes plus the table's
@@ -2512,6 +2619,13 @@ impl VLog {
             .unwrap_or(0)
     }
 
+    /// Replace the hot-key cache with an empty one of `bytes`; `1` keeps
+    /// nothing, no entry costing that little. For a log whose values are
+    /// each read once, where a cache only holds memory.
+    pub fn set_cache_budget(&self, bytes: usize) {
+        *self.inner.cache.borrow_mut() = S3Fifo::new(bytes);
+    }
+
     /// Hot-key cache statistics: `(bytes_used, evictions, n_keys, byte_budget)`.
     #[must_use]
     pub fn cache_stats(&self) -> (u64, u64, u64, u64) {
@@ -3836,6 +3950,10 @@ impl Drop for InFlightCompaction {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "vlog_open_bound_tests.rs"]
+mod open_bound_tests;
 
 #[cfg(test)]
 #[path = "vlog_crash_audit_tests.rs"]

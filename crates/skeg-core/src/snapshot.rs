@@ -380,6 +380,98 @@ pub fn read(dir: &Path) -> Option<Snapshot> {
     decode(&raw)
 }
 
+/// A snapshot as [`read`] would take it, without holding it: its entry
+/// count, the bytes of its keys, the highest segment an entry names and its
+/// coverage, from one pass over the file through a small buffer. `None` for
+/// a file [`read`] would refuse (absent, short, another version, a checksum
+/// that does not match, an entry past the end).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stats {
+    pub file_bytes: u64,
+    pub entries: u64,
+    pub key_bytes: u64,
+    pub hwm: u16,
+    pub hwm_offset: u64,
+    /// Every segment id an entry names, once each, ascending.
+    pub segments: Vec<u16>,
+}
+
+/// [`Stats`] of the snapshot in `dir`.
+///
+/// # Errors
+///
+/// An I/O error other than the file being absent.
+pub fn stats(dir: &Path) -> std::io::Result<Option<Stats>> {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(snapshot_path(dir)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let file_bytes = f.metadata()?.len();
+    if file_bytes < (HEADER_LEN + 4) as u64 {
+        return Ok(None);
+    }
+    let body = file_bytes - 4;
+    let mut reader = std::io::BufReader::with_capacity(64 << 10, &mut f);
+    let mut crc = 0u32;
+    let mut at = 0u64;
+    let mut take = |reader: &mut std::io::BufReader<&mut std::fs::File>, buf: &mut [u8]| -> std::io::Result<bool> {
+        if at + buf.len() as u64 > body {
+            return Ok(false);
+        }
+        reader.read_exact(buf)?;
+        crc = crc32c_append(crc, buf);
+        at += buf.len() as u64;
+        Ok(true)
+    };
+    let mut head = [0u8; HEADER_LEN];
+    if !take(&mut reader, &mut head)? {
+        return Ok(None);
+    }
+    if u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) != MAGIC || head[4] != VERSION {
+        return Ok(None);
+    }
+    let hwm = u16::from_le_bytes(head[5..7].try_into().expect("2 bytes"));
+    let hwm_offset = u64::from_le_bytes(head[7..15].try_into().expect("8 bytes"));
+    let n = u64::from(u32::from_le_bytes(head[23..27].try_into().expect("4 bytes")));
+    let mut key_bytes = 0u64;
+    // One bit per segment id: fixed, whatever the entries.
+    let mut named = vec![0u64; 1 << 10];
+    let mut chunk = [0u8; 4096];
+    for _ in 0..n {
+        let mut klen = [0u8; 4];
+        if !take(&mut reader, &mut klen)? {
+            return Ok(None);
+        }
+        let mut left = u64::from(u32::from_le_bytes(klen));
+        key_bytes += left;
+        while left > 0 {
+            let part = left.min(chunk.len() as u64) as usize;
+            if !take(&mut reader, &mut chunk[..part])? {
+                return Ok(None);
+            }
+            left -= part as u64;
+        }
+        let mut tail = [0u8; 14];
+        if !take(&mut reader, &mut tail)? {
+            return Ok(None);
+        }
+        let seg = u16::from_le_bytes(tail[4..6].try_into().expect("2 bytes"));
+        named[usize::from(seg) / 64] |= 1 << (seg % 64);
+    }
+    if at != body {
+        return Ok(None);
+    }
+    let mut stored = [0u8; 4];
+    reader.read_exact(&mut stored)?;
+    if u32::from_le_bytes(stored) != crc {
+        return Ok(None);
+    }
+    let segments = (0..=u16::MAX).filter(|&id| named[usize::from(id) / 64] & (1 << (id % 64)) != 0).collect();
+    Ok(Some(Stats { file_bytes, entries: n, key_bytes, hwm, hwm_offset, segments }))
+}
+
 /// Remove the snapshot file, if present. Used to invalidate a snapshot that a
 /// compaction has made stale.
 ///

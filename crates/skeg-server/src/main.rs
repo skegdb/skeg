@@ -166,14 +166,16 @@ fn spawn_metrics_exporter(port: u16) -> Result<(), String> {
     }
 }
 
-/// `skeg convert --from <source> --to <destination>`: the exit code, 0 only
-/// for a conversion that concluded (none does yet), 1 for one that stopped,
-/// 2 for a command line that is not one.
+/// `skeg convert --from <source> --to <destination>`: the exit code, 0 for a
+/// conversion verified and published, 1 for one that stopped on an error, 2
+/// for a command line that is not one, 3 for damage or ambiguity in the
+/// source, 4 for a memory budget that could not hold the conversion.
 fn convert_main(args: &[std::ffi::OsString]) -> i32 {
     let usage = "usage: skeg convert --from <source store> --to <new destination> \
-                 [--declare-prefixed-keys tenant|anonymous]\n       \
+                 [--declare-prefixed-keys tenant|anonymous] [--memory-budget <bytes>]\n       \
                  skeg convert --declare-auth <none|FILE> --declare-quotas <none|FILE> --to <converted store>";
     let (mut from, mut to, mut auth, mut quotas, mut prefixed) = (None, None, None, None, None);
+    let mut budget: Option<u64> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match (a.to_str(), it.next()) {
@@ -181,6 +183,15 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
             (Some("--to"), Some(v)) if to.is_none() => to = Some(std::path::PathBuf::from(v)),
             (Some("--declare-auth"), Some(v)) if auth.is_none() => auth = Some(declared(v)),
             (Some("--declare-quotas"), Some(v)) if quotas.is_none() => quotas = Some(declared(v)),
+            (Some("--memory-budget"), Some(v)) if budget.is_none() => {
+                match v.to_str().and_then(|v| v.parse::<u64>().ok()).filter(|b| *b > 0) {
+                    Some(b) => budget = Some(b),
+                    None => {
+                        eprintln!("{usage}");
+                        return 2;
+                    }
+                }
+            }
             (Some("--declare-prefixed-keys"), Some(v)) if prefixed.is_none() => {
                 prefixed = Some(match v.to_str() {
                     Some("tenant") => skeg_server::convert::PrefixedKeys::Tenant,
@@ -199,7 +210,7 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
     }
     // Declarations: both, every time, and on a store already converted.
     if auth.is_some() || quotas.is_some() {
-        let (None, None, Some(to), Some(auth), Some(quotas)) = (from, prefixed, to, auth, quotas) else {
+        let (None, None, None, Some(to), Some(auth), Some(quotas)) = (from, prefixed, budget, to, auth, quotas) else {
             eprintln!("{usage}");
             return 2;
         };
@@ -213,6 +224,7 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
         &from,
         &to,
         prefixed.unwrap_or(skeg_server::convert::PrefixedKeys::Undeclared),
+        budget.unwrap_or(skeg_server::convert::DEFAULT_BUDGET),
     );
     let (phase, why) = &report.stopped;
     let phase = match phase {
@@ -227,6 +239,7 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
         skeg_server::convert::Outcome::Verified(_) => ("VERIFIED", 0),
         skeg_server::convert::Outcome::Incomplete(_) => ("INCOMPLETE", 3),
         skeg_server::convert::Outcome::Failed => ("FAILED", 1),
+        skeg_server::convert::Outcome::OutOfBudget(_) => ("RESOURCES", 4),
     };
     eprintln!("skeg convert: {verdict}");
     eprintln!("ended at: {phase}: {why}");
@@ -254,6 +267,13 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
                 }
                 (_, n) => eprintln!("keys decided by a declaration: {n}, declared the anonymous subject's, whole"),
             }
+            for i in &c.current {
+                eprintln!(
+                    "current index carried: {} (generation {:#034x}), {} rows and {} tombstones at the versions the \
+                     source still represented",
+                    i.name, i.generation, i.rows, i.tombstones
+                );
+            }
             for r in &c.routed {
                 eprintln!(
                     "routing changed: index {} was routed (router epoch {}); {} ids, {} identical copies \
@@ -261,6 +281,9 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
                     r.name, r.epoch, r.ids, r.copies_collapsed
                 );
             }
+        }
+        skeg_server::convert::Outcome::OutOfBudget(refused) => {
+            eprintln!("not enough memory: {refused}; give a larger --memory-budget, or convert on a larger machine");
         }
         skeg_server::convert::Outcome::Failed => {}
     }

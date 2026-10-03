@@ -1,0 +1,237 @@
+//! The conversion's memory: one budget for the whole run.
+//!
+//! A charge is taken before the bytes it covers exist - before a read, an
+//! allocation or a decode - and lives as long as they do. The engine opened
+//! for the conversion promises on the same governor, so the converter and
+//! the engine cannot both take the same room. What the engine holds outside
+//! its own promises is charged up front as its floor.
+//!
+//! This is logical accounting. What the process's allocator and the kernel
+//! do with the bytes is measured apart.
+
+use std::sync::Arc;
+
+use crate::memory::{Headroom, MemoryGovernor, MemoryRejected, MemoryReservation, MemorySource};
+
+/// The budget when the operator gives none.
+pub const DEFAULT_BUDGET: u64 = 1 << 30;
+
+/// Why a conversion did not take memory it asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Exceeds { what: String, requested: u64, reserved: u64, cap: u64 },
+    Overflow { what: String },
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exceeds { what, requested, reserved, cap } => write!(
+                f,
+                "memory budget: {what} needs {requested} bytes, {reserved} of the {cap} allowed are already held"
+            ),
+            Self::Overflow { what } => write!(f, "memory budget: the size of {what} overflows"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// No platform reading: the cap is the whole budget, whatever the machine.
+#[derive(Debug)]
+struct Fixed;
+
+impl MemorySource for Fixed {
+    fn headroom(&self) -> Headroom {
+        Headroom::Unlimited
+    }
+}
+
+/// The run's memory: a fixed cap, nothing read from the platform.
+#[derive(Debug)]
+pub struct Budget {
+    governor: Arc<MemoryGovernor>,
+    cap: u64,
+}
+
+/// Bytes the run holds for one purpose, released when dropped.
+#[derive(Debug)]
+pub struct Charge {
+    /// A literal: naming a charge allocates nothing outside it.
+    what: &'static str,
+    reservation: MemoryReservation,
+    cap: u64,
+}
+
+fn refusal(what: &str, cap: u64, rejected: MemoryRejected) -> Refusal {
+    match rejected {
+        MemoryRejected::NoHeadroom { reserved, requested, .. } => {
+            Refusal::Exceeds { what: what.to_owned(), requested, reserved, cap }
+        }
+        MemoryRejected::ArithmeticOverflow { .. } | MemoryRejected::Unknown => Refusal::Overflow { what: what.to_owned() },
+    }
+}
+
+impl Budget {
+    /// # Errors
+    /// A cap of zero.
+    pub fn new(cap: u64) -> Result<Arc<Self>, String> {
+        if cap == 0 {
+            return Err("a memory budget of zero bytes admits nothing".to_owned());
+        }
+        let governor = Arc::new(MemoryGovernor::new(Arc::new(Fixed), Some(cap), Some(0))?);
+        Ok(Arc::new(Self { governor, cap }))
+    }
+
+    pub fn cap(&self) -> u64 {
+        self.cap
+    }
+
+    /// The authority the engine opened for the run promises on.
+    pub fn governor(&self) -> Arc<MemoryGovernor> {
+        Arc::clone(&self.governor)
+    }
+
+    pub fn reserved(&self) -> u64 {
+        self.governor.reserved_bytes()
+    }
+
+    pub fn peak(&self) -> u64 {
+        self.governor.peak_reserved_bytes()
+    }
+
+    /// # Errors
+    /// The cap would be passed.
+    pub fn charge(&self, what: &'static str, bytes: u64) -> Result<Charge, Refusal> {
+        let reservation = self.governor.try_reserve(bytes).map_err(|e| refusal(what, self.cap, e))?;
+        Ok(Charge { what, reservation, cap: self.cap })
+    }
+
+    /// A charge for a size computed with checked arithmetic: `None` is an
+    /// overflow, refused by name.
+    ///
+    /// # Errors
+    /// The size overflowed, or the cap would be passed.
+    pub fn charge_size(&self, what: &'static str, bytes: Option<u64>) -> Result<Charge, Refusal> {
+        match bytes {
+            Some(bytes) => self.charge(what, bytes),
+            None => Err(Refusal::Overflow { what: what.to_owned() }),
+        }
+    }
+}
+
+impl Charge {
+    pub fn bytes(&self) -> u64 {
+        self.reservation.bytes()
+    }
+
+    /// # Errors
+    /// Growth past the cap; the charge keeps its size.
+    pub fn resize(&mut self, bytes: u64) -> Result<(), Refusal> {
+        self.reservation.resize(bytes).map_err(|e| refusal(self.what, self.cap, e))
+    }
+
+    /// Take `other` into this charge: one credit, the sum of both, with no
+    /// release in between.
+    ///
+    /// # Panics
+    ///
+    /// If `other` is another budget's.
+    pub fn absorb(&mut self, other: Charge) {
+        assert!(self.reservation.merge(other.reservation).is_ok(), "a charge of another budget");
+    }
+
+    /// The whole charge, for a holder outside the converter: the engine's
+    /// request that carries the buffers it covers.
+    #[must_use]
+    pub fn into_reservation(self) -> MemoryReservation {
+        self.reservation
+    }
+
+    /// Hand `bytes` of this charge to whoever now holds the buffer they
+    /// cover; `None` if this charge holds less.
+    #[must_use]
+    pub fn transfer(&mut self, what: &'static str, bytes: u64) -> Option<Charge> {
+        let reservation = self.reservation.split(bytes)?;
+        Some(Charge { what, reservation, cap: self.cap })
+    }
+}
+
+/// `rows` vectors of `dim` f32.
+#[must_use]
+pub fn rows_bytes(rows: u64, dim: u32) -> Option<u64> {
+    rows.checked_mul(u64::from(dim))?.checked_mul(4)
+}
+
+/// One slot of the index table: the key's `Vec` and its entry.
+const SLOT: u64 = 40;
+/// What a size class can add to one key's allocation.
+const KEY_SLACK: u64 = 16;
+/// The control bytes hashbrown keeps past the slots.
+const GROUP: u64 = 16;
+
+/// Buckets of a table that holds `n` without growing: hashbrown's rule.
+fn buckets(n: u64) -> Option<u64> {
+    if n < 4 {
+        return Some(4);
+    }
+    if n < 8 {
+        return Some(8);
+    }
+    (n.checked_mul(8)? / 7).checked_next_power_of_two()
+}
+
+fn table(buckets: u64) -> Option<u64> {
+    buckets.checked_mul(SLOT + 1)?.checked_add(GROUP)
+}
+
+/// An upper bound on the heap of a value-log key index of `keys` keys whose
+/// lengths sum to `key_bytes`, growth included.
+#[must_use]
+pub fn key_index_bytes(keys: u64, key_bytes: u64) -> Option<u64> {
+    // A growth holds the old table and the new one at once.
+    let b = buckets(keys)?;
+    let tables = table(b)?.checked_add(table(b / 2)?)?;
+    tables.checked_add(key_bytes)?.checked_add(keys.checked_mul(KEY_SLACK)?)
+}
+
+/// What the engine opened for a conversion holds outside its own promises,
+/// besides the key index of each shard.
+#[derive(Debug, Clone, Copy)]
+pub struct Floor {
+    pub shards: u64,
+    pub value_cache_per_shard: u64,
+    pub segments: u64,
+    pub row_cache_per_segment: u64,
+    pub recovery_scratch: u64,
+}
+
+/// One shard's key index: its keys and their bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyTable {
+    pub keys: u64,
+    pub key_bytes: u64,
+}
+
+#[must_use]
+pub fn floor_bytes(f: &Floor, tables: &[KeyTable]) -> Option<u64> {
+    // A table per shard, each rounded up on its own.
+    let mut indexes = 0u64;
+    for t in tables {
+        indexes = indexes.checked_add(key_index_bytes(t.keys, t.key_bytes)?)?;
+    }
+    f.shards
+        .checked_mul(f.value_cache_per_shard)?
+        .checked_add(indexes)?
+        .checked_add(f.segments.checked_mul(f.row_cache_per_segment)?)?
+        .checked_add(f.recovery_scratch)
+}
+
+#[cfg(test)]
+pub(crate) fn test_budget() -> Arc<Budget> {
+    Budget::new(DEFAULT_BUDGET).expect("a non-zero budget")
+}
+
+#[cfg(test)]
+#[path = "budget_tests.rs"]
+mod tests;

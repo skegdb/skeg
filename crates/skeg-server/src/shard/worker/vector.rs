@@ -143,6 +143,11 @@ pub(in crate::shard) async fn on_vset(
             // copy already here and hand the decision back to write
             // order.
             let previous = idx.backend.version_of(id).get();
+            if version.is_none() && previous == u64::MAX {
+                // Saturating to the same version would tie with the copy
+                // here and hand the outcome to write order; refused instead.
+                return ShardResp::Refused(crate::shard::last_version_reached(&name, id));
+            }
             let existed_before = idx.backend.contains(id);
             // `next()`, not `previous + 1`: it saturates. An index
             // that has issued 2^64 versions for one id has other
@@ -518,6 +523,9 @@ pub(in crate::shard) async fn on_vdel(
                     // the delete `version_of` answers about the
                     // tombstone, and the blob is filed under the row.
                     let held = g.backend.version_of(id).get();
+                    if version.is_none() && held == u64::MAX {
+                        return ShardResp::Refused(crate::shard::last_version_reached(&name, id));
+                    }
                     // Saturating, same reason as the write path.
                     let version =
                         version.map_or_else(|| VectorVersion::new(held).next(), VectorVersion::new);

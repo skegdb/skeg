@@ -147,7 +147,7 @@ mod converted {
         });
         drop(rt);
         let to = out.path().join("converted");
-        let report = crate::convert::run_with(src.path(), &to, prefixed);
+        let report = crate::convert::run_with(src.path(), &to, prefixed, crate::convert::DEFAULT_BUDGET);
         let verified = matches!(report.outcome, crate::convert::Outcome::Verified(_));
         if verified {
             let none = crate::conversion_marker::Security {

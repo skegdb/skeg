@@ -264,6 +264,8 @@ pub struct MemoryGovernor {
     /// concurrent reservations all read the same figure and all succeed - the
     /// classic overbooking race.
     outstanding: AtomicU64,
+    /// The most `outstanding` ever reached: what a bounded job is judged by.
+    peak: AtomicU64,
 }
 
 impl MemoryGovernor {
@@ -312,6 +314,7 @@ impl MemoryGovernor {
             explicit,
             reserve,
             outstanding: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
         })
     }
 
@@ -379,6 +382,23 @@ impl MemoryGovernor {
         self.outstanding.load(Ordering::Acquire)
     }
 
+    /// The most promised at once since this governor was made, or since
+    /// [`Self::reset_peak`].
+    pub fn peak_reserved_bytes(&self) -> u64 {
+        self.peak.load(Ordering::Acquire)
+    }
+
+    /// Raise the peak to at least `bytes`: an enclosing window's, given back
+    /// when an inner one ends.
+    pub fn raise_peak(&self, bytes: u64) {
+        self.peak.fetch_max(bytes, Ordering::AcqRel);
+    }
+
+    /// Start a window: the peak follows what is promised from now.
+    pub fn reset_peak(&self) {
+        self.peak.store(self.outstanding.load(Ordering::Acquire), Ordering::Release);
+    }
+
     /// Reserve `bytes`, or say why not.
     ///
     /// The compare-exchange loop is the whole point: two callers that both
@@ -397,6 +417,16 @@ impl MemoryGovernor {
     /// [`MemoryReservation::resize`] uses this to grow an existing promise:
     /// creating a temporary reservation and dropping it again would either
     /// double-account the promise or leave a gap between release and retry.
+    /// A test's process watch follows this governor's credit; nothing in
+    /// any other build.
+    #[inline]
+    fn watched(&self, bytes: u64, sign: i64) {
+        #[cfg(test)]
+        crate::counting_allocator::credit_moved(self, sign * i64::try_from(bytes).unwrap_or(i64::MAX));
+        #[cfg(not(test))]
+        let _ = (bytes, sign);
+    }
+
     fn try_claim(&self, bytes: u64) -> Result<(), MemoryRejected> {
         let usable = match self.usable() {
             Ok(Some(u)) => u,
@@ -414,7 +444,11 @@ impl MemoryGovernor {
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
-                        Ok(_) => return Ok(()),
+                        Ok(_) => {
+                            self.peak.fetch_max(wanted, Ordering::AcqRel);
+                            self.watched(bytes, 1);
+                            return Ok(());
+                        }
                         Err(actual) => held = actual,
                     }
                 }
@@ -442,7 +476,11 @@ impl MemoryGovernor {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.peak.fetch_max(wanted, Ordering::AcqRel);
+                    self.watched(bytes, 1);
+                    return Ok(());
+                }
                 Err(actual) => held = actual,
             }
         }
@@ -519,6 +557,13 @@ impl MemoryReservation {
         self.bytes
     }
 
+    /// Whether this promise was made by `governor`, not by another one
+    /// with the same limits.
+    #[must_use]
+    pub fn is_of(&self, governor: &Arc<MemoryGovernor>) -> bool {
+        Arc::ptr_eq(&self.governor, governor)
+    }
+
     /// Change this reservation without a release/reacquire window.
     ///
     /// Shrinking cannot be refused: it atomically returns the difference.
@@ -529,6 +574,7 @@ impl MemoryReservation {
             self.governor
                 .outstanding
                 .fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+            self.governor.watched(self.bytes - bytes, -1);
             self.bytes = bytes;
             return Ok(());
         }
@@ -538,11 +584,37 @@ impl MemoryReservation {
     }
 }
 
+impl MemoryReservation {
+    /// Take `other`'s promise into this one, without a release/reacquire
+    /// window: the total promised does not change. `Err` hands `other` back
+    /// when it is another governor's.
+    pub fn merge(&mut self, mut other: MemoryReservation) -> Result<(), MemoryReservation> {
+        if !Arc::ptr_eq(&self.governor, &other.governor) {
+            return Err(other);
+        }
+        self.bytes += std::mem::take(&mut other.bytes);
+        Ok(())
+    }
+
+    /// Hand `bytes` of this promise to a new owner, or `None` if this one
+    /// holds less. The total promised does not change.
+    #[must_use]
+    pub fn split(&mut self, bytes: u64) -> Option<MemoryReservation> {
+        let left = self.bytes.checked_sub(bytes)?;
+        self.bytes = left;
+        Some(MemoryReservation {
+            governor: Arc::clone(&self.governor),
+            bytes,
+        })
+    }
+}
+
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
         self.governor
             .outstanding
             .fetch_sub(self.bytes, Ordering::AcqRel);
+        self.governor.watched(self.bytes, -1);
     }
 }
 
@@ -851,6 +923,75 @@ mod tests {
             assert_eq!(admitted.load(Ordering::Acquire), 6, "round {round}");
             assert_eq!(g.reserved_bytes(), 600, "round {round}");
         }
+    }
+
+    #[test]
+    fn the_peak_is_the_most_ever_promised_at_once() {
+        // What a bounded job is judged by: not what it holds now, but the
+        // most it ever held together - a reservation released before the
+        // next is taken must not count twice, and a growth by resize counts.
+        let g = gov(Headroom::Known(1_100), 100); // usable 1000
+        assert_eq!(g.peak_reserved_bytes(), 0);
+        let a = g.try_reserve(300).unwrap();
+        let mut b = g.try_reserve(200).unwrap();
+        assert_eq!(g.peak_reserved_bytes(), 500);
+        b.resize(600).unwrap();
+        assert_eq!(g.peak_reserved_bytes(), 900);
+        drop(a);
+        drop(b);
+        assert_eq!(g.reserved_bytes(), 0);
+        assert_eq!(g.peak_reserved_bytes(), 900, "a release lowered the peak");
+        let c = g.try_reserve(400).unwrap();
+        assert_eq!(g.peak_reserved_bytes(), 900, "a smaller later total raised or replaced it");
+        assert!(g.try_reserve(700).is_err());
+        assert_eq!(g.peak_reserved_bytes(), 900, "a refused request counted");
+        drop(c);
+    }
+
+    #[test]
+    fn the_peak_is_kept_without_a_budget_too() {
+        // No ceiling applies, the promises are still counted: so is their peak.
+        let g = MemoryGovernor::unlimited_for_tests();
+        let a = g.try_reserve(300).unwrap();
+        let b = g.try_reserve(200).unwrap();
+        drop((a, b));
+        assert_eq!(g.peak_reserved_bytes(), 500);
+    }
+
+    #[test]
+    fn the_peak_of_racing_reservations_is_the_true_maximum() {
+        // Ten threads, each holding 100 for the whole round: the peak is the
+        // total they reached together, never more, never a torn read.
+        for round in 0..25 {
+            let g = gov(Headroom::Known(10_100), 100);
+            std::thread::scope(|s| {
+                for _ in 0..10 {
+                    let g = Arc::clone(&g);
+                    s.spawn(move || std::mem::forget(g.try_reserve(100).unwrap()));
+                }
+            });
+            assert_eq!(g.peak_reserved_bytes(), 1_000, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_split_moves_credit_without_a_window() {
+        // A buffer handed to another owner takes its credit along. Released
+        // and re-reserved, the gap would let a third caller take the room;
+        // split never changes what is promised in total.
+        let g = gov(Headroom::Known(1_100), 100); // usable 1000
+        let mut whole = g.try_reserve(1_000).unwrap();
+        let part = whole.split(300).unwrap();
+        assert_eq!((whole.bytes(), part.bytes()), (700, 300));
+        assert_eq!(g.reserved_bytes(), 1_000, "a split changed the total");
+        assert!(g.try_reserve(1).is_err(), "a split freed room");
+        assert!(whole.split(701).is_none(), "split past what is held");
+        assert_eq!(whole.bytes(), 700, "a refused split changed the owner");
+        drop(part);
+        assert_eq!(g.reserved_bytes(), 700);
+        drop(whole);
+        assert_eq!(g.reserved_bytes(), 0);
+        assert_eq!(g.peak_reserved_bytes(), 1_000);
     }
 
     #[test]

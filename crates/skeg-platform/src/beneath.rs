@@ -286,6 +286,22 @@ impl Dir {
     /// Any error reading the directory or examining an entry.
     pub fn entries(&self) -> io::Result<Vec<(std::ffi::OsString, Kind)>> {
         use std::os::unix::ffi::OsStringExt;
+        let mut out = Vec::new();
+        self.for_each_entry(|name, kind| {
+            out.push((std::ffi::OsString::from_vec(name.to_vec()), kind));
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// [`entries`](Self::entries) one at a time, the name lent for the
+    /// call: nothing of an entry is kept unless `f` keeps it. An error from
+    /// `f` stops the enumeration and is returned.
+    ///
+    /// # Errors
+    ///
+    /// Any error reading the directory or examining an entry, or `f`'s.
+    pub fn for_each_entry(&self, mut f: impl FnMut(&[u8], Kind) -> io::Result<()>) -> io::Result<()> {
         // Each enumeration opens the directory afresh, relative to the one
         // held: a new open file description, so a position of its own. A
         // duplicate of the held descriptor would share one position among
@@ -301,33 +317,36 @@ impl Dir {
             unsafe { libc::close(fd) };
             return Err(e);
         }
-        let mut out = Vec::new();
         let result = loop {
             // `readdir` reports its errors through errno only.
             // SAFETY: resetting this thread's errno.
             unsafe { *errno_location() = 0 };
             // SAFETY: `stream` is open; the entry stays valid until the next
-            // call on it, and is copied out before that.
+            // call on it, and is used only before that.
             let entry = unsafe { libc::readdir(stream) };
             if entry.is_null() {
                 let e = io::Error::last_os_error();
                 break if e.raw_os_error() == Some(0) { Ok(()) } else { Err(e) };
             }
-            // SAFETY: `d_name` is a NUL-terminated string inside the entry.
-            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes().to_vec();
+            // SAFETY: `d_name` is a NUL-terminated string inside the entry,
+            // read before the next call on the stream.
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
             if name == b"." || name == b".." {
                 continue;
             }
             #[cfg(test)]
             after_an_entry(&self.0);
-            match kind_at(&self.0, &name) {
-                Ok(k) => out.push((std::ffi::OsString::from_vec(name), k)),
+            let kind = match kind_at(&self.0, name) {
+                Ok(k) => k,
                 Err(e) => break Err(e),
+            };
+            if let Err(e) = f(name, kind) {
+                break Err(e);
             }
         };
         // SAFETY: `stream` is open and closed exactly once.
         unsafe { libc::closedir(stream) };
-        result.map(|()| out)
+        result
     }
 
     /// Open the regular file at `rel` beneath this directory for reading.
@@ -658,6 +677,30 @@ mod tests {
         std::fs::create_dir(d.path().join("real")).unwrap();
         std::os::unix::fs::symlink(d.path().join("real"), d.path().join("alias")).unwrap();
         Dir::open(&d.path().join("alias")).expect("an alias of a directory");
+    }
+
+    #[test]
+    fn an_error_from_the_visitor_stops_the_enumeration_and_is_returned() {
+        let d = tempfile::TempDir::new().unwrap();
+        for n in ["a", "b", "c", "d"] {
+            std::fs::write(d.path().join(n), b"").unwrap();
+        }
+        let dir = Dir::open(d.path()).unwrap();
+        let mut seen = 0;
+        let got = dir.for_each_entry(|_, _| {
+            seen += 1;
+            if seen == 2 { Err(io::Error::other("enough")) } else { Ok(()) }
+        });
+        assert_eq!(got.unwrap_err().to_string(), "enough");
+        assert_eq!(seen, 2, "entries visited past the error");
+        let mut all = Vec::new();
+        dir.for_each_entry(|n, k| {
+            all.push((n.to_vec(), k));
+            Ok(())
+        })
+        .unwrap();
+        all.sort();
+        assert_eq!(all.len(), 4);
     }
 
     #[test]

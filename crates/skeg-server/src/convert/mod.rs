@@ -80,6 +80,15 @@ impl Seek for SourceFile<'_> {
 }
 
 impl SourceFile<'_> {
+    /// Fill `buf` from `offset`, without moving the file's position.
+    ///
+    /// # Errors
+    ///
+    /// The read's own error; a file that ends first.
+    pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, buf, offset)
+    }
+
     /// The file's metadata, from its descriptor.
     ///
     /// # Errors
@@ -269,8 +278,39 @@ pub(crate) static SOURCE_EVENTS: parking_lot::Mutex<Vec<(PathBuf, SourceEvent)>>
     parking_lot::Mutex::new(Vec::new());
 
 #[cfg(test)]
+thread_local! {
+    /// Off while a test measures this thread's allocations: the record of
+    /// every test's events is not the measured code's memory.
+    static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
 fn record(root: &Path, event: SourceEvent) {
-    SOURCE_EVENTS.lock().push((root.to_path_buf(), event));
+    if RECORDING.with(std::cell::Cell::get) {
+        SOURCE_EVENTS.lock().push((root.to_path_buf(), event));
+    }
+}
+
+/// Whether this thread's source events are recorded.
+#[cfg(test)]
+pub(crate) fn recording() -> bool {
+    RECORDING.with(std::cell::Cell::get)
+}
+
+/// `f` with this thread's source events unrecorded.
+#[cfg(test)]
+pub(crate) fn unrecorded<R>(f: impl FnOnce() -> R) -> R {
+    /// Recording back as it was however the call ends, unwinding included:
+    /// a section inside another leaves it off.
+    struct Resume(bool);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            let was = self.0;
+            let _ = RECORDING.try_with(|r| r.set(was));
+        }
+    }
+    let _resume = Resume(RECORDING.with(|r| r.replace(false)));
+    f()
 }
 
 #[cfg(test)]
@@ -283,6 +323,7 @@ pub(crate) fn events_of(root: &Path) -> Vec<SourceEvent> {
         .collect()
 }
 
+pub(crate) mod budget;
 mod declare;
 mod destination;
 mod digest;
@@ -290,16 +331,22 @@ mod copy;
 #[cfg(test)]
 pub(crate) mod test_store;
 mod run;
+pub(crate) mod source_kv;
+mod trace;
+pub(crate) mod writer;
+pub(crate) mod fold;
+pub(crate) mod spill;
 // Read by the conversion's verification; nothing outside the tests calls it
 // until the copy does.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod source072;
 
-pub use copy::{Carried, Converted, PrefixedKeys, RoutedCarried};
+pub use copy::{Carried, Converted, CurrentCarried, PrefixedKeys, RoutedCarried, Writer};
 pub use declare::{CheckedFile, DeclareError, DeclareOutcome, DeclareReached, declare, headline};
 pub use destination::{Destination, DestinationError, Reached, check_destination, create_destination};
 pub use digest::{Change, SourceDigest, differences};
-pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, Outcome, Phase, Report, SourceCheck, run, run_with};
+pub use budget::DEFAULT_BUDGET;
+pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, Outcome, Phase, Report, SourceCheck, run, run_with, run_with_writer};
 
 /// A converted destination of eight shards preallocates its segments
 /// (~4 GiB): the tests that make one take turns, so a test machine's disk

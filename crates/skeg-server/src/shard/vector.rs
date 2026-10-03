@@ -135,7 +135,7 @@ impl ShardSet {
             // Allocated UNDER THE STRIPE, and floored by the version the map
             // already records for this row: strictly greater than every copy
             // that exists, so the write cannot lose to one of them.
-            let version = self.next_version(name, old.map_or(0, |(_, _, v)| v));
+            let version = self.next_version(name, old.map_or(0, |(_, _, v)| v), id)?;
             let req = ShardReq::Vset {
                 name: name.to_owned(),
                 id,
@@ -464,7 +464,7 @@ impl ShardSet {
         // any owner map has ever seen then costs nothing - no version, no
         // WAL record, no tombstone.
         let known = self.owner_entry_at(&placement, name, id).map(|(_, _, v)| v);
-        let version = known.map(|known| self.next_version(name, known));
+        let version = known.map(|known| self.next_version(name, known, id)).transpose()?;
         let req = ShardReq::Vdel {
             name: name.to_owned(),
             id,

@@ -167,7 +167,7 @@ async fn a_key_imported_into_a_new_generation_is_never_appropriated() {
     // converter's import cannot put a record into it.
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join(crate::conversion_marker::CONVERTING), b"").unwrap();
-    let s = ShardSet::open_for_conversion(dir.path(), 1, false).unwrap();
+    let s = ShardSet::open_for_conversion(dir.path(), 1, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
     let ours = IndexGeneration::new(0x5eed_0000_0000_0000_0000_0000_0000_0002);
     FORCED_GENERATIONS.lock().push(("y".to_owned(), ours));
     s.vindex_create("y", DIM, 1, 1).await.unwrap();

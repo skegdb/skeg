@@ -49,6 +49,10 @@ pub enum Outcome {
     Incomplete(Vec<String>),
     /// Carried, verified after a reopen, published.
     Verified(Carried),
+    /// The memory budget could not hold what the conversion needed: said
+    /// with its numbers. Nothing about the source is implied, nothing
+    /// published.
+    OutOfBudget(super::budget::Refusal),
 }
 
 /// What became of the source.
@@ -102,13 +106,24 @@ pub const LISTING_SECOND: &str = "SOURCE-LISTING.second";
 /// Run a conversion of `from` into `to`.
 #[must_use]
 pub fn run(from: &Path, to: &Path) -> Report {
-    run_with(from, to, copy::PrefixedKeys::Undeclared)
+    run_with(from, to, copy::PrefixedKeys::Undeclared, super::budget::DEFAULT_BUDGET)
 }
 
 /// As [`run`], with the operator's declaration of whose the old layout's
 /// long keys are (see [`copy::PrefixedKeys`]).
 #[must_use]
-pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys) -> Report {
+/// [`run`] with a declaration and a memory budget in bytes. The vector
+/// rows are written streamed when `SKEG_CONVERT_WRITER` is `stream`.
+pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_budget: u64) -> Report {
+    let writer = match std::env::var("SKEG_CONVERT_WRITER").as_deref() {
+        Ok("stream") => copy::Writer::Streaming,
+        _ => copy::Writer::Materialised,
+    };
+    run_with_writer(from, to, prefixed, memory_budget, writer)
+}
+
+/// [`run_with`] with the vector writer named.
+pub fn run_with_writer(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_budget: u64, writer: copy::Writer) -> Report {
     let stop = |phase, why: String| Report {
         stopped: (phase, why),
         outcome: Outcome::Failed,
@@ -116,25 +131,42 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys) -> Report 
         destination: DestinationState::None,
         listings: Vec::new(),
     };
+    let budget = match super::budget::Budget::new(memory_budget) {
+        Ok(b) => b,
+        Err(e) => return stop(Phase::Lock, e),
+    };
+    let governor = budget.governor();
+    let mut lock = super::trace::phase("lock", Some(&governor));
     let locks = match lock_source(from) {
         Ok(l) => l,
         Err(e) => return stop(Phase::Lock, e.to_string()),
     };
+    lock.add("shards", locks.shards().len() as u64);
+    lock.ok();
+    drop(lock);
     // A destination that cannot be one is refused before the source is read.
     if let Err(e) = check_destination(&locks, to) {
         return stop(Phase::Destination, e.to_string());
     }
     let mut first_listing = Vec::new();
+    let mut digest = super::trace::phase("digest-first", Some(&governor));
     let first = match locks.digest(Some(&mut first_listing)) {
         Ok(d) => d,
         Err(e) => return stop(Phase::Digest, e.to_string()),
     };
+    digest.ok();
+    drop(digest);
     // Every phase from here on depends on the first digest, and the source
     // is verified against it however they end. A destination of the run's
     // own keeps both listings.
     let verify = |report: Report, keep: Option<&Destination>| -> Report {
         let mut second_listing = Vec::new();
+        let mut digest = super::trace::phase("digest-second", Some(&governor));
         let second = locks.digest(Some(&mut second_listing));
+        if second.is_ok() {
+            digest.ok();
+        }
+        drop(digest);
         let source = match &second {
             Ok(d) if d.sha256 == first.sha256 => SourceCheck::Unchanged,
             Ok(_) => match differences(&first_listing, &second_listing) {
@@ -199,17 +231,24 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys) -> Report 
     let marked = DestinationState::Marked { path: destination.path().to_path_buf(), certified: true };
     // A runtime of its own, on a thread of its own: the caller may be running
     // one already, and a runtime cannot block inside another.
+    let mut converting = super::trace::phase("convert", Some(&governor));
     let converted = std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
-                    .and_then(|rt| rt.block_on(copy::convert(&locks, &destination, prefixed)))
+                    .and_then(|rt| rt.block_on(copy::convert(&locks, &destination, prefixed, &budget, writer)))
             })
             .join()
             .unwrap_or_else(|_| Err(std::io::Error::other("the conversion's thread panicked")))
     });
+    if matches!(converted, Ok(Converted::Verified(_))) {
+        converting.ok();
+    } else if matches!(converted, Ok(Converted::OutOfBudget(_))) {
+        converting.refused();
+    }
+    drop(converting);
     let carried = match converted {
         Err(e) => {
             return verify(Report { destination: marked, ..stop(Phase::Convert, e.to_string()) }, Some(&destination));
@@ -220,6 +259,16 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys) -> Report 
                     destination: marked,
                     outcome: Outcome::Incomplete(why.clone()),
                     ..stop(Phase::Convert, format!("INCOMPLETE: {} records or files not decided", why.len()))
+                },
+                Some(&destination),
+            );
+        }
+        Ok(Converted::OutOfBudget(refused)) => {
+            return verify(
+                Report {
+                    destination: marked,
+                    outcome: Outcome::OutOfBudget(refused.clone()),
+                    ..stop(Phase::Convert, format!("RESOURCES: {refused}"))
                 },
                 Some(&destination),
             );
@@ -235,10 +284,14 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys) -> Report 
             ..report
         };
     }
+    let mut publishing = super::trace::phase("publish", Some(&governor));
     let text = copy::report_text(&carried, &first.sha256);
     match copy::publish(&destination, &first.sha256, &text) {
         Ok(()) => Report {
-            stopped: (Phase::Publish, "converted, verified and published".to_owned()),
+            stopped: (Phase::Publish, {
+                publishing.ok();
+                "converted, verified and published".to_owned()
+            }),
             outcome: Outcome::Verified(carried),
             destination: DestinationState::Published { path: destination.path().to_path_buf() },
             ..report

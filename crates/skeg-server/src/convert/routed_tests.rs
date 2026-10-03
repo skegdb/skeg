@@ -57,13 +57,14 @@ fn router() -> Vec<u8> {
 async fn convert_at(root: &Path, out: &Path) -> Converted {
     let locks = lock_source(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    convert(&locks, &dest, PrefixedKeys::Undeclared).await.unwrap()
+    convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap()
 }
 
 fn incomplete(c: Converted) -> Vec<String> {
     match c {
         Converted::Incomplete(why) => why,
         Converted::Verified(v) => panic!("verified: {v:?}"),
+        Converted::OutOfBudget(r) => panic!("{r}"),
     }
 }
 
@@ -75,10 +76,11 @@ async fn a_routed_index_is_carried_by_hash_one_row_per_id() {
     let carried = match convert_at(src.path(), &to).await {
         Converted::Verified(c) => c,
         Converted::Incomplete(why) => panic!("{why:?}"),
+        Converted::OutOfBudget(r) => panic!("{r}"),
     };
     assert_eq!(carried.rows, 4 + 1, "one row per id");
     assert_eq!(carried.routed, vec![RoutedCarried { name: "r".into(), epoch: 7, copies_collapsed: 2, ids: 4 }]);
-    let s = ShardSet::open_for_conversion(&to, N, true).unwrap();
+    let s = ShardSet::open_for_conversion(&to, N, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
     let mut payloads = BTreeMap::new();
     for (shard, c) in s.contents().await.unwrap().into_iter().enumerate() {
         for ix in c.indexes {

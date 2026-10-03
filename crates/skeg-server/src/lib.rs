@@ -740,6 +740,13 @@ mod configuration_tests {
 pub(crate) mod counting_allocator {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicPtr, AtomicU64, Ordering};
+
+    /// Every thread's allocations together. Meaningful only in a process
+    /// that runs one test: a test that needs it re-executes this binary with
+    /// that test alone.
+    static PROCESS_LIVE: AtomicIsize = AtomicIsize::new(0);
+    static PROCESS_PEAK: AtomicIsize = AtomicIsize::new(0);
 
     thread_local! {
         static LIVE: Cell<isize> = const { Cell::new(0) };
@@ -752,33 +759,131 @@ pub(crate) mod counting_allocator {
 
     pub struct Counting;
 
-    // SAFETY: every method forwards to `System` unchanged and only adds
-    // bookkeeping in a `Cell` that allocates nothing, so the allocator's
-    // contract is `System`'s.
+    /// Bytes in front of every block: the [`ProcessWatch`] it was allocated
+    /// under, zero for none. A free or a growth is then counted against a
+    /// watch only for a block that watch counted when it was made.
+    const TAG: usize = 16;
+
+    /// The block `System` holds for `layout`, tag in front.
+    fn tagged(layout: Layout) -> Option<(Layout, usize)> {
+        let head = layout.align().max(TAG);
+        let full = Layout::from_size_align(layout.size().checked_add(head)?, head).ok()?;
+        Some((full, head))
+    }
+
+    // SAFETY: every block is `System`'s, `head` bytes larger and aligned to
+    // `head`, a multiple of the caller's alignment; the caller's pointer is
+    // `head` past the block's start and the tag sits at the start. Nothing
+    // here allocates.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let pointer = unsafe { System.alloc(layout) };
-            if !pointer.is_null() {
-                add(layout.size() as isize);
+            let Some((full, head)) = tagged(layout) else {
+                return std::ptr::null_mut();
+            };
+            let base = unsafe { System.alloc(full) };
+            if base.is_null() {
+                return base;
             }
-            pointer
+            let watch = WATCH.load(Ordering::Acquire);
+            unsafe { base.cast::<u64>().write(watch) };
+            if watch != 0 {
+                margin_moved(-(layout.size() as i64));
+            }
+            add(layout.size() as isize);
+            unsafe { base.add(head) }
         }
 
         unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            // A layout that was allocated was tagged once already.
+            let Some((full, head)) = tagged(layout) else { std::process::abort() };
+            let base = unsafe { pointer.sub(head) };
+            let watch = unsafe { base.cast::<u64>().read() };
+            if watch != 0 && watch == WATCH.load(Ordering::Acquire) {
+                margin_moved(layout.size() as i64);
+            }
             add(-(layout.size() as isize));
-            unsafe { System.dealloc(pointer, layout) };
+            unsafe { System.dealloc(base, full) };
         }
 
         unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let moved = unsafe { System.realloc(pointer, layout, new_size) };
-            if !moved.is_null() {
-                add(new_size as isize - layout.size() as isize);
+            // A layout that was allocated was tagged once already.
+            let Some((full, head)) = tagged(layout) else { std::process::abort() };
+            let Some(grown) = new_size.checked_add(head) else {
+                return std::ptr::null_mut();
+            };
+            let base = unsafe { pointer.sub(head) };
+            let was = unsafe { base.cast::<u64>().read() };
+            let moved = unsafe { System.realloc(base, full, grown) };
+            if moved.is_null() {
+                return moved;
             }
-            moved
+            let watch = WATCH.load(Ordering::Acquire);
+            unsafe { moved.cast::<u64>().write(watch) };
+            if watch != 0 {
+                // A block the watch counted moves by the difference; one
+                // from before it is new to it, whole.
+                let counted = if was == watch { layout.size() as i64 } else { 0 };
+                margin_moved(counted - new_size as i64);
+            }
+            add(new_size as isize - layout.size() as isize);
+            unsafe { moved.add(head) }
         }
     }
 
+    thread_local! {
+        /// While set, every allocation on this thread is checked against a
+        /// governor's credit: `(governor, live when watching began)`.
+        static WATCHED: Cell<Option<(*const crate::memory::MemoryGovernor, isize)>> = const { Cell::new(None) };
+        /// The most this thread held past the credit at any allocation.
+        static EXCESS: Cell<isize> = const { Cell::new(0) };
+    }
+
+    /// Whether this thread's allocations are being checked.
+    #[must_use]
+    pub fn watching() -> bool {
+        WATCHED.with(|w| w.get().is_some())
+    }
+
+    /// Run `f` checking, at every allocation on this thread, that what it
+    /// holds since the start is inside `governor`'s credit at that moment;
+    /// the most it held past it, zero if never.
+    pub fn excess_over(governor: &crate::memory::MemoryGovernor, f: impl FnOnce()) -> isize {
+        /// Disarms the watch however the call ends, unwinding included: the
+        /// governor it points to may not outlive it.
+        struct Disarm;
+        impl Drop for Disarm {
+            fn drop(&mut self) {
+                let _ = WATCHED.try_with(|w| w.set(None));
+            }
+        }
+        // One watch at a time: a nested one would reset the excess and
+        // disarm the outer watch on its way out. Refused before touching it.
+        assert!(WATCHED.with(|w| w.get().is_none()), "a watch inside a watch");
+        let base = LIVE.with(Cell::get);
+        EXCESS.with(|e| e.set(0));
+        WATCHED.with(|w| w.set(Some((std::ptr::from_ref(governor), base))));
+        let disarm = Disarm;
+        f();
+        drop(disarm);
+        EXCESS.with(Cell::get)
+    }
+
     fn add(delta: isize) {
+        let now = PROCESS_LIVE.fetch_add(delta, Ordering::AcqRel) + delta;
+        PROCESS_PEAK.fetch_max(now, Ordering::AcqRel);
+        if delta > 0 {
+            let _ = WATCHED.try_with(|w| {
+                if let Some((governor, base)) = w.get() {
+                    let held = LIVE.with(Cell::get) + delta - base;
+                    // SAFETY: the governor outlives the call that set it; an
+                    // atomic load, nothing allocated.
+                    let credit = unsafe { &*governor }.reserved_bytes() as isize;
+                    if held > credit {
+                        let _ = EXCESS.try_with(|e| e.set(e.get().max(held - credit)));
+                    }
+                }
+            });
+        }
         // A thread that has already destroyed its locals is past counting.
         let _ = LIVE.try_with(|live| {
             let now = live.get() + delta;
@@ -789,6 +894,119 @@ pub(crate) mod counting_allocator {
                 }
             });
         });
+    }
+
+    /// What a [`ProcessWatch`] saw.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Watched {
+        /// The most the process held past the watched governor's credit, at
+        /// any allocation or any release of credit; zero if never.
+        pub deficit: i64,
+        /// Bytes live when the watch began: outside it, whether they are
+        /// freed inside it or not.
+        pub unwatched: isize,
+        /// The governor's credit when the watch began: room it starts with,
+        /// whatever it covers from before.
+        pub credit: i64,
+    }
+
+    /// The governor a [`ProcessWatch`] checks the process against; while a
+    /// watch is being set up, [`ARMING`], which matches no governor.
+    static WATCHED_GOVERNOR: AtomicPtr<crate::memory::MemoryGovernor> = AtomicPtr::new(std::ptr::null_mut());
+    /// The watch blocks are tagged with now; zero for none.
+    static WATCH: AtomicU64 = AtomicU64::new(0);
+    /// The last watch's number: each one is new, so a block a finished
+    /// watch counted is never taken for one the next counts.
+    static WATCHES: AtomicU64 = AtomicU64::new(0);
+    const ARMING: *mut crate::memory::MemoryGovernor = std::ptr::dangling_mut();
+    /// Its credit minus what the process allocated since the watch began
+    /// and holds. Allocations, frees, reservations and releases all move
+    /// this one atomic, so each is a point in a single order: a check never
+    /// sets a heap read at one instant against a credit read at another.
+    static MARGIN: AtomicI64 = AtomicI64::new(0);
+    /// The lowest `MARGIN` reached after a move that could lower it.
+    static LOWEST: AtomicI64 = AtomicI64::new(0);
+
+    fn margin_moved(delta: i64) {
+        let after = MARGIN.fetch_add(delta, Ordering::AcqRel) + delta;
+        if delta < 0 {
+            LOWEST.fetch_min(after, Ordering::AcqRel);
+        }
+    }
+
+    /// Every thread of the process checked against one governor's credit,
+    /// at every allocation and every release or shrink of that credit.
+    pub struct ProcessWatch {
+        _governor: std::sync::Arc<crate::memory::MemoryGovernor>,
+        unwatched: isize,
+        credit: i64,
+    }
+
+    impl ProcessWatch {
+        /// Arm on `governor`, with nothing moving its credit meanwhile.
+        ///
+        /// # Panics
+        ///
+        /// If a watch is already armed.
+        #[must_use]
+        pub fn arm(governor: &std::sync::Arc<crate::memory::MemoryGovernor>) -> Self {
+            // Taken before anything is touched: a watch inside a watch is
+            // refused with the outer one's state as it was.
+            let taken = WATCHED_GOVERNOR.compare_exchange(
+                std::ptr::null_mut(),
+                ARMING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            assert!(taken.is_ok(), "a process watch inside a process watch");
+            let credit = i64::try_from(governor.reserved_bytes()).expect("a credit within i64");
+            MARGIN.store(credit, Ordering::Release);
+            LOWEST.store(credit.min(0), Ordering::Release);
+            let unwatched = process_live_bytes();
+            WATCHED_GOVERNOR.store(std::sync::Arc::as_ptr(governor).cast_mut(), Ordering::Release);
+            WATCH.store(WATCHES.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
+            Self { _governor: std::sync::Arc::clone(governor), unwatched, credit }
+        }
+
+        #[must_use]
+        pub fn finish(self) -> Watched {
+            Watched {
+                deficit: -LOWEST.load(Ordering::Acquire).min(0),
+                unwatched: self.unwatched,
+                credit: self.credit,
+            }
+        }
+    }
+
+    impl Drop for ProcessWatch {
+        fn drop(&mut self) {
+            WATCH.store(0, Ordering::Release);
+            WATCHED_GOVERNOR.store(std::ptr::null_mut(), Ordering::Release);
+        }
+    }
+
+    /// A move of `governor`'s credit by `delta` bytes, for a watch on it.
+    pub fn credit_moved(governor: *const crate::memory::MemoryGovernor, delta: i64) {
+        if std::ptr::eq(WATCHED_GOVERNOR.load(Ordering::Acquire), governor) {
+            margin_moved(delta);
+        }
+    }
+
+    /// Bytes the whole process has allocated and not freed.
+    #[must_use]
+    pub fn process_live_bytes() -> isize {
+        PROCESS_LIVE.load(Ordering::Acquire)
+    }
+
+    /// Start a process-wide window at what is live now.
+    pub fn process_reset_peak() {
+        PROCESS_PEAK.store(PROCESS_LIVE.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    /// The most the process held at once since [`process_reset_peak`].
+    #[must_use]
+    pub fn process_peak_bytes() -> isize {
+        PROCESS_PEAK.load(Ordering::Acquire)
     }
 
     /// Bytes this thread has allocated and not freed, as the allocator saw it.
@@ -809,6 +1027,9 @@ pub(crate) mod counting_allocator {
         PEAK.with(Cell::get)
     }
 }
+
+#[cfg(test)]
+mod process_watch_tests;
 
 #[cfg(test)]
 #[global_allocator]

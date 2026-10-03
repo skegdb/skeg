@@ -27,9 +27,16 @@ use super::SourceLocks;
 
 const REGISTRY: &str = "vindexes.registry";
 const REGISTRY_V2_MAGIC: &[u8] = b"SVI2";
+const REGISTRY_V3_MAGIC: &[u8] = b"SVI3";
 const GRAPH: &str = "graph.vmn";
 const VECTORS: &str = "vectors.bin";
 const DELTA_LOG: &str = "delta.log";
+const CURRENT: &str = "CURRENT";
+const VERSIONS: &str = "versions.bin";
+const RUN_PREFIX: &str = "run-";
+const RUN_OK: &str = "run.ok";
+const CATALOG_INTENTS: &str = "catalog-intents";
+const CATALOG_INTENTS_MAGIC: &str = "SCI1";
 const INDEX_DIR_PREFIX: &str = "vindex-";
 /// Both base files start with a 64-byte header: magic, version, count, dim.
 const HEADER_LEN: usize = 64;
@@ -40,6 +47,10 @@ const FORMAT_VERSION: u32 = 1;
 const NODE_LEN: usize = 4 + 64 * 4;
 /// The framed log's header; the older log has none.
 pub const WAL_V2_HEADER: &[u8] = b"SKWL\x02";
+const WAL_V3_HEADER: &[u8] = b"SKWL\x03";
+const WAL_REF_UNCHANGED: u8 = 0;
+const WAL_REF_CLEARED: u8 = 1;
+const WAL_REF_BLOB: u8 = 2;
 const WAL_INSERT: u8 = 0;
 const WAL_DELETE: u8 = 1;
 const CRC_LEN: usize = 4;
@@ -88,6 +99,37 @@ pub enum DefectKind {
     WalTornTail,
     /// A router sidecar that does not read as one for its index.
     RouterDamaged,
+    /// A V3 log record whose payload reference is of no known kind.
+    WalUnknownRef,
+    /// An index registered before generations (generation zero) in the
+    /// current layout - a generation slot, or a V3 log: rewritten by a 0.8
+    /// build, which no conversion takes for the legacy index it was.
+    HybridLegacy,
+    /// A current index whose layout does not read as one: `CURRENT` naming
+    /// no slot, a log that is not V3, a run sequence taken twice.
+    CurrentLayout,
+    /// `versions.bin` that is not one version per row.
+    VersionsMismatch,
+    /// A newer layer holding a copy with a strictly lower version than an
+    /// older one: the read rule and the fold rule disagree.
+    VersionOrder,
+    /// An index registered on some shards and on another neither registered
+    /// nor present: its rows there are not read by anyone.
+    NotOnEveryShard,
+    /// A catalogue operation the source left unfinished (`catalog-intents`),
+    /// or a file of them that does not read.
+    CatalogueIntent,
+}
+
+/// What a V3 insert says of its row's payload blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadRef {
+    /// Nothing: the blob, if any, is where it was.
+    Unchanged,
+    /// The row has no payload.
+    Cleared,
+    /// The payload is the blob at this version's key.
+    Blob(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +138,9 @@ pub enum RegistryFormat {
     Legacy,
     /// `SVI2`, then as legacy with a tier byte after each dim.
     V2,
+    /// `SVI3` (0.8), then as `SVI2` with each entry's generation, sixteen
+    /// bytes little-endian, after the tier byte.
+    V3,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +148,9 @@ pub struct RegistryEntry {
     pub name: String,
     pub dim: u32,
     pub kind: Option<u8>,
+    /// Zero for an index registered before generations (and in every
+    /// registry older than `SVI3`).
+    pub generation: u128,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,11 +160,13 @@ pub struct Registry {
     pub entries: Vec<RegistryEntry>,
 }
 
-/// The folded base: each row's id and the bits of its vector.
+/// A folded segment (the base, or a 0.8 run): each row's id, the bits of its
+/// vector, and its version (zero where the segment records none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Base {
     pub dim: u32,
     pub rows: Vec<(u64, Vec<u32>)>,
+    pub versions: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +175,9 @@ pub enum WalFormat {
     V1,
     /// `SKWL\x02`, a crc32c after each record.
     V2,
+    /// `SKWL\x03` (0.8): as V2, each record with its version, an insert
+    /// with its payload reference.
+    V3,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +191,10 @@ pub struct WalRecord {
     pub offset: u64,
     pub len: u64,
     pub op: WalOp,
+    /// Zero in a V1 or V2 log, which records none.
+    pub version: u64,
+    /// A V3 insert's payload reference; `None` otherwise.
+    pub payload_ref: Option<PayloadRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +210,11 @@ pub struct Wal {
 pub struct SourceIndex {
     pub shard: usize,
     pub name: String,
+    /// Zero for a legacy index.
+    pub generation: u128,
     pub base: Base,
+    /// A current index's marked runs, by sequence, oldest first.
+    pub runs: Vec<(u64, Base)>,
     pub wal: Wal,
 }
 
@@ -199,7 +260,9 @@ fn safe_name(name: &str) -> bool {
 /// trusted for an allocation; every length is checked against the bytes.
 #[must_use]
 pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
-    let (format, mut pos) = if bytes.starts_with(REGISTRY_V2_MAGIC) {
+    let (format, mut pos) = if bytes.starts_with(REGISTRY_V3_MAGIC) {
+        (RegistryFormat::V3, REGISTRY_V3_MAGIC.len())
+    } else if bytes.starts_with(REGISTRY_V2_MAGIC) {
         (RegistryFormat::V2, REGISTRY_V2_MAGIC.len())
     } else {
         (RegistryFormat::Legacy, 0)
@@ -212,7 +275,11 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
     }
     let count = u32_at(bytes, pos);
     pos += 4;
-    let tail = 4 + usize::from(format == RegistryFormat::V2);
+    let tail = match format {
+        RegistryFormat::Legacy => 4,
+        RegistryFormat::V2 => 4 + 1,
+        RegistryFormat::V3 => 4 + 1 + 16,
+    };
     let mut seen = BTreeSet::new();
     for n in 0..count {
         let at = pos;
@@ -231,10 +298,18 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
         pos += 2 + nlen;
         let dim = u32_at(bytes, pos);
         pos += 4;
-        let kind = (format == RegistryFormat::V2).then(|| {
+        let kind = (format != RegistryFormat::Legacy).then(|| {
             pos += 1;
             bytes[pos - 1]
         });
+        let generation = if format == RegistryFormat::V3 {
+            let mut g = [0u8; 16];
+            g.copy_from_slice(&bytes[pos..pos + 16]);
+            pos += 16;
+            u128::from_le_bytes(g)
+        } else {
+            0
+        };
         let Ok(name) = std::str::from_utf8(raw) else {
             defects.push(defect(file, Some(at), DefectKind::RegistryNameNotUtf8, format!("entry {n}")));
             continue;
@@ -247,7 +322,7 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
             defects.push(defect(file, Some(at), DefectKind::RegistryDuplicateName, name));
             continue;
         }
-        reg.entries.push(RegistryEntry { name: name.to_owned(), dim, kind });
+        reg.entries.push(RegistryEntry { name: name.to_owned(), dim, kind, generation });
     }
     if pos < bytes.len() {
         defects.push(defect(
@@ -312,47 +387,202 @@ pub fn decode_base(graph_file: &Path, graph: &[u8], vectors_file: &Path, vectors
         let at = HEADER_LEN + i * dim * 4;
         rows.push((id, (0..dim).map(|k| u32_at(vectors, at + k * 4)).collect()));
     }
-    Ok(Base { dim: dim as u32, rows })
+    Ok(Base { dim: dim as u32, versions: vec![0; rows.len()], rows })
+}
+
+/// A segment's `versions.bin`: one version per row, in row order; absent,
+/// every row is at version zero.
+pub fn with_versions(mut base: Base, file: &Path, bytes: Option<&[u8]>) -> Result<Base, Defect> {
+    let Some(bytes) = bytes else { return Ok(base) };
+    if Some(bytes.len()) != base.rows.len().checked_mul(8) {
+        return Err(defect(
+            file,
+            None,
+            DefectKind::VersionsMismatch,
+            format!("{} bytes for {} rows", bytes.len(), base.rows.len()),
+        ));
+    }
+    base.versions = (0..base.rows.len()).map(|i| u64_at(bytes, i * 8)).collect();
+    Ok(base)
 }
 
 /// The log's records for an index of `dim`. A record cut short at the end
 /// is reported, not decoded; any other damage refuses the log.
 pub fn decode_wal(file: &Path, bytes: &[u8], dim: u32) -> Result<Wal, Defect> {
-    let (format, mut pos) = if bytes.starts_with(WAL_V2_HEADER) {
+    let (format, mut pos) = if bytes.starts_with(WAL_V3_HEADER) {
+        (WalFormat::V3, WAL_V3_HEADER.len())
+    } else if bytes.starts_with(WAL_V2_HEADER) {
         (WalFormat::V2, WAL_V2_HEADER.len())
     } else if bytes.starts_with(b"SKWL") || bytes.first().is_some_and(|b| *b > WAL_DELETE) {
         return Err(defect(file, Some(0), DefectKind::WalBadHeader, "neither a framed log nor a headerless one"));
     } else {
         (WalFormat::V1, 0)
     };
-    let insert_body = (dim as usize).checked_mul(4).and_then(|v| v.checked_add(9));
+    let v3 = format == WalFormat::V3;
+    // id, then in V3 the version: what both ops start with after the op byte.
+    let head = if v3 { 1 + 8 + 8 } else { 1 + 8 };
+    let vector = (dim as usize).checked_mul(4);
     let mut wal = Wal { format, records: Vec::new(), torn_tail: None };
     while pos < bytes.len() {
+        let left = bytes.len() - pos;
         let body = match bytes[pos] {
-            WAL_INSERT => insert_body.ok_or_else(|| defect(file, Some(pos), DefectKind::BadHeader, "dim too large"))?,
-            WAL_DELETE => 9,
+            WAL_INSERT => {
+                // V3: the payload reference sits between the version and
+                // the vector, one byte, or nine for a blob.
+                let reference = if !v3 {
+                    0
+                } else if left <= head {
+                    wal.torn_tail = Some((pos as u64, left as u64));
+                    break;
+                } else {
+                    match bytes[pos + head] {
+                        WAL_REF_UNCHANGED | WAL_REF_CLEARED => 1,
+                        WAL_REF_BLOB => 9,
+                        tag => {
+                            return Err(defect(file, Some(pos + head), DefectKind::WalUnknownRef, format!("tag {tag}")));
+                        }
+                    }
+                };
+                vector
+                    .and_then(|v| v.checked_add(head + reference))
+                    .ok_or_else(|| defect(file, Some(pos), DefectKind::BadHeader, "dim too large"))?
+            }
+            WAL_DELETE => head,
             op => return Err(defect(file, Some(pos), DefectKind::WalUnknownOp, format!("op {op}"))),
         };
-        let len = body + if format == WalFormat::V2 { CRC_LEN } else { 0 };
-        let left = bytes.len() - pos;
+        let len = body + if format == WalFormat::V1 { 0 } else { CRC_LEN };
         if left < len {
             wal.torn_tail = Some((pos as u64, left as u64));
             break;
         }
         let rec = &bytes[pos..pos + body];
-        if format == WalFormat::V2 && crc32c::crc32c(rec) != u32_at(bytes, pos + body) {
+        if format != WalFormat::V1 && crc32c::crc32c(rec) != u32_at(bytes, pos + body) {
             return Err(defect(file, Some(pos), DefectKind::WalChecksum, "checksum mismatch"));
         }
         let id = u64_at(rec, 1);
+        let version = if v3 { u64_at(rec, 9) } else { 0 };
+        let payload_ref = (v3 && rec[0] == WAL_INSERT).then(|| match rec[head] {
+            WAL_REF_UNCHANGED => PayloadRef::Unchanged,
+            WAL_REF_CLEARED => PayloadRef::Cleared,
+            _ => PayloadRef::Blob(u64_at(rec, head + 1)),
+        });
         let op = if rec[0] == WAL_INSERT {
-            WalOp::Insert { id, vector: (0..dim as usize).map(|k| u32_at(rec, 9 + k * 4)).collect() }
+            let at = body - dim as usize * 4;
+            WalOp::Insert { id, vector: (0..dim as usize).map(|k| u32_at(rec, at + k * 4)).collect() }
         } else {
             WalOp::Delete { id }
         };
-        wal.records.push(WalRecord { offset: pos as u64, len: len as u64, op });
+        wal.records.push(WalRecord { offset: pos as u64, len: len as u64, op, version, payload_ref });
         pos += len;
     }
     Ok(wal)
+}
+
+/// The operations `catalog-intents` holds in flight, each `op name`, read
+/// whole: `SCI1`, one `create|drop name` line each, then `crc=` and the hex
+/// crc32c of those lines. Anything else - a checksum that does not match, a
+/// line that is no operation - does not read.
+pub fn decode_intents(file: &Path, bytes: &[u8]) -> Result<Vec<String>, Defect> {
+    let bad = |why: &str| defect(file, None, DefectKind::CatalogueIntent, format!("does not read: {why}"));
+    let text = std::str::from_utf8(bytes).map_err(|_| bad("not UTF-8"))?;
+    let body = text
+        .strip_prefix(CATALOG_INTENTS_MAGIC)
+        .and_then(|r| r.strip_prefix('\n'))
+        .ok_or_else(|| bad("no SCI1 header"))?;
+    let (body, crc) = body.rsplit_once("crc=").ok_or_else(|| bad("no checksum line"))?;
+    let crc = crc.strip_suffix('\n').ok_or_else(|| bad("the checksum line does not end"))?;
+    let want = u32::from_str_radix(crc, 16).map_err(|_| bad("the checksum is not hex"))?;
+    if crc32c::crc32c(body.as_bytes()) != want {
+        return Err(bad("the checksum does not match"));
+    }
+    let mut ops = Vec::new();
+    for line in body.lines() {
+        let (op, name) = line.split_once(' ').ok_or_else(|| bad("a line is not an operation and a name"))?;
+        let name_ok = !name.is_empty()
+            && name.len() <= 255
+            && !name.contains("..")
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+        if !matches!(op, "create" | "drop") || !name_ok {
+            return Err(bad(&format!("{line:?} is not an operation on an index name")));
+        }
+        ops.push(line.to_owned());
+    }
+    Ok(ops)
+}
+
+/// A current index replayed: the live rows with their versions, and every
+/// tombstone with its version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replayed {
+    pub rows: BTreeMap<u64, (Vec<u32>, u64)>,
+    pub tombstones: BTreeMap<u64, u64>,
+    /// What the log said of the payload of each live row whose copy it
+    /// holds: cleared, or a blob at a version. Absent where it said nothing
+    /// (`Unchanged`) or the copy is a segment's.
+    pub refs: BTreeMap<u64, PayloadRef>,
+}
+
+/// The 0.8 replay: the base, then the runs oldest first, then the log in
+/// order. A record whose version is below what its id already knows -
+/// every layer and tombstone - is dropped; a delete leaves a tombstone with
+/// its version whether or not a layer holds the id; ties apply. A newer
+/// layer must not hold a copy older than an earlier one's.
+pub fn replay_versioned(file: &Path, base: &Base, runs: &[(u64, Base)], wal: &Wal) -> Result<Replayed, Defect> {
+    // id -> (vector, version) of the newest layer holding it, and the
+    // highest version any layer holds.
+    let mut held: BTreeMap<u64, (Vec<u32>, u64)> = BTreeMap::new();
+    let mut known: BTreeMap<u64, u64> = BTreeMap::new();
+    for (seq, layer) in std::iter::once((None, base)).chain(runs.iter().map(|(s, r)| (Some(*s), r))) {
+        for ((id, vector), version) in layer.rows.iter().zip(&layer.versions) {
+            if known.get(id).is_some_and(|k| *version < *k) {
+                return Err(defect(
+                    file,
+                    None,
+                    DefectKind::VersionOrder,
+                    format!("id {id}: run {seq:?} holds version {version} over an older layer's {}", known[id]),
+                ));
+            }
+            known.insert(*id, *version);
+            held.insert(*id, (vector.clone(), *version));
+        }
+    }
+    let mut delta: BTreeMap<u64, (Vec<u32>, u64)> = BTreeMap::new();
+    let mut tombstones: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut refs: BTreeMap<u64, PayloadRef> = BTreeMap::new();
+    for r in &wal.records {
+        let (id, v) = match &r.op {
+            WalOp::Insert { id, .. } | WalOp::Delete { id } => (*id, r.version),
+        };
+        let k = [known.get(&id), delta.get(&id).map(|d| &d.1), tombstones.get(&id)]
+            .into_iter()
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        if v < k {
+            continue;
+        }
+        match &r.op {
+            WalOp::Insert { vector, .. } => {
+                tombstones.remove(&id);
+                delta.insert(id, (vector.clone(), v));
+                match r.payload_ref {
+                    Some(PayloadRef::Unchanged) | None => refs.remove(&id),
+                    Some(reference) => refs.insert(id, reference),
+                };
+            }
+            WalOp::Delete { .. } => {
+                delta.remove(&id);
+                refs.remove(&id);
+                tombstones.insert(id, v);
+            }
+        }
+    }
+    let mut rows = held;
+    rows.extend(delta);
+    rows.retain(|id, _| !tombstones.contains_key(id));
+    refs.retain(|id, _| rows.contains_key(id));
+    Ok(Replayed { rows, tombstones, refs })
 }
 
 /// A semantic router as the routing release kept it beside the shards.
@@ -503,7 +733,77 @@ pub fn read_vectors(locks: &SourceLocks) -> io::Result<VectorSource> {
         }
         out.registries.push((shard, registry));
     }
+    // One index on every shard: a name registered on some and absent from
+    // another, entry and directory both, is an index whose rows there no
+    // read reaches - each shard alone has nothing to report.
+    let names: BTreeSet<&str> = out.registries.iter().flat_map(|(_, r)| r.iter().flat_map(|r| &r.entries)).map(|e| e.name.as_str()).collect();
+    let n = out.registries.len();
+    let mut missing = Vec::new();
+    for name in names {
+        let on: Vec<usize> = out
+            .registries
+            .iter()
+            .filter(|(_, r)| r.as_ref().is_some_and(|r| r.entries.iter().any(|e| e.name == name)))
+            .map(|(s, _)| *s)
+            .collect();
+        for (shard, _) in out.registries.iter().filter(|(s, _)| !on.contains(s)) {
+            missing.push(defect(
+                &PathBuf::from(format!("shard-{shard}")).join(REGISTRY),
+                None,
+                DefectKind::NotOnEveryShard,
+                format!("index {name} is registered on {} of {n} shards and not on shard-{shard}", on.len()),
+            ));
+        }
+    }
+    out.defects.extend(missing);
+    // A catalogue operation left unfinished: the engine decides it at its
+    // next open, by rules of its own; a conversion does not guess.
+    let intents = Path::new(CATALOG_INTENTS);
+    if let Some(bytes) = read_file(locks, intents)? {
+        match decode_intents(intents, &bytes) {
+            Ok(pending) => out.defects.extend(pending.iter().map(|op| {
+                defect(intents, None, DefectKind::CatalogueIntent, format!("an unfinished catalogue operation: {op}"))
+            })),
+            Err(d) => out.defects.push(d),
+        }
+    }
     Ok(out)
+}
+
+/// The entries of the directory at `rel`, beneath the locked root.
+fn entries_at(locks: &SourceLocks, rel: &Path) -> io::Result<Vec<(OsString, skeg_platform::Kind)>> {
+    let mut parts = rel.components();
+    let first = parts.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty path"))?;
+    let mut dir = locks.root.subdir(first.as_os_str())?;
+    for part in parts {
+        dir = dir.subdir(part.as_os_str())?;
+    }
+    dir.entries()
+}
+
+/// A segment (the base, or a run) in `dir`: its graph, vectors and, if
+/// present, versions.
+fn read_segment(locks: &SourceLocks, dir: &Path, defects: &mut Vec<Defect>) -> io::Result<Option<Base>> {
+    let (gp, vp, sp) = (dir.join(GRAPH), dir.join(VECTORS), dir.join(VERSIONS));
+    let mut files = Vec::with_capacity(2);
+    for p in [&gp, &vp] {
+        match read_file(locks, p)? {
+            Some(b) => files.push(b),
+            None => {
+                defects.push(defect(p, None, DefectKind::MissingFile, "a segment always has it"));
+                return Ok(None);
+            }
+        }
+    }
+    let (graph, vectors) = (&files[0], &files[1]);
+    let versions = read_file(locks, &sp)?;
+    match decode_base(&gp, graph, &vp, vectors).and_then(|b| with_versions(b, &sp, versions.as_deref())) {
+        Ok(b) => Ok(Some(b)),
+        Err(d) => {
+            defects.push(d);
+            Ok(None)
+        }
+    }
 }
 
 fn read_index(
@@ -513,34 +813,83 @@ fn read_index(
     entry: &RegistryEntry,
     defects: &mut Vec<Defect>,
 ) -> io::Result<Option<SourceIndex>> {
-    let (gp, vp, wp) = (dir.join(GRAPH), dir.join(VECTORS), dir.join(DELTA_LOG));
-    let mut files = Vec::with_capacity(3);
-    for p in [&gp, &vp, &wp] {
-        match read_file(locks, p)? {
-            Some(b) => files.push(b),
-            None => {
-                defects.push(defect(p, None, DefectKind::MissingFile, "an index always has it"));
+    let wp = dir.join(DELTA_LOG);
+    let Some(log) = read_file(locks, &wp)? else {
+        defects.push(defect(&wp, None, DefectKind::MissingFile, "an index always has it"));
+        return Ok(None);
+    };
+    let current = read_file(locks, &dir.join(CURRENT))?;
+    let v3 = log.starts_with(WAL_V3_HEADER);
+    if entry.generation == 0 && (current.is_some() || v3) {
+        defects.push(defect(
+            dir,
+            None,
+            DefectKind::HybridLegacy,
+            format!(
+                "legacy index {} (generation zero) is in the current layout ({}): a 0.8 build rewrote it",
+                entry.name,
+                if current.is_some() { "a generation slot" } else { "a V3 log" }
+            ),
+        ));
+        return Ok(None);
+    }
+    // The live base: a current index's slot, or the directory itself.
+    let base_dir = match &current {
+        None => dir.to_path_buf(),
+        Some(b) => match std::str::from_utf8(b).map(str::trim) {
+            Ok(slot @ ("0" | "1")) => dir.join(format!("g{slot}")),
+            _ => {
+                defects.push(defect(&dir.join(CURRENT), Some(0), DefectKind::CurrentLayout, "names no slot"));
                 return Ok(None);
             }
-        }
-    }
-    let base = match decode_base(&gp, &files[0], &vp, &files[1]) {
-        Ok(b) => b,
-        Err(d) => {
-            defects.push(d);
-            return Ok(None);
-        }
+        },
     };
+    if entry.generation != 0 && !v3 {
+        defects.push(defect(&wp, Some(0), DefectKind::CurrentLayout, "a current index's log is not V3"));
+        return Ok(None);
+    }
+    let Some(base) = read_segment(locks, &base_dir, defects)? else { return Ok(None) };
     if base.dim != entry.dim {
         defects.push(defect(
-            &gp,
+            &base_dir.join(GRAPH),
             Some(12),
             DefectKind::DimMismatch,
             format!("dim {}, the registry's {}", base.dim, entry.dim),
         ));
         return Ok(None);
     }
-    let wal = match decode_wal(&wp, &files[2], base.dim) {
+    // Runs: served only when marked, newer by sequence.
+    let mut runs: Vec<(u64, Base)> = Vec::new();
+    if entry.generation != 0 {
+        let mut seqs: BTreeMap<u64, OsString> = BTreeMap::new();
+        for (name, kind) in entries_at(locks, dir)? {
+            let Some(seq) = name.to_str().and_then(|n| n.strip_prefix(RUN_PREFIX)).and_then(|n| n.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if kind != skeg_platform::Kind::Dir || read_file(locks, &dir.join(&name).join(RUN_OK))?.is_none() {
+                continue;
+            }
+            if let Some(other) = seqs.insert(seq, name.clone()) {
+                defects.push(defect(
+                    dir,
+                    None,
+                    DefectKind::CurrentLayout,
+                    format!("runs {other:?} and {name:?} are both sequence {seq}"),
+                ));
+                return Ok(None);
+            }
+        }
+        for (seq, name) in seqs {
+            let Some(run) = read_segment(locks, &dir.join(name), defects)? else { return Ok(None) };
+            if run.dim != base.dim {
+                defects.push(defect(dir, None, DefectKind::DimMismatch, format!("run {seq} has dim {}", run.dim)));
+                return Ok(None);
+            }
+            runs.push((seq, run));
+        }
+    }
+    let wal = match decode_wal(&wp, &log, base.dim) {
         Ok(w) => w,
         Err(d) => {
             defects.push(d);
@@ -555,8 +904,14 @@ fn read_index(
             detail: format!("{len} bytes of an incomplete record"),
         });
     }
-    Ok(Some(SourceIndex { shard, name: entry.name.clone(), base, wal }))
+    Ok(Some(SourceIndex { shard, name: entry.name.clone(), generation: entry.generation, base, runs, wal }))
 }
+
+#[path = "source072_stream.rs"]
+pub(crate) mod stream;
+
+#[path = "source072_plan.rs"]
+pub(crate) mod plan;
 
 #[cfg(test)]
 #[path = "source072_tests.rs"]

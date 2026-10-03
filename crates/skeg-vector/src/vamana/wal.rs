@@ -323,7 +323,9 @@ fn encode_wal_body(format: DeltaWalFormat, op: &DeltaWalOp) -> Vec<u8> {
             } else {
                 0
             };
-            let mut body = Vec::with_capacity(format.record_head() + ref_len + vector.len() * 4);
+            let mut body = Vec::with_capacity(
+                format.record_head() + ref_len + vector.len() * 4 + format.checksum_len(),
+            );
             body.push(0);
             body.extend_from_slice(&id.to_le_bytes());
             if versioned {
@@ -336,7 +338,7 @@ fn encode_wal_body(format: DeltaWalFormat, op: &DeltaWalOp) -> Vec<u8> {
             body
         }
         DeltaWalOp::Delete { id, version } => {
-            let mut body = Vec::with_capacity(format.record_head());
+            let mut body = Vec::with_capacity(format.record_head() + format.checksum_len());
             body.push(1);
             body.extend_from_slice(&id.to_le_bytes());
             if versioned {
@@ -345,6 +347,15 @@ fn encode_wal_body(format: DeltaWalFormat, op: &DeltaWalOp) -> Vec<u8> {
             body
         }
     }
+}
+
+/// The most bytes [`encode_wal_record`] allocates for an insert of `dim`
+/// floats, in any format a log is written in; `None` on overflow.
+#[must_use]
+pub fn insert_record_bytes(dim: usize) -> Option<usize> {
+    let fmt = DeltaWalFormat::V3Versioned;
+    dim.checked_mul(4)?
+        .checked_add(fmt.record_head() + PayloadRef::Blob(0).encoded_len() + fmt.checksum_len())
 }
 
 pub(super) fn encode_wal_record(format: DeltaWalFormat, op: &DeltaWalOp) -> Vec<u8> {
@@ -375,6 +386,42 @@ mod tests {
     // test module, shared with the other groups still to be extracted.
     use crate::vamana::tests::*;
     use crate::vamana::{DiskVamanaIndex, VamanaConfig, VamanaIndex};
+
+    #[test]
+    fn an_insert_record_is_allocated_once_within_its_bound() {
+        let refs = [
+            PayloadRef::Unchanged,
+            PayloadRef::Cleared,
+            PayloadRef::Blob(9),
+        ];
+        for format in [
+            DeltaWalFormat::LegacyV1,
+            DeltaWalFormat::FramedV2,
+            DeltaWalFormat::V3Versioned,
+        ] {
+            for dim in [1, 3, 128, 1536] {
+                for payload_ref in refs {
+                    let op = DeltaWalOp::Insert {
+                        id: 7,
+                        version: VectorVersion::new(3),
+                        payload_ref,
+                        vector: vec![0.5; dim],
+                    };
+                    let rec = encode_wal_record(format, &op);
+                    assert_eq!(
+                        rec.capacity(),
+                        rec.len(),
+                        "{format:?} dim {dim} {payload_ref:?}"
+                    );
+                    assert!(
+                        rec.capacity() <= insert_record_bytes(dim).unwrap(),
+                        "{format:?} dim {dim}"
+                    );
+                }
+            }
+        }
+        assert_eq!(insert_record_bytes(usize::MAX / 2), None);
+    }
 
     /// The header alone answers what the open answers, in every shape a
     /// log can be found in.

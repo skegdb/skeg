@@ -1,0 +1,361 @@
+use super::*;
+use crate::convert::budget::Budget;
+use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+
+const KIB: u64 = 1 << 10;
+/// The largest record the tests' sorters admit, key and value together.
+const MAX: u64 = 256;
+
+fn records(n: usize, seed: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut x = seed;
+    (0..n)
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let key = (x % 5_000).to_be_bytes().to_vec();
+            let value = vec![(i % 251) as u8; (x % 200) as usize];
+            (key, value)
+        })
+        .collect()
+}
+
+/// Every record a merge lends, copied out.
+fn drain(mut m: Merge) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    while let Some(r) = m.next() {
+        let (k, v) = r.unwrap();
+        out.push((k.to_vec(), v.to_vec()));
+    }
+    out
+}
+
+fn files_under(dir: &std::path::Path) -> usize {
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        n += if p.is_dir() { files_under(&p) } else { 1 };
+    }
+    n
+}
+
+fn for_each_run(dir: &std::path::Path, mut f: impl FnMut(&std::path::Path)) {
+    fn walk(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, f);
+            } else {
+                f(&p);
+            }
+        }
+    }
+    walk(dir, &mut f);
+}
+
+#[test]
+fn sorts_by_key_and_keeps_push_order_among_equal_keys() {
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    // Small enough to spill many runs and compact them more than once.
+    let mut s = Sorter::new(&b, dir.path(), 32 * KIB, MAX).unwrap();
+    let input = records(20_000, 7);
+    for (k, v) in &input {
+        s.push(k, v).unwrap();
+    }
+    let mut want = input.clone();
+    want.sort_by(|a, b| a.0.cmp(&b.0)); // stable: push order among equal keys
+    assert_eq!(drain(s.finish().unwrap()), want);
+}
+
+#[test]
+fn what_it_holds_stays_within_its_charge_whatever_the_corpus() {
+    // S2: one charge, ten and a hundred times the records - and with them
+    // the runs: nothing it holds may grow with them.
+    for n in [1_000usize, 10_000, 100_000] {
+        let b = Budget::new(1 << 30).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = records(n, 11);
+        let before = live_bytes();
+        reset_peak();
+        let mut s = Sorter::new(&b, dir.path(), 16 * KIB, MAX).unwrap();
+        for (k, v) in &input {
+            s.push(k, v).unwrap();
+        }
+        let mut m = s.finish().unwrap();
+        let mut seen = 0;
+        while let Some(r) = m.next() {
+            r.unwrap();
+            seen += 1;
+        }
+        drop(m);
+        assert_eq!(seen, n);
+        let held = u64::try_from(peak_bytes() - before).unwrap();
+        assert!(held <= 16 * KIB, "{n} records: the sorter held {held} B on a charge of {} B", 16 * KIB);
+        assert_eq!(b.reserved(), 0, "the charge outlived the merge");
+    }
+}
+
+#[test]
+fn a_charge_that_cannot_merge_two_runs_is_refused_when_the_sorter_is_made() {
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    assert!(matches!(Sorter::new(&b, dir.path(), KIB, 4 * KIB), Err(SpillError::Refused(Refusal::Exceeds { .. }))));
+    assert_eq!(b.reserved(), 0);
+}
+
+#[test]
+fn a_record_larger_than_the_sorter_admits_is_refused_before_it_is_held() {
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut s = Sorter::new(&b, dir.path(), 4 * KIB, MAX).unwrap();
+    let big = vec![1u8; (MAX + 1) as usize];
+    match s.push(b"", &big) {
+        Err(SpillError::Refused(r)) => assert!(r.to_string().contains("record"), "{r}"),
+        other => panic!("{other:?}"),
+    }
+    s.push(b"a", b"1").unwrap();
+    assert_eq!(drain(s.finish().unwrap()), vec![(b"a".to_vec(), b"1".to_vec())]);
+}
+
+#[test]
+fn its_charge_comes_from_the_run_budget() {
+    let b = Budget::new(10 * KIB).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    let _held = b.charge("engine floor", 8 * KIB).unwrap();
+    assert!(matches!(Sorter::new(&b, dir.path(), 4 * KIB, MAX), Err(SpillError::Refused(Refusal::Exceeds { .. }))));
+}
+
+#[test]
+fn two_sorters_in_one_directory_never_touch_each_others_runs() {
+    // S1: interleaved, both spilling; one dropped half way.
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut first = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
+    let mut second = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
+    let (a, c) = (records(4_000, 3), records(4_000, 5));
+    for ((ka, va), (kc, vc)) in a.iter().zip(&c) {
+        first.push(ka, va).unwrap();
+        second.push(kc, vc).unwrap();
+    }
+    let mut m = second.finish().unwrap();
+    let _one = m.next().map(|r| r.map(|(k, v)| (k.to_vec(), v.to_vec())));
+    drop(m);
+    let mut want = a.clone();
+    want.sort_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(drain(first.finish().unwrap()), want, "the second sorter took the first's runs");
+}
+
+#[test]
+fn a_file_already_in_the_directory_is_left_as_it_was() {
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    // What the sorter would name its runs, and some other file.
+    let names = [format!("sort-{}-1.run", std::process::id()), "other".to_owned()];
+    for name in &names {
+        std::fs::write(dir.path().join(name), b"not the sorter's").unwrap();
+    }
+    let mut s = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
+    for (k, v) in records(4_000, 9) {
+        s.push(&k, &v).unwrap();
+    }
+    drop(s.finish().unwrap());
+    for name in &names {
+        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"not the sorter's", "{name}");
+    }
+    assert_eq!(files_under(dir.path()), 2, "scratch left behind");
+}
+
+#[test]
+fn its_scratch_is_gone_once_it_is_and_a_failed_cleanup_is_said() {
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut s = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
+    for (k, v) in records(5_000, 3) {
+        s.push(&k, &v).unwrap();
+    }
+    assert!(files_under(dir.path()) > 0, "nothing spilled: the test proves nothing");
+    let mut m = s.finish().unwrap();
+    let _first = m.next().map(|r| r.map(|(k, _)| k.len()));
+    drop(m); // abandoned half way: an error path
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "scratch left behind");
+
+    // The explicit close says when it could not remove what it made.
+    let mut s = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
+    for (k, v) in records(5_000, 4) {
+        s.push(&k, &v).unwrap();
+    }
+    let m = s.finish().unwrap();
+    let own = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path();
+    assert!(own.is_dir(), "the sorter's scratch is not its own directory");
+    let mut perms = std::fs::metadata(&own).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
+    std::fs::set_permissions(&own, perms.clone()).unwrap();
+    let closed = m.close();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+    std::fs::set_permissions(&own, perms).unwrap();
+    assert!(closed.is_err(), "a cleanup that removed nothing reported success");
+}
+
+#[test]
+fn a_damaged_run_is_an_error_not_a_shorter_stream() {
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut s = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
+    for (k, v) in records(5_000, 5) {
+        s.push(&k, &v).unwrap();
+    }
+    let mut m = s.finish().unwrap();
+    for_each_run(dir.path(), |p| {
+        let len = std::fs::metadata(p).unwrap().len();
+        std::fs::OpenOptions::new().write(true).open(p).unwrap().set_len(len / 2).unwrap();
+    });
+    let mut failed = false;
+    while let Some(r) = m.next() {
+        if r.is_err() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed, "a truncated run read as the end of the data");
+}
+
+#[test]
+fn a_run_naming_lengths_past_what_the_sorter_admits_is_refused_before_allocating() {
+    // S3: lengths up to u32 from a file must not size an allocation.
+    for (klen, vlen) in [(0u32, (MAX + 1) as u32), (MAX as u32, 1), (u32::MAX, u32::MAX), (0, u32::MAX)] {
+        let b = Budget::new(1 << 30).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut s = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
+        for (k, v) in records(5_000, 6) {
+            s.push(&k, &v).unwrap();
+        }
+        // Rewritten before the merge opens them: a record whose tag and
+        // lengths are well formed, past the cap.
+        for_each_run(dir.path(), |p| {
+            let mut forged = vec![TAG_RECORD];
+            forged.extend_from_slice(&klen.to_le_bytes());
+            forged.extend_from_slice(&vlen.to_le_bytes());
+            forged.extend(std::iter::repeat_n(0u8, 512));
+            let mut data = std::fs::read(p).unwrap();
+            data.splice(0..0, forged);
+            std::fs::write(p, data).unwrap();
+        });
+        let before = live_bytes();
+        reset_peak();
+        let refused = match s.finish() {
+            Err(SpillError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+                true
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(mut m) => {
+                let mut refused = false;
+                while let Some(r) = m.next() {
+                    if let Err(e) = r {
+                        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+                        refused = true;
+                        break;
+                    }
+                }
+                refused
+            }
+        };
+        let held = u64::try_from(peak_bytes() - before).unwrap();
+        assert!(refused, "lengths {klen}+{vlen} were read as a record");
+        assert!(held <= 8 * KIB, "lengths {klen}+{vlen}: {held} B allocated");
+    }
+}
+
+#[test]
+fn a_lent_record_is_inside_the_charge_until_the_next_one() {
+    // S4: what the merge hands out is its own output slot, in its charge;
+    // the borrow ends before the merge can, so nothing outlives the credit.
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut s = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
+    for (k, v) in records(5_000, 8) {
+        s.push(&k, &v).unwrap();
+    }
+    let mut m = s.finish().unwrap();
+    let charge = b.reserved();
+    let (k, v) = m.next().unwrap().unwrap();
+    assert!(charge >= (k.len() + v.len()) as u64);
+    assert_eq!(b.reserved(), charge, "lending a record changed the charge");
+    drop(m);
+    assert_eq!(b.reserved(), 0);
+}
+
+#[test]
+fn a_compaction_that_cannot_open_its_runs_leaves_them_to_the_cleanup() {
+    // The list of runs is the cleanup's only record of what is on disk:
+    // a merge that fails to open must not have taken it away - neither on
+    // its first reader nor after opening some.
+    for spoiled in [0usize, 1] {
+        let b = Budget::new(1 << 30).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut s = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
+        let mut input = records(50_000, 13).into_iter();
+        // Up to one run short of a compaction.
+        while s.scratch.runs.len() < s.shape.fan_in - 1 {
+            let (k, v) = input.next().unwrap();
+            s.push(&k, &v).unwrap();
+        }
+        let victim = s.scratch.path(s.scratch.runs[spoiled]);
+        let mut perms = std::fs::metadata(&victim).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o000);
+        std::fs::set_permissions(&victim, perms).unwrap();
+        let failed = loop {
+            let (k, v) = input.next().expect("the compaction never came");
+            if let Err(e) = s.push(&k, &v) {
+                break e;
+            }
+        };
+        assert!(matches!(failed, SpillError::Io(_)), "{failed:?}");
+        drop(s);
+        assert_eq!(files_under(dir.path()), 0, "run {spoiled} spoiled: the cleanup lost runs it owned");
+    }
+}
+
+/// A crate of the real `spill.rs` with a budget of stand-ins, and `body` as a
+/// function of it, compiled by rustc: its exit status and what it said.
+fn compile_with_spill(body: &str) -> (bool, String) {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("spill.rs"), include_str!("spill.rs")).unwrap();
+    std::fs::write(
+        dir.path().join("budget.rs"),
+        "#[derive(Debug, Clone, PartialEq, Eq)]\n\
+         pub enum Refusal { Exceeds { what: String, requested: u64, reserved: u64, cap: u64 }, Overflow { what: String } }\n\
+         #[derive(Debug)] pub struct Charge(pub u64);\n\
+         pub struct Budget;\n\
+         impl Budget { pub fn charge(&self, _what: &str, bytes: u64) -> Result<Charge, Refusal> { Ok(Charge(bytes)) } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        format!("#![allow(dead_code, unused)]\nmod budget;\nmod spill;\npub fn probe(budget: &budget::Budget, dir: &std::path::Path) {{\n{body}\n}}\n"),
+    )
+    .unwrap();
+    let out = std::process::Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned()))
+        .args(["--edition", "2024", "--crate-type", "lib", "--emit", "metadata", "-o"])
+        .arg(dir.path().join("out.rmeta"))
+        .arg(dir.path().join("lib.rs"))
+        .output()
+        .unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn a_lent_record_cannot_outlive_its_merge() {
+    // S4, kept by the type: a record used after its merge (and the charge
+    // it is in) is gone does not compile; used before, it does.
+    let head = "let mut s = spill::Sorter::new(budget, dir, 1 << 20, 64).unwrap();\n\
+                s.push(b\"k\", b\"v\").unwrap();\n\
+                let mut m = s.finish().unwrap();\n\
+                let row = m.next();\n";
+    let (escaped, said) = compile_with_spill(&format!("{head}drop(m);\nlet _kept = row;"));
+    assert!(!escaped, "a record outlived its merge and compiled");
+    assert!(said.contains("E0505"), "refused for another reason:\n{said}");
+    let (twin, said) = compile_with_spill(&format!("{head}let _used = row.map(|r| r.map(|(k, _)| k.len()));\ndrop(m);"));
+    assert!(twin, "the record used within its merge did not compile:\n{said}");
+}

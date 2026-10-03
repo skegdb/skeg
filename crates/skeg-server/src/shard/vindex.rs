@@ -11,7 +11,7 @@ use tracing::error;
 
 use super::Persistence;
 use super::{
-    DropCredit, ShardError, ShardReq, ShardResp, ShardSet, VindexInfoAnswer, VindexInfoRow,
+    DropCredit, IndexGeneration, ShardError, ShardReq, ShardResp, ShardSet, VindexInfoAnswer, VindexInfoRow,
     VindexPresence, VindexRow, mint_generation, reject_scope_separator, unscope_key,
     validate_vindex_name,
 };
@@ -143,6 +143,22 @@ impl ShardSet {
         persistence: Persistence,
         l_search: Option<u32>,
     ) -> Result<(), ShardError> {
+        self.vindex_create_of(name, dim, kind, backend, persistence, l_search, None).await
+    }
+
+    /// The create, minting the index's generation or - for a conversion
+    /// only, which carries an index of the source - taking the one given.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn vindex_create_of(
+        &self,
+        name: &str,
+        dim: u32,
+        kind: u8,
+        backend: u8,
+        persistence: Persistence,
+        l_search: Option<u32>,
+        given: Option<IndexGeneration>,
+    ) -> Result<(), ShardError> {
         validate_vindex_name(name)?;
         if l_search.is_some() && backend == 0 {
             return Err(ShardError::Storage(
@@ -228,9 +244,9 @@ impl ShardSet {
         // incarnation, so a blob key means the same thing wherever the row
         // ends up - including after a reshard moves it.
         #[cfg(test)]
-        let generation = super::provenance::take_forced(&name).unwrap_or_else(mint_generation);
+        let generation = given.or_else(|| super::provenance::take_forced(&name)).unwrap_or_else(mint_generation);
         #[cfg(not(test))]
-        let generation = mint_generation();
+        let generation = given.unwrap_or_else(mint_generation);
         match self
             .broadcast(&name, || ShardReq::VindexCreate {
                 name: name.clone(),

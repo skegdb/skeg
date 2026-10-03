@@ -59,6 +59,19 @@ pub fn padded_record_size(ksz: usize, vsz: usize) -> usize {
     (HEADER_SIZE + ksz + vsz + 127) & !127
 }
 
+/// [`padded_record_size`] for lengths not yet known to fit: `None` where
+/// the size would not fit a `usize`.
+#[must_use]
+pub fn checked_padded_record_size(ksz: usize, vsz: usize) -> Option<usize> {
+    Some(
+        HEADER_SIZE
+            .checked_add(ksz)?
+            .checked_add(vsz)?
+            .checked_add(127)?
+            & !127,
+    )
+}
+
 /// Encode `key`/`value` into a zero-padded record buffer.
 ///
 /// Layout: `[crc32c 4B][ts 8B][ksz 4B][vsz 4B][kind 1B][key][value][zero padding]`
@@ -183,6 +196,42 @@ mod read_audit;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_padded_size_agrees_and_refuses_what_does_not_fit() {
+        for (k, v) in [
+            (0, 0),
+            (0, 107),
+            (0, 108),
+            (1, 106),
+            (1, 107),
+            (52, 4096),
+            (107, 0),
+            (108, 0),
+        ] {
+            assert_eq!(
+                checked_padded_record_size(k, v),
+                Some(padded_record_size(k, v)),
+                "{k} {v}"
+            );
+        }
+        assert_eq!(checked_padded_record_size(0, 107), Some(128));
+        assert_eq!(checked_padded_record_size(0, 108), Some(256));
+        // The largest that fits, one past it, and the extremes.
+        let top = (usize::MAX & !127) - HEADER_SIZE;
+        assert_eq!(checked_padded_record_size(0, top), Some(usize::MAX & !127));
+        assert_eq!(checked_padded_record_size(top, 0), Some(usize::MAX & !127));
+        for (k, v) in [
+            (0, top + 1),
+            (1, top),
+            (top + 1, 0),
+            (52, usize::MAX),
+            (usize::MAX, 0),
+            (usize::MAX, usize::MAX),
+        ] {
+            assert_eq!(checked_padded_record_size(k, v), None, "{k} {v}");
+        }
+    }
 
     #[test]
     fn padded_size_aligns_to_128() {

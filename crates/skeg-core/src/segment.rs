@@ -25,6 +25,15 @@ pub const MAX_SEGMENT_SIZE: u64 = 512 * 1024 * 1024;
 /// number of bytes. One megabyte holds thousands of records and costs one trip.
 const SCAN_CHUNK: usize = 1 << 20;
 
+/// The most a scan's window holds for records no larger than its chunk: the
+/// chunk, and the chunk again while the buffer grows. A record larger than
+/// the chunk takes a window of its own size, twice while it grows.
+pub const SCAN_WINDOW: usize = 2 * SCAN_CHUNK;
+
+/// The buffer a scan reads a segment's tail into to tell preallocation from
+/// damage.
+pub const ZERO_CHECK: usize = 1 << 20;
+
 /// Path of a segment file given its directory and ID.
 #[must_use]
 pub fn segment_path(dir: &Path, id: u16) -> PathBuf {

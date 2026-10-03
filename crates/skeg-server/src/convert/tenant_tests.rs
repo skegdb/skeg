@@ -73,7 +73,7 @@ async fn store(root: &Path, extra: &[(usize, Vec<u8>, Vec<u8>)]) {
 async fn convert_at(root: &Path, out: &Path) -> Converted {
     let locks = lock_source(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    convert(&locks, &dest, PrefixedKeys::Tenant).await.unwrap()
+    convert(&locks, &dest, PrefixedKeys::Tenant, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -84,9 +84,10 @@ async fn each_tenant_keeps_its_own_index_rows_payloads_and_records() {
     let carried = match convert_at(src.path(), &to).await {
         Converted::Verified(c) => c,
         Converted::Incomplete(why) => panic!("{why:?}"),
+        Converted::OutOfBudget(r) => panic!("{r}"),
     };
     assert_eq!((carried.indexes, carried.rows, carried.payloads), (3, 18, 18));
-    let s = ShardSet::open_for_conversion(&to, N, true).unwrap();
+    let s = ShardSet::open_for_conversion(&to, N, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
     let mut payloads = BTreeMap::new();
     for c in s.contents().await.unwrap() {
         for ix in c.indexes {
@@ -119,6 +120,7 @@ async fn a_blob_whose_tenant_is_not_its_indexs_leaves_the_conversion_incomplete(
             assert!(why.iter().any(|w| w.contains("row 3") && w.contains("tenant")), "{why:?}");
         }
         Converted::Verified(_) => panic!("verified"),
+        Converted::OutOfBudget(r) => panic!("{r}"),
     }
 }
 
@@ -134,6 +136,7 @@ async fn a_scoped_name_that_names_no_tenant_leaves_the_conversion_incomplete() {
             assert!(why.iter().any(|w| w.contains("nothex::docs") && w.contains("names no tenant")), "{why:?}");
         }
         Converted::Verified(_) => panic!("verified"),
+        Converted::OutOfBudget(r) => panic!("{r}"),
     }
 }
 
@@ -156,10 +159,11 @@ async fn a_multi_tenant_store_written_by_072_is_carried_tenant_by_tenant() {
     let carried = match convert_at(&src.path().join("data"), &to).await {
         Converted::Verified(c) => c,
         Converted::Incomplete(why) => panic!("{why:?}"),
+        Converted::OutOfBudget(r) => panic!("{r}"),
     };
     assert_eq!((carried.indexes, carried.rows), (3, 135));
     let n = std::fs::read_dir(src.path().join("data")).unwrap().filter(|d| d.as_ref().unwrap().file_name().to_string_lossy().starts_with("shard-")).count();
-    let s = ShardSet::open_for_conversion(&to, n, true).unwrap();
+    let s = ShardSet::open_for_conversion(&to, n, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
     let mut payloads = BTreeMap::new();
     for c in s.contents().await.unwrap() {
         for ix in c.indexes {
@@ -209,6 +213,7 @@ async fn a_scoped_prefix_that_is_not_ascii_leaves_the_conversion_incomplete() {
             assert!(why.iter().any(|w| w.contains(&name) && w.contains("names no tenant")), "{why:?}");
         }
         Converted::Verified(_) => panic!("verified"),
+        Converted::OutOfBudget(r) => panic!("{r}"),
     }
 }
 
@@ -228,5 +233,6 @@ async fn a_scoped_prefix_in_uppercase_leaves_the_conversion_incomplete() {
             assert!(why.iter().any(|w| w.contains(&name) && w.contains("names no tenant")), "{why:?}");
         }
         Converted::Verified(_) => panic!("verified"),
+        Converted::OutOfBudget(r) => panic!("{r}"),
     }
 }
