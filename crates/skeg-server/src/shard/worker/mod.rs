@@ -147,7 +147,7 @@ pub(super) fn run_shard(
     workers: usize,
     mmap_tier: bool,
     mmap_graph: bool,
-    #[cfg(test)] snapshot_tick: Arc<tokio::sync::Notify>,
+    #[cfg(test)] snapshot_tick: Arc<crate::shard::SnapshotProbe>,
     quota: Arc<crate::quota::TenantVectorQuota>,
     memory: Arc<crate::memory::MemoryGovernor>,
     disk_counter: skeg_core::SharedTenantDisk,
@@ -345,7 +345,10 @@ pub(super) fn run_shard(
                 // next replay at whatever is written from now on, and the open
                 // that just finished has already paid far more than this costs.
                 let _ = rebuilt;
-                if !read_only {
+                // A store being converted writes no snapshot of its own: what
+                // one holds is not the conversion's to charge, and the store
+                // is not served until the conversion is done.
+                if !read_only && !converting {
                     snapshot_and_payload_indexes(
                         &vlog,
                         &vindexes,
@@ -393,50 +396,57 @@ pub(super) fn run_shard(
                         }
                     });
 
-                    // Background snapshot: keep restart recovery fast.
-                    let svlog = vlog.clone();
-                    let svindexes = vindexes.clone();
-                    let sdir = dir.clone();
-                    let mut stop = background_stop_rx.clone();
-                    #[cfg(test)]
-                    let snapshot_tick = snapshot_tick.clone();
-                    background.spawn_local(async move {
-                        // Stamp of the last cache written per vindex, so an
-                        // idle store stops rewriting the same bytes.
-                        let mut written: HashMap<String, crate::shard::PayloadMemo> =
-                            HashMap::new();
-                        loop {
-                            #[cfg(test)]
-                            let tick = tokio::select! {
-                                _ = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
-                                _ = snapshot_tick.notified() => true,
-                                changed = stop.changed() => {
-                                    let _ = changed;
-                                    false
+                    // Background snapshot: keep restart recovery fast. Not
+                    // while converting, as at the open.
+                    if !converting {
+                        let svlog = vlog.clone();
+                        let svindexes = vindexes.clone();
+                        let sdir = dir.clone();
+                        let mut stop = background_stop_rx.clone();
+                        #[cfg(test)]
+                        let snapshot_tick = snapshot_tick.clone();
+                        #[cfg(test)]
+                        snapshot_tick.loops.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        background.spawn_local(async move {
+                            // Stamp of the last cache written per vindex, so an
+                            // idle store stops rewriting the same bytes.
+                            let mut written: HashMap<String, crate::shard::PayloadMemo> =
+                                HashMap::new();
+                            loop {
+                                #[cfg(test)]
+                                let tick = tokio::select! {
+                                    _ = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
+                                    _ = snapshot_tick.tick.notified() => true,
+                                    changed = stop.changed() => {
+                                        let _ = changed;
+                                        false
+                                    }
+                                };
+                                #[cfg(not(test))]
+                                let tick = tokio::select! {
+                                    _ = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
+                                    changed = stop.changed() => {
+                                        let _ = changed;
+                                        false
+                                    }
+                                };
+                                if !tick {
+                                    break;
                                 }
-                            };
-                            #[cfg(not(test))]
-                            let tick = tokio::select! {
-                                _ = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
-                                changed = stop.changed() => {
-                                    let _ = changed;
-                                    false
-                                }
-                            };
-                            if !tick {
-                                break;
+                                snapshot_and_payload_indexes(
+                                    &svlog,
+                                    &svindexes,
+                                    &sdir,
+                                    shard_id,
+                                    &mut written,
+                                    false,
+                                )
+                                .await;
+                                #[cfg(test)]
+                                snapshot_tick.passes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                             }
-                            snapshot_and_payload_indexes(
-                                &svlog,
-                                &svindexes,
-                                &sdir,
-                                shard_id,
-                                &mut written,
-                                false,
-                            )
-                            .await;
-                        }
-                    });
+                        });
+                    }
 
                     // Idle consolidation: a bulk load leaves an un-consolidated
                     // delta (RAM + a per-query flat scan). Once a vindex's writes

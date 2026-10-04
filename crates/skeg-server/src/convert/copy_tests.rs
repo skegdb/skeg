@@ -186,12 +186,12 @@ async fn the_verification_catches_a_destination_that_is_not_the_source() {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     type Tamper = fn(&ShardSet) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
     let tampers: [(&str, Tamper); 7] = [
-        ("a key too many", |s| Box::pin(async move { s.set_converted(&stored(0, b"extra"), b"x").await.unwrap() })),
+        ("a key too many", |s| Box::pin(async move { s.set_converted(Bytes::from(stored(0, b"extra")), Bytes::from_static(b"x"), s.test_credit(1 << 20)).await.unwrap() })),
         ("a row too many, without a payload", |s| {
             Box::pin(async move { s.vset("docs", 9_999, vec![1.0, 0.0, 0.0, 0.0], 0, None, None).await.unwrap() })
         }),
         ("a KV value changed", |s| {
-            Box::pin(async move { s.set_converted(&stored(0, b"plain-key"), b"other").await.unwrap() })
+            Box::pin(async move { s.set_converted(Bytes::from(stored(0, b"plain-key")), Bytes::from_static(b"other"), s.test_credit(1 << 20)).await.unwrap() })
         }),
         ("a row one ulp off", |s| {
             Box::pin(async move {
@@ -234,7 +234,7 @@ async fn the_verification_catches_a_destination_that_is_not_the_source() {
             content.indexes.get_mut("docs").unwrap().rows.get_mut(&101).unwrap()[3] = (-0.0f32).to_bits();
         }
         let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-        write(&locks, &dest, 8, &content, &kv, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap();
+        write(&locks, &dest, 8, &content, &kv, &crate::convert::budget::test_budget(), Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
         assert!(verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "{what}: the untampered write");
         let s = ShardSet::open_for_conversion(&to, 8, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
         tamper(&s).await;

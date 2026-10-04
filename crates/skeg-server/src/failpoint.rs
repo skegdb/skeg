@@ -571,6 +571,9 @@ pub enum PlacementFailpoint {
     /// buffers, before it applies the write: a slow writer, with the caller
     /// free to give up meanwhile.
     ConvertedWriteHeld,
+    /// A converted record's write answered and its credit released by the
+    /// shard, before its caller goes on: a caller slow to resume.
+    ConvertedRecordAcked,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -664,6 +667,7 @@ impl PlacementFailpoint {
         match self {
             PlacementFailpoint::OwnerMapPublish => 1 << 0,
             PlacementFailpoint::ConvertedWriteHeld => 1 << 1,
+            PlacementFailpoint::ConvertedRecordAcked => 1 << 2,
         }
     }
 }

@@ -280,10 +280,62 @@ fn a_lent_record_is_inside_the_charge_until_the_next_one() {
     let mut m = s.finish().unwrap();
     let charge = b.reserved();
     let (k, v) = m.next().unwrap().unwrap();
-    assert!(charge >= (k.len() + v.len()) as u64);
-    assert_eq!(b.reserved(), charge, "lending a record changed the charge");
+    let lent = (k.len() + v.len()) as u64;
+    assert!(b.reserved() >= lent, "the lent record is past the charge");
+    assert!(b.reserved() <= charge, "lending a record grew the charge");
     drop(m);
     assert_eq!(b.reserved(), 0);
+}
+
+/// The last merge's charge follows what it can still hold: never below what
+/// it holds, falling as records are lent and runs run out, and down to its
+/// fixed part once the last record is gone - not the sort's whole charge
+/// until it is closed. Records of one size, so what a head can hold is what
+/// it holds; once in memory, once spilled.
+#[test]
+fn the_last_merge_charges_what_it_can_still_hold() {
+    let record = |i: u64| ((i * 7_919 % 100_003).to_be_bytes().to_vec(), vec![(i % 251) as u8; (MAX - 8) as usize]);
+    for (charge, n) in [(1 << 20, 1_000u64), (16 * KIB, 2_000)] {
+        let b = Budget::new(1 << 30).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let before = live_bytes();
+        let mut s = Sorter::new(&b, dir.path(), charge, MAX).unwrap();
+        let numbers = s.shape.fan_in as u64 * 16;
+        for i in 0..n {
+            let (k, v) = record(i);
+            s.push(&k, &v).unwrap();
+        }
+        let mut m = s.finish().unwrap();
+        let runs = m.readers.len() as u64;
+        assert_eq!(runs > 0, charge == 16 * KIB, "charge {charge}: {runs} runs");
+        let fixed = FIXED + numbers + runs * READER;
+        let mut seen = 0u64;
+        let mut last = b.reserved();
+        loop {
+            let held = u64::try_from(live_bytes() - before).unwrap();
+            let now = b.reserved();
+            assert!(now >= held, "charge {charge}, {seen} lent: {now} B charged, {held} B held");
+            assert!(now <= last, "charge {charge}, {seen} lent: the charge grew from {last} B to {now} B");
+            last = now;
+            if seen == n / 2 {
+                // Half lent: what is left, a record per run and one out, at most.
+                let left = (n - seen) * MAX + (runs + 1) * (MAX + HELD) + fixed;
+                let slots = if runs == 0 { 2 * n * std::mem::size_of::<Buffered>() as u64 } else { runs * BUF };
+                assert!(now <= left + slots, "charge {charge}, half lent: {now} B charged for {} B", left + slots);
+            }
+            match m.next() {
+                Some(r) => {
+                    r.unwrap();
+                    seen += 1;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(seen, n);
+        assert!(b.reserved() <= fixed, "charge {charge}: {} B still charged once all is lent, past its fixed {fixed} B", b.reserved());
+        m.close().unwrap();
+        assert_eq!(b.reserved(), 0);
+    }
 }
 
 #[test]
@@ -327,6 +379,7 @@ fn compile_with_spill(body: &str) -> (bool, String) {
         "#[derive(Debug, Clone, PartialEq, Eq)]\n\
          pub enum Refusal { Exceeds { what: String, requested: u64, reserved: u64, cap: u64 }, Overflow { what: String } }\n\
          #[derive(Debug)] pub struct Charge(pub u64);\n\
+         impl Charge { pub fn bytes(&self) -> u64 { self.0 } pub fn resize(&mut self, bytes: u64) -> Result<(), Refusal> { self.0 = bytes; Ok(()) } }\n\
          pub struct Budget;\n\
          impl Budget { pub fn charge(&self, _what: &str, bytes: u64) -> Result<Charge, Refusal> { Ok(Charge(bytes)) } }\n",
     )

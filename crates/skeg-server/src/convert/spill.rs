@@ -257,12 +257,13 @@ impl Sorter {
     pub(crate) fn finish(mut self) -> Result<Merge, SpillError> {
         if self.scratch.runs.is_empty() {
             let buf = sorted(std::mem::take(&mut self.buf));
-            return Ok(Merge::memory(buf, self.charge, self.scratch.take()));
+            return Ok(Merge::memory(buf, self.charge, self.scratch.take(), self.shape));
         }
         self.spill()?;
         let runs = self.scratch.runs.clone();
         let mut m = Merge::open(&self.scratch, &runs, self.shape, self.max)?;
         m.owned = Some((self.scratch.take(), self.charge));
+        m.shrink();
         Ok(m)
     }
 }
@@ -324,12 +325,24 @@ impl RunReader {
 /// The merge of a sorter's runs, in key order; ties by run, then by order
 /// within the run. Records are lent: each borrow ends before the next, and
 /// before the merge - and with it the charge they are in.
+///
+/// The sorter's last merge keeps of its charge what it can still hold
+/// ([`Merge::holds`]), released as records are lent and runs run out, each
+/// time after what it covered is freed.
 #[derive(Debug)]
 pub(crate) struct Merge {
     heads: Vec<Option<Record>>,
-    readers: Vec<RunReader>,
+    /// A run's reader until the run is read to its end.
+    readers: Vec<Option<RunReader>>,
     memory: std::vec::IntoIter<Buffered>,
+    /// The bytes of the records still in `memory`, and its slots.
+    memory_bytes: u64,
+    memory_slots: u64,
     current: Option<Record>,
+    shape: Shape,
+    max: u64,
+    /// The last record has been lent and let go.
+    done: bool,
     /// The scratch and the charge, when this merge is the sorter's last.
     owned: Option<(Scratch, Charge)>,
 }
@@ -341,30 +354,89 @@ impl Merge {
         for &run in runs {
             let mut r = RunReader { r: BufReader::with_capacity(shape.buf as usize, File::open(scratch.path(run))?), max };
             heads.push(r.next()?);
-            readers.push(r);
+            readers.push(Some(r));
         }
-        Ok(Self { heads, readers, memory: Vec::new().into_iter(), current: None, owned: None })
+        Ok(Self {
+            heads,
+            readers,
+            memory: Vec::new().into_iter(),
+            memory_bytes: 0,
+            memory_slots: 0,
+            current: None,
+            shape,
+            max,
+            done: false,
+            owned: None,
+        })
     }
 
-    fn memory(buf: Vec<Buffered>, charge: Charge, scratch: Scratch) -> Self {
-        Self {
+    fn memory(buf: Vec<Buffered>, charge: Charge, scratch: Scratch, shape: Shape) -> Self {
+        let memory_bytes = buf.iter().map(|(k, v, _)| (k.len() + v.len()) as u64).sum();
+        let memory_slots = (buf.capacity() * std::mem::size_of::<Buffered>()) as u64;
+        let mut m = Self {
             heads: Vec::new(),
             readers: Vec::new(),
             memory: buf.into_iter(),
+            memory_bytes,
+            memory_slots,
             current: None,
+            shape,
+            max: 0,
+            done: false,
             owned: Some((scratch, charge)),
+        };
+        m.shrink();
+        m
+    }
+
+    /// What this merge can still hold: its fixed part and the run numbers;
+    /// per run its reader's slots, and while the run is read its buffer and
+    /// a head; the records still in memory, with their slots; and the output
+    /// slot until the last record is let go.
+    fn holds(&self) -> u64 {
+        let numbers = self.owned.as_ref().map_or(0, |(scratch, _)| (scratch.runs.capacity() * std::mem::size_of::<u64>()) as u64);
+        let reading = self.readers.iter().filter(|r| r.is_some()).count() as u64;
+        let out = if self.done { 0 } else { self.current.as_ref().map_or(self.max, |(k, v)| (k.len() + v.len()) as u64) + HELD };
+        FIXED
+            + numbers
+            + self.readers.len() as u64 * READER
+            + reading * (self.shape.buf + self.max + HELD)
+            + self.memory_bytes
+            + self.memory_slots
+            + out
+    }
+
+    /// The charge down to [`Self::holds`], never up.
+    fn shrink(&mut self) {
+        let holds = self.holds();
+        if let Some((_, charge)) = self.owned.as_mut()
+            && holds < charge.bytes()
+        {
+            charge.resize(holds).expect("a charge shrinks");
         }
     }
 
     /// The next record, lent until the next call.
     pub(crate) fn next(&mut self) -> Option<io::Result<(&[u8], &[u8])>> {
         self.current = None;
-        match self.next_owned()? {
-            Ok(r) => {
-                let (k, v) = self.current.insert(r);
+        // Released once the record lent before is gone and the one lent now
+        // is counted where it is held.
+        match self.next_owned() {
+            None => {
+                self.done = true;
+                self.shrink();
+                None
+            }
+            Some(Err(e)) => {
+                self.shrink();
+                Some(Err(e))
+            }
+            Some(Ok(r)) => {
+                self.current = Some(r);
+                self.shrink();
+                let (k, v) = self.current.as_ref().expect("just set");
                 Some(Ok((k, v)))
             }
-            Err(e) => Some(Err(e)),
         }
     }
 
@@ -382,7 +454,14 @@ impl Merge {
 
     fn next_owned(&mut self) -> Option<io::Result<Record>> {
         if self.readers.is_empty() {
-            return self.memory.next().map(|(k, v, _)| Ok((k, v)));
+            let Some((k, v, _)) = self.memory.next() else {
+                // Its slots, freed before they are released.
+                self.memory = Vec::new().into_iter();
+                self.memory_slots = 0;
+                return None;
+            };
+            self.memory_bytes -= (k.len() + v.len()) as u64;
+            return Some(Ok((k, v)));
         }
         let mut best: Option<usize> = None;
         for (i, h) in self.heads.iter().enumerate() {
@@ -394,8 +473,11 @@ impl Merge {
         }
         let i = best?;
         let out = self.heads[i].take();
-        match self.readers[i].next() {
-            Ok(next) => self.heads[i] = next,
+        let reader = self.readers[i].as_mut().expect("a run with a head is still read");
+        match reader.next() {
+            Ok(Some(next)) => self.heads[i] = Some(next),
+            // Read to its end: its buffer goes now.
+            Ok(None) => self.readers[i] = None,
             Err(e) => return Some(Err(e)),
         }
         out.map(Ok)

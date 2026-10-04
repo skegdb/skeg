@@ -109,6 +109,102 @@ async fn a_source_shard_whose_index_does_not_fit_is_refused_before_it_is_opened(
 
 const CHILD: &str = "SKEG_TEST_SOURCE_KV_WATCH";
 
+/// The stores the watched opens run on: each of its shards opened once.
+const WATCHED: [&str; 12] = [
+    "store-0.7.2.tgz",
+    "store-0.7.2-history.tgz",
+    "store-0.7.2-tenants.tgz",
+    "poisoned",
+    "large",
+    "large-crc",
+    "large-kind",
+    "large-cut",
+    "large-crc-after-snapshot",
+    "many-segments",
+    "many-named",
+    "long-path",
+];
+
+/// Shards of every watched store.
+const WATCHED_SHARDS: usize = 8;
+
+/// The parent's verdict on the child's run: it exited well, and reported
+/// every store's every shard exactly once - none missing, none twice, none
+/// not asked for - each with no deficit, the heap's peak within the
+/// credit's, and nothing reserved once the shard was let go.
+fn judge_watch(succeeded: bool, stdout: &str) -> Result<(), String> {
+    if !succeeded {
+        return Err("the child failed".to_owned());
+    }
+    let mut seen = std::collections::BTreeMap::new();
+    for line in stdout.lines().filter_map(|l| l.split_once("KV-WATCH ").map(|(_, m)| m)) {
+        let mut words = line.split(' ');
+        let (Some(store), Some(shard)) = (words.next(), words.next().and_then(|w| w.strip_prefix("shard-"))) else {
+            return Err(format!("a line not understood: {line}"));
+        };
+        let field = |k: &str| -> Result<i64, String> {
+            line.split(' ')
+                .find_map(|f| f.strip_prefix(k))
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("no {k} in: {line}"))
+        };
+        if !WATCHED.contains(&store) {
+            return Err(format!("a store not asked for: {line}"));
+        }
+        if seen.insert((store.to_owned(), shard.to_owned()), ()).is_some() {
+            return Err(format!("reported twice: {line}"));
+        }
+        if field("deficit=")? != 0 {
+            return Err(format!("a deficit: {line}"));
+        }
+        if field("heap_peak=")? > field("credit_peak=")? {
+            return Err(format!("the heap's peak past the credit's: {line}"));
+        }
+        if field("reserved=")? != 0 {
+            return Err(format!("credit left once the shard was let go: {line}"));
+        }
+    }
+    let want = WATCHED.len() * WATCHED_SHARDS;
+    for store in WATCHED {
+        for shard in 0..WATCHED_SHARDS {
+            if !seen.contains_key(&(store.to_owned(), shard.to_string())) {
+                return Err(format!("{store} shard-{shard} not reported ({} of {want})", seen.len()));
+            }
+        }
+    }
+    if seen.len() != want {
+        return Err(format!("{} reported, {want} asked for", seen.len()));
+    }
+    Ok(())
+}
+
+/// The verdict refuses a run that is not whole: a child that failed after
+/// good lines, output cut short, a line twice, credit left, a deficit.
+#[test]
+fn the_watched_opens_verdict_refuses_what_is_not_a_whole_good_run() {
+    let line = |store: &str, shard: usize, deficit: i64, reserved: i64| {
+        format!("KV-WATCH {store} shard-{shard} deficit={deficit} unwatched=1 credit=0 bytes=1 heap_peak=10 credit_peak=20 reserved={reserved}\n")
+    };
+    let whole: String = WATCHED.iter().flat_map(|s| (0..WATCHED_SHARDS).map(move |n| line(s, n, 0, 0))).collect();
+    assert_eq!(judge_watch(true, &whole), Ok(()));
+    assert!(judge_watch(false, &whole).is_err(), "a failed child passed");
+    let cut: String = whole.lines().take(95).map(|l| format!("{l}\n")).collect();
+    assert!(judge_watch(true, &cut).is_err(), "a run cut short passed");
+    assert!(judge_watch(true, "").is_err(), "an empty run passed");
+    assert!(judge_watch(true, &format!("{cut}{}", line(WATCHED[0], 0, 0, 0))).is_err(), "a line twice passed");
+    let with = |bad: String| {
+        let mut lines: Vec<String> = whole.lines().map(|l| format!("{l}\n")).collect();
+        lines[40] = bad;
+        lines.concat()
+    };
+    let (s40, n40) = (WATCHED[40 / WATCHED_SHARDS], 40 % WATCHED_SHARDS);
+    assert!(judge_watch(true, &with(line(s40, n40, 1, 0))).is_err(), "a deficit passed");
+    assert!(judge_watch(true, &with(line(s40, n40, 0, 64))).is_err(), "credit left passed");
+    let over = format!("KV-WATCH {s40} shard-{n40} deficit=0 unwatched=1 credit=0 bytes=1 heap_peak=30 credit_peak=20 reserved=0\n");
+    assert!(judge_watch(true, &with(over)).is_err(), "a heap past its credit passed");
+    assert!(judge_watch(true, &format!("{whole}{}", line("not-asked", 0, 0, 0))).is_err(), "a store not asked for passed");
+}
+
 /// Opening a source shard and reading every value of it, every thread
 /// watched against the budget: what the open and the reads hold is inside
 /// what they charged.
@@ -126,30 +222,13 @@ fn opening_a_source_shard_and_reading_it_stays_inside_its_charge() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("KV-WATCH ").map(|(_, m)| m)).collect();
-        assert!(!seen.is_empty(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-        for line in seen {
-            assert!(line.contains(" deficit=0 "), "{line}");
-            let field = |k: &str| -> i64 { line.split(' ').find_map(|f| f.strip_prefix(k)).unwrap().parse().unwrap() };
-            assert!(field("heap_peak=") <= field("credit_peak="), "the heap's peak past the credit's: {line}");
+        if let Err(why) = judge_watch(out.status.success(), &stdout) {
+            panic!("{why}\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
         }
         return;
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let scenarios = [
-        "store-0.7.2.tgz",
-        "store-0.7.2-history.tgz",
-        "store-0.7.2-tenants.tgz",
-        "poisoned",
-        "large",
-        "large-crc",
-        "large-kind",
-        "large-cut",
-        "large-crc-after-snapshot",
-        "many-segments",
-        "many-named",
-        "long-path",
-    ];
+    let scenarios = WATCHED;
     for tgz in scenarios {
         let scenario = tgz;
         let poisoned = tgz == "poisoned";
@@ -278,11 +357,12 @@ fn opening_a_source_shard_and_reading_it_stays_inside_its_charge() {
                 (n, (watch.finish(), heap_peak))
             });
             println!(
-                "KV-WATCH {scenario} shard-{shard} deficit={} unwatched={} credit={} bytes={read} heap_peak={heap_peak} credit_peak={}",
+                "KV-WATCH {scenario} shard-{shard} deficit={} unwatched={} credit={} bytes={read} heap_peak={heap_peak} credit_peak={} reserved={}",
                 seen.deficit,
                 seen.unwatched,
                 seen.credit,
-                budget.peak()
+                budget.peak(),
+                budget.reserved()
             );
         }
     }

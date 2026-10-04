@@ -94,7 +94,7 @@ async fn the_engine_opened_for_a_conversion_promises_on_the_run_budget() {
 async fn the_engine_opened_for_a_conversion_caches_no_value() {
     let d = converting_store();
     let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
-    s.set_converted(b"k", b"a value read back twice").await.unwrap();
+    s.set_converted(Bytes::from_static(b"k"), Bytes::from_static(b"a value read back twice"), credit(&s)).await.unwrap();
     for _ in 0..2 {
         assert_eq!(s.get(b"k").await.unwrap().as_deref(), Some(&b"a value read back twice"[..]));
     }
@@ -463,4 +463,176 @@ fn an_inbox_holds_no_more_than_its_bytes_for_the_requests_queued() {
         drop((inbox, credit));
         assert_eq!(excess, 0, "{queued} queued");
     }
+}
+
+
+/// A converted KV record's credit is checked as a row's: one byte short of
+/// what it holds, or from another authority, it is refused and nothing is
+/// written; exactly what it holds is enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_converted_record_whose_credit_falls_short_or_is_foreign_is_refused_and_writes_nothing() {
+    let d = converting_store();
+    let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let other = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&g)).unwrap();
+    let value = || Bytes::from_static(b"a converted value");
+    let needs = crate::shard::kv_write_bytes(5, 17).unwrap();
+    let e = s.set_converted(Bytes::from_static(b"short"), value(), g.try_reserve(needs - 1).unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains("credit"), "{e}");
+    let e = s.set_converted(Bytes::from_static(b"short"), value(), other.try_reserve(needs).unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains("authority"), "{e}");
+    assert_eq!(other.reserved_bytes(), 0);
+    assert_eq!(s.get(b"short").await.unwrap(), None, "a refused record was written");
+    s.set_converted(Bytes::from_static(b"short"), value(), g.try_reserve(needs).unwrap()).await.unwrap();
+    assert_eq!(s.get(b"short").await.unwrap().as_deref(), Some(&b"a converted value"[..]));
+    s.shutdown().await.unwrap();
+}
+
+
+/// A store being converted writes no snapshot of its own: none at the open,
+/// and no periodic loop started on any shard to write one later. The same
+/// steps on a store being served are the control: every shard's open
+/// snapshot on disk, a loop per shard, and a tick that finishes a pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_being_converted_writes_no_snapshot_of_its_own() {
+    use std::sync::atomic::Ordering::Acquire;
+    for converting in [false, true] {
+        let d = if converting { converting_store() } else { tempfile::TempDir::new().unwrap() };
+        let s = if converting {
+            let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+            s.set_converted(Bytes::from_static(b"k"), Bytes::from_static(b"v"), credit(&s)).await.unwrap();
+            s
+        } else {
+            ShardSet::open(d.path(), N).unwrap()
+        };
+        if !converting {
+            // A tick kept until a loop waits for it, and its pass awaited.
+            s.trigger_snapshot_tick_for_test();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while s.snapshot_probe_for_test().passes.load(Acquire) == 0 {
+                assert!(std::time::Instant::now() < deadline, "no pass of the snapshot loop");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        s.shutdown().await.unwrap();
+        // Read once the shards have stopped: every loop that was started is
+        // counted by then.
+        let probe = s.snapshot_probe_for_test();
+        let loops = probe.loops.load(Acquire);
+        assert_eq!(loops, if converting { 0 } else { N }, "converting={converting}");
+        if converting {
+            assert_eq!(probe.passes.load(Acquire), 0);
+        }
+        for shard in 0..N {
+            let snapshot = d.path().join(format!("shard-{shard}")).join("index.snapshot");
+            assert_eq!(snapshot.exists(), !converting, "{}", snapshot.display());
+        }
+    }
+}
+
+const RECORD_WATCH_CHILD: &str = "SKEG_TEST_CONVERTED_RECORD_WATCH";
+
+/// The record scenarios: records, writes in flight, value bytes, parked.
+const RECORD_SCENARIOS: [(u64, usize, usize, bool); 5] =
+    [(512, 7, 300, false), (2048, 1500, 300, false), (256, 64, 64 << 10, false), (600, 600, 300, true), (200, 200, 64 << 10, true)];
+
+/// Converted KV records written each on the credit its sizing asks for,
+/// every thread watched against the destination's authority - as
+/// [`what_a_converted_write_holds_is_inside_its_credit_on_every_thread`]
+/// for rows. The child must exit well and report every scenario once, each
+/// with no deficit and nothing reserved once the destination is closed.
+#[test]
+fn what_a_converted_record_holds_is_inside_its_credit_on_every_thread() {
+    if std::env::var_os(RECORD_WATCH_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "shard::conversion_tests::what_a_converted_record_holds_is_inside_its_credit_on_every_thread",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RECORD_WATCH_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("RECORD-WATCH ").map(|(_, m)| m)).collect();
+        assert_eq!(seen.len(), RECORD_SCENARIOS.len(), "{stdout}");
+        for (line, (records, at_once, value, parked)) in seen.iter().zip(RECORD_SCENARIOS) {
+            assert!(line.starts_with(&format!("records={records} at_once={at_once} value={value} parked={parked} ")), "{line}");
+            let field = |name: &str| -> u64 {
+                let v = line.split(' ').find_map(|f| f.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("{name}: {line}"));
+                v.parse().unwrap_or_else(|_| panic!("{name}: {line}"))
+            };
+            assert_eq!(field("deficit"), 0, "{line}");
+            assert!(field("heap_peak") <= field("credit_peak"), "{line}");
+            assert_eq!(field("reserved"), 0, "{line}");
+        }
+        return;
+    }
+    for (records, at_once, value, parked) in RECORD_SCENARIOS {
+        let (w, heap_peak, credit_peak, reserved) = watched_records(records, at_once, value, parked);
+        println!(
+            "RECORD-WATCH records={records} at_once={at_once} value={value} parked={parked} deficit={} unwatched={} credit={} heap_peak={heap_peak} credit_peak={credit_peak} reserved={reserved}",
+            w.deficit, w.unwatched, w.credit
+        );
+    }
+}
+
+/// `records` KV records, `at_once` in flight, `value` bytes each: what the
+/// watch saw, the heap's peak and the credit's, and what the budget held
+/// once the destination was closed.
+fn watched_records(records: u64, at_once: usize, value: usize, parked: bool) -> (crate::counting_allocator::Watched, u64, u64, u64) {
+    use crate::counting_allocator::ProcessWatch;
+    use crate::failpoint::PlacementFailpoint::ConvertedWriteHeld as HELD;
+    use futures_util::StreamExt;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let d = converting_store();
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let governor = budget.governor();
+    let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&governor)).unwrap();
+    const KEY: usize = 16 + 9;
+    let writes: Vec<_> = (0..records)
+        .map(|i| {
+            let (s, governor) = (s.clone(), Arc::clone(&governor));
+            async move {
+                let credit = governor.try_reserve(crate::shard::kv_write_bytes(KEY, value).unwrap()).unwrap();
+                let key = Bytes::from(skeg_core::keyspace::stored(0, format!("k{i:08}").as_bytes()));
+                let v = Bytes::from(vec![b'v'; value]);
+                s.set_converted(key, v, credit).await.unwrap();
+            }
+        })
+        .collect();
+    // Charged before the watch, as a conversion charges them: each shard's
+    // inbox, each shard's key index for the records it holds (part of the
+    // floor), and the test's own driver.
+    let inboxes = budget.charge("inboxes", crate::shard::inbox_bytes(at_once).unwrap() * N as u64).unwrap();
+    let mut on = [0u64; N];
+    for i in 0..records {
+        on[shard_for(&skeg_core::keyspace::stored(0, format!("k{i:08}").as_bytes()), N)] += 1;
+    }
+    let index: u64 = on.iter().map(|&k| crate::convert::budget::key_index_bytes(k, k * KEY as u64).unwrap()).sum();
+    let keys = budget.charge("the destination's key index", index).unwrap();
+    let driver = budget.charge("driver", (at_once * (std::mem::size_of_val(&writes[0]) + 128)) as u64).unwrap();
+    let all = futures_util::stream::iter(writes).buffer_unordered(at_once).collect::<Vec<()>>();
+    if parked {
+        crate::failpoint::arm_gate_at(HELD, "");
+    }
+    let watch = ProcessWatch::arm(&governor);
+    let heap_before = crate::counting_allocator::process_live_bytes();
+    crate::counting_allocator::process_reset_peak();
+    rt.block_on(async {
+        let release = async {
+            if parked {
+                crate::failpoint::wait_entries_at(HELD, "", records).await;
+                crate::failpoint::release_gate_at(HELD, "");
+            }
+        };
+        futures_util::future::join(all, release).await
+    });
+    let heap_peak = u64::try_from(crate::counting_allocator::process_peak_bytes() - heap_before).unwrap();
+    let seen = watch.finish();
+    drop((inboxes, keys, driver));
+    rt.block_on(s.shutdown()).unwrap();
+    (seen, heap_peak, budget.peak(), budget.reserved())
 }

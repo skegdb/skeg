@@ -117,6 +117,12 @@ impl SourceKv {
         Ok(Self { vlog, _index: charge, bound })
     }
 
+    /// Visit every key the shard holds, borrowed from its index: no list of
+    /// them is made.
+    pub(crate) fn for_each_key(&self, f: impl FnMut(&[u8])) {
+        self.vlog.for_each_key(f);
+    }
+
     /// The value at `key`, with the credit that covers it; `None` when the
     /// shard holds no such key.
     ///

@@ -56,6 +56,20 @@ pub(crate) fn row_write_bytes(name: &str, dim: usize, payload: Option<usize>) ->
     u64::try_from(total).ok()
 }
 
+/// What a converted KV record holds while it is written: the request and
+/// its in-flight share, the key copied into it and the value it carries,
+/// the record the value log encodes and the write-through copy of the
+/// value. `None` on overflow.
+pub(crate) fn kv_write_bytes(key: usize, value: usize) -> Option<u64> {
+    let total = std::mem::size_of::<ShardReq>()
+        .checked_add(REQUEST_IN_FLIGHT)?
+        .checked_add(key)?
+        .checked_add(value)?
+        .checked_add(skeg_core::record::checked_padded_record_size(key, value)?)?
+        .checked_add(value)?;
+    u64::try_from(total).ok()
+}
+
 /// What a converted tombstone holds while it is written: the request, its
 /// WAL record, the key and record of the blob it reclaims, and the
 /// request's [`REQUEST_IN_FLIGHT`].
@@ -99,22 +113,47 @@ fn not_converting() -> ShardError {
 impl ShardSet {
     /// Write `value` at `key` as the source held it, the reserved namespace
     /// included: a record of the source the user's KV path would refuse to
-    /// write, carried as it was.
+    /// write, carried as it was. `credit` covers [`kv_write_bytes`] and is
+    /// held by the write until the shard is done with it, as a row's is;
+    /// `key` is the one the request carries, so nothing of the record stays
+    /// with the caller past the credit.
     ///
     /// # Errors
     ///
-    /// A store not opened for its conversion, or the write's own error.
-    pub(crate) async fn set_converted(&self, key: &[u8], value: &[u8]) -> Result<(), ShardError> {
+    /// A store not opened for its conversion, a credit short of what the
+    /// write holds or of another authority, or the write's own error.
+    pub(crate) async fn set_converted(
+        &self,
+        key: Bytes,
+        value: Bytes,
+        credit: crate::memory::MemoryReservation,
+    ) -> Result<(), ShardError> {
         if !self.inner.converting {
             return Err(not_converting());
         }
-        let req = ShardReq::SetConverted(Bytes::copy_from_slice(key), Bytes::copy_from_slice(value));
-        match self.call(shard_for(key, self.inner.n), req).await? {
+        if !credit.is_of(&self.inner.memory) {
+            return Err(foreign_credit());
+        }
+        if let Some(e) = short_credit(credit.bytes(), kv_write_bytes(key.len(), value.len())) {
+            return Err(e);
+        }
+        let shard = shard_for(&key, self.inner.n);
+        let req = ShardReq::Held { req: Box::new(ShardReq::SetConverted(key, value)), credit };
+        let answered = self.call(shard, req).await;
+        crate::gate_at!(crate::failpoint::PlacementFailpoint::ConvertedRecordAcked, "");
+        match answered? {
             ShardResp::Done => Ok(()),
             ShardResp::Err(e) => Err(ShardError::Storage(e)),
             ShardResp::Refused(e) => Err(e),
             _ => Err(ShardError::Unavailable),
         }
+    }
+
+    /// A credit on this store's authority, for a test that writes what a
+    /// conversion writes.
+    #[cfg(test)]
+    pub(crate) fn test_credit(&self, bytes: u64) -> crate::memory::MemoryReservation {
+        self.inner.memory.try_reserve(bytes).expect("a test's credit")
     }
 
     /// Create a disk index of the source under the generation the source

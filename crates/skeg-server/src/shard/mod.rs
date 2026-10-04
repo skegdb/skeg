@@ -76,7 +76,7 @@ pub(crate) mod provenance;
 mod provenance_tests;
 #[cfg(test)]
 mod conversion_tests;
-pub(crate) use conversion::{ShardContents, blob_key_bytes, row_write_bytes, tombstone_write_bytes};
+pub(crate) use conversion::{ShardContents, blob_key_bytes, kv_write_bytes, row_write_bytes, tombstone_write_bytes};
 use std::collections::BTreeMap;
 
 use blobs::{
@@ -4831,7 +4831,19 @@ struct ShardSetInner {
     /// also force a snapshot, so shutdown tests can distinguish drain from
     /// abort without waiting for the production five-minute interval.
     #[cfg(test)]
-    snapshot_tick: Arc<tokio::sync::Notify>,
+    snapshot_tick: Arc<SnapshotProbe>,
+}
+
+/// Test-only view of the periodic snapshot loops, over every shard.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct SnapshotProbe {
+    /// Wakes one loop, as its interval would.
+    pub tick: tokio::sync::Notify,
+    /// Loops started.
+    pub loops: std::sync::atomic::AtomicUsize,
+    /// Passes the loops finished.
+    pub passes: std::sync::atomic::AtomicUsize,
 }
 
 /// The SHARED placement authority for one index, held for the whole span in
@@ -5049,7 +5061,12 @@ impl ShardSet {
 
     #[cfg(test)]
     fn trigger_snapshot_tick_for_test(&self) {
-        self.inner.snapshot_tick.notify_one();
+        self.inner.snapshot_tick.tick.notify_one();
+    }
+
+    #[cfg(test)]
+    fn snapshot_probe_for_test(&self) -> &SnapshotProbe {
+        &self.inner.snapshot_tick
     }
 
     /// `base_dir/shard-{id}/`.
@@ -5377,7 +5394,7 @@ impl ShardSet {
         }
 
         #[cfg(test)]
-        let snapshot_tick = Arc::new(tokio::sync::Notify::new());
+        let snapshot_tick = Arc::new(SnapshotProbe::default());
 
         for id in 0..n_shards {
             let dir = base_dir.join(format!("shard-{id}"));

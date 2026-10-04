@@ -172,7 +172,7 @@ async fn a_key_imported_into_a_new_generation_is_never_appropriated() {
     FORCED_GENERATIONS.lock().push(("y".to_owned(), ours));
     s.vindex_create("y", DIM, 1, 1).await.unwrap();
     let inside = payload_blob_key(0, ours, "y", 9, 1);
-    assert!(s.set_converted(&inside, b"imported").await.is_err(), "an import into a certified namespace");
+    assert!(s.set_converted(bytes::Bytes::from(inside.clone()), bytes::Bytes::from_static(b"imported"), s.inner.memory.try_reserve(1 << 20).unwrap()).await.is_err(), "an import into a certified namespace");
     assert_eq!(s.get(&inside).await.unwrap(), None);
     s.shutdown().await.unwrap();
 }

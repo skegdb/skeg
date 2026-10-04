@@ -345,6 +345,7 @@ mod copy;
 #[cfg(test)]
 pub(crate) mod test_store;
 mod run;
+mod kv_stream;
 pub(crate) mod source_kv;
 mod trace;
 pub(crate) mod writer;

@@ -83,7 +83,18 @@ pub enum PrefixedKeys {
 /// when only a declaration can say. A key shorter than an owner, or whose
 /// first sixteen bytes are zero, is the anonymous subject's and kept whole -
 /// the zeros are part of it, never taken for its owner.
-fn destination_key(key: &[u8], prefixed: PrefixedKeys) -> Option<Vec<u8>> {
+/// The length of [`destination_key`], without making it.
+pub(crate) fn destination_key_len(key: &[u8], prefixed: PrefixedKeys) -> Option<usize> {
+    use skeg_core::keyspace::OWNER_LEN;
+    let anonymous = key.len() < OWNER_LEN || key[..OWNER_LEN] == [0u8; OWNER_LEN];
+    match (anonymous, prefixed) {
+        (true, _) | (false, PrefixedKeys::Anonymous) => key.len().checked_add(OWNER_LEN),
+        (false, PrefixedKeys::Tenant) => Some(key.len()),
+        (false, PrefixedKeys::Undeclared) => None,
+    }
+}
+
+pub(crate) fn destination_key(key: &[u8], prefixed: PrefixedKeys) -> Option<Vec<u8>> {
     use skeg_core::keyspace::{OWNER_LEN, stored};
     let anonymous = key.len() < OWNER_LEN || key[..OWNER_LEN] == [0u8; OWNER_LEN];
     match (anonymous, prefixed) {
@@ -508,6 +519,8 @@ fn storage(what: &str, e: ShardError) -> io::Error {
 /// Writes the destination is sent at once; each shard's inbox is charged
 /// for this many before it is opened.
 const WRITES_IN_FLIGHT: usize = 256;
+// The streamed writers send theirs under the same inbox charge.
+const _: () = assert!(super::kv_stream::IN_FLIGHT <= WRITES_IN_FLIGHT && super::writer::IN_FLIGHT <= WRITES_IN_FLIGHT);
 
 /// A writer's error as the run's: a refusal of memory stays one, so the
 /// run ends RESOURCES and not FAILED.
@@ -527,6 +540,7 @@ pub(crate) async fn write(
     kv: &BTreeMap<Vec<u8>, Vec<u8>>,
     budget: &Budget,
     writer: Writer,
+    prefixed: PrefixedKeys,
 ) -> io::Result<()> {
     let governor = budget.governor();
     let s = ShardSet::open_for_conversion(dest.path(), n, false, budget.governor())?;
@@ -535,20 +549,47 @@ pub(crate) async fn write(
     let streamed = |name: &str| writer == Writer::Streaming && !routed.contains(name);
     let result = async {
         let mut records = super::trace::phase("write-kv", Some(&governor));
-        // The records first: an index created after them certifies its blob
-        // namespace only if none of them is in it, so an import is never
-        // taken for the engine's.
-        // Concurrently: each write is durable, and the group committer folds
-        // the ones in flight into one sync instead of one sync per record.
-        let written: Vec<_> = stream::iter(kv)
-            .map(|(key, value)| s.set_converted(key, value))
-            .buffer_unordered(WRITES_IN_FLIGHT)
-            .collect()
-            .await;
-        for r in written {
-            r.map_err(|e| storage("writing a KV record", e))?;
+        if writer == Writer::Streaming {
+            let stats = super::kv_stream::KvStats::default();
+            let scratch = dest.path().parent().unwrap_or(dest.path());
+            let r = super::kv_stream::write_kv(&s, locks, budget, prefixed, scratch, &stats).await;
+            use std::sync::atomic::Ordering::Relaxed;
+            for (c, v) in [
+                ("source_shards", &stats.source_shards),
+                ("records", &stats.records),
+                ("key_bytes", &stats.key_bytes),
+                ("value_bytes", &stats.value_bytes),
+            ] {
+                records.add(c, v.load(Relaxed));
+            }
+            r.map_err(write_failed)?;
+        } else {
+            // The records first: an index created after them certifies its blob
+            // namespace only if none of them is in it, so an import is never
+            // taken for the engine's.
+            // Concurrently: each write is durable, and the group committer folds
+            // the ones in flight into one sync instead of one sync per record.
+            let shards = &s;
+            let written: Vec<_> = stream::iter(kv)
+                .map(|(key, value)| async move {
+                    let credit = budget
+                        .charge_size("a converted record in flight", crate::shard::kv_write_bytes(key.len(), value.len()))
+                        .map_err(io::Error::other)?;
+                    shards
+                        .set_converted(Bytes::copy_from_slice(key), Bytes::copy_from_slice(value), credit.into_reservation())
+                        .await
+                        .map_err(|e| write_failed(super::writer::shard_error("writing a KV record", e, cap)))
+                })
+                .buffer_unordered(WRITES_IN_FLIGHT)
+                .collect()
+                .await;
+            for r in written {
+                r?;
+            }
         }
-        records.add("records", kv.len() as u64);
+        if writer == Writer::Materialised {
+            records.add("records", kv.len() as u64);
+        }
         records.ok();
         drop(records);
         let mut indexes = super::trace::phase("write-indexes", Some(&governor));
@@ -1050,7 +1091,7 @@ pub(crate) async fn convert(
         }
     };
     let mut written = super::trace::phase("write", Some(&governor));
-    if let Err(e) = write(locks, dest, n, &content, &kv, budget, writer).await {
+    if let Err(e) = write(locks, dest, n, &content, &kv, budget, writer, prefixed).await {
         return match e.get_ref().and_then(|inner| inner.downcast_ref::<Refusal>()) {
             Some(refused) => {
                 written.refused();
