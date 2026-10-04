@@ -26,9 +26,10 @@ pub const MAX_SEGMENT_SIZE: u64 = 512 * 1024 * 1024;
 const SCAN_CHUNK: usize = 1 << 20;
 
 /// The most a scan's window holds for records no larger than its chunk: the
-/// chunk, and the chunk again while the buffer grows. A record larger than
-/// the chunk takes a window of its own size, twice while it grows.
-pub const SCAN_WINDOW: usize = 2 * SCAN_CHUNK;
+/// chunk, allocated at its exact size. A record larger than the chunk takes
+/// a window of its own size instead, asked of the caller before it is
+/// allocated ([`for_each_record_within`]).
+pub const SCAN_WINDOW: usize = SCAN_CHUNK;
 
 /// The buffer a scan reads a segment's tail into to tell preallocation from
 /// damage.
@@ -38,6 +39,45 @@ pub const ZERO_CHECK: usize = 1 << 20;
 #[must_use]
 pub fn segment_path(dir: &Path, id: u16) -> PathBuf {
     dir.join(format!("{id:010}.seg"))
+}
+
+/// The file name of segment `id`, as [`segment_path`] names it.
+#[must_use]
+pub fn segment_file_name(id: u16) -> String {
+    format!("{id:010}.seg")
+}
+
+/// The segment a directory entry named `name` is, as [`list_segments`]
+/// reads names; `None` for any other entry.
+#[must_use]
+pub fn segment_id_of(name: &[u8]) -> Option<u16> {
+    std::str::from_utf8(name.strip_suffix(b".seg")?).ok()?.parse().ok()
+}
+
+/// [`list_segments`] of a directory held open: an entry named like a
+/// segment that is not a regular file is an error, not a segment and not
+/// skipped.
+///
+/// # Errors
+///
+/// Returns an IO error if the directory cannot be read, or for an entry
+/// named like a segment that is not a regular file.
+pub fn list_segments_beneath(dir: &skeg_platform::Dir) -> io::Result<Vec<u16>> {
+    let mut ids = Vec::new();
+    dir.for_each_entry(|name, kind| {
+        if let Some(id) = segment_id_of(name) {
+            if kind != skeg_platform::Kind::File {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("segment {id} is not a regular file"),
+                ));
+            }
+            ids.push(id);
+        }
+        Ok(())
+    })?;
+    ids.sort_unstable();
+    Ok(ids)
 }
 
 /// List all segment IDs present in `dir`, sorted ascending.
@@ -210,6 +250,9 @@ pub enum ScanStop {
     CrcMismatch { padded: usize },
     /// The caller asked to stop.
     Caller,
+    /// The window the scan needed - `window` bytes, its chunk or a wider
+    /// record's - was refused by the caller before it was allocated.
+    WindowRefused { window: usize },
 }
 
 pub(crate) fn for_each_record(
@@ -224,6 +267,21 @@ pub(crate) fn for_each_record(
 pub(crate) fn for_each_record_until(
     pf: &PlatformFile,
     start: u64,
+    f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
+) -> io::Result<(u64, ScanStop)> {
+    for_each_record_within(pf, start, |_| ControlFlow::Continue(()), f)
+}
+
+/// [`for_each_record_until`], asking `grow` before the window grows past
+/// what it holds - its first chunk included: the bytes it would hold, for a
+/// record wider than the chunk what its header gave, before any of them is
+/// allocated and before the record is found to decode or not. A `Break` stops the scan at that record
+/// ([`ScanStop::WindowRefused`]). The window holds at most what was asked:
+/// the old buffer goes before the new one is taken, at its exact size.
+pub(crate) fn for_each_record_within(
+    pf: &PlatformFile,
+    start: u64,
+    mut grow: impl FnMut(usize) -> ControlFlow<()>,
     mut f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
 ) -> io::Result<(u64, ScanStop)> {
     let mut offset = start;
@@ -234,6 +292,10 @@ pub(crate) fn for_each_record_until(
     // Read `want` bytes at `at` into `buf`, keeping `window` the offset those
     // bytes live at. Returns how many arrived, which is short only at EOF.
     let refill = |buf: &mut Vec<u8>, window: &mut u64, at: u64, want: usize| -> io::Result<()> {
+        if want > buf.capacity() {
+            *buf = Vec::new();
+            buf.reserve_exact(want);
+        }
         buf.resize(want, 0);
         let n = pf.pread_sync(at, buf)?;
         buf.truncate(n);
@@ -254,6 +316,9 @@ pub(crate) fn for_each_record_until(
 
     let stop = loop {
         if held(offset, window, &buf) < HEADER_SIZE {
+            if SCAN_CHUNK > buf.capacity() && grow(SCAN_CHUNK).is_break() {
+                break ScanStop::WindowRefused { window: SCAN_CHUNK };
+            }
             refill(&mut buf, &mut window, offset, SCAN_CHUNK)?;
             if buf.is_empty() {
                 break ScanStop::EndOfFile;
@@ -280,8 +345,13 @@ pub(crate) fn for_each_record_until(
 
         if held(offset, window, &buf) < padded {
             // A record wider than the chunk gets a read of its own size, so a
-            // single giant key costs one trip rather than one per chunk.
-            refill(&mut buf, &mut window, offset, padded.max(SCAN_CHUNK))?;
+            // single giant key costs one trip rather than one per chunk -
+            // once the caller has allowed a window that wide.
+            let want = padded.max(SCAN_CHUNK);
+            if want > buf.capacity() && grow(want).is_break() {
+                break ScanStop::WindowRefused { window: want };
+            }
+            refill(&mut buf, &mut window, offset, want)?;
             if buf.len() < padded {
                 break ScanStop::IncompleteRecord;
             }

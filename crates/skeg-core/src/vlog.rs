@@ -584,6 +584,104 @@ impl RecoveryWinners {
 /// summary or a huge one depending on what is in them.
 pub const MAX_TRACKED_TAIL_BYTES: usize = 64 << 20;
 
+/// Where an open reads a store's files from.
+#[derive(Clone, Copy)]
+pub enum Root<'a> {
+    /// By path, as every open has.
+    Path(&'a Path),
+    /// Beneath a directory the caller holds open: each file opened relative
+    /// to it, no link on the way, a regular file or an error - never waited
+    /// on, never one a path names after the caller took the directory.
+    Dir(&'a skeg_platform::Dir),
+}
+
+impl Root<'_> {
+    fn segments(self) -> std::io::Result<Vec<u16>> {
+        match self {
+            Root::Path(p) => list_segments(p),
+            Root::Dir(d) => crate::segment::list_segments_beneath(d),
+        }
+    }
+
+    /// Visit each segment's id, holding nothing.
+    fn each_segment(self, f: &mut dyn FnMut(u16) -> std::io::Result<()>) -> std::io::Result<()> {
+        match self {
+            Root::Path(p) => {
+                for entry in std::fs::read_dir(p)? {
+                    let name = entry?.file_name();
+                    if let Some(id) = crate::segment::segment_id_of(name.as_encoded_bytes()) {
+                        f(id)?;
+                    }
+                }
+                Ok(())
+            }
+            Root::Dir(d) => d.for_each_entry(|name, kind| {
+                if let Some(id) = crate::segment::segment_id_of(name) {
+                    if kind != skeg_platform::Kind::File {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("segment {id} is not a regular file"),
+                        ));
+                    }
+                    f(id)?;
+                }
+                Ok(())
+            }),
+        }
+    }
+
+    /// The segments' ids, counted first and then kept in a list of that
+    /// exact capacity, `hold` asked for it - the total with `held` - before
+    /// it is allocated. A directory that grew between the two passes is an
+    /// error.
+    fn segments_held(self, held: u64, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<Vec<u16>> {
+        let mut n = 0usize;
+        self.each_segment(&mut |_| {
+            n += 1;
+            Ok(())
+        })?;
+        let total = held.saturating_add(2 * n as u64);
+        if hold(total).is_break() {
+            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("holding {total} bytes was refused")));
+        }
+        let mut ids = Vec::with_capacity(n);
+        self.each_segment(&mut |id| {
+            if ids.len() == n {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "segments appeared while they were listed"));
+            }
+            ids.push(id);
+            Ok(())
+        })?;
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    fn open_segment(self, id: u16) -> std::io::Result<PlatformFile> {
+        match self {
+            Root::Path(p) => PlatformFile::open_read_only(&segment_path(p, id)),
+            Root::Dir(d) => PlatformFile::from_read_only(d.open_beneath(Path::new(&crate::segment::segment_file_name(id)))?),
+        }
+    }
+
+    /// The snapshot file's length, whatever it holds; 0 for none.
+    fn snapshot_len(self) -> std::io::Result<u64> {
+        match self {
+            Root::Path(p) => Ok(snapshot::snapshot_path(p).metadata().map_or(0, |m| m.len())),
+            Root::Dir(d) => Ok(match snapshot::open_beneath(d)? {
+                Some(f) => f.metadata()?.len(),
+                None => 0,
+            }),
+        }
+    }
+
+    fn read_snapshot(self) -> std::io::Result<Option<snapshot::Snapshot>> {
+        match self {
+            Root::Path(p) => Ok(snapshot::read(p)),
+            Root::Dir(d) => snapshot::read_beneath(d),
+        }
+    }
+}
+
 /// What opening the store in a directory can hold, known before it is
 /// opened: a caller that has to reserve memory for the open reserves this.
 ///
@@ -621,58 +719,111 @@ const OPEN_PER_SEGMENT: u64 = 4 << 10;
 /// Reads what recovery will read - the snapshot's file, then the segments
 /// past it, or every segment when recovery will not start from the snapshot
 /// - one window at a time, counting records and their keys without keeping
-/// any. Holds [`crate::segment::SCAN_WINDOW`] while it reads, more for a
-/// record larger than the scan's chunk.
+/// any. Holds [`crate::segment::SCAN_WINDOW`] while it reads; a record
+/// larger than the scan's chunk widens it, which
+/// [`open_bound_within`] asks its caller before.
 ///
 /// # Errors
 ///
 /// An I/O error listing, measuring or reading the segments or the snapshot.
 pub fn open_bound(dir: &Path) -> std::io::Result<OpenBound> {
-    let ids = list_segments(dir)?;
+    open_bound_in(Root::Path(dir))
+}
+
+/// [`open_bound`] reading where the open will read.
+///
+/// # Errors
+///
+/// As [`open_bound`]; beneath a directory, also a file there that is not a
+/// regular file.
+pub fn open_bound_in(root: Root<'_>) -> std::io::Result<OpenBound> {
+    open_bound_within(root, &mut |_| std::ops::ControlFlow::Continue(()))
+}
+
+/// [`open_bound_in`], asking `grow` before its scan's window grows past the
+/// chunk for a larger record: the bytes the window would hold, read from the
+/// record's header before any is allocated. Refused, the measure stops with
+/// an [`std::io::ErrorKind::OutOfMemory`] error naming the window.
+///
+/// # Errors
+///
+/// As [`open_bound_in`]; the window refused.
+pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<OpenBound> {
+    // What the measure itself keeps while it reads: the segments' ids, then
+    // the ids the snapshot names - each asked for before it is allocated.
+    let ids = root.segments_held(0, hold)?;
+    let mut kept = 2 * ids.capacity() as u64;
+    let snap = match root {
+        Root::Path(p) => snapshot::stats_held(p, kept, hold)?,
+        Root::Dir(d) => snapshot::stats_beneath_held(d, kept, hold)?,
+    };
+    kept = kept.saturating_add(snap.as_ref().map_or(0, |st| 2 * st.segments.capacity() as u64));
     let resident = OPEN_FIXED.saturating_add(OPEN_PER_SEGMENT.saturating_mul(ids.len() as u64));
     // Records and key bytes from `start` of segment `id` to where its records end.
     let largest = std::cell::Cell::new(0u64);
-    let read = |id: u16, start: u64| -> std::io::Result<(u64, u64)> {
-        let pf = PlatformFile::open_read_only(&segment_path(dir, id))?;
+    // The widest window the scan asked for, decoded or not: recovery's scan
+    // takes the same window over the same records, before it decodes them.
+    let widest = std::cell::Cell::new(crate::segment::SCAN_WINDOW as u64);
+    let hold = std::cell::RefCell::new(hold);
+    let read = |pf: &PlatformFile, start: u64| -> std::io::Result<(u64, u64)> {
         let (mut records, mut keys) = (0u64, 0u64);
-        crate::segment::for_each_record_until(&pf, start, |_, rec| {
-            records += 1;
-            keys += rec.key.len() as u64;
-            largest.set(largest.get().max(padded_record_size(rec.key.len(), rec.value.len()) as u64));
-            std::ops::ControlFlow::Continue(())
-        })?;
+        let (_, stop) = crate::segment::for_each_record_within(
+            pf,
+            start,
+            |want| {
+                widest.set(widest.get().max(want as u64));
+                (hold.borrow_mut())(kept.saturating_add(want as u64))
+            },
+            |_, rec| {
+                records += 1;
+                keys += rec.key.len() as u64;
+                largest.set(largest.get().max(padded_record_size(rec.key.len(), rec.value.len()) as u64));
+                std::ops::ControlFlow::Continue(())
+            },
+        )?;
+        if let crate::segment::ScanStop::WindowRefused { window } = stop {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!("a scan window of {window} bytes was refused"),
+            ));
+        }
         Ok((records, keys))
     };
-    // What recovery's own scan holds while it reads: its window, grown for
-    // the largest record it meets, and the buffer of the tail's zero check.
-    let windows = |largest: u64| (crate::segment::SCAN_WINDOW as u64).max(largest.saturating_mul(2)).saturating_add(crate::segment::ZERO_CHECK as u64);
-    let snap = snapshot::stats(dir)?;
-    // Read whole and decoded, whether or not recovery then uses it.
-    let decoded = snap.as_ref().map_or_else(
-        || snapshot::snapshot_path(dir).metadata().map_or(0, |m| m.len()),
-        |st| {
-            st.file_bytes
-                .saturating_add(st.entries.saturating_mul(std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64))
-                .saturating_add(st.key_bytes)
-        },
-    );
+    // What recovery's own scan holds while it reads: its window - the
+    // widest the measure's scan asked for, over the same records - and the
+    // buffer of the tail's zero check.
+    let windows = || widest.get().saturating_add(crate::segment::ZERO_CHECK as u64);
+    // Read whole and decoded, whether or not recovery then uses it. A file
+    // that does not decode is refused before anything is allocated for it.
+    let decoded = match &snap {
+        None => root.snapshot_len()?,
+        Some(st) => st
+            .file_bytes
+            .saturating_add(st.entries.saturating_mul(std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64))
+            .saturating_add(st.key_bytes),
+    };
     let scan = |scratch: u64| -> std::io::Result<OpenBound> {
         let (mut keys, mut key_bytes) = (0u64, 0u64);
         for &id in &ids {
-            let (r, k) = read(id, 0)?;
+            let (r, k) = read(&root.open_segment(id)?, 0)?;
             keys = keys.saturating_add(r);
             key_bytes = key_bytes.saturating_add(k);
         }
-        Ok(OpenBound { keys, key_bytes, scratch: scratch.saturating_add(windows(largest.get())), resident, from_snapshot: false })
+        // A full scan decides winners with a cache of fixed size and rereads
+        // a record at a time, the largest at most.
+        let winners = (RECOVERY_META_SLOTS * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
+        let scratch = scratch.saturating_add(windows()).saturating_add(winners).saturating_add(largest.get());
+        Ok(OpenBound { keys, key_bytes, scratch, resident, from_snapshot: false })
     };
     let Some(st) = snap.filter(|st| st.segments.iter().all(|id| ids.binary_search(id).is_ok())) else {
         return scan(decoded);
     };
     let (mut tail_keys, mut tail_key_bytes) = (0u64, 0u64);
     for &id in ids.iter().filter(|id| **id >= st.hwm) {
-        let len = segment_path(dir, id).metadata()?.len();
+        let pf = root.open_segment(id)?;
+        let len = pf.size()?;
         let start = if id == st.hwm && st.hwm_offset <= len { st.hwm_offset } else { 0 };
-        let (r, k) = read(id, start)?;
+        let (r, k) = read(&pf, start)?;
         tail_keys = tail_keys.saturating_add(r);
         tail_key_bytes = tail_key_bytes.saturating_add(k);
     }
@@ -685,7 +836,7 @@ pub fn open_bound(dir: &Path) -> std::io::Result<OpenBound> {
     Ok(OpenBound {
         keys: st.entries.saturating_add(tail_keys),
         key_bytes: st.key_bytes.saturating_add(tail_key_bytes),
-        scratch: decoded.saturating_add(summary).saturating_add(windows(largest.get())),
+        scratch: decoded.saturating_add(summary).saturating_add(windows()),
         resident,
         from_snapshot: true,
     })
@@ -1101,7 +1252,6 @@ struct TailSummary {
 /// caller then reads the whole log, which needs no summary because it decides
 /// every key from every record it sees.
 fn summarise_snapshot_tail(
-    dir: &Path,
     snap: &snapshot::Snapshot,
     read_segments: &[ReadSegment],
     last_id: Option<u16>,
@@ -1125,7 +1275,7 @@ fn summarise_snapshot_tail(
         // it claims: a stale or crafted snapshot would otherwise skip real
         // records. Then the whole segment is read, which also counts every byte
         // in it rather than only the tail's.
-        let file_len = segment_path(dir, id).metadata().map_or(0, |m| m.len());
+        let file_len = seg.file.size().unwrap_or(0);
         let resumable = id == snap.hwm && snap.hwm_offset <= file_len;
         let start = if resumable { snap.hwm_offset } else { 0 };
         let mut used = 0u64;
@@ -1336,6 +1486,19 @@ impl VLog {
         Self::open_shared_mode(dir, MAX_SEGMENT_SIZE, new_shared_disk(), true, Some(lock)).await
     }
 
+    /// [`Self::open_read_only_held`] of a store held open: every file read
+    /// beneath `dir`, the directory the caller holds and `lock` locks - no
+    /// link on the way, a regular file or an error, never waited on. `path`
+    /// names it for messages only.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_read_only_held`]; a file beneath `dir` that is not a
+    /// regular file.
+    pub async fn open_read_only_beneath(dir: &skeg_platform::Dir, path: &Path, lock: skeg_platform::DirLock) -> Result<Self> {
+        Self::open_rooted(path, Some(dir), MAX_SEGMENT_SIZE, new_shared_disk(), true, Some(lock)).await
+    }
+
     /// Open read-only while sharing recovered tenant disk accounting across a
     /// shard set. Read-only handles take shared locks, never repair a torn
     /// tail, and reject every mutation.
@@ -1378,6 +1541,21 @@ impl VLog {
         read_only: bool,
         held: Option<skeg_platform::DirLock>,
     ) -> Result<Self> {
+        Self::open_rooted(dir, None, max_seg_size, tenant_disk, read_only, held).await
+    }
+
+    /// [`Self::open_shared_mode`], its files read beneath `anchor` when one
+    /// is given - a read-only open only; `dir` then names it for messages.
+    async fn open_rooted(
+        dir: &Path,
+        anchor: Option<&skeg_platform::Dir>,
+        max_seg_size: u64,
+        tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
+        read_only: bool,
+        held: Option<skeg_platform::DirLock>,
+    ) -> Result<Self> {
+        debug_assert!(anchor.is_none() || (read_only && held.is_some()), "an anchored open reads, under a lock held");
+        let root = anchor.map_or(Root::Path(dir), Root::Dir);
         if !read_only {
             std::fs::create_dir_all(dir)?;
         }
@@ -1419,7 +1597,7 @@ impl VLog {
             .await?,
         });
         crate::failpoint::note_data_reached(dir);
-        let seg_ids = list_segments(dir)?;
+        let seg_ids = root.segments()?;
         if read_only && seg_ids.is_empty() {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1429,15 +1607,11 @@ impl VLog {
         let last_id = seg_ids.last().copied();
 
         // Open every segment file.
-        let open_segment = if read_only {
-            PlatformFile::open_read_only
-        } else {
-            PlatformFile::open
-        };
+        let open_segment = |id: u16| if read_only { root.open_segment(id) } else { PlatformFile::open(&segment_path(dir, id)) };
         let mut read_segments: Vec<ReadSegment> = seg_ids
             .iter()
             .map(|&id| {
-                open_segment(&segment_path(dir, id)).map(|pf| ReadSegment {
+                open_segment(id).map(|pf| ReadSegment {
                     id,
                     file: Arc::new(pf),
                     live: Cell::new(0),
@@ -1453,7 +1627,7 @@ impl VLog {
         let opened_at = std::time::Instant::now();
         // Fast path: a snapshot is usable only if every segment it references
         // still exists (a compaction since the snapshot would have removed one).
-        let snap = snapshot::read(dir).filter(|s| {
+        let snap = root.read_snapshot()?.filter(|s| {
             s.entries
                 .iter()
                 .all(|(_, e)| seg_ids.binary_search(&e.segment_id).is_ok())
@@ -1464,7 +1638,7 @@ impl VLog {
         // table for every key it held standing beside the full scan's own, and
         // the fallback is the path with the least room to spare.
         let summary = match &snap {
-            Some(s) => summarise_snapshot_tail(dir, s, &read_segments, last_id)?,
+            Some(s) => summarise_snapshot_tail(s, &read_segments, last_id)?,
             None => None,
         };
         // Sized up front from the snapshot when it is the one being applied.
@@ -1636,7 +1810,14 @@ impl VLog {
             (0u16, 0u64, pf)
         };
 
-        let committer = GroupCommitter::start(active_file, active_size).await;
+        // A read-only store never appends: no committer task, nothing
+        // registered with the shared one that could outlive the store.
+        let committer = if read_only {
+            drop(active_file);
+            GroupCommitter::read_only(active_size)
+        } else {
+            GroupCommitter::start(active_file, active_size).await
+        };
 
         // Add this shard's recovered live bytes into the (shared) disk counter.
         recover_tenant_disk(&index, &tenant_disk);
@@ -1726,6 +1907,47 @@ impl VLog {
     pub async fn get_bounded(&self, key: &[u8], max_record_bytes: u32) -> Result<BoundedGet> {
         self.get_scoped_bounded(key, 0, max_record_bytes, None)
             .await
+    }
+
+    /// [`get_bounded`](Self::get_bounded) read on the calling thread: the
+    /// `pread` is made here, not handed to the runtime's blocking pool, and
+    /// nothing is cached. For a caller already allowed to block - a bulk
+    /// reader that charges what each read allocates and must find nothing of
+    /// a read still alive once it has returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IO failure, CRC mismatch, or corrupt record.
+    pub fn get_bounded_sync(&self, key: &[u8], max_record_bytes: u32) -> Result<BoundedGet> {
+        let entry = { self.inner.index.borrow().get(key).copied() };
+        let Some(entry) = entry else {
+            return Ok(BoundedGet::Missing);
+        };
+        if entry.size > max_record_bytes {
+            return Ok(BoundedGet::Oversize {
+                record_bytes: entry.size,
+            });
+        }
+        let file = {
+            let segs = self.inner.read_segments.borrow();
+            segment_at(&segs, entry.segment_id).map(|s| s.file.clone())
+        };
+        let file = file.ok_or(Error::InvalidRecord {
+            msg: "index references missing segment",
+        })?;
+        let mut buf = vec![0u8; entry.size as usize];
+        let mut at = 0usize;
+        while at < buf.len() {
+            let n = file.pread_sync(u64::from(entry.offset) + at as u64, &mut buf[at..])?;
+            if n == 0 {
+                return Err(Error::InvalidRecord {
+                    msg: "a record past the end of its segment",
+                });
+            }
+            at += n;
+        }
+        let rec = decode_record(&buf)?;
+        Ok(BoundedGet::Found(Bytes::from(rec.value)))
     }
 
     /// The value if the hot-key cache already holds it, and nothing if it

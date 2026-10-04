@@ -177,6 +177,26 @@ impl PlatformFile {
         Ok(pf)
     }
 
+    /// [`open_read_only`](Self::open_read_only) of a file a caller has
+    /// already opened - beneath a directory it holds, so that the file is
+    /// the one under that directory whatever its path names now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `F_NOCACHE` fails.
+    pub fn from_read_only(file: std::fs::File) -> io::Result<Self> {
+        let pf = Self {
+            inner: Arc::new(file),
+            id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
+            sync_count: Arc::new(AtomicU64::new(0)),
+            read_count: Arc::new(AtomicU64::new(0)),
+            sync_read_count: Arc::new(AtomicU64::new(0)),
+            size_fixed: Arc::new(AtomicBool::new(false)),
+        };
+        pf.apply_nocache()?;
+        Ok(pf)
+    }
+
     /// Current file size in bytes.
     ///
     /// # Errors

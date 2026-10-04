@@ -197,6 +197,26 @@ impl ExclusiveDirLock {
     }
 }
 
+impl ExclusiveDirLock {
+    /// [`Self::shared_for_dir`] for a directory held open: the lock file
+    /// found beneath THAT directory, not beneath whatever a path names now.
+    ///
+    /// # Errors
+    ///
+    /// The lock beneath `dir` is not this one, or the `fstatat` or the
+    /// duplication's error.
+    pub fn shared_beneath(&self, dir: &crate::Dir) -> io::Result<DirLock> {
+        let there = dir.stat_at(std::ffi::OsStr::new(LOCK_FILE))?;
+        if (there.dev, there.ino) != identity(&self.lock._file.metadata()?) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the lock handed to this open is not the lock of the directory held",
+            ));
+        }
+        Ok(DirLock { _file: self.lock._file.try_clone()? })
+    }
+}
+
 fn identity(m: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (m.dev(), m.ino())

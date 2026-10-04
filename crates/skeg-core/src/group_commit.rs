@@ -94,6 +94,10 @@ enum CommitterImpl {
     /// routes appends to the same bg task, which amortises one
     /// `sync_durable` across all the device's shards.
     DeviceGlobal(SharedCommitterEntry),
+    /// A store opened read-only: it never appends, so it starts no task and
+    /// registers with none - nothing of it outlives the store. Its frontier
+    /// is where the file ended at the open.
+    ReadOnly(u64),
 }
 
 impl GroupCommitter {
@@ -123,6 +127,13 @@ impl GroupCommitter {
         Self { inner }
     }
 
+    /// A committer for a store opened read-only, at `frontier`: no task,
+    /// no registration; an append is refused, a flush has nothing to do.
+    #[must_use]
+    pub fn read_only(frontier: u64) -> Self {
+        Self { inner: CommitterImpl::ReadOnly(frontier) }
+    }
+
     /// Where the next append will land: the offset this committer has reached.
     ///
     /// The two models reach it at different moments - a per-file committer
@@ -134,6 +145,7 @@ impl GroupCommitter {
         match &self.inner {
             CommitterImpl::PerFile(c) => c.frontier.load(std::sync::atomic::Ordering::Acquire),
             CommitterImpl::DeviceGlobal(e) => e.frontier(),
+            CommitterImpl::ReadOnly(f) => *f,
         }
     }
 
@@ -166,6 +178,10 @@ impl GroupCommitter {
         match &self.inner {
             CommitterImpl::PerFile(c) => c.append(data, durability, hold).await,
             CommitterImpl::DeviceGlobal(c) => c.append(data, durability, hold).await,
+            CommitterImpl::ReadOnly(_) => {
+                drop((data, durability, hold));
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "an append to a store opened read-only"))
+            }
         }
     }
 
@@ -182,6 +198,7 @@ impl GroupCommitter {
         match &self.inner {
             CommitterImpl::PerFile(c) => c.flush().await,
             CommitterImpl::DeviceGlobal(c) => c.flush().await,
+            CommitterImpl::ReadOnly(_) => Ok(()),
         }
     }
 }

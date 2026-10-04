@@ -194,23 +194,27 @@ pub fn decode(buf: &[u8]) -> Option<Snapshot> {
     let n = u32::from_le_bytes(buf.get(23..27)?.try_into().ok()?) as usize;
 
     let end = buf.len() - 4;
-    // `n` is an untrusted u32 (~4.29e9 → ~171 GiB reservation). crc32c is
-    // unkeyed, so it does not gate a crafted file - clamp the pre-allocation to
-    // what the body could physically hold: each entry is at least 18 bytes
-    // (klen u32 + the 14-byte fixed tail, with a zero-length key).
-    const MIN_ENTRY_BYTES: usize = 18;
-    let max_entries = end.saturating_sub(HEADER_LEN) / MIN_ENTRY_BYTES;
-    let mut entries = Vec::with_capacity(n.min(max_entries));
+    // The structure first, holding nothing: every entry where its length
+    // says, and the last one ending where the checksum begins. `n` is
+    // untrusted and the checksum is unkeyed, so nothing is allocated for a
+    // file that turns out not to be a snapshot - the caller holds the file,
+    // and that is all a refusal costs.
     let mut pos = HEADER_LEN;
     for _ in 0..n {
-        if pos + 4 > end {
+        let klen = u32::from_le_bytes(buf.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        pos = pos.checked_add(4)?.checked_add(klen)?.checked_add(14)?;
+        if pos > end {
             return None;
         }
+    }
+    if pos != end {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(n);
+    let mut pos = HEADER_LEN;
+    for _ in 0..n {
         let klen = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?) as usize;
         pos += 4;
-        if pos + klen + 14 > end {
-            return None;
-        }
         let key = buf[pos..pos + klen].to_vec();
         pos += klen;
         let fingerprint = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?);
@@ -402,18 +406,108 @@ pub struct Stats {
 ///
 /// An I/O error other than the file being absent.
 pub fn stats(dir: &Path) -> std::io::Result<Option<Stats>> {
+    match std::fs::File::open(snapshot_path(dir)) {
+        Ok(f) => stats_of(f, 0, &mut |_| std::ops::ControlFlow::Continue(())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// What [`stats`] holds while it reads, beside the segments it names: its
+/// read buffer and its bitmap of segment ids.
+pub const STATS_WORKING: u64 = (STATS_BUFFER + 8 * 1024) as u64;
+const STATS_BUFFER: usize = 64 << 10;
+
+/// [`stats`] of the snapshot beneath a directory held open: no link on the
+/// way, a regular file or an error, never waited on.
+///
+/// # Errors
+///
+/// An I/O error other than the file being absent; a snapshot that is not a
+/// regular file.
+pub fn stats_beneath(dir: &skeg_platform::Dir) -> std::io::Result<Option<Stats>> {
+    stats_beneath_held(dir, 0, &mut |_| std::ops::ControlFlow::Continue(()))
+}
+
+/// [`stats_beneath`], asking `hold` before it holds anything: the total it
+/// is about to hold, `held` included - its working memory before the read,
+/// the named segments' list once they are counted. Refused, an
+/// [`std::io::ErrorKind::OutOfMemory`] error.
+///
+/// # Errors
+///
+/// As [`stats_beneath`]; a hold refused.
+pub fn stats_beneath_held(
+    dir: &skeg_platform::Dir,
+    held: u64,
+    hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+) -> std::io::Result<Option<Stats>> {
+    match open_beneath(dir)? {
+        Some(f) => stats_of(f, held, hold),
+        None => Ok(None),
+    }
+}
+
+/// [`stats_beneath_held`] by path.
+///
+/// # Errors
+///
+/// As [`stats`]; a hold refused.
+pub fn stats_held(dir: &Path, held: u64, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<Option<Stats>> {
+    match std::fs::File::open(snapshot_path(dir)) {
+        Ok(f) => stats_of(f, held, hold),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn refused(bytes: u64) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("holding {bytes} bytes was refused"))
+}
+
+/// The snapshot beneath `dir`, opened; `None` when there is none.
+///
+/// # Errors
+///
+/// An I/O error other than the file being absent; a snapshot that is not a
+/// regular file.
+pub fn open_beneath(dir: &skeg_platform::Dir) -> std::io::Result<Option<std::fs::File>> {
+    match dir.open_beneath(Path::new("index.snapshot")) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`read`] of the snapshot beneath a directory held open. A snapshot that
+/// does not decode is `Ok(None)`, as [`read`] has it; one that is not a
+/// regular file is an error.
+///
+/// # Errors
+///
+/// As [`open_beneath`], and the read's own error.
+pub fn read_beneath(dir: &skeg_platform::Dir) -> std::io::Result<Option<Snapshot>> {
     use std::io::Read;
-    let mut f = match std::fs::File::open(snapshot_path(dir)) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+    let Some(mut f) = open_beneath(dir)? else { return Ok(None) };
+    // Exactly the file, as `std::fs::read` sizes it: no growth on the way.
+    let len = usize::try_from(f.metadata()?.len()).map_err(std::io::Error::other)?;
+    let mut raw = Vec::with_capacity(len);
+    f.read_to_end(&mut raw)?;
+    Ok(decode(&raw))
+}
+
+fn stats_of(mut f: std::fs::File, held: u64, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<Option<Stats>> {
+    use std::io::Read;
     let file_bytes = f.metadata()?.len();
     if file_bytes < (HEADER_LEN + 4) as u64 {
         return Ok(None);
     }
     let body = file_bytes - 4;
-    let mut reader = std::io::BufReader::with_capacity(64 << 10, &mut f);
+    let working = held.saturating_add(STATS_WORKING);
+    if hold(working).is_break() {
+        return Err(refused(working));
+    }
+    let mut reader = std::io::BufReader::with_capacity(STATS_BUFFER, &mut f);
     let mut crc = 0u32;
     let mut at = 0u64;
     let mut take = |reader: &mut std::io::BufReader<&mut std::fs::File>, buf: &mut [u8]| -> std::io::Result<bool> {
@@ -468,7 +562,13 @@ pub fn stats(dir: &Path) -> std::io::Result<Option<Stats>> {
     if u32::from_le_bytes(stored) != crc {
         return Ok(None);
     }
-    let segments = (0..=u16::MAX).filter(|&id| named[usize::from(id) / 64] & (1 << (id % 64)) != 0).collect();
+    let count = named.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+    let listed = working.saturating_add(2 * count as u64);
+    if hold(listed).is_break() {
+        return Err(refused(listed));
+    }
+    let mut segments = Vec::with_capacity(count);
+    segments.extend((0..=u16::MAX).filter(|&id| named[usize::from(id) / 64] & (1 << (id % 64)) != 0));
     Ok(Some(Stats { file_bytes, entries: n, key_bytes, hwm, hwm_offset, segments }))
 }
 
@@ -496,6 +596,66 @@ mod audit_tests;
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A snapshot as the format lays it out, `entries` keys of `key` bytes,
+    /// declaring `declared` of them, `tail` bytes after the last, its
+    /// checksum right.
+    fn crafted(declared: u32, entries: usize, key: usize, tail: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&MAGIC.to_le_bytes());
+        b.push(VERSION);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&declared.to_le_bytes());
+        for _ in 0..entries {
+            b.extend_from_slice(&(key as u32).to_le_bytes());
+            b.extend(std::iter::repeat_n(7u8, key));
+            b.extend_from_slice(&[0u8; 14]);
+        }
+        b.extend(std::iter::repeat_n(0u8, tail));
+        let crc = crc32c(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    /// What `decode` held at most, beyond what it returned.
+    fn decoding(buf: &[u8]) -> (Option<Snapshot>, isize) {
+        use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+        let before = live_bytes();
+        reset_peak();
+        let out = decode(buf);
+        (out, peak_bytes() - before)
+    }
+
+    #[test]
+    fn a_snapshot_whose_entries_run_short_is_refused_before_anything_is_allocated() {
+        // The checksum is right, the structure is not: one entry declared
+        // and missing, after 300,000 that are there.
+        let buf = crafted(300_001, 300_000, 0, 0);
+        let (out, held) = decoding(&buf);
+        assert!(out.is_none());
+        assert!(held < 1024, "decoding a refused snapshot held {held} bytes");
+        // Long keys, the last entry cut in its key.
+        let mut buf = crafted(1_001, 1_001, 4096, 0);
+        let cut = buf.len() - 4 - 14 - 2048;
+        buf.truncate(cut);
+        let crc = crc32c(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+        let (out, held) = decoding(&buf);
+        assert!(out.is_none());
+        assert!(held < 1024, "decoding a refused snapshot held {held} bytes");
+    }
+
+    #[test]
+    fn a_snapshot_with_bytes_after_its_last_entry_is_refused_as_stats_refuses_it() {
+        let buf = crafted(10, 10, 5, 3);
+        assert!(decode(&buf).is_none(), "decode accepted what stats refuses");
+        let ok = crafted(10, 10, 5, 0);
+        let s = decode(&ok).expect("a whole snapshot");
+        assert_eq!(s.entries.len(), 10);
+        assert_eq!(s.entries.capacity(), 10, "allocated past what it holds");
+    }
 
     #[test]
     fn audit_snapshot_failure_does_not_reach_an_unrelated_writer() {

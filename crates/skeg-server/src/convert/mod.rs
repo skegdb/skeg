@@ -222,6 +222,20 @@ impl SourceLocks {
         Ok((path, shared))
     }
 
+    /// Shard `id` held open beneath the source's root - no link on the way -
+    /// with a handle on the lock held on it, proven to be the lock found
+    /// beneath that very directory; and its path, for messages only.
+    pub(crate) fn shard_dir(&self, id: usize) -> io::Result<(Dir, skeg_platform::DirLock, PathBuf)> {
+        let (_, lock) = self
+            .shards
+            .iter()
+            .find(|(s, _)| *s == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("shard-{id} is not held")))?;
+        let dir = self.root.subdir(std::ffi::OsStr::new(&format!("shard-{id}")))?;
+        let shared = lock.shared_beneath(&dir)?;
+        Ok((dir, shared, self.named.join(format!("shard-{id}"))))
+    }
+
     /// Open the regular file at `rel`, a plain path beneath the source's
     /// root, for reading.
     ///

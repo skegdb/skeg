@@ -3,9 +3,16 @@
 //!
 //! Memory, in the order it is taken:
 //!
+//! The shard is read beneath the directory the source's locks hold: the
+//! measure and the open alike, every file opened relative to it, no link
+//! on the way, a regular file or an error - a name repointed after the
+//! locks were taken is never followed, a FIFO never waited on.
+//!
 //! 0. **Measuring** the open reads what recovery will read, a window at a
-//!    time: the window is charged first. A record larger than the scan's
-//!    chunk grows it past that charge - declared, not covered.
+//!    time. What it keeps - the segments' ids, counted before they are
+//!    listed; the ids the snapshot names; the window, and a wider record's
+//!    from the size its header gives, decodable or not - is charged before
+//!    it is allocated, or the open is refused there.
 //! 1. **Before the open**, the open's whole cost is charged: the key index
 //!    as it will stand ([`key_index_bytes`] of the keys and key bytes the
 //!    files can hold), and what recovery holds beside it while it runs - the
@@ -19,7 +26,9 @@
 //! 3. **Each value** is charged before it is read, at twice its record's
 //!    size - the record the read takes and the value decoded from it - and
 //!    the charge is narrowed to the value once it is in hand; it goes with
-//!    the value to whoever writes it.
+//!    the value to whoever writes it. The read is made on the caller's
+//!    thread: one handed to the runtime's blocking pool leaves its task, and
+//!    the pool's thread, for the runtime to free after it has returned.
 //!
 //! One shard at a time: the caller drops one before it opens the next.
 //!
@@ -39,6 +48,12 @@ use super::SourceLocks;
 use super::budget::{Budget, Charge, key_index_bytes};
 use super::source072::stream::StreamError;
 
+/// What measuring a shard holds before its scan's window: the shard's
+/// directory, path and lock handle.
+// ponytail: an allowance, measured at 256 bytes; the allocator check over
+// the open fails if it is outgrown.
+const MEASURING_FIXED: u64 = 4 << 10;
+
 /// What an open of `bound` leaves held - the key index and the store's own
 /// structures - and the most the open holds while it runs; `None` on
 /// overflow.
@@ -49,6 +64,10 @@ pub(crate) fn open_bytes(bound: &OpenBound) -> Option<(u64, u64)> {
 }
 
 /// An open source shard's value log and the credit its index holds.
+///
+/// Dropped store first, credit after - the fields' order - on every path,
+/// an error's included. Opened read-only, the store runs no committer and
+/// registers with none: nothing of it outlives its drop.
 pub(crate) struct SourceKv {
     vlog: VLog,
     _index: Charge,
@@ -63,34 +82,39 @@ impl SourceKv {
     pub(crate) async fn open(locks: &SourceLocks, shard: usize, budget: &Budget) -> Result<Self, StreamError> {
         // The measurement's window covers the path and the lock taken for
         // it too; the open's charge is taken before it is let go.
-        let measuring = budget.charge("measuring a source shard", skeg_core::segment::SCAN_WINDOW as u64).map_err(StreamError::Refused)?;
-        let (path, lock) = locks.shard_held(shard)?;
-        let bound = skeg_core::vlog::open_bound(&path)?;
+        let mut measuring = budget.charge("measuring a source shard", MEASURING_FIXED).map_err(StreamError::Refused)?;
+        // The shard as held - its directory open beneath the source's root,
+        // the lock proven to be the one found beneath it - and every file of
+        // the measure and the open read beneath that directory.
+        let (dir, lock, path) = locks.shard_dir(shard)?;
+        // What the measure keeps - the segments' ids, the ids the snapshot
+        // names, its scan's window, a wider record's from the size its header
+        // gives - charged before it is allocated, or the measure stops there.
+        let mut refused = None;
+        let measured = skeg_core::vlog::open_bound_within(skeg_core::vlog::Root::Dir(&dir), &mut |total| {
+            match measuring.resize(total.saturating_add(MEASURING_FIXED)) {
+                Ok(()) => std::ops::ControlFlow::Continue(()),
+                Err(r) => {
+                    refused = Some(r);
+                    std::ops::ControlFlow::Break(())
+                }
+            }
+        });
+        let bound = match (measured, refused) {
+            (Ok(b), _) => b,
+            (Err(_), Some(r)) => return Err(StreamError::Refused(r)),
+            (Err(e), None) => return Err(StreamError::Io(e)),
+        };
         let (index, opening) = match open_bytes(&bound) {
             Some(b) => b,
             None => return Err(StreamError::Refused(super::budget::Refusal::Overflow { what: "a source shard's key index".to_owned() })),
         };
         let mut charge = budget.charge("a source shard's key index and its recovery", opening).map_err(StreamError::Refused)?;
         drop(measuring);
-        let vlog = VLog::open_read_only_held(&path, lock).await.map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
+        let vlog = VLog::open_read_only_beneath(&dir, &path, lock).await.map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
         vlog.set_cache_budget(1);
         charge.resize(index).map_err(StreamError::Refused)?;
         Ok(Self { vlog, _index: charge, bound })
-    }
-
-    /// Let the store go, then its credit. Its group committer is a task of
-    /// its own that ends once it next runs and finds the store gone: the
-    /// runtime is given that turn before the credit is released.
-    // ponytail: a yield, not a join - on a runtime of several threads the
-    // task's cell (about 200 bytes) can outlive the release; a close on the
-    // store that awaits its committer is the fix.
-    pub(crate) async fn close(self) {
-        let Self { vlog, _index: charge, .. } = self;
-        drop(vlog);
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-        drop(charge);
     }
 
     /// The value at `key`, with the credit that covers it; `None` when the
@@ -98,10 +122,13 @@ impl SourceKv {
     ///
     /// # Errors
     /// The budget refusing the read; an I/O error or a damaged record.
-    pub(crate) async fn value(&self, key: &[u8], budget: &Budget) -> Result<Option<(Bytes, Charge)>, StreamError> {
+    pub(crate) fn value(&self, key: &[u8], budget: &Budget) -> Result<Option<(Bytes, Charge)>, StreamError> {
         let Some(size) = self.vlog.record_size(key) else { return Ok(None) };
         let mut charge = budget.charge("a source value in flight", u64::from(size) * 2).map_err(StreamError::Refused)?;
-        let value = match self.vlog.get_bounded(key, size).await.map_err(|e| io::Error::other(e.to_string()))? {
+        // Read here, on the caller's thread: a read handed to the runtime
+        // leaves its task to be freed by the runtime after it has returned,
+        // past the credit that covered it.
+        let value = match self.vlog.get_bounded_sync(key, size).map_err(|e| io::Error::other(e.to_string()))? {
             BoundedGet::Found(v) => v,
             BoundedGet::Missing => return Ok(None),
             BoundedGet::Oversize { record_bytes } => {

@@ -7,7 +7,7 @@
 //! Every check [`read_vectors`] and [`read_index`] make is made, in their
 //! order; those on a segment's or a log's content as each is streamed.
 
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use super::stream::{StreamError, log_facts, segment_facts};

@@ -261,7 +261,7 @@ fn verify_segment(dir: &Path, id: u16) -> io::Result<SegmentReport> {
             Finding::DamageBeforeData { at: records_end, stop }
         }),
         ScanStop::IncompleteHeader | ScanStop::IncompleteRecord => Some(Finding::IncompleteTail { at: records_end, stop }),
-        ScanStop::Caller => unreachable!("the scan above never stops itself"),
+        ScanStop::Caller | ScanStop::WindowRefused { .. } => unreachable!("the scan above never stops itself"),
     };
     let finding = finding.or((batch_end < records_end).then_some(Finding::IncompleteBatch { batch_start: batch_end, records_end }));
     Ok(SegmentReport {

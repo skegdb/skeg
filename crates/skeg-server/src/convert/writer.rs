@@ -109,9 +109,15 @@ pub(crate) struct WriterStats {
     pub payloads: AtomicU64,
     pub payload_bytes: AtomicU64,
     pub vector_bytes: AtomicU64,
-    /// Credit the writes held, now and at most.
-    pub credit: AtomicU64,
-    pub credit_peak: AtomicU64,
+    /// Credit the writer itself owns - rows, payloads and tombstones in
+    /// the producer, the channel or the consumer - now and at most. Kept by
+    /// the charges' own lifetimes ([`Tracked`]): an error or a cancellation
+    /// that drops a charge takes it off here too.
+    pub writer_credit: AtomicU64,
+    pub writer_credit_peak: AtomicU64,
+    /// Credit handed to the shards with their writes, in total: from then
+    /// on it is the shard's, released when the shard is done.
+    pub credit_to_shards: AtomicU64,
     /// Time the producer waited for a place in the channel, and the
     /// consumer for something to take, in microseconds.
     pub producer_wait_us: AtomicU64,
@@ -121,18 +127,57 @@ pub(crate) struct WriterStats {
 
 impl WriterStats {
     fn hold(&self, bytes: u64) {
-        let now = self.credit.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        self.credit_peak.fetch_max(now, Ordering::AcqRel);
+        let now = self.writer_credit.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.writer_credit_peak.fetch_max(now, Ordering::AcqRel);
     }
 
     fn release(&self, bytes: u64) {
-        self.credit.fetch_sub(bytes, Ordering::AcqRel);
+        self.writer_credit.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+/// A charge the writer owns, counted in [`WriterStats::writer_credit`] for
+/// exactly as long as it lives: until it is handed to a shard, or dropped.
+struct Tracked<'s> {
+    charge: Option<Charge>,
+    stats: &'s WriterStats,
+}
+
+impl<'s> Tracked<'s> {
+    fn new(charge: Charge, stats: &'s WriterStats) -> Self {
+        stats.hold(charge.bytes());
+        Self { charge: Some(charge), stats }
+    }
+
+    fn absorb(&mut self, other: Charge) {
+        self.stats.hold(other.bytes());
+        self.charge.as_mut().expect("held until handed over").absorb(other);
+    }
+
+    fn bytes(&self) -> u64 {
+        self.charge.as_ref().map_or(0, Charge::bytes)
+    }
+
+    /// The credit, for the shard that takes the write with it.
+    fn hand_over(mut self) -> crate::memory::MemoryReservation {
+        let charge = self.charge.take().expect("held until handed over");
+        self.stats.release(charge.bytes());
+        self.stats.credit_to_shards.fetch_add(charge.bytes(), Ordering::Relaxed);
+        charge.into_reservation()
+    }
+}
+
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = &self.charge {
+            self.stats.release(c.bytes());
+        }
     }
 }
 
 /// What the producer hands the consumer.
-enum Item {
-    Row { id: u64, version: Option<u64>, vector: Vec<f32>, charge: Charge, payload: Option<Vec<u8>> },
+enum Item<'s> {
+    Row { id: u64, version: Option<u64>, vector: Vec<f32>, charge: Tracked<'s>, payload: Option<Vec<u8>> },
     Tombstone { id: u64, version: u64 },
 }
 
@@ -159,7 +204,7 @@ pub(crate) async fn write_vectors(
         for ix in plan.indexes.iter().filter(|ix| ix.shard == shard && !routed.contains(&ix.name)) {
             write_index(s, locks, ix, &kv, budget, scratch, stats).await?;
         }
-        kv.close().await;
+        drop(kv);
     }
     Ok(())
 }
@@ -177,7 +222,7 @@ async fn write_index(
 ) -> Result<(), WriteError> {
     let tenant = super::copy::index_tenant(&ix.name).map_err(io::Error::other)?;
     let dim = usize::try_from(ix.dim).map_err(io::Error::other)?;
-    let (tx, rx) = tokio::sync::mpsc::channel::<Item>(IN_FLIGHT);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Item<'_>>(IN_FLIGHT);
     let handle = tokio::runtime::Handle::current();
     tokio::task::block_in_place(|| {
         std::thread::scope(|scope| {
@@ -192,20 +237,20 @@ async fn write_index(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn produce(
+fn produce<'s>(
     locks: &SourceLocks,
     ix: &IndexPlan,
     tenant: u128,
     dim: usize,
     budget: &Budget,
     scratch: &Path,
-    stats: &WriterStats,
-    tx: tokio::sync::mpsc::Sender<Item>,
+    stats: &'s WriterStats,
+    tx: tokio::sync::mpsc::Sender<Item<'s>>,
 ) -> Result<(), WriteError> {
     let mut files = VectorFiles::new(locks, ix);
     let mut defects = Vec::new();
     let closed = || StreamError::Io(io::Error::other("the writer stopped taking rows"));
-    let send = |item: Item| -> Result<(), StreamError> {
+    let send = |item: Item<'s>| -> Result<(), StreamError> {
         let t = std::time::Instant::now();
         let r = tx.blocking_send(item).map_err(|_| closed());
         stats.producer_wait_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -233,8 +278,7 @@ fn produce(
             Decided::Legacy(None) | Decided::Versioned(_) => return Ok(()),
         };
         // Charged before the vector and the payload's key exist.
-        let charge = budget.charge_size("a converted row in flight", row_bytes).map_err(StreamError::Refused)?;
-        stats.hold(charge.bytes());
+        let charge = Tracked::new(budget.charge_size("a converted row in flight", row_bytes).map_err(StreamError::Refused)?, stats);
         let payload = look.then(|| match version {
             None => payload_key(tenant, &ix.name, id),
             Some(v) => payload_blob_key(tenant, IndexGeneration::new(ix.generation), &ix.name, id, v),
@@ -262,7 +306,7 @@ async fn consume(
     kv: &SourceKv,
     budget: &Budget,
     stats: &WriterStats,
-    rx: tokio::sync::mpsc::Receiver<Item>,
+    rx: tokio::sync::mpsc::Receiver<Item<'_>>,
 ) -> Result<(), WriteError> {
     let name = ix.name.as_str();
     let cap = budget.cap();
@@ -278,7 +322,7 @@ async fn consume(
                 Item::Row { id, version, vector, mut charge, payload } => {
                     let blob = match payload {
                         None => None,
-                        Some(key) => match kv.value(&key, budget).await? {
+                        Some(key) => match kv.value(&key, budget)? {
                             None => None,
                             Some((value, value_charge)) => {
                                 // The rest of the write's share for a payload: its
@@ -288,7 +332,6 @@ async fn consume(
                                 let without = row_write_bytes(name, dim, None);
                                 let more = with.zip(without).and_then(|(w, o)| w.checked_sub(o)?.checked_sub(value.len() as u64));
                                 let extra = budget.charge_size("a converted payload in flight", more)?;
-                                stats.hold(value_charge.bytes() + extra.bytes());
                                 charge.absorb(value_charge);
                                 charge.absorb(extra);
                                 stats.payloads.fetch_add(1, Ordering::Relaxed);
@@ -297,15 +340,13 @@ async fn consume(
                             }
                         },
                     };
-                    let held = charge.bytes();
-                    let r = s.vset_converted(name, id, vector, tenant, version, blob, charge.into_reservation()).await;
-                    stats.release(held);
+                    let r = s.vset_converted(name, id, vector, tenant, version, blob, charge.hand_over()).await;
                     r.map_err(|e| shard_error(&format!("writing rows of {name}"), e, cap))?;
                     stats.rows.fetch_add(1, Ordering::Relaxed);
                 }
                 Item::Tombstone { id, version } => {
-                    let charge = budget.charge_size("a converted tombstone in flight", tombstone_write_bytes(name))?;
-                    s.vdel_converted(name, id, tenant, version, charge.into_reservation())
+                    let charge = Tracked::new(budget.charge_size("a converted tombstone in flight", tombstone_write_bytes(name))?, stats);
+                    s.vdel_converted(name, id, tenant, version, charge.hand_over())
                         .await
                         .map_err(|e| shard_error(&format!("writing tombstones of {name}"), e, cap))?;
                     stats.tombstones.fetch_add(1, Ordering::Relaxed);

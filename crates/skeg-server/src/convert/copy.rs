@@ -637,8 +637,9 @@ pub(crate) async fn write(
                 ("payloads", &stats.payloads),
                 ("payload_bytes", &stats.payload_bytes),
                 ("vector_bytes", &stats.vector_bytes),
-                ("credit_peak", &stats.credit_peak),
-                ("credit_left", &stats.credit),
+                ("writer_credit_peak", &stats.writer_credit_peak),
+                ("writer_credit_left", &stats.writer_credit),
+                ("credit_to_shards", &stats.credit_to_shards),
                 ("producer_wait_us", &stats.producer_wait_us),
                 ("consumer_wait_us", &stats.consumer_wait_us),
             ] {

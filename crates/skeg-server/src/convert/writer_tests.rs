@@ -87,11 +87,12 @@ async fn a_source_shard_whose_index_does_not_fit_is_refused_before_it_is_opened(
     let d = unpack("store-0.7.2-history.tgz");
     let locks = crate::convert::lock_source(&d.path().join("data")).unwrap();
     let shard = locks.shards()[0];
-    let (path, _) = locks.shard_held(shard).unwrap();
-    let (_, opening) = super::super::source_kv::shard_open_bytes(&path).unwrap().unwrap();
-    // The open's charge is taken while the measurement's window is still
-    // held: one byte short of both, then exactly both.
-    let opening = opening + skeg_core::segment::SCAN_WINDOW as u64;
+    // The most the open ever charges, measured on a budget with room: the
+    // open's charge is taken while the measure's is still held.
+    let roomy = Budget::new(1 << 30).unwrap();
+    drop(super::super::source_kv::SourceKv::open(&locks, shard, &roomy).await.map_err(|_| "refused").unwrap());
+    let opening = roomy.peak();
+    // One byte short of it, then exactly it.
     let short = Budget::new(opening - 1).unwrap();
     match super::super::source_kv::SourceKv::open(&locks, shard, &short).await {
         Err(StreamError::Refused(r)) => assert!(r.to_string().contains("source shard"), "{r}"),
@@ -127,20 +128,127 @@ fn opening_a_source_shard_and_reading_it_stays_inside_its_charge() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("KV-WATCH ").map(|(_, m)| m)).collect();
         assert!(!seen.is_empty(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-        // The store's group committer is a task that ends after the store is
-        // let go and the runtime next runs it; its cell can outlive the
-        // credit by a few dozen bytes (see `SourceKv::close`). Bounded here,
-        // and every value shown; zero waits for a close that joins it.
         for line in seen {
-            let deficit: i64 = line.split(' ').find_map(|f| f.strip_prefix("deficit=")).unwrap().parse().unwrap();
-            assert!(deficit <= 4096, "{line}");
+            assert!(line.contains(" deficit=0 "), "{line}");
+            let field = |k: &str| -> i64 { line.split(' ').find_map(|f| f.strip_prefix(k)).unwrap().parse().unwrap() };
+            assert!(field("heap_peak=") <= field("credit_peak="), "the heap's peak past the credit's: {line}");
         }
         return;
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    for tgz in ["store-0.7.2.tgz", "store-0.7.2-history.tgz", "store-0.7.2-tenants.tgz"] {
+    let scenarios = [
+        "store-0.7.2.tgz",
+        "store-0.7.2-history.tgz",
+        "store-0.7.2-tenants.tgz",
+        "poisoned",
+        "large",
+        "large-crc",
+        "large-kind",
+        "large-cut",
+        "large-crc-after-snapshot",
+        "many-segments",
+        "many-named",
+        "long-path",
+    ];
+    for tgz in scenarios {
+        let scenario = tgz;
+        let poisoned = tgz == "poisoned";
+        let large = tgz.starts_with("large");
+        let tgz = if tgz.ends_with(".tgz") { tgz } else { "store-0.7.2.tgz" };
         let d = unpack(tgz);
-        let locks = crate::convert::lock_source(&d.path().join("data")).unwrap();
+        let mut data = d.path().join("data");
+        let shard0 = data.join("shard-0");
+        if scenario == "large-crc-after-snapshot" {
+            rt.block_on(async {
+                let v = skeg_core::vlog::VLog::open(&shard0).await.unwrap();
+                v.write_snapshot().await.unwrap();
+            });
+        }
+        if large {
+            // A record three times the scan's chunk: its window is charged
+            // before the measure and the open grow for it - and, damaged,
+            // before it is found not to decode.
+            rt.block_on(async {
+                let v = skeg_core::vlog::VLog::open(&shard0).await.unwrap();
+                v.set(b"a-large-record", &vec![5u8; 3 << 20], skeg_core::Durability::Kernel).await.unwrap();
+                v.flush().await.unwrap();
+            });
+            let seg = shard0.join("0000000000.seg");
+            let bytes = std::fs::read(&seg).unwrap();
+            let key = bytes.windows(14).position(|w| w == b"a-large-record").unwrap();
+            let at = (key - 21) as u64;
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+            // The segment ends a little past the record, as a crash leaves it:
+            // what follows a damaged record is read to tell zeros from data.
+            let end = at + skeg_core::record::padded_record_size(14, 3 << 20) as u64 + 4096;
+            match scenario {
+                "large-crc" | "large-crc-after-snapshot" => {
+                    f.write_all_at(&[0xAA], at + 21 + 14 + 1000).unwrap();
+                    f.set_len(end).unwrap();
+                }
+                "large-kind" => {
+                    f.write_all_at(&[0x7F], at + 20).unwrap();
+                    f.set_len(end).unwrap();
+                }
+                "large-cut" => f.set_len(at + (2 << 20)).unwrap(),
+                _ => {}
+            }
+        }
+        if scenario == "many-segments" || scenario == "many-named" {
+            // Thousands of segments, empty: the measure lists them all.
+            for id in 1..=4096u32 {
+                std::fs::write(shard0.join(format!("{id:010}.seg")), b"").unwrap();
+            }
+        }
+        if scenario == "many-named" {
+            // A snapshot naming every one of them.
+            let mut b = Vec::new();
+            b.extend_from_slice(&0x534B_5350u32.to_le_bytes());
+            b.push(2);
+            b.extend_from_slice(&4096u16.to_le_bytes());
+            b.extend_from_slice(&[0u8; 8 + 8]);
+            b.extend_from_slice(&4096u32.to_le_bytes());
+            for id in 1..=4096u16 {
+                let key = format!("named-{id}");
+                b.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                b.extend_from_slice(key.as_bytes());
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&id.to_le_bytes());
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&128u32.to_le_bytes());
+            }
+            let crc = crc32c::crc32c(&b);
+            b.extend_from_slice(&crc.to_le_bytes());
+            std::fs::write(shard0.join("index.snapshot"), b).unwrap();
+        }
+        if scenario == "long-path" {
+            let mut deep = d.path().to_path_buf();
+            for i in 0..7 {
+                deep = deep.join(format!("{i}-{}", "p".repeat(100)));
+            }
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::rename(&data, deep.join("data")).unwrap();
+            data = deep.join("data");
+        }
+        if poisoned {
+            // A snapshot the checksum vouches for and the structure does not:
+            // 300,001 entries declared, 300,000 there. Refused - and what
+            // reading it costs has to be inside the open's charge.
+            let mut b = Vec::new();
+            b.extend_from_slice(&0x534B_5350u32.to_le_bytes());
+            b.push(2);
+            b.extend_from_slice(&[0u8; 2 + 8 + 8]);
+            b.extend_from_slice(&300_001u32.to_le_bytes());
+            for _ in 0..300_000 {
+                b.extend_from_slice(&[0u8; 4 + 14]);
+            }
+            let crc = crc32c::crc32c(&b);
+            b.extend_from_slice(&crc.to_le_bytes());
+            std::fs::write(shard0.join("index.snapshot"), b).unwrap();
+        }
+        let read_values = scenario != "many-named";
+        let locks = crate::convert::lock_source(&data).unwrap();
         for shard in locks.shards() {
             let (path, lock) = locks.shard_held(shard).unwrap();
             // The keys, from a read of the shard outside the watch.
@@ -151,20 +259,31 @@ fn opening_a_source_shard_and_reading_it_stays_inside_its_charge() {
             let budget = Budget::new(1 << 30).unwrap();
             let governor = budget.governor();
             // Armed inside the runtime: entering it allocates its own.
-            let (read, seen) = rt.block_on(async {
+            let (read, (seen, heap_peak)) = rt.block_on(async {
                 let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+                // The heap's peak, by the allocator's own process counters - a
+                // second measure beside the watch's margin.
+                let heap_before = crate::counting_allocator::process_live_bytes();
+                crate::counting_allocator::process_reset_peak();
                 let kv = super::super::source_kv::SourceKv::open(&locks, shard, &budget).await.map_err(|_| "open").unwrap();
                 let mut n = 0u64;
-                for k in &keys {
-                    if let Some((v, charge)) = kv.value(k, &budget).await.map_err(|_| "read").unwrap() {
+                for k in keys.iter().filter(|_| read_values) {
+                    if let Some((v, charge)) = kv.value(k, &budget).map_err(|_| "read").unwrap() {
                         n += v.len() as u64;
                         drop((v, charge));
                     }
                 }
-                kv.close().await;
-                (n, watch.finish())
+                drop(kv);
+                let heap_peak = crate::counting_allocator::process_peak_bytes() - heap_before;
+                (n, (watch.finish(), heap_peak))
             });
-            println!("KV-WATCH {tgz} shard-{shard} deficit={} unwatched={} credit={} bytes={read}", seen.deficit, seen.unwatched, seen.credit);
+            println!(
+                "KV-WATCH {scenario} shard-{shard} deficit={} unwatched={} credit={} bytes={read} heap_peak={heap_peak} credit_peak={}",
+                seen.deficit,
+                seen.unwatched,
+                seen.credit,
+                budget.peak()
+            );
         }
     }
 }
@@ -215,4 +334,202 @@ fn an_engine_refusal_of_memory_stays_a_refusal() {
         WriteError::Io(_) => {}
         other => panic!("an unavailable shard is not a refusal: {other:?}"),
     }
+}
+
+/// `SourceKv::open` of shard `shard` on a thread of its own: its outcome,
+/// or `None` if it has not returned within five seconds - an open that
+/// waits on a FIFO. Such a thread is left behind, holding its locks.
+fn open_in_time(data: &Path, shard: usize, before: impl FnOnce(&Path)) -> Option<Result<(), String>> {
+    let locks = crate::convert::lock_source(data).unwrap();
+    // The locks are taken; only now is the shard tampered with.
+    before(&data.join(format!("shard-{shard}")));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let budget = Budget::new(1 << 30).unwrap();
+        let r = rt.block_on(super::super::source_kv::SourceKv::open(&locks, shard, &budget));
+        let _ = tx.send(r.map(|_| ()).map_err(|e| match e {
+            StreamError::Io(e) => e.to_string(),
+            StreamError::Refused(r) => r.to_string(),
+        }));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+}
+
+fn mkfifo(path: &Path) {
+    assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+}
+
+/// The source's KV, entered after the locks are taken, through names that
+/// no longer are what the locks hold: a FIFO is refused at once, a link is
+/// not followed, a shard directory put in place of the held one is not the
+/// held one. The source the locks hold stays as it was.
+#[test]
+fn a_source_shard_changed_after_its_locks_are_taken_is_refused_never_followed_or_waited_on() {
+    type Tamper = fn(&Path);
+    let cases: [(&str, Tamper, &str); 4] = [
+        ("the snapshot replaced with a FIFO", |shard| {
+            std::fs::remove_file(shard.join("index.snapshot")).unwrap();
+            mkfifo(&shard.join("index.snapshot"));
+        }, "not a regular file"),
+        ("the snapshot replaced with a link to a snapshot elsewhere", |shard| {
+            let elsewhere = shard.parent().unwrap().parent().unwrap().join("elsewhere.snapshot");
+            std::fs::rename(shard.join("index.snapshot"), &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, shard.join("index.snapshot")).unwrap();
+        }, ""),
+        ("a segment replaced with a FIFO", |shard| {
+            std::fs::remove_file(shard.join("0000000000.seg")).unwrap();
+            mkfifo(&shard.join("0000000000.seg"));
+        }, "regular file"),
+        ("the shard directory replaced by another", |shard| {
+            let held = shard.with_file_name("shard-held");
+            std::fs::rename(shard, &held).unwrap();
+            // Another store under the same name: the same files, its own lock.
+            std::fs::create_dir(shard).unwrap();
+            for e in std::fs::read_dir(&held).unwrap() {
+                let e = e.unwrap();
+                if e.file_type().unwrap().is_file() && e.file_name() != skeg_platform::LOCK_FILE {
+                    std::fs::copy(e.path(), shard.join(e.file_name())).unwrap();
+                }
+            }
+            std::fs::write(shard.join(skeg_platform::LOCK_FILE), b"").unwrap();
+        }, "not the lock"),
+    ];
+    let mut wrong = Vec::new();
+    for (what, tamper, says) in cases {
+        let d = unpack("store-0.7.2.tgz");
+        let data = d.path().join("data");
+        // A snapshot to repoint, written before the locks are taken.
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let v = skeg_core::vlog::VLog::open(&data.join("shard-0")).await.unwrap();
+            v.write_snapshot().await.unwrap();
+        });
+        assert!(data.join("shard-0").join("index.snapshot").exists(), "{what}: no snapshot to repoint");
+        match open_in_time(&data, 0, tamper) {
+            None => wrong.push(format!("{what}: the open waited")),
+            Some(Ok(())) => wrong.push(format!("{what}: opened")),
+            Some(Err(e)) if !e.contains(says) => wrong.push(format!("{what}: {e}")),
+            Some(Err(_)) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A writer stopped by a refusal part way through owns no credit when it
+/// returns - its counter, kept by the charges' lifetimes, says 0 - and the
+/// run's budget is back to nothing once the destination is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
+    let d = unpack("store-0.7.2.tgz");
+    let data = d.path().join("data");
+    let locks = crate::convert::lock_source(&data).unwrap();
+    let out = tempfile::TempDir::new().unwrap();
+    let dest = out.path().join("converted");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+    // Room for the largest shard's KV open and its measure, a few rows, and
+    // not the engine's first promise: the writer is refused after it began.
+    // Room for the largest shard's KV open and its measure, then, beside the
+    // open shard's index, the replay's sort and windows and a few rows - not
+    // the engine's first promise of a chunk: refused after rows were taken.
+    let (mut opening, mut held) = (0, 0);
+    for shard in locks.shards() {
+        let roomy = Budget::new(1 << 30).unwrap();
+        let kv = super::super::source_kv::SourceKv::open(&locks, shard, &roomy).await.map_err(|_| "refused").unwrap();
+        held = held.max(roomy.reserved());
+        drop(kv);
+        opening = opening.max(roomy.peak());
+    }
+    let replay = REPLAY.sort + 2 * REPLAY.window as u64 + (64 << 10);
+    let cap = opening.max(held + replay + (16 << 10) * 4);
+    let budget = Budget::new(cap).unwrap();
+    let plan = {
+        let scratch = Budget::new(64 << 20).unwrap();
+        super::super::source072::plan::plan_vectors(&locks, &scratch).unwrap()
+    };
+    let s = ShardSet::open_for_conversion(&dest, locks.shards().len(), false, budget.governor()).unwrap();
+    let mut created = std::collections::BTreeSet::new();
+    for ix in &plan.indexes {
+        if created.insert(ix.name.clone()) {
+            s.vindex_create_scoped(&ix.name, ix.dim, ix.kind.unwrap_or(4), 1).await.unwrap();
+        }
+    }
+    let stats = WriterStats::default();
+    let r = write_vectors(&s, &locks, &plan, &std::collections::BTreeSet::new(), &budget, out.path(), &stats).await;
+    assert!(matches!(r, Err(WriteError::Refused(_))), "not refused part way: {r:?}");
+    use std::sync::atomic::Ordering::Relaxed;
+    assert!(stats.writer_credit_peak.load(Relaxed) > 0, "the writer never held a row: it proves nothing");
+    assert_eq!(stats.writer_credit.load(Relaxed), 0, "the counter kept credit no charge holds");
+    s.shutdown().await.unwrap();
+    assert_eq!(budget.reserved(), 0, "credit outlived the writer and the destination");
+
+    // The other side: the destination fails a write while rows wait in the
+    // channel and others are in flight - the consumer stops, and what it and
+    // the channel held is dropped, not handed over.
+    let out = tempfile::TempDir::new().unwrap();
+    let dest = out.path().join("converted");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+    let budget = Budget::new(1 << 30).unwrap();
+    let s = ShardSet::open_for_conversion(&dest, locks.shards().len(), false, budget.governor()).unwrap();
+    let mut created = std::collections::BTreeSet::new();
+    for ix in &plan.indexes {
+        if created.insert(ix.name.clone()) {
+            s.vindex_create_scoped(&ix.name, ix.dim, ix.kind.unwrap_or(4), 1).await.unwrap();
+        }
+    }
+    let name = plan.indexes[0].name.clone();
+    crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::VectorCommit, &name);
+    let stats = WriterStats::default();
+    let r = write_vectors(&s, &locks, &plan, &std::collections::BTreeSet::new(), &budget, out.path(), &stats).await;
+    crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::VectorCommit, &name);
+    assert!(matches!(r, Err(WriteError::Io(_))), "the failed write did not stop the writer: {r:?}");
+    assert!(stats.writer_credit_peak.load(Relaxed) > 0);
+    assert_eq!(stats.writer_credit.load(Relaxed), 0, "the counter kept credit the dropped charges no longer hold");
+    s.shutdown().await.unwrap();
+    assert_eq!(budget.reserved(), 0, "credit outlived the writer and the destination");
+}
+
+/// The writer's counter follows its charges: up when one is taken or grown,
+/// down when one is handed to a shard - counted there instead - or dropped.
+#[test]
+fn the_writer_counter_follows_its_charges_through_hand_over_and_drop() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let budget = Budget::new(1 << 20).unwrap();
+    let stats = WriterStats::default();
+    let mut a = Tracked::new(budget.charge("a", 100).unwrap(), &stats);
+    a.absorb(budget.charge("b", 50).unwrap());
+    let c = Tracked::new(budget.charge("c", 30).unwrap(), &stats);
+    assert_eq!(stats.writer_credit.load(Relaxed), 180);
+    let handed = a.hand_over();
+    assert_eq!((stats.writer_credit.load(Relaxed), stats.credit_to_shards.load(Relaxed)), (30, 150));
+    drop(c);
+    assert_eq!(stats.writer_credit.load(Relaxed), 0, "a dropped charge stayed counted");
+    assert_eq!(stats.writer_credit_peak.load(Relaxed), 180);
+    assert_eq!(budget.reserved(), 150, "the handed credit is the shard's now");
+    drop(handed);
+    assert_eq!(budget.reserved(), 0);
+}
+
+
+/// A record past the scan's chunk whose window the budget cannot hold: the
+/// open is RESOURCES, refused when the record's header gave its size, not
+/// after the window was allocated.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_whose_scan_window_does_not_fit_refuses_the_open_before_it_is_read() {
+    let d = unpack("store-0.7.2.tgz");
+    let shard = d.path().join("data/shard-0");
+    {
+        let v = skeg_core::vlog::VLog::open(&shard).await.unwrap();
+        v.set(b"a-large-record", &vec![5u8; 3 << 20], skeg_core::Durability::Kernel).await.unwrap();
+        v.flush().await.unwrap();
+    }
+    let locks = crate::convert::lock_source(&d.path().join("data")).unwrap();
+    let budget = Budget::new(2 << 20).unwrap();
+    match super::super::source_kv::SourceKv::open(&locks, 0, &budget).await {
+        Err(StreamError::Refused(r)) => assert!(r.to_string().contains("measuring"), "{r}"),
+        Err(StreamError::Io(e)) => panic!("an I/O error, not a refusal: {e}"),
+        Ok(_) => panic!("opened past its budget"),
+    }
+    assert_eq!(budget.reserved(), 0);
 }
