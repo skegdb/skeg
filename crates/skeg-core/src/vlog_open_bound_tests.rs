@@ -127,3 +127,135 @@ async fn a_record_past_the_chunk_is_asked_for_before_its_window_is_allocated() {
         }
     }
 }
+
+/// The tail check reads its range through a buffer no wider than the range -
+/// nothing for an empty one - and still reads all of it: a byte far into a
+/// preallocated tail is found.
+#[test]
+fn the_zero_check_holds_no_more_than_the_range_it_reads() {
+    use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+    let d = tempfile::TempDir::new().unwrap();
+    let path = d.path().join("tail");
+    let mut bytes = vec![0u8; 3 << 20];
+    std::fs::write(&path, &bytes).unwrap();
+    let pf = PlatformFile::open_read_only(&path).unwrap();
+    for (from, to) in [(0u64, 0u64), (3000, 3000), (0, 100), (1000, 3000), (0, 3 << 20)] {
+        let before = live_bytes();
+        reset_peak();
+        assert!(crate::verify::zeros(&pf, from, to).unwrap(), "[{from}, {to})");
+        let held = (peak_bytes() - before) as u64;
+        assert!(held <= (to - from).min(crate::segment::ZERO_CHECK as u64), "[{from}, {to}): {held} B held");
+    }
+    bytes[(5 << 19) + 3] = 1;
+    std::fs::write(&path, &bytes).unwrap();
+    let pf = PlatformFile::open_read_only(&path).unwrap();
+    assert!(!crate::verify::zeros(&pf, 0, 3 << 20).unwrap(), "a byte past the first window was skipped");
+}
+
+/// A scan's window is no wider than what is left of the file: nothing asked
+/// and nothing held for an empty one, the file for a short one.
+#[test]
+fn a_scan_window_is_no_wider_than_what_is_left_of_the_file() {
+    use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+    use crate::record::{RecordKind, encode_record};
+    use std::ops::ControlFlow;
+    let d = tempfile::TempDir::new().unwrap();
+    let one = encode_record(b"k", b"value", RecordKind::Scalar, 7);
+    for (name, content) in [("empty", Vec::new()), ("one", one.clone())] {
+        let path = d.path().join(name);
+        std::fs::write(&path, &content).unwrap();
+        let pf = PlatformFile::open_read_only(&path).unwrap();
+        // Made before the measure: its own growth is not the scan's.
+        let mut asked = Vec::with_capacity(4);
+        let mut seen = 0;
+        let before = live_bytes();
+        reset_peak();
+        let (end, stop) = crate::segment::for_each_record_within(
+            &pf,
+            0,
+            |want| {
+                asked.push(want);
+                ControlFlow::Continue(())
+            },
+            |_, _| {
+                seen += 1;
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        let held = (peak_bytes() - before) as usize;
+        assert_eq!(stop, crate::segment::ScanStop::EndOfFile, "{name}");
+        assert_eq!(end, content.len() as u64, "{name}");
+        assert_eq!(seen, usize::from(name == "one"), "{name}");
+        let expected: Vec<usize> = if content.is_empty() { Vec::new() } else { vec![content.len()] };
+        assert_eq!(asked, expected, "{name}");
+        assert!(held <= content.len(), "{name}: {held} B held for a file of {}", content.len());
+    }
+}
+
+/// The winners' cache holds a slot per key offered, rounded up, never past
+/// its ceiling, and nothing before the first; versions of one key add none.
+#[test]
+fn the_winners_cache_grows_with_the_records_offered() {
+    let entry = |i: u32| IndexEntry { fingerprint: 0, segment_id: 0, _pad: 0, offset: i * 128, size: 128 };
+    for (ceiling, records, slots) in [(RECOVERY_META_SLOTS, 0u32, 0usize), (RECOVERY_META_SLOTS, 1, 64), (RECOVERY_META_SLOTS, 100, 128), (64, 100, 64), (0, 100, 0)] {
+        let mut w = RecoveryWinners::new(ceiling);
+        for i in 0..records {
+            w.offer(format!("k{i}").as_bytes(), entry(i), 1, RecordKind::Scalar, &[]).unwrap();
+        }
+        assert_eq!(w.meta.slots.len(), slots, "ceiling {ceiling}, {records} records");
+        assert_eq!(w.meta.slots.len(), recovery_cache_slots(u64::from(records), ceiling));
+    }
+    // The held version's time comes from the cache: no segment is read.
+    let mut w = RecoveryWinners::new(RECOVERY_META_SLOTS);
+    for (i, ts) in [(0u32, 1u64), (1, 2), (2, 3)] {
+        w.offer(b"k0", entry(i), ts, RecordKind::Scalar, &[]).unwrap();
+    }
+    assert_eq!(w.meta.slots.len(), recovery_cache_slots(1, RECOVERY_META_SLOTS), "a second version grew the cache");
+}
+
+/// A store with no segment is opened without a scan: no window, no cache -
+/// in the bound and in the open.
+#[tokio::test]
+async fn an_empty_store_opens_with_no_recovery_scratch() {
+    use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+    let d = tempfile::TempDir::new().unwrap();
+    let b = open_bound(d.path()).unwrap();
+    assert_eq!((b.keys, b.key_bytes, b.scratch), (0, 0, 0), "{b:?}");
+    let before = live_bytes();
+    reset_peak();
+    let v = VLog::open(d.path()).await.unwrap();
+    let held = (peak_bytes() - before) as u64;
+    drop(v);
+    assert!(held <= b.resident, "the open held {held} B past a bound of {} B resident", b.resident);
+}
+
+/// The full scan's scratch, by what it holds at once: a record copied out
+/// of its window, the window and a record read back - or, once the window
+/// is gone, the check of the preallocated tail, never both - and the
+/// winners' cache for the records read.
+#[tokio::test]
+async fn the_full_scan_scratch_is_its_widest_buffer_its_cache_and_a_record() {
+    let d = tempfile::TempDir::new().unwrap();
+    store(d.path(), 300, 50).await;
+    std::fs::remove_file(snapshot::snapshot_path(d.path())).unwrap();
+    let b = open_bound(d.path()).unwrap();
+    assert!(!b.from_snapshot);
+    let cache = (recovery_cache_slots(b.keys, RECOVERY_META_SLOTS) * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
+    let window = crate::segment::SCAN_WINDOW as u64;
+    let copied = 7 + 40;
+    let reread = padded_record_size(7, 40) as u64;
+    assert_eq!(b.scratch, copied + (window + reread).max(crate::segment::ZERO_CHECK as u64) + cache, "{b:?}");
+}
+
+/// A cache sized to a few keys still spreads aligned positions: consecutive
+/// records of one segment land in many cells, not a handful.
+#[test]
+fn a_small_cache_spreads_aligned_positions_too() {
+    for slots in [64usize, 128, 1 << 12] {
+        let mut cache = RecordMetaCache::with_ceiling(slots);
+        cache.grow_for(slots as u64);
+        let cells: std::collections::HashSet<usize> = (0..slots as u32).map(|i| cache.slot_of(record_position(0, i * 128))).collect();
+        assert!(cells.len() > slots / 2, "{slots} aligned positions reached {} of {slots} cells", cells.len());
+    }
+}

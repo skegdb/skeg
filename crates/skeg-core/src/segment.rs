@@ -314,12 +314,22 @@ pub(crate) fn for_each_record_within(
             .unwrap_or(0)
     }
 
+    // The chunk at `at`: no wider than what is left of the file, nothing
+    // past its end.
+    let chunk = |at: u64| -> io::Result<usize> {
+        Ok(usize::try_from(pf.size()?.saturating_sub(at).min(SCAN_CHUNK as u64)).expect("bounded by the chunk"))
+    };
+
     let stop = loop {
         if held(offset, window, &buf) < HEADER_SIZE {
-            if SCAN_CHUNK > buf.capacity() && grow(SCAN_CHUNK).is_break() {
-                break ScanStop::WindowRefused { window: SCAN_CHUNK };
+            let want = chunk(offset)?;
+            if want == 0 {
+                break ScanStop::EndOfFile;
             }
-            refill(&mut buf, &mut window, offset, SCAN_CHUNK)?;
+            if want > buf.capacity() && grow(want).is_break() {
+                break ScanStop::WindowRefused { window: want };
+            }
+            refill(&mut buf, &mut window, offset, want)?;
             if buf.is_empty() {
                 break ScanStop::EndOfFile;
             }
@@ -347,7 +357,12 @@ pub(crate) fn for_each_record_within(
             // A record wider than the chunk gets a read of its own size, so a
             // single giant key costs one trip rather than one per chunk -
             // once the caller has allowed a window that wide.
-            let want = padded.max(SCAN_CHUNK);
+            let left = chunk(offset)?;
+            // A record the file cannot hold is cut short: no window for it.
+            if (padded as u64) > pf.size()?.saturating_sub(offset) {
+                break ScanStop::IncompleteRecord;
+            }
+            let want = padded.max(left);
             if want > buf.capacity() && grow(want).is_break() {
                 break ScanStop::WindowRefused { window: want };
             }

@@ -205,9 +205,13 @@ impl StoreReport {
 }
 
 /// Whether `[from, to)` of the file holds only zero bytes.
+/// Read through a buffer no wider than the range, and none for an empty one.
 pub(crate) fn zeros(pf: &PlatformFile, from: u64, to: u64) -> io::Result<bool> {
+    if from >= to {
+        return Ok(true);
+    }
     let mut at = from;
-    let mut buf = vec![0u8; crate::segment::ZERO_CHECK];
+    let mut buf = vec![0u8; zero_check_bytes(from, to)];
     while at < to {
         let want = usize::try_from((to - at).min(buf.len() as u64)).expect("bounded by the buffer");
         let n = pf.pread_sync(at, &mut buf[..want])?;
@@ -220,6 +224,11 @@ pub(crate) fn zeros(pf: &PlatformFile, from: u64, to: u64) -> io::Result<bool> {
         at += n as u64;
     }
     Ok(true)
+}
+
+/// The buffer [`zeros`] takes for `[from, to)`.
+pub(crate) fn zero_check_bytes(from: u64, to: u64) -> usize {
+    usize::try_from(to.saturating_sub(from).min(crate::segment::ZERO_CHECK as u64)).expect("bounded by the check")
 }
 
 fn verify_segment(dir: &Path, id: u16) -> io::Result<SegmentReport> {

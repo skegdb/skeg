@@ -371,10 +371,24 @@ pub struct RecoveredFrom {
 /// handed over. `_pad` is zero everywhere else and is not persisted.
 const RECOVERY_TOMBSTONE_FLAG: u16 = 1;
 
-/// How many record positions the builder remembers, to avoid re-reading the
-/// same winner over and over. Direct-mapped, so a fixed 24 bytes a slot: a
-/// megabyte and a half, whatever the store holds.
+/// How many record positions the builder remembers at most, to avoid
+/// re-reading the same winner over and over. Direct-mapped, 24 bytes a slot:
+/// a megabyte and a half at most, a slot per key below that
+/// ([`recovery_cache_slots`]).
 const RECOVERY_META_SLOTS: usize = 1 << 16;
+
+/// The fewest slots a cache holds once it holds any.
+const RECOVERY_META_MIN_SLOTS: usize = 64;
+
+/// The winners' cache for `records` records under `ceiling` slots: none for
+/// none, else a slot per record rounded up to a power of two.
+fn recovery_cache_slots(records: u64, ceiling: usize) -> usize {
+    if records == 0 || ceiling == 0 {
+        return 0;
+    }
+    let wanted = usize::try_from(records).unwrap_or(usize::MAX).max(RECOVERY_META_MIN_SLOTS);
+    wanted.checked_next_power_of_two().unwrap_or(usize::MAX).min(ceiling)
+}
 
 /// Where a record lives, as one number: the key of the metadata cache.
 const fn record_position(segment: u16, offset: u32) -> u64 {
@@ -389,6 +403,8 @@ const fn record_position(segment: u16, offset: u32) -> u64 {
 struct RecordMetaCache {
     /// `(position, ts, kind)`, with [`RecordMetaCache::EMPTY`] for a free slot.
     slots: Vec<(u64, u64, RecordKind)>,
+    /// The most slots it grows to.
+    ceiling: usize,
 }
 
 impl RecordMetaCache {
@@ -396,24 +412,41 @@ impl RecordMetaCache {
     /// segment, and its high bits a segment id.
     const EMPTY: u64 = u64::MAX;
 
-    fn with_slots(slots: usize) -> Self {
+    /// Empty, growing with the records read up to `ceiling` slots.
+    fn with_ceiling(ceiling: usize) -> Self {
         Self {
-            slots: vec![(Self::EMPTY, 0, RecordKind::Scalar); slots],
+            slots: Vec::new(),
+            ceiling,
+        }
+    }
+
+    /// Room for `records` keys. A growth starts empty - what the
+    /// smaller table remembered is forgotten, a miss is only a read - and the
+    /// old table goes before the new one is taken.
+    fn grow_for(&mut self, records: u64) {
+        let slots = recovery_cache_slots(records, self.ceiling);
+        if slots > self.slots.len() {
+            self.slots = Vec::new();
+            self.slots = vec![(Self::EMPTY, 0, RecordKind::Scalar); slots];
         }
     }
 
     /// Which cell a position lands in.
     ///
-    /// Mixed, not taken modulo: a record's offset is a multiple of 128 and its
-    /// segment id lives in the high bits, so `position % slots` reached one
-    /// cell in 128 and ignored the segment entirely - 65,536 slots holding 512
-    /// positions, all of them colliding with the same offsets of every other
-    /// segment. Multiplying by an odd constant and taking the high bits lets
-    /// every bit of the position decide. The stored position is still compared
-    /// in full, so a collision stays a miss and never an identity.
+    /// Mixed in full, then its high bits scaled to the table: a record's
+    /// offset is a multiple of 128 and its segment id lives in the high bits,
+    /// so any few bits of the position alone - its low ones, or a multiply's
+    /// middle ones - reach a fraction of the cells, of a small table most of
+    /// all. The stored position is still compared in full, so a collision
+    /// stays a miss and never an identity.
     fn slot_of(&self, position: u64) -> usize {
-        let mixed = position.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((mixed >> 32) as usize) % self.slots.len()
+        // splitmix64's finaliser: every bit of the position moves every bit.
+        let mut mixed = position ^ (position >> 30);
+        mixed = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed ^= mixed >> 27;
+        mixed = mixed.wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+        (((mixed >> 32) * self.slots.len() as u64) >> 32) as usize
     }
 
     fn get(&self, position: u64) -> Option<(u64, RecordKind)> {
@@ -474,7 +507,7 @@ impl RecoveryWinners {
     fn new(meta_slots: usize) -> Self {
         Self {
             winners: AHashMap::new(),
-            meta: RecordMetaCache::with_slots(meta_slots),
+            meta: RecordMetaCache::with_ceiling(meta_slots),
             reads: 0,
             read_bytes: 0,
             hits: 0,
@@ -542,6 +575,8 @@ impl RecoveryWinners {
         };
         match self.winners.get(key) {
             None => {
+                // A slot per key: what it remembers is each key's winner.
+                self.meta.grow_for(self.winners.len() as u64 + 1);
                 self.meta
                     .remember(record_position(entry.segment_id, entry.offset), ts, kind);
                 self.winners.insert(key.to_vec(), marked);
@@ -763,11 +798,21 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
     let largest = std::cell::Cell::new(0u64);
     // The widest window the scan asked for, decoded or not: recovery's scan
     // takes the same window over the same records, before it decodes them.
-    let widest = std::cell::Cell::new(crate::segment::SCAN_WINDOW as u64);
+    // None without a scan.
+    let widest = std::cell::Cell::new(0u64);
+    // The widest tail check: a segment whose records end before the file
+    // does has the rest read for zeros once its window is gone.
+    let zero_widest = std::cell::Cell::new(0u64);
+    // The most a scan holds of the records it read beside its window: one
+    // copied out, or a batch's members held until the batch completes, with
+    // their slots ([`BatchGate`]).
+    let batch = std::cell::Cell::new(0u64);
     let hold = std::cell::RefCell::new(hold);
     let read = |pf: &PlatformFile, start: u64| -> std::io::Result<(u64, u64)> {
         let (mut records, mut keys) = (0u64, 0u64);
-        let (_, stop) = crate::segment::for_each_record_within(
+        // The gate's state, as recovery's own gate for this segment keeps it.
+        let (mut expect, mut members, mut member_bytes, mut most_members) = (0usize, 0usize, 0u64, 0usize);
+        let (end, stop) = crate::segment::for_each_record_within(
             pf,
             start,
             |want| {
@@ -778,9 +823,30 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
                 records += 1;
                 keys += rec.key.len() as u64;
                 largest.set(largest.get().max(padded_record_size(rec.key.len(), rec.value.len()) as u64));
+                let owned = (rec.key.len() + rec.value.len()) as u64;
+                let held = if rec.kind == RecordKind::BatchBegin {
+                    expect = rec.value.get(..4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes) as usize;
+                    (members, member_bytes) = (0, 0);
+                    owned
+                } else if expect > 0 {
+                    members += 1;
+                    member_bytes += owned;
+                    most_members = most_members.max(members);
+                    let held = member_bytes.saturating_add(pending_slot_bytes(most_members));
+                    if members == expect {
+                        (expect, members, member_bytes) = (0, 0, 0);
+                    }
+                    held
+                } else {
+                    owned.saturating_add(pending_slot_bytes(most_members))
+                };
+                batch.set(batch.get().max(held));
                 std::ops::ControlFlow::Continue(())
             },
         )?;
+        if stop != crate::segment::ScanStop::EndOfFile {
+            zero_widest.set(zero_widest.get().max(crate::verify::zero_check_bytes(end, pf.size()?) as u64));
+        }
         if let crate::segment::ScanStop::WindowRefused { window } = stop {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::OutOfMemory,
@@ -789,10 +855,11 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
         }
         Ok((records, keys))
     };
-    // What recovery's own scan holds while it reads: its window - the
-    // widest the measure's scan asked for, over the same records - and the
-    // buffer of the tail's zero check.
-    let windows = || widest.get().saturating_add(crate::segment::ZERO_CHECK as u64);
+    // What recovery's own scan holds while it reads, beside what it keeps of
+    // the records: its window - the widest the measure's scan asked for, over
+    // the same records - with `beside` alongside, or the tail check after it,
+    // whichever is more.
+    let windows = |beside: u64| batch.get().saturating_add(widest.get().saturating_add(beside).max(zero_widest.get()));
     // Read whole and decoded, whether or not recovery then uses it. A file
     // that does not decode is refused before anything is allocated for it.
     let decoded = match &snap {
@@ -809,10 +876,10 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
             keys = keys.saturating_add(r);
             key_bytes = key_bytes.saturating_add(k);
         }
-        // A full scan decides winners with a cache of fixed size and rereads
-        // a record at a time, the largest at most.
-        let winners = (RECOVERY_META_SLOTS * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
-        let scratch = scratch.saturating_add(windows()).saturating_add(winners).saturating_add(largest.get());
+        // A full scan decides winners with a cache of a slot per key - every
+        // record read counted as one, at most - and rereads a record at a time, the largest at most, inside its scan.
+        let winners = (recovery_cache_slots(keys, RECOVERY_META_SLOTS) * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
+        let scratch = scratch.saturating_add(windows(largest.get())).saturating_add(winners);
         Ok(OpenBound { keys, key_bytes, scratch, resident, from_snapshot: false })
     };
     let Some(st) = snap.filter(|st| st.segments.iter().all(|id| ids.binary_search(id).is_ok())) else {
@@ -836,10 +903,24 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
     Ok(OpenBound {
         keys: st.entries.saturating_add(tail_keys),
         key_bytes: st.key_bytes.saturating_add(tail_key_bytes),
-        scratch: decoded.saturating_add(summary).saturating_add(windows()),
+        scratch: decoded.saturating_add(summary).saturating_add(windows(0)),
         resident,
         from_snapshot: true,
     })
+}
+
+/// The slots of a [`BatchGate`]'s pending list that has held `members` at
+/// once: the vector's capacity, and the one it grew from while it moved.
+fn pending_slot_bytes(members: usize) -> u64 {
+    if members == 0 {
+        return 0;
+    }
+    let mut cap = 4usize;
+    while cap < members {
+        cap *= 2;
+    }
+    let held = if cap > 4 { cap + cap / 2 } else { cap };
+    (held * std::mem::size_of::<(u64, crate::record::Record)>()) as u64
 }
 
 /// What summarising one key of the tail costs beyond the key's own bytes: the
@@ -4704,7 +4785,8 @@ mod tests {
         // positions reached one cell in 128 and every segment landed on the
         // same ones. This is that shape, and what it must now do with it.
         let slots = 1 << 12;
-        let mut cache = RecordMetaCache::with_slots(slots);
+        let mut cache = RecordMetaCache::with_ceiling(slots);
+        cache.grow_for(slots as u64);
         let positions: Vec<u64> = (0..4u16)
             .flat_map(|segment| (0..1024u32).map(move |i| record_position(segment, i * 128)))
             .collect();
