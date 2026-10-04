@@ -703,6 +703,11 @@ pub(crate) async fn write(
     result
 }
 
+/// Refuse the verifying reopen as a budget would: a run's outcome when the
+/// last phase runs short.
+#[cfg(test)]
+pub(crate) static REFUSE_VERIFYING_REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The destination's `n` shards opened, what opening them holds beside the
 /// floor charged first: measured from their files, each shard's recovery
 /// while it opens - its scan's window and winners' cache when no snapshot
@@ -710,7 +715,13 @@ pub(crate) async fn write(
 /// the charge keeps the resident part, to be dropped after the set closes.
 async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, budget: &Budget) -> io::Result<(ShardSet, super::budget::Charge)> {
     use super::source_kv::MEASURING_FIXED;
-    let mut measuring = budget.charge("measuring the destination", MEASURING_FIXED).map_err(io::Error::other)?;
+    // Named by the open's purpose: a refusal says which one ran short.
+    let (measured_for, opened_for) = if read_only {
+        ("measuring the destination to verify it", "reopening the destination to verify it (recovery, resident)")
+    } else {
+        ("measuring the destination to write it", "opening the destination to write it (recovery, resident)")
+    };
+    let mut measuring = budget.charge(measured_for, MEASURING_FIXED).map_err(io::Error::other)?;
     let (mut scratch, mut resident) = (0u64, 0u64);
     for shard in 0..n {
         let dir = dest.join(format!("shard-{shard}"));
@@ -740,9 +751,14 @@ async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, bud
         scratch = scratch.saturating_add(bound.scratch);
         resident = resident.saturating_add(bound.resident);
     }
+    #[cfg(test)]
+    if read_only && REFUSE_VERIFYING_REOPEN.load(std::sync::atomic::Ordering::Acquire) {
+        let requested = scratch.saturating_add(resident);
+        return Err(io::Error::other(Refusal::Exceeds { what: opened_for.to_owned(), requested, reserved: budget.reserved(), cap: budget.cap() }));
+    }
     // The shards open at once: every one's recovery together.
     let mut open = budget
-        .charge_size("opening the destination (recovery, resident)", scratch.checked_add(resident))
+        .charge_size(opened_for, scratch.checked_add(resident))
         .map_err(io::Error::other)?;
     drop(measuring);
     let s = ShardSet::open_for_conversion(dest, n, read_only, budget.governor())?;

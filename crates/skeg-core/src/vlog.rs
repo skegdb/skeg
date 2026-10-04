@@ -817,8 +817,8 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
     let hold = std::cell::RefCell::new(hold);
     let read = |pf: &PlatformFile, start: u64| -> std::io::Result<(u64, u64)> {
         let (mut records, mut keys) = (0u64, 0u64);
-        // The gate's state, as recovery's own gate for this segment keeps it.
-        let (mut expect, mut members, mut member_bytes, mut most_members) = (0usize, 0usize, 0u64, 0usize);
+        // As recovery's own gate for this segment holds them.
+        let mut gate = GateHeld::default();
         let (end, stop) = crate::segment::for_each_record_within(
             pf,
             start,
@@ -830,24 +830,7 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
                 records += 1;
                 keys += rec.key.len() as u64;
                 largest.set(largest.get().max(padded_record_size(rec.key.len(), rec.value.len()) as u64));
-                let owned = (rec.key.len() + rec.value.len()) as u64;
-                let held = if rec.kind == RecordKind::BatchBegin {
-                    expect = rec.value.get(..4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes) as usize;
-                    (members, member_bytes) = (0, 0);
-                    owned
-                } else if expect > 0 {
-                    members += 1;
-                    member_bytes += owned;
-                    most_members = most_members.max(members);
-                    let held = member_bytes.saturating_add(pending_slot_bytes(most_members));
-                    if members == expect {
-                        (expect, members, member_bytes) = (0, 0, 0);
-                    }
-                    held
-                } else {
-                    owned.saturating_add(pending_slot_bytes(most_members))
-                };
-                batch.set(batch.get().max(held));
+                batch.set(batch.get().max(gate.feed(rec.kind, rec.key.len(), rec.value)));
                 std::ops::ControlFlow::Continue(())
             },
         )?;
@@ -914,6 +897,44 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
         resident,
         from_snapshot: true,
     })
+}
+
+/// What a scan holds of the records it read beside its window, kept in step
+/// with a [`BatchGate`] record by record: the record copied out, and the
+/// members of a batch held until it completes, with their slots.
+#[derive(Default)]
+struct GateHeld {
+    expect: usize,
+    members: usize,
+    member_bytes: u64,
+    most_members: usize,
+}
+
+impl GateHeld {
+    /// One record of `kind`, its key `key_len` bytes and its `value`, as the
+    /// scan copies it and feeds it to the gate: what is held at once.
+    fn feed(&mut self, kind: RecordKind, key_len: usize, value: &[u8]) -> u64 {
+        let owned = (key_len + value.len()) as u64;
+        if kind == RecordKind::BatchBegin {
+            // Copied while the members of a batch it cuts short are still
+            // held: the gate lets them go only once it has the header.
+            let held = self.member_bytes.saturating_add(pending_slot_bytes(self.most_members)).saturating_add(owned);
+            self.expect = value.get(..4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes) as usize;
+            (self.members, self.member_bytes) = (0, 0);
+            return held;
+        }
+        if self.expect > 0 {
+            self.members += 1;
+            self.member_bytes += owned;
+            self.most_members = self.most_members.max(self.members);
+            let held = self.member_bytes.saturating_add(pending_slot_bytes(self.most_members));
+            if self.members == self.expect {
+                (self.expect, self.members, self.member_bytes) = (0, 0, 0);
+            }
+            return held;
+        }
+        owned.saturating_add(pending_slot_bytes(self.most_members))
+    }
 }
 
 /// The slots of a [`BatchGate`]'s pending list that has held `members` at

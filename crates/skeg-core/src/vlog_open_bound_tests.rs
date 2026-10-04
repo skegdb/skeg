@@ -260,3 +260,86 @@ fn a_small_cache_spreads_aligned_positions_too() {
         assert!(cells.len() > slots / 2, "{slots} aligned positions reached {} of {slots} cells", cells.len());
     }
 }
+
+/// What the bound counts of a scan's records, against the real gate fed the
+/// same records as the scan copies them, its allocations counted: never
+/// less, at any record. A batch cut short and followed by another holds
+/// the old members while the new header is copied.
+#[test]
+fn the_bound_holds_what_the_batch_gate_holds() {
+    use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+    use crate::record::Record;
+    let header = |members: u32, key: usize| (RecordKind::BatchBegin, vec![b'h'; key], members.to_le_bytes().to_vec());
+    let member = |value: usize| (RecordKind::Scalar, b"member".to_vec(), vec![7u8; value]);
+    let shapes: Vec<(&str, Vec<(RecordKind, Vec<u8>, Vec<u8>)>)> = vec![
+        ("plain", (0..5).map(|_| member(3 << 20)).collect()),
+        ("one batch", std::iter::once(header(4, 8)).chain((0..4).map(|_| member(2 << 20))).collect()),
+        // Four members of a batch of six, then another header - a wide one.
+        ("cut, then another", std::iter::once(header(6, 8)).chain((0..4).map(|_| member(4 << 20))).chain([header(2, 10 << 20), member(1 << 20), member(1 << 20)]).collect()),
+        ("many small", std::iter::once(header(300, 8)).chain((0..300).map(|_| member(2048))).collect()),
+    ];
+    for (name, records) in shapes {
+        let mut gate = BatchGate::default();
+        let mut held = GateHeld::default();
+        let mut bound = 0u64;
+        let before = live_bytes();
+        reset_peak();
+        for (offset, (kind, key, value)) in records.iter().enumerate() {
+            bound = bound.max(held.feed(*kind, key.len(), value));
+            // As the scan does: the record copied out of its window, then fed.
+            let rec = Record { ts: 1, kind: *kind, key: key.clone(), value: value.clone() };
+            gate.feed(offset as u64, rec, |_, r| drop(r));
+        }
+        let measured = (peak_bytes() - before) as u64;
+        assert!(measured <= bound, "{name}: the gate held {measured} B, the bound counts {bound} B");
+    }
+}
+
+/// A batch cut short by another header, in a snapshot's tail and in a full
+/// scan: the bound counts at least what the gate holds of those records.
+#[tokio::test]
+async fn a_cut_batch_followed_by_another_is_in_the_bound_from_a_snapshot_and_without() {
+    use crate::record::encode_record;
+    use std::os::unix::fs::FileExt;
+    let member = vec![7u8; 4 << 20];
+    // A header whose value is wide past its count: its copy, not its key,
+    // is what the tail's summary does not count.
+    let mut wide_value = 2u32.to_le_bytes().to_vec();
+    wide_value.resize(6 << 20, 0);
+    for snapshot in [true, false] {
+        let d = tempfile::TempDir::new().unwrap();
+        {
+            let v = VLog::open(d.path()).await.unwrap();
+            v.set(b"before", b"1", Durability::Kernel).await.unwrap();
+            if snapshot {
+                v.write_snapshot().await.unwrap();
+            }
+            let keys: Vec<Vec<u8>> = (0..4).map(|i| format!("member-{i}").into_bytes()).collect();
+            let pairs: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (k.as_slice(), member.as_slice())).collect();
+            v.set_many(&pairs, Durability::Kernel).await.unwrap();
+            v.flush().await.unwrap();
+        }
+        // The fourth member overwritten by another header and two members:
+        // the first batch is cut after three.
+        let seg = segment_path(d.path(), 0);
+        let bytes = std::fs::read(&seg).unwrap();
+        let at = bytes.windows(8).position(|w| w == b"member-3").unwrap() - crate::record::HEADER_SIZE;
+        let mut tail = encode_record(b"h", &wide_value, RecordKind::BatchBegin, 1 << 40);
+        for i in 0..2 {
+            tail.extend(encode_record(format!("other-{i}").as_bytes(), b"v", RecordKind::Scalar, (1 << 40) + 1 + i));
+        }
+        // What is left of the old member, zeros: the log ends there.
+        let old = padded_record_size(8, member.len());
+        tail.resize(tail.len().max(old), 0);
+        std::fs::OpenOptions::new().write(true).open(&seg).unwrap().write_all_at(&tail, at as u64).unwrap();
+        // Held at once when the new header is copied: three members, the
+        // gate's four slots, the header's copy, and the window it is in.
+        let slots = 4 * std::mem::size_of::<(u64, crate::record::Record)>() as u64;
+        let header = 1 + wide_value.len() as u64;
+        let held = 3 * (8 + member.len() as u64) + slots + header + padded_record_size(1, wide_value.len()) as u64;
+        let b = open_bound(d.path()).unwrap();
+        assert_eq!(b.from_snapshot, snapshot, "{b:?}");
+        assert!(held > 24 << 20, "the fixture holds {held} B");
+        assert!(b.scratch >= held, "snapshot {snapshot}: a scratch of {} B for {held} B held by the gate", b.scratch);
+    }
+}

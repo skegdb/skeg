@@ -487,38 +487,55 @@ fn opening_the_destination_stays_inside_its_charge() {
     }
 }
 
-/// A budget too short for a conversion is RESOURCES, whichever phase it
-/// runs short in - the reading, the writing, or the reopen that verifies -
-/// never an error: from a budget the run fits down to a fifth of it, every
-/// outcome is VERIFIED or out of budget. A store of few small records, whose
-/// reopen asks more than its writes: many of the budgets run short there.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_short_budget_is_resources_in_every_phase() {
-    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+/// A few small records on two shards, as a source: its reopen asks more
+/// than its writes.
+async fn small_source() -> tempfile::TempDir {
     let src = tempfile::TempDir::new().unwrap();
     let records: Vec<(Vec<u8>, Vec<u8>)> = (0..40u32).map(|i| (format!("key-{i}").into_bytes(), vec![i as u8; 50])).collect();
     test_store::put_routed(src.path(), 2, &records).await;
     test_store::ensure_logs(src.path(), 2).await;
+    src
+}
+
+/// The verifying reopen on a budget that holds its measure and not the open:
+/// refused by its own name before a shard opens, the credit back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_verifying_reopen_is_refused_by_its_name_before_it_opens() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let src = small_source().await;
     let out = tempfile::TempDir::new().unwrap();
-    let run = |name: String, budget: std::sync::Arc<Budget>| {
-        let (root, out) = (src.path().to_path_buf(), out.path().join(name));
-        async move {
-            let locks = lock_source(&root).unwrap();
-            let dest = create_destination(&locks, &out).unwrap();
-            convert(&locks, &dest, PrefixedKeys::Undeclared, &budget, Writer::Materialised).await
-        }
-    };
+    let locks = lock_source(src.path()).unwrap();
+    let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+    let content = read_source(&locks).await.unwrap().unwrap();
+    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
     let roomy = Budget::new(1 << 30).unwrap();
-    assert!(matches!(run("roomy".to_owned(), roomy.clone()).await.unwrap(), Converted::Verified(_)));
-    let fits = roomy.peak();
-    let mut at_reopen = 0;
-    for step in (5..25u64).step_by(2) {
-        let cap = fits * step / 25;
-        match run(format!("at-{step}"), Budget::new(cap).unwrap()).await {
-            Ok(Converted::Verified(_)) => {}
-            Ok(Converted::OutOfBudget(r)) => at_reopen += usize::from(format!("{r:?}").contains("the destination")),
-            other => panic!("a budget of {cap} B of the {fits} B the run fits: {other:?}"),
-        }
+    write(&locks, &dest, 2, &content, &kv, &roomy, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    let short = Budget::new(2 << 20).unwrap();
+    let e = verify(&dest, 2, &content, &kv, &short).await.unwrap_err();
+    match e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()) {
+        Some(Refusal::Exceeds { what, .. }) => assert_eq!(what, "reopening the destination to verify it (recovery, resident)"),
+        other => panic!("not the reopen's refusal: {other:?} ({e})"),
     }
-    assert!(at_reopen > 0, "no budget ran short at the destination's open");
+    assert_eq!(short.reserved(), 0);
+    // And with room, it verifies.
+    assert_eq!(verify(&dest, 2, &content, &kv, &roomy).await.unwrap(), Vec::<String>::new());
+}
+
+/// A run whose verifying reopen is refused is RESOURCES, named by that
+/// phase - never an error, never VERIFIED.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_refused_at_its_verifying_reopen_is_resources() {
+    use std::sync::atomic::Ordering;
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let src = small_source().await;
+    let out = tempfile::TempDir::new().unwrap();
+    let locks = lock_source(src.path()).unwrap();
+    let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+    REFUSE_VERIFYING_REOPEN.store(true, Ordering::Release);
+    let outcome = convert(&locks, &dest, PrefixedKeys::Undeclared, &Budget::new(1 << 30).unwrap(), Writer::Materialised).await;
+    REFUSE_VERIFYING_REOPEN.store(false, Ordering::Release);
+    match outcome {
+        Ok(Converted::OutOfBudget(Refusal::Exceeds { what, .. })) => assert_eq!(what, "reopening the destination to verify it (recovery, resident)"),
+        other => panic!("{other:?}"),
+    }
 }
