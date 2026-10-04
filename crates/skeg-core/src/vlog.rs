@@ -749,6 +749,13 @@ pub struct OpenBound {
 const OPEN_FIXED: u64 = 256 << 10;
 const OPEN_PER_SEGMENT: u64 = 4 << 10;
 
+/// [`OpenBound`] of a store not there yet: what opening it makes holds no
+/// key, scans nothing, and keeps its own structures.
+#[must_use]
+pub fn empty_open_bound() -> OpenBound {
+    OpenBound { keys: 0, key_bytes: 0, scratch: 0, resident: OPEN_FIXED, from_snapshot: false }
+}
+
 /// [`OpenBound`] of the store in `dir`.
 ///
 /// Reads what recovery will read - the snapshot's file, then the segments

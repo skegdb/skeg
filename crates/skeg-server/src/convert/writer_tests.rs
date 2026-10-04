@@ -110,7 +110,7 @@ async fn a_source_shard_whose_index_does_not_fit_is_refused_before_it_is_opened(
 const CHILD: &str = "SKEG_TEST_SOURCE_KV_WATCH";
 
 /// The stores the watched opens run on: each of its shards opened once.
-const WATCHED: [&str; 12] = [
+const WATCHED: [&str; 16] = [
     "store-0.7.2.tgz",
     "store-0.7.2-history.tgz",
     "store-0.7.2-tenants.tgz",
@@ -123,6 +123,10 @@ const WATCHED: [&str; 12] = [
     "many-segments",
     "many-named",
     "long-path",
+    "overwrite-delete",
+    "batches",
+    "batch-cut",
+    "damaged-snapshot",
 ];
 
 /// Shards of every watched store.
@@ -273,6 +277,58 @@ fn opening_a_source_shard_and_reading_it_stays_inside_its_charge() {
                 "large-cut" => f.set_len(at + (2 << 20)).unwrap(),
                 _ => {}
             }
+        }
+        match scenario {
+            // Many versions of few keys, half of them deleted, and no
+            // snapshot: the full scan compares versions and rereads them.
+            "overwrite-delete" => rt.block_on(async {
+                let v = skeg_core::vlog::VLog::open(&shard0).await.unwrap();
+                for round in 0..40u32 {
+                    for k in 0..50u32 {
+                        v.set(format!("ow-{k}").as_bytes(), &vec![round as u8; 100 + k as usize], skeg_core::Durability::Relaxed).await.unwrap();
+                    }
+                    for k in (0..50u32).filter(|k| (k + round) % 2 == 0) {
+                        v.del(format!("ow-{k}").as_bytes(), skeg_core::Durability::Relaxed).await.unwrap();
+                    }
+                }
+                v.flush().await.unwrap();
+            }),
+            // Batches of many members, held by recovery until each is whole;
+            // cut, the last one is held as the file's end is checked.
+            "batches" | "batch-cut" => {
+                rt.block_on(async {
+                    let v = skeg_core::vlog::VLog::open(&shard0).await.unwrap();
+                    for b in 0..6u32 {
+                        let keys: Vec<Vec<u8>> = (0..300u32).map(|m| format!("batch-{b}-{m:03}").into_bytes()).collect();
+                        let value = vec![b as u8; 2048];
+                        let pairs: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (k.as_slice(), value.as_slice())).collect();
+                        v.set_many(&pairs, skeg_core::Durability::Kernel).await.unwrap();
+                    }
+                    v.flush().await.unwrap();
+                });
+                if scenario == "batch-cut" {
+                    let seg = shard0.join("0000000000.seg");
+                    let bytes = std::fs::read(&seg).unwrap();
+                    let at = bytes.windows(11).position(|w| w == b"batch-5-299").unwrap();
+                    std::fs::OpenOptions::new().write(true).open(&seg).unwrap().set_len(at as u64).unwrap();
+                }
+            }
+            // A snapshot the checksum refuses: the open scans every segment.
+            "damaged-snapshot" => {
+                rt.block_on(async {
+                    let v = skeg_core::vlog::VLog::open(&shard0).await.unwrap();
+                    v.write_snapshot().await.unwrap();
+                });
+                let snap = shard0.join("index.snapshot");
+                let mut bytes = std::fs::read(&snap).unwrap();
+                let at = bytes.len() / 2;
+                bytes[at] ^= 0xff;
+                std::fs::write(&snap, bytes).unwrap();
+            }
+            _ => {}
+        }
+        if matches!(scenario, "overwrite-delete" | "batches" | "batch-cut") {
+            let _ = std::fs::remove_file(shard0.join("index.snapshot"));
         }
         if scenario == "many-segments" || scenario == "many-named" {
             // Thousands of segments, empty: the measure lists them all.

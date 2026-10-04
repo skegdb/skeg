@@ -543,7 +543,7 @@ pub(crate) async fn write(
     prefixed: PrefixedKeys,
 ) -> io::Result<()> {
     let governor = budget.governor();
-    let s = ShardSet::open_for_conversion(dest.path(), n, false, budget.governor())?;
+    let (s, open) = open_destination(dest.path(), n, false, budget).await?;
     let cap = budget.cap();
     let routed: BTreeSet<String> = content.routed.iter().map(|r| r.name.clone()).collect();
     let streamed = |name: &str| writer == Writer::Streaming && !routed.contains(name);
@@ -699,7 +699,55 @@ pub(crate) async fn write(
     }
     .await;
     s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
+    drop(open);
     result
+}
+
+/// The destination's `n` shards opened, what opening them holds beside the
+/// floor charged first: measured from their files, each shard's recovery
+/// while it opens - its scan's window and winners' cache when no snapshot
+/// starts it - and what the open store keeps beside its index. Once open,
+/// the charge keeps the resident part, to be dropped after the set closes.
+async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, budget: &Budget) -> io::Result<(ShardSet, super::budget::Charge)> {
+    use super::source_kv::MEASURING_FIXED;
+    let mut measuring = budget.charge("measuring the destination", MEASURING_FIXED).map_err(io::Error::other)?;
+    let (mut scratch, mut resident) = (0u64, 0u64);
+    for shard in 0..n {
+        let dir = dest.join(format!("shard-{shard}"));
+        // A shard the open is to make opens as an empty store; one there is
+        // measured.
+        if !read_only && !dir.exists() {
+            let bound = skeg_core::vlog::empty_open_bound();
+            scratch = scratch.saturating_add(bound.scratch);
+            resident = resident.saturating_add(bound.resident);
+            continue;
+        }
+        let mut refused = None;
+        let measured = skeg_core::vlog::open_bound_within(skeg_core::vlog::Root::Path(&dir), &mut |total| {
+            match measuring.resize(total.saturating_add(MEASURING_FIXED)) {
+                Ok(()) => std::ops::ControlFlow::Continue(()),
+                Err(r) => {
+                    refused = Some(r);
+                    std::ops::ControlFlow::Break(())
+                }
+            }
+        });
+        let bound = match (measured, refused) {
+            (Ok(b), _) => b,
+            (Err(_), Some(r)) => return Err(io::Error::other(r)),
+            (Err(e), None) => return Err(io::Error::other(format!("{}: {e}", dir.display()))),
+        };
+        scratch = scratch.saturating_add(bound.scratch);
+        resident = resident.saturating_add(bound.resident);
+    }
+    // The shards open at once: every one's recovery together.
+    let mut open = budget
+        .charge_size("opening the destination (recovery, resident)", scratch.checked_add(resident))
+        .map_err(io::Error::other)?;
+    drop(measuring);
+    let s = ShardSet::open_for_conversion(dest, n, read_only, budget.governor())?;
+    open.resize(resident).map_err(io::Error::other)?;
+    Ok((s, open))
 }
 
 /// Read the destination back after a reopen and compare it with what the
@@ -713,9 +761,10 @@ pub(crate) async fn verify(
     kv: &BTreeMap<Vec<u8>, Vec<u8>>,
     budget: &Budget,
 ) -> io::Result<Vec<String>> {
-    let s = ShardSet::open_for_conversion(dest.path(), n, true, budget.governor())?;
+    let (s, open) = open_destination(dest.path(), n, true, budget).await?;
     let result = verify_open(&s, content, kv).await;
     s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
+    drop(open);
     let mut wrong = result?;
     wrong.extend(verify_files(dest, content)?);
     Ok(wrong)
@@ -997,8 +1046,9 @@ pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) ->
 /// back as the source is INCOMPLETE; an I/O failure is an error.
 /// The engine's part outside its promises, for the destination this run
 /// writes: every shard's value cache, each shard's key index of the records
-/// and payload blobs it will hold, a row cache per segment the flushes can
-/// make, and the snapshot a reopen reads. `None` if a size overflows.
+/// and payload blobs it will hold, and a row cache per segment the flushes
+/// can make; what opening it holds is charged at each open
+/// ([`open_destination`]). `None` if a size overflows.
 fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) -> Option<(Floor, Vec<KeyTable>)> {
     let flush = crate::shard::FLUSH_ROWS as u64;
     let mut tables = vec![KeyTable::default(); n];
@@ -1023,17 +1073,11 @@ fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) 
     for ix in content.indexes.values() {
         segments = segments.checked_add(n.checked_mul(2)?.checked_add(ix.rows.len() as u64 / flush)?)?;
     }
-    // The snapshot a reopen reads whole: each key with its entry.
-    let mut recovery = 0u64;
-    for t in &tables {
-        recovery = recovery.checked_add(t.key_bytes)?.checked_add(t.keys.checked_mul(32)?)?;
-    }
     let floor = Floor {
         shards: n,
         value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
         segments,
         row_cache_per_segment: skeg_vector::configured_rerank_cache_budget_bytes(),
-        recovery_scratch: recovery,
     };
     Some((floor, tables))
 }
@@ -1104,7 +1148,19 @@ pub(crate) async fn convert(
     written.ok();
     drop(written);
     let mut verified = super::trace::phase("verify", Some(&governor));
-    let wrong = verify(dest, n, &content, &kv, budget).await?;
+    let wrong = match verify(dest, n, &content, &kv, budget).await {
+        Ok(wrong) => wrong,
+        Err(e) => {
+            return match e.get_ref().and_then(|inner| inner.downcast_ref::<Refusal>()) {
+                Some(refused) => {
+                    verified.refused();
+                    super::trace::refused(refused);
+                    Ok(Converted::OutOfBudget(refused.clone()))
+                }
+                None => Err(e),
+            };
+        }
+    };
     verified.add("wrong", wrong.len() as u64);
     verified.ok();
     drop(verified);

@@ -203,7 +203,6 @@ pub struct Floor {
     pub value_cache_per_shard: u64,
     pub segments: u64,
     pub row_cache_per_segment: u64,
-    pub recovery_scratch: u64,
 }
 
 /// One shard's key index: its keys and their bytes.
@@ -223,8 +222,7 @@ pub fn floor_bytes(f: &Floor, tables: &[KeyTable]) -> Option<u64> {
     f.shards
         .checked_mul(f.value_cache_per_shard)?
         .checked_add(indexes)?
-        .checked_add(f.segments.checked_mul(f.row_cache_per_segment)?)?
-        .checked_add(f.recovery_scratch)
+        .checked_add(f.segments.checked_mul(f.row_cache_per_segment)?)
 }
 
 #[cfg(test)]

@@ -380,3 +380,145 @@ fn the_floor_counts_each_key_on_the_shard_that_will_hold_it() {
     }
     assert_eq!(tables, want);
 }
+
+const OPEN_WATCH_CHILD: &str = "SKEG_TEST_DESTINATION_OPEN_WATCH";
+
+/// Shards opened together.
+const OPEN_SHARDS: usize = 4;
+
+/// The phases the destination's opens are watched in.
+const OPEN_PHASES: [&str; 3] = ["empty", "written", "refused"];
+
+/// The destination's shards opened together, every thread watched against
+/// what the open charged: empty, as the write opens it; written - many
+/// versions of each key, a record past the scan's chunk - as the
+/// verification reopens it, its key index charged as the floor charges it;
+/// and that reopen on a budget a byte short, refused before a shard opens.
+/// The child must exit well and report every phase once: no deficit, the
+/// heap's peak within the credit's, nothing reserved once closed.
+#[test]
+fn opening_the_destination_stays_inside_its_charge() {
+    if std::env::var_os(OPEN_WATCH_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::copy::tests::opening_the_destination_stays_inside_its_charge", "--exact", "--nocapture", "--test-threads=1"])
+            .env(OPEN_WATCH_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("DESTINATION-OPEN ").map(|(_, m)| m)).collect();
+        assert_eq!(seen.len(), OPEN_PHASES.len(), "{stdout}");
+        for (line, phase) in seen.iter().zip(OPEN_PHASES) {
+            let field = |name: &str| -> u64 {
+                let v = line.split(' ').find_map(|f| f.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("{name}: {line}"));
+                v.parse().unwrap_or_else(|_| panic!("{name}: {line}"))
+            };
+            let outcome = if phase == "refused" { "refused" } else { "open" };
+            assert!(line.starts_with(&format!("{phase} outcome={outcome} ")), "{line}");
+            assert_eq!(field("deficit"), 0, "{line}");
+            assert!(field("heap_peak") <= field("credit_peak"), "{line}");
+            assert_eq!(field("reserved"), 0, "{line}");
+        }
+        return;
+    }
+    use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let src = unpack("store-0.7.2.tgz");
+    let locks = lock_source(&src.path().join("data")).unwrap();
+    let out = tempfile::TempDir::new().unwrap();
+    let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+    let mut keys: Vec<Vec<u8>> = (0..200u32).map(|i| stored(0, format!("key-{i}").as_bytes())).collect();
+    keys.push(stored(0, b"a-record-past-the-chunk"));
+    let mut tables = vec![crate::convert::budget::KeyTable::default(); OPEN_SHARDS];
+    for k in &keys {
+        let t = &mut tables[crate::shard::shard_for(k, OPEN_SHARDS)];
+        t.keys += 1;
+        t.key_bytes += k.len() as u64;
+    }
+    let index: u64 = tables.iter().map(|t| crate::convert::budget::key_index_bytes(t.keys, t.key_bytes).unwrap()).sum();
+    let mut needed = 0;
+    for phase in OPEN_PHASES {
+        let budget = if phase == "refused" { Budget::new(needed - 1).unwrap() } else { Budget::new(1 << 30).unwrap() };
+        let governor = budget.governor();
+        // What the reopen finds already charged: the floor's key index.
+        let floor = (phase != "empty").then(|| budget.charge("the destination's key index", index).unwrap());
+        let (outcome, seen, heap_peak, credit_peak) = rt.block_on(async {
+            let watch = ProcessWatch::arm(&governor);
+            let before = process_live_bytes();
+            process_reset_peak();
+            let opened = open_destination(dest.path(), OPEN_SHARDS, phase != "empty", &budget).await;
+            let heap_peak = u64::try_from(process_peak_bytes() - before).unwrap();
+            let seen = watch.finish();
+            let credit_peak = budget.peak();
+            let outcome = match opened {
+                Ok((s, open)) => {
+                    if phase == "empty" {
+                        // Written outside the watch: many versions of each key,
+                        // and one record past the scan's chunk.
+                        for round in 0..5u8 {
+                            for k in &keys[..200] {
+                                s.set_converted(Bytes::from(k.clone()), Bytes::from(vec![round; 300]), s.test_credit(1 << 20)).await.unwrap();
+                            }
+                        }
+                        s.set_converted(Bytes::from(keys[200].clone()), Bytes::from(vec![9u8; 3 << 20]), s.test_credit(16 << 20)).await.unwrap();
+                    }
+                    s.shutdown().await.unwrap();
+                    drop(open);
+                    "open"
+                }
+                Err(e) => {
+                    assert!(e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()).is_some(), "{phase}: not a refusal: {e}");
+                    "refused"
+                }
+            };
+            (outcome, seen, heap_peak, credit_peak)
+        });
+        if phase == "written" {
+            needed = credit_peak;
+        }
+        drop(floor);
+        println!(
+            "DESTINATION-OPEN {phase} outcome={outcome} deficit={} unwatched={} credit={} heap_peak={heap_peak} credit_peak={credit_peak} reserved={}",
+            seen.deficit,
+            seen.unwatched,
+            seen.credit,
+            budget.reserved()
+        );
+    }
+}
+
+/// A budget too short for a conversion is RESOURCES, whichever phase it
+/// runs short in - the reading, the writing, or the reopen that verifies -
+/// never an error: from a budget the run fits down to a fifth of it, every
+/// outcome is VERIFIED or out of budget. A store of few small records, whose
+/// reopen asks more than its writes: many of the budgets run short there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_budget_is_resources_in_every_phase() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let src = tempfile::TempDir::new().unwrap();
+    let records: Vec<(Vec<u8>, Vec<u8>)> = (0..40u32).map(|i| (format!("key-{i}").into_bytes(), vec![i as u8; 50])).collect();
+    test_store::put_routed(src.path(), 2, &records).await;
+    test_store::ensure_logs(src.path(), 2).await;
+    let out = tempfile::TempDir::new().unwrap();
+    let run = |name: String, budget: std::sync::Arc<Budget>| {
+        let (root, out) = (src.path().to_path_buf(), out.path().join(name));
+        async move {
+            let locks = lock_source(&root).unwrap();
+            let dest = create_destination(&locks, &out).unwrap();
+            convert(&locks, &dest, PrefixedKeys::Undeclared, &budget, Writer::Materialised).await
+        }
+    };
+    let roomy = Budget::new(1 << 30).unwrap();
+    assert!(matches!(run("roomy".to_owned(), roomy.clone()).await.unwrap(), Converted::Verified(_)));
+    let fits = roomy.peak();
+    let mut at_reopen = 0;
+    for step in (5..25u64).step_by(2) {
+        let cap = fits * step / 25;
+        match run(format!("at-{step}"), Budget::new(cap).unwrap()).await {
+            Ok(Converted::Verified(_)) => {}
+            Ok(Converted::OutOfBudget(r)) => at_reopen += usize::from(format!("{r:?}").contains("the destination")),
+            other => panic!("a budget of {cap} B of the {fits} B the run fits: {other:?}"),
+        }
+    }
+    assert!(at_reopen > 0, "no budget ran short at the destination's open");
+}

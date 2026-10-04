@@ -222,6 +222,7 @@ async fn an_empty_store_opens_with_no_recovery_scratch() {
     let d = tempfile::TempDir::new().unwrap();
     let b = open_bound(d.path()).unwrap();
     assert_eq!((b.keys, b.key_bytes, b.scratch), (0, 0, 0), "{b:?}");
+    assert_eq!(b, empty_open_bound(), "a store not there yet opens as an empty one");
     let before = live_bytes();
     reset_peak();
     let v = VLog::open(d.path()).await.unwrap();

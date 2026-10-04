@@ -52,7 +52,7 @@ use super::source072::stream::StreamError;
 /// directory, path and lock handle.
 // ponytail: an allowance, measured at 256 bytes; the allocator check over
 // the open fails if it is outgrown.
-const MEASURING_FIXED: u64 = 4 << 10;
+pub(crate) const MEASURING_FIXED: u64 = 4 << 10;
 
 /// What an open of `bound` leaves held - the key index and the store's own
 /// structures - and the most the open holds while it runs; `None` on
