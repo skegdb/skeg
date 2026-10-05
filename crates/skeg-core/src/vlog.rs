@@ -669,7 +669,7 @@ impl Root<'_> {
     /// exact capacity, `hold` asked for it - the total with `held` - before
     /// it is allocated. A directory that grew between the two passes is an
     /// error.
-    fn segments_held(self, held: u64, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<Vec<u16>> {
+    pub(crate) fn segments_held(self, held: u64, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<Vec<u16>> {
         let mut n = 0usize;
         self.each_segment(&mut |_| {
             n += 1;
@@ -691,7 +691,7 @@ impl Root<'_> {
         Ok(ids)
     }
 
-    fn open_segment(self, id: u16) -> std::io::Result<PlatformFile> {
+    pub(crate) fn open_segment(self, id: u16) -> std::io::Result<PlatformFile> {
         match self {
             Root::Path(p) => PlatformFile::open_read_only(&segment_path(p, id)),
             Root::Dir(d) => PlatformFile::from_read_only(d.open_beneath(Path::new(&crate::segment::segment_file_name(id)))?),
@@ -747,7 +747,7 @@ pub struct OpenBound {
 // segment, most of it one buffer the first read allocates; a caller's
 // allocator check fails if the structures outgrow it.
 const OPEN_FIXED: u64 = 256 << 10;
-const OPEN_PER_SEGMENT: u64 = 4 << 10;
+pub(crate) const OPEN_PER_SEGMENT: u64 = 4 << 10;
 
 /// [`OpenBound`] of a store not there yet: what opening it makes holds no
 /// key, scans nothing, and keeps its own structures.

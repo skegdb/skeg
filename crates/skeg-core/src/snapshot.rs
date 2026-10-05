@@ -572,6 +572,103 @@ fn stats_of(mut f: std::fs::File, held: u64, hold: &mut dyn FnMut(u64) -> std::o
     Ok(Some(Stats { file_bytes, entries: n, key_bytes, hwm, hwm_offset, segments }))
 }
 
+/// The snapshot `f` holds, its header: `(hwm, hwm_offset)`, or `None`
+/// when the file is too short to have one or names another format. Whether
+/// the whole file is a snapshot is [`for_each_entry_at`]'s to say.
+///
+/// # Errors
+///
+/// A read's error.
+pub(crate) fn header_at(f: &std::fs::File) -> std::io::Result<Option<(u16, u64)>> {
+    use std::os::unix::fs::FileExt;
+    let mut head = [0u8; HEADER_LEN];
+    if f.metadata()?.len() < (HEADER_LEN + 4) as u64 {
+        return Ok(None);
+    }
+    f.read_exact_at(&mut head, 0)?;
+    if u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) != MAGIC || head[4] != VERSION {
+        return Ok(None);
+    }
+    Ok(Some((u16::from_le_bytes(head[5..7].try_into().expect("2 bytes")), u64::from_le_bytes(head[7..15].try_into().expect("8 bytes")))))
+}
+
+/// Every entry of the snapshot `f`, in the file's order, read through a
+/// fixed buffer and nothing kept: `each` gets its ordinal, where its key
+/// lies in the file and how long it is, its segment, offset and size. True
+/// once the whole file is found a snapshot - its header, every entry where
+/// its length says, the last one ending at the checksum, the checksum
+/// right; `each` has then seen every entry. False otherwise: what `each`
+/// saw is of no snapshot.
+///
+/// # Errors
+///
+/// A read's error, or `each`'s.
+pub(crate) fn for_each_entry_at(
+    f: &std::fs::File,
+    each: &mut dyn FnMut(u64, u64, u32, u16, u32, u32) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    use std::io::Read;
+    let file_bytes = f.metadata()?.len();
+    if file_bytes < (HEADER_LEN + 4) as u64 {
+        return Ok(false);
+    }
+    let body = file_bytes - 4;
+    let mut reader = std::io::BufReader::with_capacity(STATS_BUFFER, f);
+    let mut crc = 0u32;
+    let mut at = 0u64;
+    let mut take = |reader: &mut std::io::BufReader<&std::fs::File>, buf: &mut [u8]| -> std::io::Result<bool> {
+        if at + buf.len() as u64 > body {
+            return Ok(false);
+        }
+        reader.read_exact(buf)?;
+        crc = crc32c_append(crc, buf);
+        at += buf.len() as u64;
+        Ok(true)
+    };
+    let mut head = [0u8; HEADER_LEN];
+    if !take(&mut reader, &mut head)? {
+        return Ok(false);
+    }
+    if u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) != MAGIC || head[4] != VERSION {
+        return Ok(false);
+    }
+    let n = u64::from(u32::from_le_bytes(head[23..27].try_into().expect("4 bytes")));
+    let mut chunk = [0u8; 4096];
+    // Where the next entry starts, kept beside the reader's own count.
+    let mut entry_at = HEADER_LEN as u64;
+    for ordinal in 0..n {
+        let mut klen = [0u8; 4];
+        if !take(&mut reader, &mut klen)? {
+            return Ok(false);
+        }
+        let key_at = entry_at + 4;
+        let klen = u32::from_le_bytes(klen);
+        entry_at = key_at + u64::from(klen) + 14;
+        let mut left = u64::from(klen);
+        while left > 0 {
+            let part = left.min(chunk.len() as u64) as usize;
+            if !take(&mut reader, &mut chunk[..part])? {
+                return Ok(false);
+            }
+            left -= part as u64;
+        }
+        let mut tail = [0u8; 14];
+        if !take(&mut reader, &mut tail)? {
+            return Ok(false);
+        }
+        let segment = u16::from_le_bytes(tail[4..6].try_into().expect("2 bytes"));
+        let offset = u32::from_le_bytes(tail[6..10].try_into().expect("4 bytes"));
+        let size = u32::from_le_bytes(tail[10..14].try_into().expect("4 bytes"));
+        each(ordinal, key_at, klen, segment, offset, size)?;
+    }
+    if at != body {
+        return Ok(false);
+    }
+    let mut stored = [0u8; 4];
+    reader.read_exact(&mut stored)?;
+    Ok(u32::from_le_bytes(stored) == crc)
+}
+
 /// Remove the snapshot file, if present. Used to invalidate a snapshot that a
 /// compaction has made stale.
 ///

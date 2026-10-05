@@ -365,6 +365,392 @@ pub fn verify_store(dir: &Path) -> io::Result<StoreReport> {
     Ok(StoreReport { segments, snapshot, structure })
 }
 
+/// Batches as [`BatchGate`] follows them, by their count alone: whether a
+/// record is a member of an unfinished one, and where the last complete one
+/// ends. Nothing of the members held.
+#[derive(Default)]
+struct Bounds {
+    expect: Option<usize>,
+    members: usize,
+    start: Option<u64>,
+}
+
+impl Bounds {
+    fn in_batch(&self) -> bool {
+        self.expect.is_some()
+    }
+
+    fn feed(&mut self, offset: u64, kind: crate::record::RecordKind, value: &[u8]) {
+        if kind == crate::record::RecordKind::BatchBegin {
+            let n = value.get(..4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes) as usize;
+            self.members = 0;
+            self.expect = (n > 0).then_some(n);
+            self.start = (n > 0).then_some(offset);
+            return;
+        }
+        if let Some(n) = self.expect {
+            self.members += 1;
+            if self.members == n {
+                self.expect = None;
+                self.start = None;
+            }
+        }
+    }
+
+    fn safe_end(&self, last_valid: u64) -> u64 {
+        match (self.expect, self.start) {
+            (Some(_), Some(start)) => start,
+            _ => last_valid,
+        }
+    }
+}
+
+/// One segment's verification, without its records: [`SegmentReport`]'s
+/// answers, each record handed to the caller as it is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentScan {
+    pub id: u16,
+    pub physical_len: u64,
+    pub records_end: u64,
+    pub batch_end: u64,
+    pub stop: ScanStop,
+    pub tail_zero: bool,
+    pub finding: Option<Finding>,
+}
+
+fn refused(bytes: usize) -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, format!("holding {bytes} bytes was refused"))
+}
+
+/// Segment `id`, open in `pf`, scanned as [`verify_store`] scans it: `each`
+/// gets every record's offset and whether recovery may resume before it
+/// (no batch has claimed it) - nothing of the records is kept. `grow` is
+/// asked before the scan's window and the tail check's buffer are made.
+///
+/// # Errors
+///
+/// A read's error, `each`'s, or a buffer `grow` refused
+/// ([`io::ErrorKind::OutOfMemory`]).
+pub fn scan_segment_within(
+    id: u16,
+    pf: &PlatformFile,
+    grow: &mut dyn FnMut(usize) -> ControlFlow<()>,
+    each: &mut dyn FnMut(u64, bool) -> io::Result<()>,
+) -> io::Result<SegmentScan> {
+    let physical_len = pf.size()?;
+    let mut bounds = Bounds::default();
+    let mut failed = None;
+    let (records_end, stop) = crate::segment::for_each_record_within(pf, 0, &mut *grow, |off, rec| {
+        if let Err(e) = each(off, !bounds.in_batch()) {
+            failed = Some(e);
+            return ControlFlow::Break(());
+        }
+        bounds.feed(off, rec.kind, rec.value);
+        ControlFlow::Continue(())
+    })?;
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    if let ScanStop::WindowRefused { window } = stop {
+        return Err(refused(window));
+    }
+    let batch_end = bounds.safe_end(records_end);
+    let mut zeros_from = |from: u64| -> io::Result<bool> {
+        let need = zero_check_bytes(from, physical_len);
+        if need > 0 && grow(need).is_break() {
+            return Err(refused(need));
+        }
+        zeros(pf, from, physical_len)
+    };
+    let tail_zero = zeros_from(records_end)?;
+    let finding = match stop {
+        ScanStop::EndOfFile => None,
+        _ if tail_zero => None,
+        ScanStop::CrcMismatch { padded } | ScanStop::UnknownKind { padded } => {
+            Some(if zeros_from((records_end + padded as u64).min(physical_len))? {
+                Finding::UnreadableLastRecord { at: records_end, stop }
+            } else {
+                Finding::DamageBeforeData { at: records_end, stop }
+            })
+        }
+        ScanStop::ImplausibleLength => Some(if zeros_from((records_end + HEADER_SIZE as u64).min(physical_len))? {
+            Finding::UnreadableLastRecord { at: records_end, stop }
+        } else {
+            Finding::DamageBeforeData { at: records_end, stop }
+        }),
+        ScanStop::IncompleteHeader | ScanStop::IncompleteRecord => Some(Finding::IncompleteTail { at: records_end, stop }),
+        ScanStop::Caller | ScanStop::WindowRefused { .. } => unreachable!("the scan above never stops itself"),
+    };
+    let finding = finding.or((batch_end < records_end).then_some(Finding::IncompleteBatch { batch_start: batch_end, records_end }));
+    Ok(SegmentScan { id, physical_len, records_end, batch_end, stop, tail_zero, finding })
+}
+
+/// What a streamed snapshot check leaves to its caller: whether each entry
+/// that passed the checks made here starts a record the scan read - the
+/// boundaries are the caller's to join - and the first failure found here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntriesChecked {
+    /// The snapshot, whole: `None` when the file does not read as one.
+    pub snapshot: Option<SnapshotHeader>,
+    /// The first entry, by its place in the file, failing a check made here.
+    pub first: Option<(u64, SnapshotCheck)>,
+    /// The entries the file holds.
+    pub entries: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotHeader {
+    pub hwm: u16,
+    pub hwm_offset: u64,
+}
+
+/// The header of the snapshot `f`, when it has one: what the scans need to
+/// know before they read (where recovery would resume).
+///
+/// # Errors
+///
+/// A read's error.
+pub fn snapshot_header(f: &std::fs::File) -> io::Result<Option<SnapshotHeader>> {
+    Ok(crate::snapshot::header_at(f)?.map(|(hwm, hwm_offset)| SnapshotHeader { hwm, hwm_offset }))
+}
+
+/// The snapshot `f` against the `scans`, entry by entry in the file's order,
+/// as [`verify_store`] checks it but holding one record at a time: an entry
+/// naming a segment no scan read, or past the segment's complete batches,
+/// fails here; one whose record does not decode, or holds another key or
+/// size, is passed to `boundary` as mismatching. Every entry that passes the
+/// first two checks goes to `boundary` - its ordinal, segment, offset and
+/// whether it mismatched - for the caller to join with the records' starts:
+/// an entry not at one is `NotARecord`, before any mismatch. `open` gives a
+/// segment's file; `grow` is asked before a record's buffer is made.
+///
+/// # Errors
+///
+/// A read's error, `boundary`'s, or a buffer `grow` refused.
+pub fn snapshot_against_scans(
+    f: &std::fs::File,
+    scans: &[SegmentScan],
+    open: &mut dyn FnMut(u16) -> io::Result<PlatformFile>,
+    grow: &mut dyn FnMut(usize) -> ControlFlow<()>,
+    boundary: &mut dyn FnMut(u64, u16, u64, bool) -> io::Result<()>,
+) -> io::Result<EntriesChecked> {
+    use std::os::unix::fs::FileExt;
+    let Some(header) = snapshot_header(f)? else {
+        return Ok(EntriesChecked { snapshot: None, first: None, entries: 0 });
+    };
+    let mut entries = 0u64;
+    let mut first: Option<(u64, SnapshotCheck)> = None;
+    let mut files: Vec<(u16, PlatformFile)> = Vec::new();
+    let mut record: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let whole = crate::snapshot::for_each_entry_at(f, &mut |ordinal, key_at, klen, segment, offset, size| {
+        entries += 1;
+        if first.is_some() {
+            return Ok(());
+        }
+        let at = u64::from(offset);
+        let Some(scan) = scans.iter().find(|s| s.id == segment) else {
+            first = Some((ordinal, SnapshotCheck::UnknownSegment { segment }));
+            return Ok(());
+        };
+        if at + u64::from(size) > scan.batch_end {
+            first = Some((ordinal, SnapshotCheck::BeyondValid { segment, offset: at }));
+            return Ok(());
+        }
+        // The record the entry names, read whole, its key against the
+        // entry's - read again in pieces from the snapshot.
+        let size = size as usize;
+        if size > record.capacity() {
+            if grow(size).is_break() {
+                return Err(refused(size));
+            }
+            record = Vec::new();
+            record.reserve_exact(size);
+        }
+        record.clear();
+        record.resize(size, 0);
+        let file = match files.iter().position(|(id, _)| *id == segment) {
+            Some(i) => &files[i].1,
+            None => {
+                files.push((segment, open(segment)?));
+                &files.last().expect("just pushed").1
+            }
+        };
+        let read = file.pread_sync(at, &mut record)?;
+        let mismatch = match (read == size).then(|| crate::record::decode_record_ref(&record)).and_then(Result::ok) {
+            None => true,
+            Some(rec) => {
+                let padded = crate::record::padded_record_size(rec.key.len(), rec.value.len());
+                if padded != size || rec.key.len() != klen as usize {
+                    true
+                } else {
+                    let mut same = true;
+                    let mut done = 0usize;
+                    while same && done < rec.key.len() {
+                        let part = (rec.key.len() - done).min(chunk.len());
+                        f.read_exact_at(&mut chunk[..part], key_at + done as u64)?;
+                        same = chunk[..part] == rec.key[done..done + part];
+                        done += part;
+                    }
+                    !same
+                }
+            }
+        };
+        boundary(ordinal, segment, at, mismatch)
+    })?;
+    if !whole {
+        return Ok(EntriesChecked { snapshot: None, first: None, entries: 0 });
+    }
+    Ok(EntriesChecked { snapshot: Some(header), first, entries })
+}
+
+/// The join [`verify_store_within`] leaves to its caller: every record's
+/// start and every snapshot entry checked so far, and the first entry - by
+/// its place in the file - not at a start (`NotARecord`) or, at one,
+/// mismatching (`EntryMismatch`).
+pub trait Boundaries {
+    /// A record of `segment` starts at `offset`.
+    ///
+    /// # Errors
+    /// The caller's own.
+    fn start(&mut self, segment: u16, offset: u64) -> io::Result<()>;
+    /// Entry `ordinal` names `offset` of `segment`; `mismatch` when the
+    /// record there does not read as the entry says.
+    ///
+    /// # Errors
+    /// The caller's own.
+    fn entry(&mut self, ordinal: u64, segment: u16, offset: u64, mismatch: bool) -> io::Result<()>;
+    /// The first entry failing the join, after every start and entry.
+    ///
+    /// # Errors
+    /// The caller's own.
+    fn first(&mut self) -> io::Result<Option<(u64, SnapshotCheck)>>;
+}
+
+/// [`StoreReport`]'s answers, without the records.
+#[derive(Debug)]
+pub struct Verified {
+    pub segments: Vec<SegmentScan>,
+    pub snapshot: SnapshotCheck,
+    pub structure: Structure,
+}
+
+/// The store at `root` verified as [`verify_store`] verifies it, holding one
+/// record at a time: the records' starts and the snapshot's entries go to
+/// `boundaries` for the caller to join. `grow` is asked for the total the
+/// verification holds - segment ids, scans, open files, its one buffer -
+/// before that total is allocated.
+///
+/// # Errors
+///
+/// A read's error, `boundaries`', or a total `grow` refused
+/// ([`io::ErrorKind::OutOfMemory`]).
+pub fn verify_store_within(
+    root: crate::vlog::Root<'_>,
+    grow: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    boundaries: &mut dyn Boundaries,
+) -> io::Result<Verified> {
+    use std::cell::{Cell, RefCell};
+    let snapshot = match root {
+        crate::vlog::Root::Path(p) => std::fs::File::open(crate::snapshot::snapshot_path(p)).ok(),
+        crate::vlog::Root::Dir(d) => crate::snapshot::open_beneath(d)?,
+    };
+    let header = match &snapshot {
+        Some(f) => snapshot_header(f)?,
+        None => None,
+    };
+    let ids = root.segments_held(0, &mut |total| grow(total))?;
+    // Asked from each closure below, never two at once.
+    let grow = RefCell::new(grow);
+    // What is held for the whole verification, and what beside it now.
+    let held = Cell::new(2 * ids.len() as u64 + (ids.len() * std::mem::size_of::<SegmentScan>()) as u64);
+    let ask = |beside: u64| {
+        let total = held.get().saturating_add(beside);
+        if (grow.borrow_mut())(total).is_break() {
+            return Err(io::Error::new(io::ErrorKind::OutOfMemory, format!("holding {total} bytes was refused")));
+        }
+        Ok(())
+    };
+    ask(0)?;
+    let mut scans = Vec::with_capacity(ids.len());
+    let mut resumes = false;
+    for &id in &ids {
+        let pf = root.open_segment(id)?;
+        let at_hwm = header.filter(|h| h.hwm == id);
+        let scan = scan_segment_within(
+            id,
+            &pf,
+            &mut |b| match ask(b as u64) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(_) => ControlFlow::Break(()),
+            },
+            &mut |off, resumable| {
+                if header.is_some() {
+                    boundaries.start(id, off)?;
+                }
+                resumes |= resumable && at_hwm.is_some_and(|h| h.hwm_offset == off);
+                Ok(())
+            },
+        )?;
+        resumes |= at_hwm.is_some_and(|h| h.hwm_offset == scan.batch_end);
+        scans.push(scan);
+    }
+    let check = match &snapshot {
+        None => SnapshotCheck::Absent,
+        Some(f) => {
+            // The snapshot's reader beside the files the entries open.
+            held.set(held.get() + crate::snapshot::STATS_WORKING);
+            let checked = snapshot_against_scans(
+                f,
+                &scans,
+                &mut |id| {
+                    ask(crate::vlog::OPEN_PER_SEGMENT)?;
+                    held.set(held.get() + crate::vlog::OPEN_PER_SEGMENT);
+                    root.open_segment(id)
+                },
+                &mut |b| match ask(b as u64) {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(_) => ControlFlow::Break(()),
+                },
+                &mut |ordinal, segment, offset, mismatch| boundaries.entry(ordinal, segment, offset, mismatch),
+            )?;
+            match checked.snapshot {
+                None => SnapshotCheck::Unreadable,
+                Some(h) => match scans.iter().find(|s| s.id == h.hwm) {
+                    None => SnapshotCheck::UnknownSegment { segment: h.hwm },
+                    Some(s) if h.hwm_offset > s.batch_end => SnapshotCheck::BeyondValid { segment: h.hwm, offset: h.hwm_offset },
+                    Some(_) if !resumes => SnapshotCheck::BadResumePoint { segment: h.hwm, offset: h.hwm_offset },
+                    Some(_) => match [checked.first, boundaries.first()?].into_iter().flatten().min_by_key(|(o, _)| *o) {
+                        Some((_, c)) => c,
+                        None => SnapshotCheck::Agrees { entries: checked.entries as usize },
+                    },
+                },
+            }
+        }
+    };
+    let from_snapshot = match check {
+        SnapshotCheck::Absent | SnapshotCheck::Agrees { .. } => Structure::Intact,
+        SnapshotCheck::Unreadable => Structure::Indeterminate,
+        _ => Structure::Damaged,
+    };
+    let rank = |v: &Structure| match v {
+        Structure::Intact => 0,
+        Structure::Indeterminate => 1,
+        Structure::Damaged => 2,
+    };
+    let structure = scans
+        .iter()
+        .filter_map(|s| s.finding.as_ref().map(Finding::structure))
+        .chain([from_snapshot])
+        .max_by_key(rank)
+        .expect("one at least");
+    Ok(Verified { segments: scans, snapshot: check, structure })
+}
+
+#[cfg(test)]
+#[path = "verify_stream_tests.rs"]
+mod stream_tests;
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
