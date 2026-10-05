@@ -1,0 +1,304 @@
+//! The conversion's integral memory gates. Ignored in the ordinary suite
+//! while N-A3 is open - red, and kept runnable with their budgets unchanged.
+//!
+//! The conversion's memory, measured outside the ledger: each case runs alone
+//! in a child process, where the allocator's process-wide count is the
+//! conversion's own, every thread included. The oracle is the heap the whole
+//! run held at once against the budget it was given.
+//!
+//! The budget is the engine's floor for the fixture plus a margin for the
+//! destination's own resident index (its delta up to a flush, graph and
+//! tier) and the run's windows, so a run that holds a file, a shard or the
+//! source whole cannot stay under it.
+
+use std::path::Path;
+
+use super::budget::{Floor, KeyTable, floor_bytes};
+use super::copy::PrefixedKeys;
+use super::test_store;
+use crate::counting_allocator::{process_live_bytes, process_peak_bytes, process_reset_peak};
+
+const CHILD: &str = "SKEG_TEST_CONVERSION_MEMORY";
+const MIB: u64 = 1 << 20;
+/// What a run may hold beyond the engine's floor when its index is small.
+const MARGIN: u64 = 4 * MIB;
+/// The same, for a fixture whose index takes a flush of rows: the
+/// destination's delta and its staging, graph and tier, and the windows.
+const INDEX_MARGIN: u64 = 24 * MIB;
+
+#[derive(Debug)]
+struct Measured {
+    outcome: String,
+    /// The most the process held at once during the run, above what it held
+    /// before.
+    heap_peak: u64,
+    cap: u64,
+}
+
+/// Run `test` alone in a child process, with `env`: whether it exited
+/// well, and what it printed.
+fn run_child(test: &str, env: &[(&str, String)]) -> (bool, String, String) {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([&format!("convert::memory_tests::{test}"), "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+        .env("SKEG_RERANK_CACHE_MB", "0");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().unwrap();
+    (output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// The parent's verdict on a child's run: it exited well and printed
+/// exactly one measure, whole - an outcome, the heap's peak and the cap,
+/// each once and nothing else - or no measure is taken from it.
+fn judge(succeeded: bool, stdout: &str) -> Result<Measured, String> {
+    if !succeeded {
+        return Err("the child failed".to_owned());
+    }
+    // Every line that names the marker is an attempt at a measure, one cut
+    // short included.
+    let mut lines = Vec::new();
+    for l in stdout.lines().filter(|l| l.contains("CONVERSION-MEMORY")) {
+        lines.push(l.split_once("CONVERSION-MEMORY ").map(|(_, m)| m).ok_or_else(|| format!("a measure cut short: {l:?}"))?);
+    }
+    let line = match lines.as_slice() {
+        [one] => *one,
+        [] => return Err("no measure".to_owned()),
+        many => return Err(format!("{} measures", many.len())),
+    };
+    let mut fields = std::collections::BTreeMap::new();
+    for f in line.split(' ') {
+        let (k, v) = f.split_once('=').ok_or_else(|| format!("a field not understood: {f:?} in {line}"))?;
+        if !matches!(k, "outcome" | "heap_peak" | "cap") {
+            return Err(format!("a field not asked for: {k} in {line}"));
+        }
+        if fields.insert(k, v).is_some() {
+            return Err(format!("{k} twice in {line}"));
+        }
+    }
+    let get = |k: &str| fields.get(k).copied().ok_or_else(|| format!("no {k} in {line}"));
+    let number = |k: &str| get(k)?.parse::<u64>().map_err(|_| format!("{k} is not a measure in {line}"));
+    let outcome = get("outcome")?;
+    if !outcome_reads(outcome) {
+        return Err(format!("an outcome not understood: {outcome:?} in {line}"));
+    }
+    Ok(Measured { outcome: outcome.to_owned(), heap_peak: number("heap_peak")?, cap: number("cap")? })
+}
+
+/// An outcome as [`measure`] prints it: `verified`, `incomplete:` and a
+/// count, or `failed:` or `resources:` and their reason.
+fn outcome_reads(outcome: &str) -> bool {
+    if outcome == "verified" {
+        return true;
+    }
+    if let Some(n) = outcome.strip_prefix("incomplete:") {
+        return !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    }
+    ["failed:", "resources:"].iter().any(|p| outcome.strip_prefix(p).is_some_and(|why| !why.is_empty()))
+}
+
+/// Run `test` alone in a child process and read what it measured.
+fn in_child(test: &str) -> Measured {
+    let (succeeded, stdout, stderr) = run_child(test, &[(CHILD, "1".to_owned())]);
+    judge(succeeded, &stdout).unwrap_or_else(|why| panic!("{test}: {why}\n{stdout}\n{stderr}"))
+}
+
+const JUDGE_CHILD: &str = "SKEG_TEST_MEMORY_JUDGE_CHILD";
+
+/// The verdict on a child's output, one way of not being one whole measure
+/// at a time.
+#[test]
+fn the_judge_takes_exactly_one_whole_measure_from_a_child_that_exited_well() {
+    let good = "CONVERSION-MEMORY outcome=verified heap_peak=1 cap=2\n";
+    let m = judge(true, good).unwrap();
+    assert_eq!((m.outcome.as_str(), m.heap_peak, m.cap), ("verified", 1, 2));
+    for outcome in ["incomplete:3", "failed:the_log_is_damaged", "resources:memory_budget:_a_charge"] {
+        let m = judge(true, &format!("CONVERSION-MEMORY outcome={outcome} heap_peak=1 cap=2\n")).unwrap();
+        assert_eq!(m.outcome, outcome);
+    }
+    for (what, succeeded, out) in [
+        ("a failed child", false, good.to_owned()),
+        ("no output", true, String::new()),
+        ("no measure", true, "test ... ok\n".to_owned()),
+        ("a second, contradicting measure", true, format!("{good}CONVERSION-MEMORY outcome=failed heap_peak=999 cap=2\n")),
+        ("the same measure twice", true, format!("{good}{good}")),
+        ("a measure cut short", true, "CONVERSION-MEMORY outcome=verified heap_peak=1\n".to_owned()),
+        ("a peak that is not a number", true, "CONVERSION-MEMORY outcome=verified heap_peak=-1 cap=2\n".to_owned()),
+        ("a field twice", true, "CONVERSION-MEMORY outcome=verified heap_peak=1 heap_peak=0 cap=2\n".to_owned()),
+        ("a field not asked for", true, "CONVERSION-MEMORY outcome=verified heap_peak=1 cap=2 extra=3\n".to_owned()),
+        ("an empty outcome", true, "CONVERSION-MEMORY outcome= heap_peak=1 cap=2\n".to_owned()),
+        ("a second marker cut short", true, format!("{good}CONVERSION-MEMORY\n")),
+        ("a second marker cut short, mid-line", true, format!("{good}xCONVERSION-MEMORYoutcome=failed\n")),
+        ("an outcome no run prints", true, "CONVERSION-MEMORY outcome=ok heap_peak=1 cap=2\n".to_owned()),
+        ("a count that is not one", true, "CONVERSION-MEMORY outcome=incomplete:x heap_peak=1 cap=2\n".to_owned()),
+        ("a refusal with no reason", true, "CONVERSION-MEMORY outcome=resources: heap_peak=1 cap=2\n".to_owned()),
+    ] {
+        assert!(judge(succeeded, &out).is_err(), "{what} was taken as a measure");
+    }
+}
+
+/// Real children: one prints a good measure and then fails, one prints a
+/// good measure and then a contradicting one and exits well. Neither is a
+/// measure.
+#[test]
+fn a_child_that_fails_or_contradicts_itself_after_a_good_measure_is_no_measure() {
+    let test = "a_child_that_fails_or_contradicts_itself_after_a_good_measure_is_no_measure";
+    match std::env::var(JUDGE_CHILD).as_deref() {
+        Ok("fails") => {
+            println!("CONVERSION-MEMORY outcome=verified heap_peak=1 cap=2");
+            std::process::exit(7);
+        }
+        Ok("contradicts") => {
+            println!("CONVERSION-MEMORY outcome=verified heap_peak=1 cap=2");
+            println!("CONVERSION-MEMORY outcome=failed heap_peak=999 cap=2");
+            return;
+        }
+        _ => {}
+    }
+    let (succeeded, stdout, _) = run_child(test, &[(JUDGE_CHILD, "fails".to_owned())]);
+    assert!(!succeeded, "the failing child exited well");
+    assert_eq!(judge(succeeded, &stdout).unwrap_err(), "the child failed");
+    let (succeeded, stdout, _) = run_child(test, &[(JUDGE_CHILD, "contradicts".to_owned())]);
+    assert!(succeeded, "the contradicting child failed");
+    assert_eq!(judge(succeeded, &stdout).unwrap_err(), "2 measures");
+}
+
+/// In the child: the source is built first, then only the run is measured.
+fn measure(cap: u64, build: impl FnOnce(&Path)) {
+    let src = tempfile::TempDir::new().unwrap();
+    build(src.path());
+    let out = tempfile::TempDir::new().unwrap();
+    let before = process_live_bytes();
+    process_reset_peak();
+    let report = super::run_with(src.path(), &out.path().join("converted"), PrefixedKeys::Undeclared, cap);
+    let heap_peak = u64::try_from(process_peak_bytes() - before).expect("a peak below what was held before is not a measure");
+    let outcome = match &report.outcome {
+        super::Outcome::Verified(_) => "verified".to_owned(),
+        super::Outcome::Incomplete(why) => format!("incomplete:{}", why.len()),
+        super::Outcome::Failed => format!("failed:{}", report.stopped.1.replace(' ', "_")),
+        super::Outcome::OutOfBudget(r) => format!("resources:{}", r.to_string().replace(' ', "_")),
+    };
+    println!("CONVERSION-MEMORY outcome={outcome} heap_peak={heap_peak} cap={cap}");
+}
+
+/// The engine's floor for a store with these indexes and these records, as
+/// the converter computes it: one key table per shard.
+fn floor(n_shards: u64, rows: &[u64], keys: &[Vec<u8>]) -> u64 {
+    let flush = crate::shard::FLUSH_ROWS as u64;
+    let mut tables = vec![KeyTable::default(); n_shards as usize];
+    for k in keys {
+        let t = &mut tables[crate::shard::shard_for(k, n_shards as usize)];
+        t.keys += 1;
+        t.key_bytes += k.len() as u64;
+    }
+    floor_bytes(
+        &Floor {
+            shards: n_shards,
+            value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
+            segments: rows.iter().map(|r| 2 * n_shards + r / flush).sum(),
+            row_cache_per_segment: 0,
+        },
+        &tables,
+    )
+    .unwrap()
+}
+
+/// Records written each on the shard its key routes to, one log open per
+/// shard.
+fn put_routed(root: &Path, n_shards: usize, records: Vec<(Vec<u8>, Vec<u8>)>) {
+    let mut by_shard = vec![Vec::new(); n_shards];
+    for r in records {
+        by_shard[crate::shard::shard_for(&r.0, n_shards)].push(r);
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for (s, records) in by_shard.iter().enumerate() {
+        rt.block_on(test_store::put(root, s, records));
+    }
+}
+
+/// `rows` rows of `dim` over `n_shards`, each on the shard its id routes to.
+fn index_rows(n_shards: usize, rows: u64, dim: u32) -> Vec<Vec<(u64, Vec<f32>)>> {
+    let mut shards = vec![Vec::new(); n_shards];
+    for id in 0..rows {
+        let s = crate::shard::shard_for(&id.to_le_bytes(), n_shards);
+        shards[s].push((id, (0..dim).map(|k| ((id * 31 + u64::from(k)) % 97) as f32 / 97.0 + 0.01).collect()));
+    }
+    shards
+}
+
+fn one_index(root: &Path, n_shards: usize, rows: u64, dim: u32) {
+    test_store::write(root, n_shards, &[test_store::Index { name: "docs", dim, shards: index_rows(n_shards, rows, dim) }]);
+    tokio::runtime::Runtime::new().unwrap().block_on(test_store::ensure_logs(root, n_shards));
+}
+
+/// CR1, oversize: a vectors file several times what the budget leaves past
+/// the floor. Read in windows it fits; read whole it cannot.
+#[test]
+#[ignore = "N-A3 integral memory gate, red until the source is no longer read whole: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+fn a_vectors_file_larger_than_the_budget_leaves_is_converted_within_it() {
+    const ROWS: u64 = 16_384;
+    if std::env::var(CHILD).is_ok() {
+        measure(floor(1, &[ROWS], &[]) + INDEX_MARGIN, |root| one_index(root, 1, ROWS, 256));
+        return;
+    }
+    let m = in_child("a_vectors_file_larger_than_the_budget_leaves_is_converted_within_it");
+    assert_eq!(m.outcome, "verified", "{m:?}");
+    assert!(m.heap_peak <= m.cap, "the run held {} B at once under a budget of {} B", m.heap_peak, m.cap);
+}
+
+/// CR1, oversize record: one value larger than all the budget leaves is
+/// refused by name before it is read, never read and then found too big.
+#[test]
+#[ignore = "N-A3 integral memory gate, red until the source is no longer read whole: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+fn a_record_larger_than_the_budget_leaves_is_refused_before_it_is_read() {
+    if std::env::var(CHILD).is_ok() {
+        measure(floor(1, &[16], &[b"big".to_vec()]) + MARGIN, |root| {
+            one_index(root, 1, 16, 16);
+            let big = vec![7u8; (2 * MARGIN) as usize];
+            tokio::runtime::Runtime::new().unwrap().block_on(test_store::put(root, 0, &[(b"big".to_vec(), big)]));
+        });
+        return;
+    }
+    let m = in_child("a_record_larger_than_the_budget_leaves_is_refused_before_it_is_read");
+    assert!(m.outcome.starts_with("resources:"), "{m:?}");
+    assert!(m.heap_peak <= m.cap, "the run held {} B at once under a budget of {} B", m.heap_peak, m.cap);
+}
+
+/// CR1, scale: the same small records, ten and a hundred times as many: past
+/// the engine's floor, which holds the destination's key index and grows with
+/// it, what the run holds does not grow with the source.
+#[test]
+#[ignore = "N-A3 integral memory gate, red until the source is no longer read whole: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+fn ten_and_a_hundred_times_the_source_fit_the_same_budget() {
+    if let Ok(scale) = std::env::var("SKEG_TEST_CONVERSION_SCALE") {
+        let scale: u64 = scale.parse().unwrap();
+        let records = 2_000 * scale;
+        // Nine-byte keys: short enough that no declaration decides them.
+        let keys: Vec<Vec<u8>> = (0..records).map(|i| format!("k{i:08}").into_bytes()).collect();
+        measure(floor(2, &[16], &keys) + MARGIN, |root| {
+            one_index(root, 2, 16, 16);
+            put_routed(root, 2, keys.into_iter().enumerate().map(|(i, k)| (k, vec![(i % 251) as u8; 64])).collect());
+        });
+        return;
+    }
+    for scale in [1u64, 10, 100] {
+        let (succeeded, stdout, stderr) = run_child("ten_and_a_hundred_times_the_source_fit_the_same_budget", &[("SKEG_TEST_CONVERSION_SCALE", scale.to_string())]);
+        let Measured { outcome, heap_peak, cap } = judge(succeeded, &stdout).unwrap_or_else(|why| panic!("scale {scale}: {why}\n{stdout}\n{stderr}"));
+        assert_eq!(outcome, "verified", "scale {scale}: {stdout}");
+        assert!(heap_peak <= cap, "scale {scale}: the run held {heap_peak} B at once under a budget of {cap} B");
+    }
+}
+
+/// CR1/CD4, two shards together: one budget for both, not one each.
+#[test]
+#[ignore = "N-A3 integral memory gate, red until the source is no longer read whole: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+fn two_shards_converted_together_stay_under_one_budget() {
+    const ROWS: u64 = 16_384;
+    if std::env::var(CHILD).is_ok() {
+        measure(floor(2, &[ROWS], &[]) + INDEX_MARGIN, |root| one_index(root, 2, ROWS, 256));
+        return;
+    }
+    let m = in_child("two_shards_converted_together_stay_under_one_budget");
+    assert_eq!(m.outcome, "verified", "{m:?}");
+    assert!(m.heap_peak <= m.cap, "the run held {} B at once under a budget of {} B", m.heap_peak, m.cap);
+}

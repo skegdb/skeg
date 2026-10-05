@@ -665,3 +665,7 @@ fn too_far() -> io::Error {
 #[cfg(test)]
 #[path = "source072_plan_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "replay_bridge_tests.rs"]
+mod replay_bridge_tests;

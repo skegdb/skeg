@@ -165,5 +165,6 @@ async fn a_payload_record_where_no_copy_of_its_row_is_leaves_the_conversion_inco
     store(src.path(), routed_rows(), router(), &[(1, test_store::payload_key("r", 2), b"stale".to_vec())]).await;
     let why = incomplete(convert_at(src.path(), &out.path().join("c")).await);
     assert!(why.iter().any(|w| w.contains("shard-1 holds no copy of row 2 of r")), "{why:?}");
-    assert_eq!(why.len(), 1, "{why:?}");
+    // One undecided record, the report says: its example and its count.
+    assert_eq!(why.last().map(String::as_str), Some("undecided in all: 1"), "{why:?}");
 }

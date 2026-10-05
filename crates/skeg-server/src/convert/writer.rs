@@ -56,7 +56,7 @@ use crate::shard::{IndexGeneration, ShardError, ShardSet, payload_blob_key, payl
 pub(crate) const IN_FLIGHT: usize = 256;
 
 /// The replay's own memory: the sort's charge and each read window.
-const REPLAY: ReplayMemory = ReplayMemory { sort: 16 << 20, window: 256 << 10 };
+pub(crate) const REPLAY: ReplayMemory = ReplayMemory { sort: 16 << 20, window: 256 << 10 };
 
 /// Why a write stopped.
 #[derive(Debug)]

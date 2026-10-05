@@ -59,6 +59,29 @@ impl From<io::Error> for SpillError {
 /// Distinguishes the sorters of one process.
 static SORTERS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// On this thread: runs written, compactions, and runs the last merges
+    /// read - what a test shows a sort took the disk's way.
+    static EVENTS: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// This thread's sort events so far: runs spilled, compactions, runs merged
+/// by the merges handed out.
+#[cfg(test)]
+pub(crate) fn events() -> (u64, u64, u64) {
+    EVENTS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn event(f: impl FnOnce(&mut (u64, u64, u64))) {
+    EVENTS.with(|e| {
+        let mut v = e.get();
+        f(&mut v);
+        e.set(v);
+    });
+}
+
 /// A sorter's own directory and the runs it created there, removed when
 /// their owner goes.
 #[derive(Debug)]
@@ -222,6 +245,8 @@ impl Sorter {
         let (run, f) = self.scratch.create()?;
         self.scratch.runs.push(run);
         write_run(f, buf.into_iter().map(|(k, v, _)| Ok((k, v))), self.shape.buf)?;
+        #[cfg(test)]
+        event(|e| e.0 += 1);
         if self.scratch.runs.len() == self.shape.fan_in {
             self.compact()?;
         }
@@ -239,6 +264,8 @@ impl Sorter {
         // or a write that fails leaves every file to the cleanup.
         let runs = self.scratch.runs.clone();
         let mut merged = Merge::open(&self.scratch, &runs, self.shape, self.max)?;
+        #[cfg(test)]
+        event(|e| e.1 += 1);
         let (run, f) = self.scratch.create()?;
         self.scratch.runs.push(run);
         write_run(f, std::iter::from_fn(|| merged.next_owned()), self.shape.buf)?;
@@ -262,6 +289,8 @@ impl Sorter {
         self.spill()?;
         let runs = self.scratch.runs.clone();
         let mut m = Merge::open(&self.scratch, &runs, self.shape, self.max)?;
+        #[cfg(test)]
+        event(|e| e.2 += runs.len() as u64);
         m.owned = Some((self.scratch.take(), self.charge));
         m.shrink();
         Ok(m)

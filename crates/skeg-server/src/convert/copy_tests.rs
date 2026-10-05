@@ -108,7 +108,7 @@ async fn an_undecidable_record_leaves_the_conversion_incomplete() {
         };
         let h: Value = serde_json::from_slice(&std::fs::read(fixture(&format!("{store}.history.json"))).unwrap()).unwrap();
         let da3 = h["collisions"]["Da3"].as_u64().unwrap();
-        assert_eq!(why.len(), 1, "{store}: {why:?}");
+        assert_eq!(why.last().map(String::as_str), Some("undecided in all: 1"), "{store}: {why:?}");
         assert!(why[0].contains(&format!("row {da3} of docs")) && why[0].contains("not live"), "{store}: {why:?}");
         let written: Vec<_> = std::fs::read_dir(&to).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert!(!written.iter().any(|n| n.to_string_lossy().starts_with("shard-")), "{store}: written {written:?}");
@@ -224,7 +224,8 @@ async fn the_verification_catches_a_destination_that_is_not_the_source() {
         let to = out.path().join("converted");
         let locks = lock_source(&src.path().join("data")).unwrap();
         let dest = create_destination(&locks, &to).unwrap();
-        let mut content = match read_source(&locks).await.unwrap() {
+        let scratch = tempfile::TempDir::new().unwrap();
+        let mut content = match read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap() {
             Ok(c) => c,
             Err(why) => panic!("{why:?}"),
         };
@@ -262,7 +263,7 @@ async fn a_record_no_read_reaches_leaves_the_conversion_incomplete() {
     let Converted::Incomplete(why) = converted(&data, &out.path().join("converted")).await else {
         panic!("not incomplete");
     };
-    assert_eq!(why.len(), 1, "{why:?}");
+    assert_eq!(why.last().map(String::as_str), Some("undecided in all: 1"), "{why:?}");
     assert!(why[0].contains(&format!("shard-{wrong}")) && why[0].contains("no GET reaches"), "{why:?}");
 }
 
@@ -506,7 +507,8 @@ async fn the_verifying_reopen_is_refused_by_its_name_before_it_opens() {
     let out = tempfile::TempDir::new().unwrap();
     let locks = lock_source(src.path()).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
-    let content = read_source(&locks).await.unwrap().unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let content = read_source(&locks, &Budget::new(1 << 30).unwrap(), scratch.path()).await.unwrap().unwrap();
     let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
     let roomy = Budget::new(1 << 30).unwrap();
     write(&locks, &dest, 2, &content, &kv, &roomy, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
@@ -521,21 +523,43 @@ async fn the_verifying_reopen_is_refused_by_its_name_before_it_opens() {
     assert_eq!(verify(&dest, 2, &content, &kv, &roomy).await.unwrap(), Vec::<String>::new());
 }
 
+/// [`REFUSE_VERIFYING_REOPEN`] set for as long as it lives: unset again on
+/// every way out, a panic's included, so no later test runs under it.
+struct RefusingVerifyingReopen;
+
+impl RefusingVerifyingReopen {
+    fn set() -> Self {
+        REFUSE_VERIFYING_REOPEN.store(true, std::sync::atomic::Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for RefusingVerifyingReopen {
+    fn drop(&mut self) {
+        REFUSE_VERIFYING_REOPEN.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// A run whose verifying reopen is refused is RESOURCES, named by that
-/// phase - never an error, never VERIFIED.
+/// phase - never an error, never VERIFIED: its credit all back, and the
+/// destination still a conversion in progress no ordinary open activates.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_refused_at_its_verifying_reopen_is_resources() {
-    use std::sync::atomic::Ordering;
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     let src = small_source().await;
     let out = tempfile::TempDir::new().unwrap();
     let locks = lock_source(src.path()).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
-    REFUSE_VERIFYING_REOPEN.store(true, Ordering::Release);
-    let outcome = convert(&locks, &dest, PrefixedKeys::Undeclared, &Budget::new(1 << 30).unwrap(), Writer::Materialised).await;
-    REFUSE_VERIFYING_REOPEN.store(false, Ordering::Release);
+    let budget = Budget::new(1 << 30).unwrap();
+    let outcome = {
+        let _refusing = RefusingVerifyingReopen::set();
+        convert(&locks, &dest, PrefixedKeys::Undeclared, &budget, Writer::Materialised).await
+    };
     match outcome {
         Ok(Converted::OutOfBudget(Refusal::Exceeds { what, .. })) => assert_eq!(what, "reopening the destination to verify it (recovery, resident)"),
         other => panic!("{other:?}"),
     }
+    assert_eq!(budget.reserved(), 0, "credit left after the refusal");
+    assert!(dest.path().join(crate::conversion_marker::CONVERTING).exists(), "the destination stopped being a conversion in progress");
+    assert!(ShardSet::open(dest.path(), 2).is_err(), "an ordinary open activated the destination");
 }

@@ -209,6 +209,12 @@ impl SourceLocks {
         self.shards.iter().map(|(id, _)| *id).collect()
     }
 
+    /// How many shards are held: [`Self::shards`]' length, counted without
+    /// making the list.
+    pub(crate) fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
     /// The path of shard `id` as the source was named, and a handle on the
     /// lock held on it, for a reader that opens the shard by path.
     pub(crate) fn shard_held(&self, id: usize) -> io::Result<(PathBuf, skeg_platform::DirLock)> {
@@ -351,6 +357,8 @@ mod trace;
 pub(crate) mod writer;
 pub(crate) mod fold;
 pub(crate) mod spill;
+pub(crate) mod diagnostics;
+mod classify;
 // Read by the conversion's verification; nothing outside the tests calls it
 // until the copy does.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -371,3 +379,6 @@ pub(crate) static DESTINATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::con
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod memory_tests;

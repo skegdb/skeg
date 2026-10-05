@@ -38,32 +38,35 @@ fn unpack_072() -> tempfile::TempDir {
     d
 }
 
-/// A budget that cannot hold what the engine keeps outside its promises is
+/// A budget short of what the conversion holds before it writes - the
+/// source read's sort, or what the engine keeps outside its promises - is
 /// refused before the destination is opened: a resource outcome of its own,
 /// with the numbers, never taken for damage in the source; the destination
 /// stays marked and the source unchanged.
 #[test]
 fn a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write() {
     let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
-    let d = unpack_072();
-    let src = d.path().join("data");
-    let out = tempfile::TempDir::new().unwrap();
-    let dst = out.path().join("converted");
-    let untouched = files(&src);
+    for (cap, short_of) in [(1u64 << 20, "an external sort"), (32 << 20, "floor")] {
+        let d = unpack_072();
+        let src = d.path().join("data");
+        let out = tempfile::TempDir::new().unwrap();
+        let dst = out.path().join("converted");
+        let untouched = files(&src);
 
-    let report = run_with(&src, &dst, copy::PrefixedKeys::Undeclared, 1 << 20);
-    let Outcome::OutOfBudget(crate::convert::budget::Refusal::Exceeds { what, requested, cap, .. }) = &report.outcome else {
-        panic!("{report:?}")
-    };
-    assert!(what.contains("floor"), "{what}");
-    assert!(*requested > *cap, "{report:?}");
-    assert_eq!(report.stopped.0, Phase::Convert, "{report:?}");
-    assert_eq!(report.destination, DestinationState::Marked { path: dst.clone(), certified: true });
-    assert!(gate(&dst).is_err(), "a refused conversion left an activatable destination");
-    assert_eq!(report.source, SourceCheck::Unchanged, "{report:?}");
-    assert_eq!(files(&src), untouched, "the source changed");
-    // Nothing was written: no shard of the destination exists.
-    assert!(!dst.join("shard-0").exists(), "the destination was opened before the floor was charged");
+        let report = run_with(&src, &dst, copy::PrefixedKeys::Undeclared, cap);
+        let Outcome::OutOfBudget(crate::convert::budget::Refusal::Exceeds { what, requested, reserved, cap: refused_at }) = &report.outcome else {
+            panic!("{cap}: {report:?}")
+        };
+        assert!(what.contains(short_of), "{cap}: {what}");
+        assert!(requested.saturating_add(*reserved) > *refused_at, "{cap}: {report:?}");
+        assert_eq!(report.stopped.0, Phase::Convert, "{cap}: {report:?}");
+        assert_eq!(report.destination, DestinationState::Marked { path: dst.clone(), certified: true });
+        assert!(gate(&dst).is_err(), "{cap}: a refused conversion left an activatable destination");
+        assert_eq!(report.source, SourceCheck::Unchanged, "{cap}: {report:?}");
+        assert_eq!(files(&src), untouched, "{cap}: the source changed");
+        // Nothing was written: no shard of the destination exists.
+        assert!(!dst.join("shard-0").exists(), "{cap}: the destination was opened before it was refused");
+    }
 }
 
 /// The whole path on a store 0.7.2 wrote: locked, digested, a destination
