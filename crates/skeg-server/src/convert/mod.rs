@@ -56,7 +56,9 @@ pub struct SourceLocks {
     /// The root as it was named, for messages and the test probe.
     named: PathBuf,
     root: Dir,
-    shards: Vec<(usize, ExclusiveDirLock)>,
+    /// Each shard's directory as it was opened to be locked, and its lock:
+    /// whatever its name comes to name later, this is the shard read.
+    shards: Vec<(usize, Dir, ExclusiveDirLock)>,
 }
 
 /// A file of the source, open for reading for as long as the locks it was
@@ -154,9 +156,11 @@ pub fn lock_source(root: &Path) -> io::Result<SourceLocks> {
     // the ones already held, releasing them.
     let mut shards = Vec::with_capacity(ids.len());
     for id in ids {
-        let rel = PathBuf::from(format!("shard-{id}")).join(LOCK_FILE);
-        let lock = dir
-            .open_beneath(&rel)
+        let held = dir
+            .subdir(std::ffi::OsStr::new(&format!("shard-{id}")))
+            .map_err(|e| io::Error::new(e.kind(), format!("shard-{id} of {} cannot be opened: {e}", root.display())))?;
+        let lock = held
+            .open_beneath(Path::new(LOCK_FILE))
             .and_then(ExclusiveDirLock::lock_existing)
             .map_err(|e| {
                 let why = match e.kind() {
@@ -171,7 +175,7 @@ pub fn lock_source(root: &Path) -> io::Result<SourceLocks> {
             })?;
         #[cfg(test)]
         record(root, SourceEvent::Locked(id));
-        shards.push((id, lock));
+        shards.push((id, held, lock));
     }
     let locks = SourceLocks {
         named: root.to_path_buf(),
@@ -206,7 +210,7 @@ impl SourceLocks {
     /// The shards held, by id.
     #[must_use]
     pub fn shards(&self) -> Vec<usize> {
-        self.shards.iter().map(|(id, _)| *id).collect()
+        self.shards.iter().map(|(id, _, _)| *id).collect()
     }
 
     /// How many shards are held: [`Self::shards`]' length, counted without
@@ -218,27 +222,27 @@ impl SourceLocks {
     /// The path of shard `id` as the source was named, and a handle on the
     /// lock held on it, for a reader that opens the shard by path.
     pub(crate) fn shard_held(&self, id: usize) -> io::Result<(PathBuf, skeg_platform::DirLock)> {
-        let (_, lock) = self
+        let (_, _, lock) = self
             .shards
             .iter()
-            .find(|(s, _)| *s == id)
+            .find(|(s, _, _)| *s == id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("shard-{id} is not held")))?;
         let path = self.named.join(format!("shard-{id}"));
         let shared = lock.shared_for_dir(&path)?;
         Ok((path, shared))
     }
 
-    /// Shard `id` held open beneath the source's root - no link on the way -
-    /// with a handle on the lock held on it, proven to be the lock found
-    /// beneath that very directory; and its path, for messages only.
-    pub(crate) fn shard_dir(&self, id: usize) -> io::Result<(Dir, skeg_platform::DirLock, PathBuf)> {
-        let (_, lock) = self
+    /// Shard `id`'s directory as it was held open to be locked - not opened
+    /// again by its name - with a handle on the lock held on it, proven to
+    /// be the lock found beneath that very directory; and its path, for
+    /// messages only.
+    pub(crate) fn shard_dir(&self, id: usize) -> io::Result<(&Dir, skeg_platform::DirLock, PathBuf)> {
+        let (_, dir, lock) = self
             .shards
             .iter()
-            .find(|(s, _)| *s == id)
+            .find(|(s, _, _)| *s == id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("shard-{id} is not held")))?;
-        let dir = self.root.subdir(std::ffi::OsStr::new(&format!("shard-{id}")))?;
-        let shared = lock.shared_beneath(&dir)?;
+        let shared = lock.shared_beneath(dir)?;
         Ok((dir, shared, self.named.join(format!("shard-{id}"))))
     }
 
@@ -281,10 +285,25 @@ pub(crate) type RootProbe = (PathBuf, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
 pub(crate) static ROOT_OPENED: parking_lot::Mutex<Vec<RootProbe>> = parking_lot::Mutex::new(Vec::new());
 
+/// Test probe: run once by the next read of a source named `path`, right
+/// after its keys are classified and before its values are read.
+#[cfg(test)]
+pub(crate) static CLASSIFIED: parking_lot::Mutex<Vec<RootProbe>> = parking_lot::Mutex::new(Vec::new());
+
 #[cfg(test)]
 fn root_opened(root: &Path) {
+    probe(&ROOT_OPENED, root);
+}
+
+#[cfg(test)]
+pub(crate) fn classified(root: &Path) {
+    probe(&CLASSIFIED, root);
+}
+
+#[cfg(test)]
+fn probe(probes: &parking_lot::Mutex<Vec<RootProbe>>, root: &Path) {
     let probe = {
-        let mut probes = ROOT_OPENED.lock();
+        let mut probes = probes.lock();
         let i = probes.iter().position(|(p, _)| p == root);
         i.map(|i| probes.remove(i).1)
     };

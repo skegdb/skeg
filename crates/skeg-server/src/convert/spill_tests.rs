@@ -412,3 +412,158 @@ fn a_lent_record_cannot_outlive_its_merge() {
     let (twin, said) = compile_with_spill(&format!("{head}let _used = row.map(|r| r.map(|(k, _)| k.len()));\ndrop(m);"));
     assert!(twin, "the record used within its merge did not compile:\n{said}");
 }
+
+/// S1: the directory a sorter would take already there - another's, with
+/// something in it: the sorter takes another, and what was there is left
+/// as it was once the sorter is gone.
+#[test]
+fn a_scratch_directory_already_there_is_never_taken() {
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    // The next names this process's sorters would take - a range wide
+    // enough that sorters of tests running alongside do not carry the
+    // counter past it.
+    let next = SORTERS.load(Ordering::Relaxed);
+    let theirs: Vec<std::path::PathBuf> = (next..next + 256).map(|n| dir.path().join(format!("sort-{}-{n}", std::process::id()))).collect();
+    for d in &theirs {
+        std::fs::create_dir(d).unwrap();
+        std::fs::write(d.join("1.run"), b"not the sorter's").unwrap();
+    }
+    let mut s = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
+    let input = records(4_000, 21);
+    for (k, v) in &input {
+        s.push(k, v).unwrap();
+    }
+    let mut want = input.clone();
+    want.sort_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(drain(s.finish().unwrap()), want);
+    for d in &theirs {
+        assert_eq!(std::fs::read(d.join("1.run")).unwrap(), b"not the sorter's", "{}", d.display());
+    }
+    assert_eq!(files_under(dir.path()), theirs.len(), "scratch left behind, or another's taken away");
+}
+
+/// S2: a charge that holds the merge of one run and not two is refused when
+/// the sorter is made - at the exact boundary, and nothing charged.
+#[test]
+fn a_charge_for_a_single_run_is_refused_at_its_boundary() {
+    let max = MAX;
+    // The charge at which the fan-in is exactly two, found from the shape.
+    let two = (1..1u64 << 20).find(|&c| shape(c, max).is_some_and(|s| s.fan_in == 2)).expect("a charge for two runs");
+    assert!(shape(two - 1, max).is_none(), "one byte short of two runs is still admitted");
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    assert!(matches!(Sorter::new(&b, dir.path(), two - 1, max), Err(SpillError::Refused(Refusal::Exceeds { .. }))));
+    assert_eq!(b.reserved(), 0);
+    assert!(Sorter::new(&b, dir.path(), two, max).is_ok());
+}
+
+/// MI1: corpora from none to many - in memory, one run, many runs and
+/// compactions - merged exactly: sorted by key, equal keys in push order,
+/// nothing lost, nothing twice.
+#[test]
+fn every_corpus_merges_exactly_whatever_its_size() {
+    for (n, seed) in [(0usize, 1u64), (1, 2), (2, 3), (7, 4), (60, 5), (600, 6), (6_000, 7)] {
+        let b = Budget::new(1 << 30).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut s = Sorter::new(&b, dir.path(), 4 * KIB, MAX).unwrap();
+        // Few distinct keys: ties everywhere.
+        let input: Vec<(Vec<u8>, Vec<u8>)> = records(n, seed).into_iter().map(|(k, v)| (vec![k[7] % 4], v)).collect();
+        for (k, v) in &input {
+            s.push(k, v).unwrap();
+        }
+        let mut want = input.clone();
+        want.sort_by(|x, y| x.0.cmp(&y.0));
+        assert_eq!(drain(s.finish().unwrap()), want, "{n} records");
+        assert_eq!(b.reserved(), 0, "{n} records: credit left");
+        assert_eq!(files_under(dir.path()), 0, "{n} records: scratch left");
+    }
+}
+
+/// MI1: a run cut short at every byte - between records, inside one, inside
+/// its lengths, before its end tag: the merge fails at some point, never
+/// completes as if the data ended there.
+#[test]
+fn a_run_cut_at_any_byte_is_never_a_complete_merge() {
+    let input: Vec<(Vec<u8>, Vec<u8>)> = records(400, 17).into_iter().map(|(k, v)| (k, v[..v.len().min(24)].to_vec())).collect();
+    // The runs a sorter of this charge leaves before its last merge.
+    let sorter = |dir: &std::path::Path, b: &Budget| {
+        let mut s = Sorter::new(b, dir, 4 * KIB, MAX).unwrap();
+        for (k, v) in &input {
+            s.push(k, v).unwrap();
+        }
+        s
+    };
+    let probe = tempfile::TempDir::new().unwrap();
+    let b = Budget::new(1 << 30).unwrap();
+    let s = sorter(probe.path(), &b);
+    assert!(!s.scratch.runs.is_empty(), "nothing spilled: the test proves nothing");
+    let first = s.scratch.path(s.scratch.runs[0]);
+    let len = std::fs::metadata(&first).unwrap().len();
+    drop(s);
+    for cut in 0..len {
+        let dir = tempfile::TempDir::new().unwrap();
+        let b = Budget::new(1 << 30).unwrap();
+        let s = sorter(dir.path(), &b);
+        let run = s.scratch.path(s.scratch.runs[0]);
+        assert_eq!(std::fs::metadata(&run).unwrap().len(), len, "runs differ between sorters");
+        std::fs::OpenOptions::new().write(true).open(&run).unwrap().set_len(cut).unwrap();
+        let failed = match s.finish() {
+            Err(_) => true,
+            Ok(mut m) => {
+                let mut failed = false;
+                while let Some(r) = m.next() {
+                    if r.is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                failed
+            }
+        };
+        assert!(failed, "cut at byte {cut} of {len}: the merge completed");
+        assert_eq!(b.reserved(), 0, "cut at byte {cut}: credit left");
+        assert_eq!(files_under(dir.path()), 0, "cut at byte {cut}: scratch left after the error");
+    }
+}
+
+/// S2/S4 where the fixed part of the charge cannot hide them: records of
+/// 4 KiB and tens of runs read at once - every reader's slots and the lent
+/// record each past what the fixed part leaves over. At every record lent,
+/// what the merge holds is inside what it is charged.
+#[test]
+fn every_reader_and_the_lent_record_are_charged_past_the_fixed_part() {
+    const BIG: u64 = 4 * KIB;
+    let b = Budget::new(1 << 30).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    // A fan-in of about seventy: some sixty runs open at the last merge.
+    let charge = 600 * KIB;
+    let before = live_bytes();
+    let mut s = Sorter::new(&b, dir.path(), charge, BIG).unwrap();
+    let fan_in = s.shape.fan_in;
+    let per_run = s.shape.allowance / BIG;
+    let n = (fan_in as u64 - 8) * per_run;
+    for i in 0..n {
+        let key = (i * 7_919 % 1_000_003).to_be_bytes().to_vec();
+        s.push(&key, &vec![(i % 251) as u8; (BIG - 8) as usize]).unwrap();
+    }
+    let mut m = s.finish().unwrap();
+    let runs = m.readers.len();
+    assert!(runs * (READER as usize) > FIXED as usize, "{runs} runs: the readers fit in the fixed part, the test proves nothing");
+    let mut seen = 0u64;
+    loop {
+        let held = u64::try_from(live_bytes() - before).unwrap();
+        let now = b.reserved();
+        assert!(now >= held, "{seen} lent of {n}, {runs} runs: {now} B charged, {held} B held");
+        match m.next() {
+            Some(r) => {
+                r.unwrap();
+                seen += 1;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seen, n);
+    m.close().unwrap();
+    assert_eq!(b.reserved(), 0);
+}

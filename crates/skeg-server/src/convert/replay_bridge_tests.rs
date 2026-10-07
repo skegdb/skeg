@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::convert::fold::IdState;
 
-const NAME: &str = "ix";
+pub(crate) const NAME: &str = "ix";
 const CASES: &str = "SKEG_REPLAY_BRIDGE_CASES";
 
 fn header(magic: &[u8; 4], n: u32, dim: u32) -> Vec<u8> {
@@ -46,7 +46,7 @@ fn u(v: &Value) -> u64 {
 
 /// The case's store under `root`: one shard, the index `ix` of dim 1 at
 /// the case's generation.
-fn write_case(root: &Path, case: &Value) {
+pub(crate) fn write_case(root: &Path, case: &Value) {
     let shard = root.join("shard-0");
     std::fs::create_dir_all(&shard).unwrap();
     std::fs::write(shard.join(skeg_platform::LOCK_FILE), b"").unwrap();

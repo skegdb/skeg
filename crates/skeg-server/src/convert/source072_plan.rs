@@ -668,4 +668,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "replay_bridge_tests.rs"]
-mod replay_bridge_tests;
+pub(crate) mod replay_bridge_tests;

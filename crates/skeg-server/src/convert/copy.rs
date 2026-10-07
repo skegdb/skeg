@@ -235,6 +235,16 @@ struct Replay {
     refs: BTreeMap<u64, source072::PayloadRef>,
 }
 
+/// The verdict and the whole read disagreeing: what the read found that
+/// the verdict did not say.
+fn disagree(diagnostics: super::diagnostics::Diagnostics) -> io::Error {
+    let report = diagnostics.into_report();
+    io::Error::other(format!(
+        "the streamed verdict and the whole read disagree: {}",
+        report.examples().first().map_or("", String::as_str)
+    ))
+}
+
 fn stream_error(e: super::source072::stream::StreamError) -> io::Error {
     match e {
         super::source072::stream::StreamError::Refused(r) => io::Error::other(r),
@@ -306,6 +316,189 @@ fn replay_rows(
     Ok(out)
 }
 
+/// The source's verdict with no row held: every index replayed, each row's
+/// fact pushed to the classifier as the replay decides it - its vector never
+/// read - and every key decided against those facts. What is left undecided
+/// is recorded into `diagnostics`, as the whole read records it; damage in
+/// any index is all that is said. A routed legacy index's copies are still
+/// held whole, to be told the same or not.
+///
+/// # Errors
+/// An I/O error; the budget refusing (a [`Refusal`] inside).
+async fn decide(
+    locks: &SourceLocks,
+    plan: &source072::plan::VectorPlan,
+    budget: &Budget,
+    scratch: &std::path::Path,
+    diagnostics: &mut super::diagnostics::Diagnostics,
+) -> io::Result<()> {
+    use super::classify::{Classifier, Meta};
+    use super::diagnostics::Undecided;
+    use super::fold::IdState;
+    use super::source072::plan::{Decided, replay_index};
+    use super::source072::stream::StreamError;
+    let n = locks.shard_count();
+    // The routers first: whether an index is routed decides what its replay
+    // pushes. Their damage - and a router that cannot be read at all - is
+    // said after the replays, as the whole read says it: damage in the
+    // indexes decides first. Past an unreadable router no other is read.
+    let mut routers = BTreeMap::new();
+    let mut router_damage = Vec::new();
+    let mut router_error = None;
+    for ix in &plan.indexes {
+        if routers.contains_key(&ix.name) {
+            continue;
+        }
+        match source072::read_router(locks, &ix.name, ix.dim) {
+            Ok(None) => {}
+            Ok(Some(Ok(r))) => {
+                routers.insert(ix.name.clone(), r);
+            }
+            Ok(Some(Err(d))) => router_damage.push(d),
+            Err(e) => {
+                router_error = Some(e);
+                break;
+            }
+        }
+    }
+    // Each index's generation: its first shard's in the plan's order, as
+    // the whole read takes it.
+    let mut generations: BTreeMap<&str, u128> = BTreeMap::new();
+    for ix in plan.indexes.iter().filter(|ix| index_tenant(&ix.name).is_ok()) {
+        generations.entry(ix.name.as_str()).or_insert(ix.generation);
+    }
+    let routed_names: BTreeSet<String> = routers.keys().cloned().collect();
+    let mut classifier = Classifier::new(Meta { generations, routed: &routed_names }, n, budget, scratch)?;
+    // Every index replayed before any is decided: damage anywhere decides
+    // the outcome. A version out of order is its index's on that shard
+    // alone: that replay is not taken.
+    let mut damage = plan.defects.clone();
+    let mut orders = Vec::with_capacity(plan.indexes.len());
+    type Copies = BTreeMap<u64, Vec<(usize, Vec<u32>)>>;
+    let mut copies: BTreeMap<String, Copies> = BTreeMap::new();
+    for ix in &plan.indexes {
+        let routed = routers.contains_key(&ix.name);
+        // An index set aside - no tenant, or routed and current - pushes
+        // nothing; its replay still looks for damage.
+        let taken = index_tenant(&ix.name).is_ok() && !(routed && ix.generation != 0);
+        let mut found = Vec::new();
+        let mut held = Vec::new();
+        if taken && routed {
+            let replay = replay_rows(locks, ix, budget, scratch, &mut found)?;
+            held.extend(replay.rows.into_iter().map(|(id, (v, _))| (id, v)));
+        } else {
+            let on = |id: u64| shard_for(&id.to_le_bytes(), n) == ix.shard;
+            replay_index(locks, ix, budget, scratch, super::classify::replay_memory(), &mut found, |id, decided| {
+                if !taken {
+                    return Ok(());
+                }
+                let (version, payload) = match decided {
+                    Decided::Legacy(Some(_)) => (0, None),
+                    Decided::Versioned(IdState { live: Some((_, version)), payload, .. }) => (version, payload),
+                    Decided::Versioned(IdState { tombstone: Some(_), .. }) => {
+                        return if on(id) { Ok(()) } else { classifier.push_off_tombstone(&ix.name, id, ix.shard).map_err(StreamError::Io) };
+                    }
+                    Decided::Legacy(None) | Decided::Versioned(_) => return Ok(()),
+                };
+                let pushed = if on(id) {
+                    classifier.push_row(&ix.name, id, ix.shard, version, false, payload)
+                } else {
+                    classifier.push_off_row(&ix.name, id, ix.shard)
+                };
+                pushed.map_err(StreamError::Io)
+            })
+            .map_err(stream_error)?;
+        }
+        let (order, other): (Vec<Defect>, Vec<Defect>) = found.into_iter().partition(|d| d.kind == source072::DefectKind::VersionOrder);
+        damage.extend(other);
+        let order = order.into_iter().next().map(|d| Defect { file: std::path::PathBuf::from(format!("shard-{}", ix.shard)), ..d });
+        if order.is_some() {
+            classifier.exclude(&ix.name, ix.shard);
+        } else if !held.is_empty() {
+            let ids = copies.entry(ix.name.clone()).or_default();
+            for (id, v) in held {
+                ids.entry(id).or_default().push((ix.shard, v));
+            }
+        }
+        orders.push(order);
+    }
+    if !damage.is_empty() {
+        for d in &damage {
+            diagnostics.record(Undecided::IndexDamage, |w| write!(w, "{}", DefectLine(d))).map_err(io::Error::other)?;
+        }
+        return Ok(());
+    }
+    if let Some(e) = router_error {
+        return Err(e);
+    }
+    for d in &router_damage {
+        diagnostics.record(Undecided::RouterDamage, |w| write!(w, "{}", DefectLine(d))).map_err(io::Error::other)?;
+    }
+    // Each index as the whole read takes it, shard by shard in the plan's
+    // order, against its first shard's dim, kind and generation.
+    let mut first: BTreeMap<&str, &source072::plan::IndexPlan> = BTreeMap::new();
+    for (ix, order) in plan.indexes.iter().zip(orders) {
+        if let Err(why) = index_tenant(&ix.name) {
+            diagnostics.record(Undecided::IndexWithoutTenant, |w| w.write_str(&why)).map_err(io::Error::other)?;
+            continue;
+        }
+        let entry = *first.entry(ix.name.as_str()).or_insert(ix);
+        if entry.dim != ix.dim {
+            diagnostics
+                .record(Undecided::IndexOfTwoDims, |w| write!(w, "index {} has dim {} on shard-{} and {} elsewhere", ix.name, ix.dim, ix.shard, entry.dim))
+                .map_err(io::Error::other)?;
+        }
+        if entry.kind != ix.kind {
+            diagnostics
+                .record(Undecided::IndexOfTwoKinds, |w| write!(w, "index {} has kind {:?} on shard-{} and {:?} elsewhere", ix.name, ix.kind, ix.shard, entry.kind))
+                .map_err(io::Error::other)?;
+        }
+        if entry.generation != ix.generation {
+            diagnostics
+                .record(Undecided::IndexOfTwoGenerations, |w| {
+                    write!(w, "index {} has generation {:#x} on shard-{} and {:#x} elsewhere", ix.name, ix.generation, ix.shard, entry.generation)
+                })
+                .map_err(io::Error::other)?;
+        }
+        if ix.generation != 0 && routers.contains_key(&ix.name) {
+            diagnostics
+                .record(Undecided::RoutedCurrentIndex, |w| {
+                    write!(w, "index {} is a routed current index: its version allocator is not carried by this build", ix.name)
+                })
+                .map_err(io::Error::other)?;
+            continue;
+        }
+        if let Some(d) = order {
+            diagnostics.record(Undecided::VersionOrder, |w| write!(w, "{}", DefectLine(&d))).map_err(io::Error::other)?;
+        }
+    }
+    // One logical row per routed id, and only if every copy is the same.
+    for (name, ids) in &copies {
+        for (id, cs) in ids {
+            if !cs.iter().all(|(_, v)| *v == cs[0].1) {
+                let on: Vec<String> = cs.iter().map(|(s, _)| format!("shard-{s}")).collect();
+                diagnostics
+                    .record(Undecided::RoutedCopiesDiffer, |w| write!(w, "copies of row {id} of {name} differ ({})", on.join(", ")))
+                    .map_err(io::Error::other)?;
+            }
+            for (shard, _) in cs {
+                classifier.push_row(name, *id, *shard, 0, true, None)?;
+            }
+        }
+    }
+    drop(copies);
+    #[cfg(test)]
+    if HAND_ONLY.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    classifier.finish(locks, budget, scratch, diagnostics).await
+}
+
+/// Stop the verdict once every fact is handed, before the keys are read: a
+/// bridge of what the replays hand the classifier needs no value log.
+#[cfg(test)]
+pub(crate) static HAND_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Read what the source holds. `Ok(Err(..))` lists what could not be
 /// decided; `Err` is an I/O failure, or the budget refusing (a [`Refusal`]
 /// inside it). The indexes are planned and replayed through the external
@@ -316,12 +509,22 @@ pub(crate) async fn read_source(
     scratch: &std::path::Path,
 ) -> io::Result<Result<SourceContent, super::diagnostics::Report>> {
     use super::diagnostics::{Diagnostics, Undecided};
-    use std::fmt::Write as _;
     let n = locks.shard_count();
     // What leaves the source undecided, held on the budget before anything
     // is read.
     let mut diagnostics = Diagnostics::new(budget).map_err(io::Error::other)?;
     let plan = source072::plan::plan_vectors(locks, budget).map_err(stream_error)?;
+    // The verdict first, no row held: only a source decided whole is read
+    // with its values below.
+    decide(locks, &plan, budget, scratch, &mut diagnostics).await?;
+    #[cfg(test)]
+    super::classified(&locks.named);
+    if !diagnostics.is_empty() {
+        return Ok(Err(diagnostics.into_report()));
+    }
+    // The source read again with every row's vector, for the readers not
+    // yet streamed: anything undecided here that the verdict did not say is
+    // the two disagreeing, an error.
     // Every index replayed before any is decided: damage anywhere decides
     // the outcome, and nothing past it is read. A version out of order is
     // its index's alone, undecided as the index is.
@@ -342,7 +545,7 @@ pub(crate) async fn read_source(
         for d in &damage {
             diagnostics.record(Undecided::IndexDamage, |w| write!(w, "{}", DefectLine(d))).map_err(io::Error::other)?;
         }
-        return Ok(Err(diagnostics.into_report()));
+        return Err(disagree(diagnostics));
     }
     let mut content = SourceContent::default();
     // A routed index: a router sidecar at the root says where rows went.
@@ -487,13 +690,8 @@ pub(crate) async fn read_source(
             ids: ids.len(),
         });
     }
-    // Every key decided against the rows kept, streamed: the source's
-    // verdict. Only a source decided whole has its values read below.
-    let routed_names: BTreeSet<String> = routers.keys().cloned().collect();
-    let kept = super::classify::Kept { indexes: &content.indexes, routed: &routed_names, copies: &copy_shards };
-    super::classify::classify(locks, &kept, budget, scratch, &mut diagnostics).await?;
     if !diagnostics.is_empty() {
-        return Ok(Err(diagnostics.into_report()));
+        return Err(disagree(diagnostics));
     }
     // What the classification decided, read again with the values for the
     // readers not yet streamed: a key undecided here and not there is the
@@ -506,31 +704,10 @@ pub(crate) async fn read_source(
     let mut copy_payloads: BTreeMap<(String, u64), BTreeMap<usize, Vec<u8>>> = BTreeMap::new();
     let mut kv = BTreeMap::new();
     for shard in locks.shards() {
-        let (path, lock) = locks.shard_held(shard)?;
-        // Recovery takes the first unreadable record for the end of the log:
-        // what follows it would be missing from the source and from the
-        // verification alike. Every segment read to a determinate end first.
-        let scanned = path.clone();
-        let report = tokio::task::spawn_blocking(move || skeg_core::verify::verify_store(&scanned))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
-        if report.structure != skeg_core::verify::Structure::Intact {
-            let found: Vec<String> = report
-                .segments
-                .iter()
-                .filter_map(|s| s.finding.as_ref().map(|f| format!("segment {}: {f:?}", s.id)))
-                .chain((report.snapshot != skeg_core::verify::SnapshotCheck::Absent)
-                    .then(|| format!("snapshot: {:?}", report.snapshot)))
-                .collect();
-            undecided.push(format!(
-                "shard-{shard}: the value log is {} and its records are not read: {}",
-                format!("{:?}", report.structure).to_lowercase(),
-                found.join("; ")
-            ));
-            continue;
-        }
-        let vlog = skeg_core::vlog::VLog::open_read_only_held(&path, lock)
+        // Every shard verified intact by the classification, its lock held
+        // since; read beneath the directory held, as it was verified.
+        let (dir, lock, path) = locks.shard_dir(shard)?;
+        let vlog = skeg_core::vlog::VLog::open_read_only_beneath(&dir, &path, lock)
             .await
             .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
         let mut keys = vlog.keys();
@@ -1719,3 +1896,15 @@ mod classify_tests;
 #[cfg(test)]
 #[path = "mixed_tests.rs"]
 mod mixed_tests;
+
+#[cfg(test)]
+#[path = "verify_source_tests.rs"]
+mod verify_source_tests;
+
+#[cfg(test)]
+#[path = "link_bridge_tests.rs"]
+mod link_bridge_tests;
+
+#[cfg(test)]
+#[path = "cc2_bridge_tests.rs"]
+mod cc2_bridge_tests;

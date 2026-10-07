@@ -555,9 +555,9 @@ fn an_index_of_no_row_makes_no_row_buffer() {
 #[test]
 fn a_row_the_budget_cannot_hold_is_refused_before_it_is_made() {
     let src = tempfile::TempDir::new().unwrap();
-    // Wider than the sort's whole charge and the read windows together:
+    // Wider than the verdict's two sorts and their read windows together:
     // the read's peak is the row's.
-    let dim = 1u32 << 23;
+    let dim = (1u32 << 23) + (1u32 << 21);
     let mut shards = vec![Vec::new(); N];
     shards[shard_for(&1u64.to_le_bytes(), N)].push((1u64, vec![0.5f32; dim as usize]));
     test_store::write(src.path(), N, &[Index { name: &name(), dim, shards }]);
@@ -647,4 +647,471 @@ async fn a_current_payload_at_the_live_version_off_the_row_s_shard_is_an_orphan(
         names(&why, &[&format!("shard-{elsewhere} holds a payload of row {id} of fresh at version {version}"), "an orphan blob"]),
         "{why:?}"
     );
+}
+
+// ── F2b-2: what the row facts decide, pinned before they come from the
+// replay. Each reads as its reference; the memory gate is red until then. ──
+
+/// An index named `suffix` under tenant `T`.
+fn named(suffix: &str) -> String {
+    let hex: String = T.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hex}::{suffix}")
+}
+
+/// Shard `shard`'s registry naming no index, and no index directory there.
+fn without_indexes(root: &Path, shard: usize, names: &[&str]) {
+    let dir = root.join(format!("shard-{shard}"));
+    std::fs::write(dir.join("vindexes.registry"), [&b"SVI2"[..], &0u32.to_le_bytes()].concat()).unwrap();
+    for n in names {
+        std::fs::remove_dir_all(dir.join(format!("vindex-{n}"))).unwrap();
+    }
+}
+
+/// An index of no row anywhere, with a record keyed like a payload of it;
+/// and an index on some shards only, its rows' payloads where they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_of_no_row_or_on_some_shards_reads_as_its_reference() {
+    let src = tempfile::TempDir::new().unwrap();
+    test_store::write(src.path(), N, &[Index { name: &name(), dim: 4, shards: vec![Vec::new(); N] }]);
+    test_store::put(src.path(), shard_for(&1u64.to_le_bytes(), N), &[(blob(T, 1), b"p".to_vec())]).await;
+    let why = undecided(src.path()).await;
+    assert!(names(&why, &["keyed like the payload of row 1 of", "which is not live"]), "{why:?}");
+
+    let src = tempfile::TempDir::new().unwrap();
+    let ids: Vec<u64> = (0..64u64).filter(|id| shard_for(&id.to_le_bytes(), N) != 2).take(6).collect();
+    test_store::write(src.path(), N, &[Index { name: &name(), dim: 4, shards: on_their_shards(&ids) }]);
+    without_indexes(src.path(), 2, &[&name()]);
+    let records: Vec<(Vec<u8>, Vec<u8>)> = ids.iter().map(|&id| (blob(T, id), b"p".to_vec())).collect();
+    for (k, v) in &records {
+        let id = u64::from_le_bytes(k[k.len() - 8..].try_into().unwrap());
+        test_store::put(src.path(), shard_for(&id.to_le_bytes(), N), &[(k.clone(), v.clone())]).await;
+    }
+    test_store::ensure_logs(src.path(), N).await;
+    reads_as_its_reference(src.path()).await;
+}
+
+/// A row off its shard with a record keyed like its payload on the row's
+/// own shard and on the row's: the row undecided, its payload never taken
+/// for a live row's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_off_its_shard_makes_no_payload_of_its_own_live() {
+    let src = tempfile::TempDir::new().unwrap();
+    let right = shard_for(&1u64.to_le_bytes(), N);
+    let wrong = (right + 1) % N;
+    let mut shards = vec![Vec::new(); N];
+    shards[wrong].push((1u64, vec![1.0, 0.0, 0.0, 0.0]));
+    test_store::write(src.path(), N, &[Index { name: &name(), dim: 4, shards }]);
+    test_store::put(src.path(), right, &[(blob(T, 1), b"p".to_vec())]).await;
+    test_store::put(src.path(), wrong, &[(blob(T, 1), b"q".to_vec())]).await;
+    let why = undecided(src.path()).await;
+    assert!(names(&why, &[&format!("row 1 of {} is on shard-{wrong}, where no read of it goes", name())]), "{why:?}");
+    assert!(names(&why, &[&format!("shard-{right} holds a record keyed like the payload of row 1 of"), "which is not live"]), "{why:?}");
+}
+
+/// A row of `fresh` live on its shard and a tombstone of the same id on
+/// another: the tombstone undecided, the row as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_row_and_a_tombstone_of_it_elsewhere_read_as_their_reference() {
+    let (_d, data) = mixed();
+    let (_, _, versions) = fresh(&data).await;
+    let (&id, &version) = versions.iter().next().unwrap();
+    let elsewhere = (shard_for(&id.to_le_bytes(), MIXED) + 1) % MIXED;
+    append_v3(&data, elsewhere, &v3_delete(id, version + 1));
+    let why = mixed_undecided(&data).await;
+    assert!(names(&why, &[&format!("a tombstone of {id} of fresh is on shard-{elsewhere}, where no write of it goes")]), "{why:?}");
+}
+
+/// Shard-0 of `fresh` out of version order at an id past every one it
+/// holds: two runs naming that id, the newer at an older version. The
+/// replay hands every id below it - all of shard-0's rows - before it finds
+/// the order broken; that id returned.
+fn version_order_past_every_id_of_shard_0(data: &Path, versions: &BTreeMap<u64, u64>) -> u64 {
+    let index = data.join("shard-0").join("vindex-fresh");
+    let late = (1_000_000u64..).find(|id| !versions.contains_key(id) && shard_for(&id.to_le_bytes(), MIXED) == 0).unwrap();
+    assert!(versions.keys().all(|id| *id < late));
+    for (seq, version) in [(1u64, 5u64), (2, 0)] {
+        let run = index.join(format!("run-{seq}"));
+        std::fs::create_dir(&run).unwrap();
+        for f in ["graph.vmn", "vectors.bin", "versions.bin"] {
+            std::fs::copy(index.join("g1").join(f), run.join(f)).unwrap();
+        }
+        // The base's one row, renamed and given its version.
+        let mut g = std::fs::read(run.join("graph.vmn")).unwrap();
+        assert_eq!(u32::from_le_bytes(g[8..12].try_into().unwrap()), 1, "a base of one row");
+        g[64..72].copy_from_slice(&late.to_le_bytes());
+        std::fs::write(run.join("graph.vmn"), g).unwrap();
+        std::fs::write(run.join("versions.bin"), version.to_le_bytes()).unwrap();
+        std::fs::write(run.join("run.ok"), b"").unwrap();
+    }
+    late
+}
+
+/// On shard-0 of `fresh`, a row and a tombstone off their shard - copies of
+/// ids other shards hold, below the id where the order breaks, so handed
+/// before it is found - and the shard's replay out of version order: that
+/// replay is not taken at all, its order said and nothing it held off its
+/// shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_out_of_order_says_nothing_of_what_it_held_off_its_shard() {
+    let (_d, data) = mixed();
+    let (_, dim, versions) = fresh(&data).await;
+    let next = versions.values().max().copied().unwrap_or(0) + 1;
+    let broken = version_order_past_every_id_of_shard_0(&data, &versions);
+    let mut elsewhere_ids = versions.keys().copied().filter(|id| *id < broken && shard_for(&id.to_le_bytes(), MIXED) != 0);
+    let (row, tombstone) = (elsewhere_ids.next().unwrap(), elsewhere_ids.next().unwrap());
+    append_v3(&data, 0, &v3_insert(row, next, dim, None));
+    append_v3(&data, 0, &v3_delete(tombstone, next + 1));
+    let why = mixed_undecided(&data).await;
+    assert!(names(&why, &["shard-0", "VersionOrder"]), "{why:?}");
+    assert!(!names(&why, &["where no read of it goes"]), "a row of the replay not taken was said: {why:?}");
+    assert!(!names(&why, &["where no write of it goes"]), "a tombstone of the replay not taken was said: {why:?}");
+}
+
+/// Shard-0's replay out of order, a blob at the live version of one of its
+/// rows and of a row on shard-1: the first no live row's - an orphan - the
+/// second decided.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_out_of_order_keeps_no_row_and_the_other_shards_do() {
+    let (_d, data) = mixed();
+    let (generation, _, versions) = fresh(&data).await;
+    let broken = version_order_past_every_id_of_shard_0(&data, &versions);
+    // A row of shard-0 below the id where the order breaks: handed before
+    // it is found.
+    let below = |s: usize| versions.iter().find(|(id, _)| shard_for(&id.to_le_bytes(), MIXED) == s && **id < broken).map(|(i, v)| (*i, *v));
+    let ((id0, v0), (id1, v1)) = (below(0).expect("the case proves nothing"), below(1).unwrap());
+    test_store::put(&data, 0, &[(v2(0, generation, id0, v0), b"p".to_vec())]).await;
+    test_store::put(&data, 1, &[(v2(0, generation, id1, v1), b"p".to_vec())]).await;
+    let why = mixed_undecided(&data).await;
+    assert!(names(&why, &[&format!("payload of row {id0} of fresh at version {v0}"), "an orphan blob"]), "{why:?}");
+    assert!(!names(&why, &[&format!("payload of row {id1} of fresh")]), "the row on shard-1 was not kept: {why:?}");
+}
+
+/// Two indexes, the last one the plan replays damaged: the damage alone is
+/// said, the credit is back and the scratch is empty.
+#[test]
+fn damage_in_the_last_index_replayed_is_all_that_is_said() {
+    let src = tempfile::TempDir::new().unwrap();
+    let (a, b) = (named("a"), named("b"));
+    let ids = [1u64, 2, 3, 4, 5, 6];
+    test_store::write(src.path(), N, &[Index { name: &a, dim: 4, shards: on_their_shards(&ids) }, Index { name: &b, dim: 4, shards: on_their_shards(&ids) }]);
+    // The second entry's dim on the last shard: its base disagrees.
+    let reg = src.path().join(format!("shard-{}", N - 1)).join("vindexes.registry");
+    let mut bytes = std::fs::read(&reg).unwrap();
+    let dim_at = 4 + 4 + (2 + a.len() + 4 + 1) + 2 + b.len();
+    bytes[dim_at..dim_at + 4].copy_from_slice(&8u32.to_le_bytes());
+    std::fs::write(&reg, bytes).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(test_store::ensure_logs(src.path(), N));
+    rt.block_on(reads_as_its_reference(src.path()));
+    let locks = lock_source(src.path()).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let budget = Budget::new(1 << 30).unwrap();
+    let report = rt.block_on(read_source(&locks, &budget, scratch.path())).unwrap().unwrap_err();
+    assert!(report.total() > 0 && report.count(Undecided::IndexDamage) == report.total(), "{:?}", report.lines());
+    drop(report);
+    assert_eq!(budget.reserved(), 0, "credit left after the damage");
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "scratch left after the damage");
+}
+
+/// An index whose name names no tenant, records keyed like its payloads -
+/// one a GET reaches, one none does: ordinary records, as its reference
+/// reads them; and a routed current index with a blob of one of its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_set_aside_reads_as_its_reference() {
+    let src = tempfile::TempDir::new().unwrap();
+    let bad = "zz::docs";
+    test_store::write(src.path(), N, &[Index { name: bad, dim: 4, shards: on_their_shards(&[1, 2]) }]);
+    let key = test_store::payload_key(bad, 1);
+    let get = shard_for(&key, N);
+    test_store::put(src.path(), get, &[(key.clone(), b"p".to_vec())]).await;
+    let key2 = test_store::payload_key(bad, 2);
+    test_store::put(src.path(), (shard_for(&key2, N) + 1) % N, &[(key2, b"p".to_vec())]).await;
+    let why = undecided(src.path()).await;
+    assert!(names(&why, &[bad, "names no tenant"]), "{why:?}");
+    assert!(names(&why, &["no GET reaches"]), "{why:?}");
+
+    let (_d, data) = mixed();
+    let (generation, dim, versions) = fresh(&data).await;
+    let (&id, &version) = versions.iter().next().unwrap();
+    test_store::put(&data, shard_for(&id.to_le_bytes(), MIXED), &[(v2(0, generation, id, version), b"p".to_vec())]).await;
+    std::fs::write(data.join("router-fresh.bin"), test_store::router_v1(MIXED as u32, dim, 1, &vec![0.0; MIXED * dim as usize])).unwrap();
+    let why = mixed_undecided(&data).await;
+    assert!(names(&why, &["index fresh is a routed current index"]), "{why:?}");
+}
+
+/// `fresh` of one generation on shard-0 and another everywhere else, a blob
+/// under each: the first shard's generation is the index's - the plan's
+/// order, never the last's - and the other's blob belongs to no index.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_shard_s_generation_is_the_index_s() {
+    let (_d, data) = mixed();
+    let (generation, _, versions) = fresh(&data).await;
+    let on = |s: usize| versions.iter().find(|(id, _)| shard_for(&id.to_le_bytes(), MIXED) == s).map(|(i, v)| (*i, *v)).unwrap();
+    let ((id0, v0), (id3, v3)) = (on(0), on(3));
+    let file = data.join("shard-0").join("vindexes.registry");
+    let (reg, defects) = source072::decode_registry(Path::new("r"), &std::fs::read(&file).unwrap());
+    assert!(defects.is_empty());
+    let mut b = b"SVI3".to_vec();
+    b.extend_from_slice(&(reg.entries.len() as u32).to_le_bytes());
+    for e in &reg.entries {
+        b.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+        b.extend_from_slice(e.name.as_bytes());
+        b.extend_from_slice(&e.dim.to_le_bytes());
+        b.push(e.kind.unwrap());
+        let g = if e.name == "fresh" { e.generation ^ 1 } else { e.generation };
+        b.extend_from_slice(&g.to_le_bytes());
+    }
+    std::fs::write(&file, b).unwrap();
+    // Shard-0's generation is the index's: its blob decided, shard-3's not.
+    // More lines than the examples keep: the counts by kind against the
+    // reference's are what tell the generation taken.
+    test_store::put(&data, 0, &[(v2(0, generation ^ 1, id0, v0), b"p".to_vec())]).await;
+    test_store::put(&data, 3, &[(v2(0, generation, id3, v3), b"p".to_vec())]).await;
+    let why = mixed_undecided(&data).await;
+    assert!(names(&why, &["index fresh has generation", "elsewhere"]), "{why:?}");
+}
+
+const VERDICT_WATCH_CHILD: &str = "SKEG_TEST_VERDICT_WATCH_CHILD";
+/// How much the heap at its most moves between sizes with nothing growing:
+/// the sorts' buffers full to slightly different points at their spills.
+const VERDICT_JITTER: i64 = 16 << 10;
+
+/// A legacy store of `rows` rows on their shards, left undecided by one
+/// record keyed like the payload of a row not live.
+fn undecided_rows(root: &Path, rows: u64) {
+    let ids: Vec<u64> = (1..=rows).collect();
+    test_store::write(root, N, &[Index { name: &name(), dim: 4, shards: on_their_shards(&ids) }]);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(test_store::ensure_logs(root, N));
+    let stale = rows + 1;
+    rt.block_on(test_store::put(root, shard_for(&stale.to_le_bytes(), N), &[(blob(T, stale), b"p".to_vec())]));
+}
+
+/// The verdict of a source left undecided, read in a child of its own:
+/// within its credit at every allocation of every thread, and for ten times
+/// the rows the process's heap at its most within [`VERDICT_JITTER`] - no
+/// row held to decide it. The verdict's sorts are small, so that both sizes
+/// spill and a sort's buffer filling is not taken for rows held.
+#[test]
+fn the_verdict_holds_no_row_whatever_the_rows() {
+    if std::env::var_os(VERDICT_WATCH_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::copy::classify_tests::the_verdict_holds_no_row_whatever_the_rows", "--exact", "--nocapture", "--test-threads=1"])
+            .env(VERDICT_WATCH_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("VERDICT-WATCH ")).collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        let heap = |l: &str| -> i64 { l.split("heap=").nth(1).unwrap().trim().parse().unwrap() };
+        for l in &lines {
+            assert!(l.contains(" undecided=true deficit=0 "), "{l}");
+        }
+        assert!(heap(lines[1]) <= heap(lines[0]) + VERDICT_JITTER, "the heap grew with the rows: {lines:?}");
+        return;
+    }
+    // Sorts that spill at both sizes: what grows is then held outside them.
+    crate::convert::classify::SMALL_SORTS.store(true, std::sync::atomic::Ordering::Release);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for rows in [2_000u64, 20_000] {
+        let src = tempfile::TempDir::new().unwrap();
+        undecided_rows(src.path(), rows);
+        let budget = Budget::new(1 << 30).unwrap();
+        let governor = budget.governor();
+        let locks = lock_source(src.path()).unwrap();
+        let scratch = tempfile::TempDir::new().unwrap();
+        let (undecided, (seen, heap)) = crate::convert::unrecorded(|| {
+            rt.block_on(async {
+                let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+                crate::counting_allocator::process_reset_peak();
+                let read = read_source(&locks, &budget, scratch.path()).await;
+                let undecided = matches!(read, Ok(Err(_)));
+                drop(read);
+                let heap = crate::counting_allocator::process_peak_bytes();
+                let seen = watch.finish();
+                (undecided, (seen, heap - seen.unwatched))
+            })
+        });
+        println!("VERDICT-WATCH rows={rows} undecided={undecided} deficit={} heap={heap}", seen.deficit);
+    }
+}
+
+/// A legacy store of rows `ids` on their shards, decided whole once every
+/// shard has its log.
+fn decided_rows(root: &Path, ids: &[u64]) {
+    test_store::write(root, N, &[Index { name: &name(), dim: 4, shards: on_their_shards(ids) }]);
+}
+
+/// A source the verdict decides whole and that changes before it is read
+/// again with its values - a row moved off its shard: the read is an error,
+/// the two disagreeing, never a verdict.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_changed_between_the_verdict_and_its_read_is_an_error() {
+    let src = tempfile::TempDir::new().unwrap();
+    let ids = [1u64, 2, 3, 4, 5, 6];
+    decided_rows(src.path(), &ids);
+    test_store::ensure_logs(src.path(), N).await;
+    reads_as_its_reference(src.path()).await;
+    // The first row of shard-0's base, given an id another shard reads.
+    let shard = shard_for(&ids[0].to_le_bytes(), N);
+    let graph = src.path().join(format!("shard-{shard}")).join(format!("vindex-{}", name())).join("graph.vmn");
+    let moved = (100u64..).find(|id| shard_for(&id.to_le_bytes(), N) != shard).unwrap();
+    let locks = lock_source(src.path()).unwrap();
+    crate::convert::CLASSIFIED.lock().push((
+        locks.named.clone(),
+        Box::new(move || {
+            let mut g = std::fs::read(&graph).unwrap();
+            g[64..72].copy_from_slice(&moved.to_le_bytes());
+            std::fs::write(&graph, g).unwrap();
+        }),
+    ));
+    let scratch = tempfile::TempDir::new().unwrap();
+    let read = read_source(&locks, &Budget::new(1 << 30).unwrap(), scratch.path()).await;
+    assert!(crate::convert::CLASSIFIED.lock().iter().all(|(p, _)| p != &locks.named), "the probe never ran");
+    match read {
+        Err(e) => {
+            let e = e.to_string();
+            assert!(e.contains("the streamed verdict and the whole read disagree") && e.contains("where no read of it goes"), "{e}");
+        }
+        Ok(r) => panic!("a verdict on a source that changed under it: {:?}", r.map(|_| ()).map_err(|r| r.lines().to_vec())),
+    }
+}
+
+/// The verdict and the read after it, every ask for credit refused in
+/// turn, on a store left undecided and on one decided whole: a refusal,
+/// never another error or an outcome; the credit back and the scratch
+/// empty.
+#[test]
+fn a_read_refused_at_any_ask_is_a_refusal() {
+    let ids: Vec<u64> = (1..=30).collect();
+    let stores = [("undecided", tempfile::TempDir::new().unwrap()), ("decided", tempfile::TempDir::new().unwrap())];
+    undecided_rows(stores[0].1.path(), 30);
+    decided_rows(stores[1].1.path(), &ids);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(test_store::ensure_logs(stores[1].1.path(), N));
+    for (what, src) in &stores {
+        let locks = lock_source(src.path()).unwrap();
+        let roomy = Budget::new(1 << 30).unwrap();
+        let scratch = tempfile::TempDir::new().unwrap();
+        let read = rt.block_on(read_source(&locks, &roomy, scratch.path())).unwrap();
+        assert_eq!(read.is_ok(), *what == "decided", "{what}");
+        drop(read);
+        let asks = roomy.asks().seen.load(std::sync::atomic::Ordering::Acquire);
+        assert!(asks > 0, "{what}");
+        for k in 0..asks {
+            let budget = Budget::new(1 << 30).unwrap();
+            budget.asks().refuse.store(k, std::sync::atomic::Ordering::Release);
+            let scratch = tempfile::TempDir::new().unwrap();
+            match rt.block_on(read_source(&locks, &budget, scratch.path())) {
+                Err(e) if e.get_ref().is_some_and(|i| i.is::<Refusal>()) => {}
+                other => panic!("{what}, ask {k} of {asks}: {:?}", other.map(|r| r.map(|_| ()).map_err(|r| r.lines().to_vec()))),
+            }
+            assert_eq!(budget.reserved(), 0, "{what}, ask {k}: credit left");
+            assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "{what}, ask {k}: scratch left");
+        }
+    }
+}
+
+/// A router that cannot be read - a directory where its file goes: with an
+/// index damaged, the damage alone decides, as the whole read decides it;
+/// without, the read is an I/O error, never a verdict.
+#[tokio::test(flavor = "multi_thread")]
+async fn index_damage_decides_before_a_router_that_cannot_be_read() {
+    for damaged in [true, false] {
+        let src = tempfile::TempDir::new().unwrap();
+        let ids = [1u64, 2, 3, 4, 5, 6];
+        test_store::write(src.path(), N, &[Index { name: &name(), dim: 4, shards: on_their_shards(&ids) }]);
+        test_store::ensure_logs(src.path(), N).await;
+        std::fs::create_dir(src.path().join(format!("router-{}.bin", name()))).unwrap();
+        if damaged {
+            // The registry's dim on the last shard: its base disagrees.
+            let reg = src.path().join(format!("shard-{}", N - 1)).join("vindexes.registry");
+            let mut bytes = std::fs::read(&reg).unwrap();
+            let dim_at = 4 + 4 + 2 + name().len();
+            bytes[dim_at..dim_at + 4].copy_from_slice(&8u32.to_le_bytes());
+            std::fs::write(&reg, bytes).unwrap();
+        }
+        let locks = lock_source(src.path()).unwrap();
+        let reference = reference::read_source(&locks).await;
+        let scratch = tempfile::TempDir::new().unwrap();
+        let read = read_source(&locks, &Budget::new(1 << 30).unwrap(), scratch.path()).await;
+        if damaged {
+            let want = reference.unwrap().unwrap_err();
+            let report = read.unwrap().unwrap_err();
+            assert_eq!(report.count(Undecided::IndexDamage), want.len() as u64, "{:?}", report.lines());
+            assert_eq!(report.total(), want.len() as u64, "{:?}", report.lines());
+        } else {
+            assert!(reference.is_err(), "the reference decided past a router it cannot read");
+            assert!(read.is_err(), "a verdict past a router that cannot be read");
+        }
+    }
+}
+
+/// What outlives the verdict: a source left undecided - by a record or by
+/// damage - hands back its report and nothing else. While the report lives
+/// the run's credit is exactly the report's; the sorts, their scratch and
+/// every replay are gone. Dropped, nothing is left.
+#[test]
+fn only_the_report_outlives_the_verdict() {
+    use crate::convert::diagnostics::DIAGNOSTICS_BYTES;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let cases: [(&str, fn(&Path)); 2] = [
+        ("a record keyed like the payload of a row not live", |root| undecided_rows(root, 300)),
+        ("damage in the last index replayed", |root| {
+            let ids: Vec<u64> = (1..=30).collect();
+            test_store::write(root, N, &[Index { name: &named("a"), dim: 4, shards: on_their_shards(&ids) }, Index { name: &named("b"), dim: 4, shards: on_their_shards(&ids) }]);
+            let reg = root.join(format!("shard-{}", N - 1)).join("vindexes.registry");
+            let mut bytes = std::fs::read(&reg).unwrap();
+            let dim_at = 4 + 4 + (2 + named("a").len() + 4 + 1) + 2 + named("b").len();
+            bytes[dim_at..dim_at + 4].copy_from_slice(&8u32.to_le_bytes());
+            std::fs::write(&reg, bytes).unwrap();
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(test_store::ensure_logs(root, N));
+        }),
+    ];
+    for (what, make) in cases {
+        let src = tempfile::TempDir::new().unwrap();
+        make(src.path());
+        let locks = lock_source(src.path()).unwrap();
+        let scratch = tempfile::TempDir::new().unwrap();
+        let budget = Budget::new(1 << 30).unwrap();
+        let report = rt.block_on(read_source(&locks, &budget, scratch.path())).unwrap().unwrap_err();
+        assert!(report.total() > 0, "{what}");
+        assert_eq!(budget.reserved(), DIAGNOSTICS_BYTES, "{what}: the report is not all that outlives the verdict");
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "{what}: scratch outlived the verdict");
+        drop(report);
+        assert_eq!(budget.reserved(), 0, "{what}: credit left once the report is gone");
+    }
+}
+
+/// An I/O error part way through the verdict - a shard's value log that
+/// cannot be read once the replays and both sorts are under way: an error,
+/// never an outcome; every credit released and the scratch removed.
+#[test]
+fn an_io_error_in_the_verdict_releases_every_credit() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = tempfile::TempDir::new().unwrap();
+    undecided_rows(src.path(), 300);
+    // The last shard's first value-log segment, unreadable: the verdict
+    // meets it when it verifies that shard, after every replay.
+    let seg = src.path().join(format!("shard-{}", N - 1)).join(skeg_core::segment::segment_file_name(0));
+    assert!(seg.exists(), "no segment to spoil: the test proves nothing");
+    std::fs::set_permissions(&seg, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&seg).is_ok() {
+        // Running as a user permissions do not stop: nothing to show.
+        std::fs::set_permissions(&seg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let locks = lock_source(src.path()).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let budget = Budget::new(1 << 30).unwrap();
+    let read = rt.block_on(read_source(&locks, &budget, scratch.path()));
+    std::fs::set_permissions(&seg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    match read {
+        Err(e) => assert!(e.get_ref().is_none_or(|i| !i.is::<Refusal>()), "a refusal, not the I/O error: {e}"),
+        Ok(r) => panic!("an outcome past an unreadable value log: {:?}", r.map(|_| ()).map_err(|r| r.lines().to_vec())),
+    }
+    assert_eq!(budget.reserved(), 0, "credit left after the error");
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "scratch left after the error");
 }

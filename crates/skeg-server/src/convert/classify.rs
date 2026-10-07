@@ -9,12 +9,11 @@
 //! shard is undecided already, and speaks for no other.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::io;
 
 use super::SourceLocks;
 use super::budget::Budget;
-use super::copy::{SourceIndex, blob_of, blob_v2_of, index_tenant};
+use super::copy::{blob_of, blob_v2_of, index_tenant};
 use super::diagnostics::{Diagnostics, Undecided};
 use super::source_kv::SourceKv;
 use super::source072::PayloadRef;
@@ -24,12 +23,72 @@ use crate::shard::shard_for;
 /// The sort's charge.
 const SORT: u64 = 16 << 20;
 
-/// What the join needs of the indexes: each index's rows as kept, routed
-/// or not, and where each routed row's copies are.
+/// The verdict's sorts - the classifier's and its replays' - at a charge a
+/// small store spills past, so that a test of what the verdict holds is
+/// not a test of how full a sort's buffer is.
+#[cfg(test)]
+pub(crate) static SMALL_SORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+const SMALL_SORT: u64 = 64 << 10;
+
+/// What a classifier was handed, recorded on this thread while a test
+/// asks for it: what a bridge compares with an independent specification.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Handed {
+    Row { name: String, id: u64, shard: usize, version: u64, routed: bool, declared: Option<PayloadRef> },
+    OffRow { name: String, id: u64, shard: usize },
+    OffTombstone { name: String, id: u64, shard: usize },
+    Excluded { name: String, shard: usize },
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some` while recording: every fact and exclusion handed, in order.
+    pub(crate) static HANDED: std::cell::RefCell<Option<Vec<Handed>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn handed(f: impl FnOnce() -> Handed) {
+    HANDED.with(|h| {
+        if let Some(v) = h.borrow_mut().as_mut() {
+            v.push(f());
+        }
+    });
+}
+
+/// The classifier's sort charge.
+fn sort_charge() -> u64 {
+    #[cfg(test)]
+    if SMALL_SORTS.load(std::sync::atomic::Ordering::Acquire) {
+        return SMALL_SORT;
+    }
+    SORT
+}
+
+/// What a replay feeding the verdict may hold.
+pub(crate) fn replay_memory() -> super::source072::plan::ReplayMemory {
+    #[cfg(test)]
+    if SMALL_SORTS.load(std::sync::atomic::Ordering::Acquire) {
+        return super::source072::plan::ReplayMemory { sort: SMALL_SORT, ..super::writer::REPLAY };
+    }
+    super::writer::REPLAY
+}
+
+/// The indexes' rows as maps hold them, routed or not, and where each
+/// routed row's copies are: what a test classifies against.
+#[cfg(test)]
 pub(crate) struct Kept<'a> {
-    pub indexes: &'a BTreeMap<String, SourceIndex>,
+    pub indexes: &'a BTreeMap<String, super::copy::SourceIndex>,
     pub routed: &'a BTreeSet<String>,
     pub copies: &'a BTreeMap<(String, u64), Vec<usize>>,
+}
+
+/// What the join knows of the indexes: each one's generation and which are
+/// routed - never their rows.
+pub(crate) struct Meta<'a> {
+    pub generations: BTreeMap<&'a str, u128>,
+    pub routed: &'a BTreeSet<String>,
 }
 
 fn spill(e: SpillError) -> io::Error {
@@ -69,6 +128,110 @@ fn split_key(k: &[u8]) -> Option<(&str, u64, u8, usize)> {
 
 const ROW: u8 = 0;
 const KEY: u8 = 1;
+/// A row a replay holds off the shard that reads it: said, never a row.
+const OFF_ROW: u8 = 2;
+/// A tombstone a replay holds off the shard that writes it: said.
+const OFF_TOMBSTONE: u8 = 3;
+
+/// The verification's charge beside what it asks for: the shard's directory
+/// and the one segment open at a time.
+const VERIFYING_FIXED: u64 = 4 << 10;
+/// The sort joining a shard's records' starts with its snapshot's entries.
+const BOUNDARIES_SORT: u64 = 4 << 20;
+const START: u8 = 0;
+const ENTRY: u8 = 1;
+
+/// A shard's verification, with the charge that covers it: the report goes
+/// first.
+struct Checked {
+    verified: skeg_core::verify::Verified,
+    _charge: super::budget::Charge,
+}
+
+/// The records' starts and the snapshot's entries, sorted by place: each
+/// entry after the start it names, if any.
+struct Joined(Option<Sorter>);
+
+fn place(segment: u16, offset: u64, tag: u8, ordinal: u64) -> [u8; 19] {
+    let mut k = [0u8; 19];
+    k[..2].copy_from_slice(&segment.to_be_bytes());
+    k[2..10].copy_from_slice(&offset.to_be_bytes());
+    k[10] = tag;
+    k[11..].copy_from_slice(&ordinal.to_be_bytes());
+    k
+}
+
+impl skeg_core::verify::Boundaries for Joined {
+    fn start(&mut self, segment: u16, offset: u64) -> io::Result<()> {
+        self.0.as_mut().ok_or_else(|| io::Error::other("a start after the join"))?.push(&place(segment, offset, START, 0), &[]).map_err(spill)
+    }
+
+    fn entry(&mut self, ordinal: u64, segment: u16, offset: u64, mismatch: bool) -> io::Result<()> {
+        self.0
+            .as_mut()
+            .ok_or_else(|| io::Error::other("an entry after the join"))?
+            .push(&place(segment, offset, ENTRY, ordinal), &[u8::from(mismatch)])
+            .map_err(spill)
+    }
+
+    fn first(&mut self) -> io::Result<Option<(u64, skeg_core::verify::SnapshotCheck)>> {
+        use skeg_core::verify::SnapshotCheck;
+        let mut merge = self.0.take().ok_or_else(|| io::Error::other("a join made twice"))?.finish().map_err(spill)?;
+        let mut start: Option<(u16, u64)> = None;
+        let mut first: Option<(u64, SnapshotCheck)> = None;
+        while let Some(r) = merge.next() {
+            let (k, v) = r?;
+            let k: &[u8; 19] = k.try_into().map_err(|_| io::Error::other("a boundary that does not read"))?;
+            let segment = u16::from_be_bytes([k[0], k[1]]);
+            let offset = u64::from_be_bytes(k[2..10].try_into().expect("eight bytes"));
+            let ordinal = u64::from_be_bytes(k[11..].try_into().expect("eight bytes"));
+            let failed = match (k[10], v) {
+                (START, []) => {
+                    start = Some((segment, offset));
+                    None
+                }
+                (ENTRY, [_]) if start != Some((segment, offset)) => Some(SnapshotCheck::NotARecord { segment, offset }),
+                (ENTRY, [1]) => Some(SnapshotCheck::EntryMismatch { segment, offset }),
+                (ENTRY, [0]) => None,
+                _ => return Err(io::Error::other("a boundary that does not read")),
+            };
+            if let Some(c) = failed
+                && first.as_ref().is_none_or(|(o, _)| ordinal < *o)
+            {
+                first = Some((ordinal, c));
+            }
+        }
+        merge.close()?;
+        Ok(first)
+    }
+}
+
+/// Shard `shard` verified beneath its directory as held: every file opened
+/// there, nothing waited on; what the verification holds charged first.
+fn verify(locks: &SourceLocks, shard: usize, budget: &Budget, scratch: &std::path::Path) -> io::Result<Checked> {
+    let mut charge = budget.charge("verifying a source shard", VERIFYING_FIXED).map_err(refused)?;
+    let (dir, _lock, path) = locks.shard_dir(shard)?;
+    let mut joined = Joined(Some(Sorter::new(budget, scratch, BOUNDARIES_SORT, 19 + 1).map_err(spill)?));
+    let mut refusal = None;
+    let verified = skeg_core::verify::verify_store_within(
+        skeg_core::vlog::Root::Dir(&dir),
+        &mut |total| match charge.resize(total.saturating_add(VERIFYING_FIXED)) {
+            Ok(()) => std::ops::ControlFlow::Continue(()),
+            Err(r) => {
+                refusal = Some(r);
+                std::ops::ControlFlow::Break(())
+            }
+        },
+        &mut joined,
+    );
+    match (verified, refusal) {
+        (Ok(verified), _) => Ok(Checked { verified, _charge: charge }),
+        (Err(_), Some(r)) => Err(refused(r)),
+        // A refusal the join's sort met, as it came.
+        (Err(e), None) if e.get_ref().is_some_and(|i| i.is::<super::budget::Refusal>()) => Err(e),
+        (Err(e), None) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
 
 /// A row fact's value: the copy's version, routed or not, and what the log
 /// declares of its payload.
@@ -137,13 +300,15 @@ fn read_key(shard: usize, v: &[u8]) -> Option<KeyFact> {
     Some(KeyFact { shard, reached, tenant, current })
 }
 
-/// Every key of every shard of the source decided: what is left undecided
-/// recorded into `diagnostics`. The value logs are checked whole first; one
-/// that is not intact is said and its keys not read.
+/// Every key of every shard of the source decided against the rows `kept`,
+/// pushed from their maps:
+/// what is left undecided recorded into `diagnostics`. The value logs are
+/// checked whole first; one that is not intact is said and its keys not read.
 ///
 /// # Errors
 /// An I/O error; the budget refusing the sort, a shard's open or a count (a
 /// [`super::budget::Refusal`] inside).
+#[cfg(test)]
 pub(crate) async fn classify(
     locks: &SourceLocks,
     kept: &Kept<'_>,
@@ -152,144 +317,231 @@ pub(crate) async fn classify(
     diagnostics: &mut Diagnostics,
 ) -> io::Result<()> {
     let n = locks.shard_count();
-    let names: BTreeSet<&str> = kept.indexes.keys().map(String::as_str).collect();
-    let longest = names.iter().map(|n| n.len()).max().unwrap_or(0) as u64;
-    // A fact's key and its longest value.
-    let max = 2 + longest + 8 + 1 + 2 + 41;
-    let mut sorter = Sorter::new(budget, scratch, SORT, max).map_err(spill)?;
+    let meta = Meta { generations: kept.indexes.iter().map(|(name, ix)| (name.as_str(), ix.generation)).collect(), routed: kept.routed };
+    let mut classifier = Classifier::new(meta, n, budget, scratch)?;
     // The rows, as the indexes keep them.
     for (name, ix) in kept.indexes {
-        let routed = kept.routed.contains(name);
-        if routed {
+        if kept.routed.contains(name) {
             continue;
         }
         for &id in ix.rows.keys() {
             let version = ix.versions.get(&id).copied().unwrap_or(0);
-            let shard = shard_for(&id.to_le_bytes(), n);
-            sorter.push(&sort_key(name, id, ROW, shard), &row_value(version, false, ix.declared.get(&id).copied())).map_err(spill)?;
+            classifier.push_row(name, id, shard_for(&id.to_le_bytes(), n), version, false, ix.declared.get(&id).copied())?;
         }
     }
     for ((name, id), shards) in kept.copies {
         for &shard in shards {
-            sorter.push(&sort_key(name, *id, ROW, shard), &row_value(0, true, None)).map_err(spill)?;
+            classifier.push_row(name, *id, shard, 0, true, None)?;
         }
     }
-    // The keys, shard by shard: what needs no row decided here.
-    for shard in locks.shards() {
-        let (path, _) = locks.shard_held(shard)?;
-        let scanned = path.clone();
-        let report = tokio::task::spawn_blocking(move || skeg_core::verify::verify_store(&scanned))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
-        if report.structure != skeg_core::verify::Structure::Intact {
-            let found: Vec<String> = report
-                .segments
-                .iter()
-                .filter_map(|s| s.finding.as_ref().map(|f| format!("segment {}: {f:?}", s.id)))
-                .chain((report.snapshot != skeg_core::verify::SnapshotCheck::Absent).then(|| format!("snapshot: {:?}", report.snapshot)))
-                .collect();
-            let structure = format!("{:?}", report.structure).to_lowercase();
-            diagnostics
-                .record(Undecided::ValueLogNotIntact, |w| {
-                    write!(w, "shard-{shard}: the value log is {structure} and its records are not read: {}", found.join("; "))
-                })
-                .map_err(refused)?;
-            continue;
-        }
-        let kv = SourceKv::open(locks, shard, budget).await.map_err(|e| match e {
-            super::source072::stream::StreamError::Refused(r) => io::Error::other(r),
-            super::source072::stream::StreamError::Io(e) => e,
-        })?;
-        let mut failed: Option<io::Error> = None;
-        kv.for_each_key(|key| {
-            if failed.is_some() {
-                return;
+    classifier.finish(locks, budget, scratch, diagnostics).await
+}
+
+/// The source's keys decided against the row facts pushed to it, through one
+/// external sort by (index, id) opened before the first fact.
+pub(crate) struct Classifier<'a> {
+    meta: Meta<'a>,
+    n: usize,
+    sorter: Sorter,
+    /// The shards of each index whose replay is not taken: their facts,
+    /// already pushed, are passed over as if never pushed.
+    excluded: BTreeMap<String, BTreeSet<usize>>,
+}
+
+impl<'a> Classifier<'a> {
+    /// The sort's records sized by the longest index name `meta` has.
+    ///
+    /// # Errors
+    /// The budget refusing the sort; an I/O error making its scratch.
+    pub(crate) fn new(meta: Meta<'a>, n: usize, budget: &Budget, scratch: &std::path::Path) -> io::Result<Self> {
+        let longest = meta.generations.keys().map(|name| name.len()).max().unwrap_or(0) as u64;
+        // A fact's key and its longest value.
+        let max = 2 + longest + 8 + 1 + 2 + 41;
+        let sorter = Sorter::new(budget, scratch, sort_charge(), max).map_err(spill)?;
+        Ok(Self { meta, n, sorter, excluded: BTreeMap::new() })
+    }
+
+    /// Row `id` of index `name` held on `shard`, which is not the shard that
+    /// reads it.
+    ///
+    /// # Errors
+    /// The sort refusing it or failing to spill.
+    pub(crate) fn push_off_row(&mut self, name: &str, id: u64, shard: usize) -> io::Result<()> {
+        #[cfg(test)]
+        handed(|| Handed::OffRow { name: name.to_owned(), id, shard });
+        self.sorter.push(&sort_key(name, id, OFF_ROW, shard), &[]).map_err(spill)
+    }
+
+    /// A tombstone of `id` of index `name` held on `shard`, which is not the
+    /// shard that writes it.
+    ///
+    /// # Errors
+    /// The sort refusing it or failing to spill.
+    pub(crate) fn push_off_tombstone(&mut self, name: &str, id: u64, shard: usize) -> io::Result<()> {
+        #[cfg(test)]
+        handed(|| Handed::OffTombstone { name: name.to_owned(), id, shard });
+        self.sorter.push(&sort_key(name, id, OFF_TOMBSTONE, shard), &[]).map_err(spill)
+    }
+
+    /// Index `name`'s replay on `shard` not taken: what it pushed decides
+    /// and says nothing.
+    pub(crate) fn exclude(&mut self, name: &str, shard: usize) {
+        #[cfg(test)]
+        handed(|| Handed::Excluded { name: name.to_owned(), shard });
+        self.excluded.entry(name.to_owned()).or_default().insert(shard);
+    }
+
+    /// A copy of row `id` of index `name` kept on `shard`: its version, routed
+    /// or not, and what its log declares of its payload.
+    ///
+    /// # Errors
+    /// The sort refusing it or failing to spill.
+    pub(crate) fn push_row(&mut self, name: &str, id: u64, shard: usize, version: u64, routed: bool, declared: Option<PayloadRef>) -> io::Result<()> {
+        #[cfg(test)]
+        handed(|| Handed::Row { name: name.to_owned(), id, shard, version, routed, declared });
+        self.sorter.push(&sort_key(name, id, ROW, shard), &row_value(version, routed, declared)).map_err(spill)
+    }
+
+    /// Every key of every shard decided against the rows pushed: what is
+    /// left undecided recorded into `diagnostics`. The value logs are checked
+    /// whole first; one that is not intact is said and its keys not read.
+    ///
+    /// # Errors
+    /// An I/O error; the budget refusing a shard's open or a count (a
+    /// [`super::budget::Refusal`] inside).
+    pub(crate) async fn finish(self, locks: &SourceLocks, budget: &Budget, scratch: &std::path::Path, diagnostics: &mut Diagnostics) -> io::Result<()> {
+        let Self { meta, n, mut sorter, excluded } = self;
+        let taken = |name: &str, shard: usize| !excluded.get(name).is_some_and(|s| s.contains(&shard));
+        let names: BTreeSet<&str> = meta.generations.keys().copied().collect();
+        // The keys, shard by shard: what needs no row decided here.
+        for shard in locks.shards() {
+            let checked = verify(locks, shard, budget, scratch)?;
+            let report = &checked.verified;
+            if report.structure != skeg_core::verify::Structure::Intact {
+                let structure = format!("{:?}", report.structure).to_lowercase();
+                diagnostics
+                    .record(Undecided::ValueLogNotIntact, |w| {
+                        write!(w, "shard-{shard}: the value log is {structure} and its records are not read: ")?;
+                        let mut sep = "";
+                        for s in &report.segments {
+                            if let Some(f) = &s.finding {
+                                write!(w, "{sep}segment {}: {f:?}", s.id)?;
+                                sep = "; ";
+                            }
+                        }
+                        if report.snapshot != skeg_core::verify::SnapshotCheck::Absent {
+                            write!(w, "{sep}snapshot: {:?}", report.snapshot)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(refused)?;
+                continue;
             }
-            let reached = shard_for(key, n) == shard;
-            let r: io::Result<()> = (|| {
-                if let Some((tenant, generation, name, id, version)) = blob_v2_of(key) {
-                    if generation == 0 {
-                        return diagnostics
-                            .record(Undecided::BlobAtGenerationZero, |w| {
-                                write!(
-                                    w,
-                                    "shard-{shard} holds a payload of row {id} of {name} at generation zero with version \
-                                     {version}: a 0.8 build wrote into the legacy index"
-                                )
-                            })
-                            .map_err(refused);
+            drop(checked);
+            let kv = SourceKv::open(locks, shard, budget).await.map_err(|e| match e {
+                super::source072::stream::StreamError::Refused(r) => io::Error::other(r),
+                super::source072::stream::StreamError::Io(e) => e,
+            })?;
+            let mut failed: Option<io::Error> = None;
+            kv.for_each_key(|key| {
+                if failed.is_some() {
+                    return;
+                }
+                let reached = shard_for(key, n) == shard;
+                let r: io::Result<()> = (|| {
+                    if let Some((tenant, generation, name, id, version)) = blob_v2_of(key) {
+                        if generation == 0 {
+                            return diagnostics
+                                .record(Undecided::BlobAtGenerationZero, |w| {
+                                    write!(
+                                        w,
+                                        "shard-{shard} holds a payload of row {id} of {name} at generation zero with version \
+                                         {version}: a 0.8 build wrote into the legacy index"
+                                    )
+                                })
+                                .map_err(refused);
+                        }
+                        if names.contains(name) {
+                            return sorter
+                                .push(&sort_key(name, id, KEY, shard), &key_value(tenant, Some((generation, version)), reached))
+                                .map_err(spill);
+                        }
+                        if !reached {
+                            return diagnostics
+                                .record(Undecided::BlobOfNoIndexGeneration, |w| {
+                                    write!(
+                                        w,
+                                        "shard-{shard} holds a payload of row {id} of {name} for generation {generation:#x}, \
+                                         which no index of the source has"
+                                    )
+                                })
+                                .map_err(refused);
+                        }
+                        return Ok(());
                     }
-                    if names.contains(name) {
-                        return sorter
-                            .push(&sort_key(name, id, KEY, shard), &key_value(tenant, Some((generation, version)), reached))
-                            .map_err(spill);
+                    if let Some((tenant, name, id)) = blob_of(key, &names) {
+                        return sorter.push(&sort_key(name, id, KEY, shard), &key_value(tenant, None, reached)).map_err(spill);
                     }
                     if !reached {
                         return diagnostics
-                            .record(Undecided::BlobOfNoIndexGeneration, |w| {
-                                write!(
-                                    w,
-                                    "shard-{shard} holds a payload of row {id} of {name} for generation {generation:#x}, \
-                                     which no index of the source has"
-                                )
+                            .record(Undecided::RecordUnreached, |w| {
+                                write!(w, "shard-{shard} holds a record no GET reaches (its key routes elsewhere)")
                             })
                             .map_err(refused);
                     }
-                    return Ok(());
+                    Ok(())
+                })();
+                if let Err(e) = r {
+                    failed = Some(e);
                 }
-                if let Some((tenant, name, id)) = blob_of(key, &names) {
-                    return sorter.push(&sort_key(name, id, KEY, shard), &key_value(tenant, None, reached)).map_err(spill);
+            });
+            drop(kv);
+            if let Some(e) = failed {
+                return Err(e);
+            }
+        }
+        // Each (index, id): its copies, then its keys, then what its log
+        // declares against what its keys hold.
+        let mut merge = sorter.finish().map_err(spill)?;
+        let mut group: Option<(String, u64)> = None;
+        let mut rows: Vec<RowFact> = Vec::new();
+        let mut held = false;
+        while let Some(r) = merge.next() {
+            let (k, v) = r?;
+            let (name, id, species, shard) = split_key(k).ok_or_else(|| io::Error::other("a sort record that is no fact"))?;
+            if group.as_ref().is_none_or(|(g, i)| g != name || *i != id) {
+                if let Some((g, i)) = group.take() {
+                    declared(&g, i, &rows, held, &meta, diagnostics)?;
                 }
-                if !reached {
-                    return diagnostics
-                        .record(Undecided::RecordUnreached, |w| {
-                            write!(w, "shard-{shard} holds a record no GET reaches (its key routes elsewhere)")
-                        })
-                        .map_err(refused);
+                group = Some((name.to_owned(), id));
+                rows.clear();
+                held = false;
+            }
+            match species {
+                ROW if !taken(name, shard) => {}
+                OFF_ROW | OFF_TOMBSTONE if !taken(name, shard) => {}
+                ROW => rows.push(read_row(shard, v).ok_or_else(|| io::Error::other("a row fact that does not read"))?),
+                OFF_ROW => diagnostics
+                    .record(Undecided::RowOffShard, |w| write!(w, "row {id} of {name} is on shard-{shard}, where no read of it goes"))
+                    .map_err(refused)?,
+                OFF_TOMBSTONE => diagnostics
+                    .record(Undecided::TombstoneOffShard, |w| {
+                        write!(w, "a tombstone of {id} of {name} is on shard-{shard}, where no write of it goes")
+                    })
+                    .map_err(refused)?,
+                KEY => {
+                    let key = read_key(shard, v).ok_or_else(|| io::Error::other("a key fact that does not read"))?;
+                    held |= decide_key(name, id, &key, &rows, &meta, n, diagnostics)?;
                 }
-                Ok(())
-            })();
-            if let Err(e) = r {
-                failed = Some(e);
+                _ => return Err(io::Error::other("a fact of no species")),
             }
-        });
-        drop(kv);
-        if let Some(e) = failed {
-            return Err(e);
         }
-    }
-    // Each (index, id): its copies, then its keys, then what its log
-    // declares against what its keys hold.
-    let mut merge = sorter.finish().map_err(spill)?;
-    let mut group: Option<(String, u64)> = None;
-    let mut rows: Vec<RowFact> = Vec::new();
-    let mut held = false;
-    while let Some(r) = merge.next() {
-        let (k, v) = r?;
-        let (name, id, species, shard) = split_key(k).ok_or_else(|| io::Error::other("a sort record that is no fact"))?;
-        if group.as_ref().is_none_or(|(g, i)| g != name || *i != id) {
-            if let Some((g, i)) = group.take() {
-                declared(&g, i, &rows, held, kept, diagnostics)?;
-            }
-            group = Some((name.to_owned(), id));
-            rows.clear();
-            held = false;
+        if let Some((g, i)) = group.take() {
+            declared(&g, i, &rows, held, &meta, diagnostics)?;
         }
-        match species {
-            ROW => rows.push(read_row(shard, v).ok_or_else(|| io::Error::other("a row fact that does not read"))?),
-            KEY => {
-                let key = read_key(shard, v).ok_or_else(|| io::Error::other("a key fact that does not read"))?;
-                held |= decide_key(name, id, &key, &rows, kept, n, diagnostics)?;
-            }
-            _ => return Err(io::Error::other("a fact of no species")),
-        }
+        merge.close()?;
+        Ok(())
     }
-    if let Some((g, i)) = group.take() {
-        declared(&g, i, &rows, held, kept, diagnostics)?;
-    }
-    merge.close()?;
-    Ok(())
 }
 
 /// One key shaped like a payload of index `name`'s row `id`, against that
@@ -299,17 +551,17 @@ fn decide_key(
     id: u64,
     key: &KeyFact,
     rows: &[RowFact],
-    kept: &Kept<'_>,
+    meta: &Meta<'_>,
     n: usize,
     diagnostics: &mut Diagnostics,
 ) -> io::Result<bool> {
     let shard = key.shard;
-    let ix = &kept.indexes[name];
+    let index_generation = meta.generations[name];
     let owner = index_tenant(name).map_err(io::Error::other)?;
     let tenant = key.tenant;
     let on_its_shard = shard_for(&id.to_le_bytes(), n) == shard;
     if let Some((generation, version)) = key.current {
-        if ix.generation != generation {
+        if index_generation != generation {
             diagnostics
                 .record(Undecided::BlobOfNoIndexGeneration, |w| {
                     write!(
@@ -348,7 +600,7 @@ fn decide_key(
             .map_err(refused)?;
         return Ok(false);
     }
-    if ix.generation != 0 {
+    if index_generation != 0 {
         diagnostics
             .record(Undecided::LegacyKeyOfCurrentIndex, |w| {
                 write!(
@@ -372,7 +624,7 @@ fn decide_key(
             .map_err(refused)?;
         return Ok(false);
     }
-    if kept.routed.contains(name) {
+    if meta.routed.contains(name) {
         if rows.iter().any(|r| r.routed && r.shard == shard) {
             return Ok(true);
         }
@@ -415,8 +667,8 @@ fn decide_key(
 
 /// What a current index's log declares of row `id`'s payload against
 /// whether a key holds one.
-fn declared(name: &str, id: u64, rows: &[RowFact], held: bool, kept: &Kept<'_>, diagnostics: &mut Diagnostics) -> io::Result<()> {
-    if kept.indexes.get(name).is_none_or(|ix| ix.generation == 0) {
+fn declared(name: &str, id: u64, rows: &[RowFact], held: bool, meta: &Meta<'_>, diagnostics: &mut Diagnostics) -> io::Result<()> {
+    if meta.generations.get(name).is_none_or(|g| *g == 0) {
         return Ok(());
     }
     for r in rows.iter().filter(|r| !r.routed) {

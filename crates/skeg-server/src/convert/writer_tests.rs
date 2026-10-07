@@ -498,29 +498,31 @@ fn mkfifo(path: &Path) {
 
 /// The source's KV, entered after the locks are taken, through names that
 /// no longer are what the locks hold: a FIFO is refused at once, a link is
-/// not followed, a shard directory put in place of the held one is not the
-/// held one. The source the locks hold stays as it was.
+/// not followed, a shard directory put in place of the held one is not seen
+/// at all - the held one is read. The source the locks hold stays as it was.
 #[test]
 fn a_source_shard_changed_after_its_locks_are_taken_is_refused_never_followed_or_waited_on() {
     type Tamper = fn(&Path);
-    let cases: [(&str, Tamper, &str); 4] = [
+    // `Some`: refused, saying so; `None`: the held shard opened.
+    let cases: [(&str, Tamper, Option<&str>); 4] = [
         ("the snapshot replaced with a FIFO", |shard| {
             std::fs::remove_file(shard.join("index.snapshot")).unwrap();
             mkfifo(&shard.join("index.snapshot"));
-        }, "not a regular file"),
+        }, Some("not a regular file")),
         ("the snapshot replaced with a link to a snapshot elsewhere", |shard| {
             let elsewhere = shard.parent().unwrap().parent().unwrap().join("elsewhere.snapshot");
             std::fs::rename(shard.join("index.snapshot"), &elsewhere).unwrap();
             std::os::unix::fs::symlink(&elsewhere, shard.join("index.snapshot")).unwrap();
-        }, ""),
+        }, Some("")),
         ("a segment replaced with a FIFO", |shard| {
             std::fs::remove_file(shard.join("0000000000.seg")).unwrap();
             mkfifo(&shard.join("0000000000.seg"));
-        }, "regular file"),
+        }, Some("regular file")),
         ("the shard directory replaced by another", |shard| {
             let held = shard.with_file_name("shard-held");
             std::fs::rename(shard, &held).unwrap();
-            // Another store under the same name: the same files, its own lock.
+            // Another store under the same name: its own lock, a snapshot
+            // that does not decode - read, it could not be opened.
             std::fs::create_dir(shard).unwrap();
             for e in std::fs::read_dir(&held).unwrap() {
                 let e = e.unwrap();
@@ -528,8 +530,9 @@ fn a_source_shard_changed_after_its_locks_are_taken_is_refused_never_followed_or
                     std::fs::copy(e.path(), shard.join(e.file_name())).unwrap();
                 }
             }
+            std::fs::write(shard.join("index.snapshot"), b"not a snapshot").unwrap();
             std::fs::write(shard.join(skeg_platform::LOCK_FILE), b"").unwrap();
-        }, "not the lock"),
+        }, None),
     ];
     let mut wrong = Vec::new();
     for (what, tamper, says) in cases {
@@ -543,9 +546,12 @@ fn a_source_shard_changed_after_its_locks_are_taken_is_refused_never_followed_or
         assert!(data.join("shard-0").join("index.snapshot").exists(), "{what}: no snapshot to repoint");
         match open_in_time(&data, 0, tamper) {
             None => wrong.push(format!("{what}: the open waited")),
-            Some(Ok(())) => wrong.push(format!("{what}: opened")),
-            Some(Err(e)) if !e.contains(says) => wrong.push(format!("{what}: {e}")),
-            Some(Err(_)) => {}
+            Some(Ok(())) if says.is_some() => wrong.push(format!("{what}: opened")),
+            Some(Ok(())) => {}
+            Some(Err(e)) => match says {
+                Some(says) if e.contains(says) => {}
+                _ => wrong.push(format!("{what}: {e}")),
+            },
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

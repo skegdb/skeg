@@ -52,6 +52,28 @@ impl MemorySource for Fixed {
 pub struct Budget {
     governor: Arc<MemoryGovernor>,
     cap: u64,
+    #[cfg(test)]
+    asks: Arc<Asks>,
+}
+
+/// Every ask for credit a budget and its charges make, counted: the one at
+/// `refuse` refused whatever room is left.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Asks {
+    pub seen: std::sync::atomic::AtomicU64,
+    pub refuse: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+impl Asks {
+    fn refused(&self, what: &str, requested: u64, reserved: u64, cap: u64) -> Result<(), Refusal> {
+        use std::sync::atomic::Ordering;
+        if self.seen.fetch_add(1, Ordering::AcqRel) == self.refuse.load(Ordering::Acquire) {
+            return Err(Refusal::Exceeds { what: what.to_owned(), requested, reserved, cap });
+        }
+        Ok(())
+    }
 }
 
 /// Bytes the run holds for one purpose, released when dropped.
@@ -61,6 +83,8 @@ pub struct Charge {
     what: &'static str,
     reservation: MemoryReservation,
     cap: u64,
+    #[cfg(test)]
+    asks: Arc<Asks>,
 }
 
 fn refusal(what: &str, cap: u64, rejected: MemoryRejected) -> Refusal {
@@ -80,7 +104,12 @@ impl Budget {
             return Err("a memory budget of zero bytes admits nothing".to_owned());
         }
         let governor = Arc::new(MemoryGovernor::new(Arc::new(Fixed), Some(cap), Some(0))?);
-        Ok(Arc::new(Self { governor, cap }))
+        Ok(Arc::new(Self {
+            governor,
+            cap,
+            #[cfg(test)]
+            asks: Arc::new(Asks { seen: 0.into(), refuse: u64::MAX.into() }),
+        }))
     }
 
     pub fn cap(&self) -> u64 {
@@ -100,11 +129,25 @@ impl Budget {
         self.governor.peak_reserved_bytes()
     }
 
+    /// The asks for credit counted so far, and the one to refuse.
+    #[cfg(test)]
+    pub(crate) fn asks(&self) -> &Asks {
+        &self.asks
+    }
+
     /// # Errors
     /// The cap would be passed.
     pub fn charge(&self, what: &'static str, bytes: u64) -> Result<Charge, Refusal> {
+        #[cfg(test)]
+        self.asks.refused(what, bytes, self.reserved(), self.cap)?;
         let reservation = self.governor.try_reserve(bytes).map_err(|e| refusal(what, self.cap, e))?;
-        Ok(Charge { what, reservation, cap: self.cap })
+        Ok(Charge {
+            what,
+            reservation,
+            cap: self.cap,
+            #[cfg(test)]
+            asks: Arc::clone(&self.asks),
+        })
     }
 
     /// A charge for a size computed with checked arithmetic: `None` is an
@@ -128,6 +171,10 @@ impl Charge {
     /// # Errors
     /// Growth past the cap; the charge keeps its size.
     pub fn resize(&mut self, bytes: u64) -> Result<(), Refusal> {
+        #[cfg(test)]
+        if bytes > self.bytes() {
+            self.asks.refused(self.what, bytes - self.bytes(), 0, self.cap)?;
+        }
         self.reservation.resize(bytes).map_err(|e| refusal(self.what, self.cap, e))
     }
 
@@ -153,7 +200,13 @@ impl Charge {
     #[must_use]
     pub fn transfer(&mut self, what: &'static str, bytes: u64) -> Option<Charge> {
         let reservation = self.reservation.split(bytes)?;
-        Some(Charge { what, reservation, cap: self.cap })
+        Some(Charge {
+            what,
+            reservation,
+            cap: self.cap,
+            #[cfg(test)]
+            asks: Arc::clone(&self.asks),
+        })
     }
 }
 

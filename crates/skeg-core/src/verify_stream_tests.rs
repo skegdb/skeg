@@ -303,3 +303,44 @@ fn a_snapshot_that_is_no_regular_file_is_an_error_not_a_wait() {
     let r = verify_store_within(crate::vlog::Root::Dir(&held), &mut |_| ControlFlow::Continue(()), &mut InMemory::default());
     assert!(r.is_err(), "{r:?}");
 }
+
+/// A snapshot there and unreadable is an error, by path as beneath: never
+/// a store without one.
+#[tokio::test]
+async fn a_snapshot_that_cannot_be_opened_is_an_error_not_an_absence() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::TempDir::new().unwrap();
+    store(d.path(), true, false).await;
+    let p = crate::snapshot::snapshot_path(d.path());
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&p).is_ok() {
+        return; // ponytail: run as root, permissions prove nothing.
+    }
+    let by_path = verify_store_within(crate::vlog::Root::Path(d.path()), &mut |_| ControlFlow::Continue(()), &mut InMemory::default());
+    let held = skeg_platform::Dir::open(d.path()).unwrap();
+    let beneath = verify_store_within(crate::vlog::Root::Dir(&held), &mut |_| ControlFlow::Continue(()), &mut InMemory::default());
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(by_path.expect_err("by path").kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(beneath.expect_err("beneath").kind(), io::ErrorKind::PermissionDenied);
+}
+
+/// The snapshot's reader asked for, with what the verification holds
+/// throughout, before the first entry is read - not left to a record's ask.
+#[tokio::test]
+async fn the_snapshot_s_reader_is_asked_for_before_it_is_made() {
+    let d = tempfile::TempDir::new().unwrap();
+    store(d.path(), true, false).await;
+    let n = list_segments(d.path()).unwrap().len() as u64;
+    let throughout = 2 * n + n * std::mem::size_of::<SegmentScan>() as u64;
+    let mut totals = Vec::new();
+    verify_store_within(
+        crate::vlog::Root::Path(d.path()),
+        &mut |total| {
+            totals.push(total);
+            ControlFlow::Continue(())
+        },
+        &mut InMemory::default(),
+    )
+    .unwrap();
+    assert!(totals.contains(&(throughout + crate::snapshot::STATS_WORKING)), "{totals:?}");
+}

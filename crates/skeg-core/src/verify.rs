@@ -652,7 +652,11 @@ pub fn verify_store_within(
 ) -> io::Result<Verified> {
     use std::cell::{Cell, RefCell};
     let snapshot = match root {
-        crate::vlog::Root::Path(p) => std::fs::File::open(crate::snapshot::snapshot_path(p)).ok(),
+        crate::vlog::Root::Path(p) => match std::fs::File::open(crate::snapshot::snapshot_path(p)) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        },
         crate::vlog::Root::Dir(d) => crate::snapshot::open_beneath(d)?,
     };
     let header = match &snapshot {
@@ -698,8 +702,10 @@ pub fn verify_store_within(
     let check = match &snapshot {
         None => SnapshotCheck::Absent,
         Some(f) => {
-            // The snapshot's reader beside the files the entries open.
+            // The snapshot's reader beside the files the entries open, asked
+            // for before it is made.
             held.set(held.get() + crate::snapshot::STATS_WORKING);
+            ask(0)?;
             let checked = snapshot_against_scans(
                 f,
                 &scans,
