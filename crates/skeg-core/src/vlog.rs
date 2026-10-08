@@ -304,6 +304,12 @@ struct VLogInner {
     /// that named a segment which has since gone is no better than one whose
     /// index has moved.
     layout_revision: Cell<u64>,
+    /// Segments retired by a compaction, counted: a snapshot whose capture
+    /// predates one may name it.
+    retired: Cell<u64>,
+    /// Held by a snapshot's file write and by a compaction's removal of the
+    /// old snapshot, so the two never interleave.
+    snapshot_io: tokio::sync::Mutex<()>,
     /// Held for reading by every write from the moment it takes a timestamp
     /// to the moment its index entry is published, and for writing by
     /// `write_snapshot` while it captures.
@@ -1959,6 +1965,8 @@ impl VLog {
                 publication: tokio::sync::RwLock::new(()),
                 rotate_lock: Arc::new(tokio::sync::Mutex::new(())),
                 layout_revision: Cell::new(0),
+                retired: Cell::new(0),
+                snapshot_io: tokio::sync::Mutex::new(()),
                 append_lock: tokio::sync::Mutex::new(()),
                 clock: Cell::new(max_ts + 1),
                 recovered,
@@ -2735,55 +2743,70 @@ impl VLog {
         // its index entry while this is held, so the mark below covers exactly
         // the records these entries describe, and every timestamp already
         // handed out is in them. See `VLogInner::publication`.
-        let capture = self.inner.publication.write().await;
-        // Taken inside the instant, with the entries: a change that arrives
-        // while the file is being written belongs to the next snapshot, and
-        // would be lost if this one claimed to cover the state at the moment
-        // it finished.
-        let covers = self.revision();
-        // The committer's frontier, not the reserved size: a reservation can
-        // stand for an append that failed, or for one whose caller was
-        // cancelled before it could reconcile anything, and a high-water mark
-        // past what the file holds sends recovery beyond records that are
-        // there. Behind the truth is safe - the tail scan replays what follows
-        // - ahead of it is not.
-        let (hwm, hwm_offset) = {
-            let a = self.inner.active.borrow();
-            (a.id, a.committer.frontier())
-        };
-        let max_ts = self.inner.clock.get();
-        let entries: Vec<(Vec<u8>, IndexEntry)> = {
-            self.inner
-                .index
-                .borrow()
-                .iter()
-                .map(|(k, e)| (k.to_vec(), *e))
-                .collect()
-        };
-        let dir = self.inner.dir.clone();
-        // Writing the file is not part of the instant: what the file says is
-        // already decided, so writes can resume while it lands on disk.
-        drop(capture);
-        // Every entry above names a record written before this point. The
-        // barrier makes each of them durable, in the active segment and in any
-        // sealed one, and a snapshot is only ever written over it: what it
-        // names survives whatever it survives.
-        self.durable_barrier().await?;
-        tokio::task::spawn_blocking(move || {
-            snapshot::write(&dir, hwm, hwm_offset, max_ts, &entries)
-        })
-        .await
-        .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))??;
-        // Only now: a write that failed describes nothing, and the next
-        // periodic pass has to try again rather than skip.
-        self.inner.snapshotted.set(Some(Saved {
-            covers,
-            stamp: (u64::from(hwm), hwm_offset),
-        }));
-        // Returned so a caller can stamp its own derived state with the exact
-        // position this snapshot covers, which is what makes that state
-        // reusable at the next open.
-        Ok((u64::from(hwm), hwm_offset))
+        loop {
+            let capture = self.inner.publication.write().await;
+            // Taken inside the instant, with the entries: a change that arrives
+            // while the file is being written belongs to the next snapshot, and
+            // would be lost if this one claimed to cover the state at the moment
+            // it finished.
+            let covers = self.revision();
+            let retired = self.inner.retired.get();
+            // The committer's frontier, not the reserved size: a reservation can
+            // stand for an append that failed, or for one whose caller was
+            // cancelled before it could reconcile anything, and a high-water mark
+            // past what the file holds sends recovery beyond records that are
+            // there. Behind the truth is safe - the tail scan replays what follows
+            // - ahead of it is not.
+            let (hwm, hwm_offset) = {
+                let a = self.inner.active.borrow();
+                (a.id, a.committer.frontier())
+            };
+            let max_ts = self.inner.clock.get();
+            let entries: Vec<(Vec<u8>, IndexEntry)> = {
+                self.inner
+                    .index
+                    .borrow()
+                    .iter()
+                    .map(|(k, e)| (k.to_vec(), *e))
+                    .collect()
+            };
+            let dir = self.inner.dir.clone();
+            // Writing the file is not part of the instant: what the file says is
+            // already decided, so writes can resume while it lands on disk.
+            drop(capture);
+            // Every entry above names a record written before this point. The
+            // barrier makes each of them durable, in the active segment and in any
+            // sealed one, and a snapshot is only ever written over it: what it
+            // names survives whatever it survives.
+            self.durable_barrier().await?;
+            crate::failpoint::wait_before_snapshot_write(&dir, false).await;
+            // One at a time with a compaction's removal of the old snapshot. A
+            // capture taken before a segment was retired may name it; written
+            // after the removal it would put that segment's keys back on disk.
+            // Checked under the lock the removal holds: a segment retired since
+            // the capture means capture again.
+            let io = self.inner.snapshot_io.lock().await;
+            if self.inner.retired.get() != retired {
+                continue;
+            }
+            crate::failpoint::wait_before_snapshot_write(&dir, true).await;
+            tokio::task::spawn_blocking(move || {
+                snapshot::write(&dir, hwm, hwm_offset, max_ts, &entries)
+            })
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))??;
+            drop(io);
+            // Only now: a write that failed describes nothing, and the next
+            // periodic pass has to try again rather than skip.
+            self.inner.snapshotted.set(Some(Saved {
+                covers,
+                stamp: (u64::from(hwm), hwm_offset),
+            }));
+            // Returned so a caller can stamp its own derived state with the exact
+            // position this snapshot covers, which is what makes that state
+            // reusable at the next open.
+            return Ok((u64::from(hwm), hwm_offset));
+        }
     }
 
     /// What a snapshot taken now would describe: the index's revision and the
@@ -3663,6 +3686,7 @@ impl VLog {
         // until both removals are durable, a power loss brings the erased
         // bytes back. A failure leaves the segment in the inventory, and the
         // next pass finds the name gone and makes the removal durable.
+        let io = self.inner.snapshot_io.lock().await;
         let dir = self.inner.dir.clone();
         let removal_sync = crate::failpoint::reclaim_hit(
             crate::failpoint::ReclaimFailpoint::SourceRemovalSync,
@@ -3684,6 +3708,8 @@ impl VLog {
         self.inner
             .layout_revision
             .set(self.inner.layout_revision.get() + 1);
+        self.inner.retired.set(self.inner.retired.get() + 1);
+        drop(io);
         // The source is gone, so now the segment is finished and its dead
         // bytes are given back.
         tally.completed(source_bytes, moved_bytes);
@@ -5694,9 +5720,10 @@ mod tests {
         );
     }
 
-    /// Every pass over the source is work, and the receipt says so. A report
-    /// that counted the first pass only would understate the read cost of the
-    /// very maintenance it exists to explain.
+    /// Every pass over the source is work, and the receipt says so: the
+    /// survey of every target, and the classification and relocation of each
+    /// segment compacted. A report that counted the first pass only would
+    /// understate the read cost of the very maintenance it exists to explain.
     #[tokio::test]
     #[ignore = "reads the process-wide compaction budget; run serially"]
     async fn the_receipt_counts_every_pass_over_the_source() {
@@ -5718,35 +5745,45 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // A tombstone still needed, alone in a segment of its own: that
+        // segment is surveyed and not compacted.
+        v.maybe_rotate(v.inner.max_seg_size).await.unwrap();
+        v.del(b"k0", Durability::Relaxed).await.unwrap();
         v.flush().await.unwrap();
 
-        let held: u64 = {
+        // What the receipt has to say, from the store's own inventory: the
+        // survey reads every target once - the segments this pass picks,
+        // after the same rotation it starts with - and each segment it
+        // compacts is read twice more, to classify and to move. Record bytes
+        // throughout, never the padding a preallocated segment carries.
+        async fn expected(v: &VLog) -> (u64, std::collections::HashMap<u16, u64>) {
+            v.maybe_rotate(v.inner.max_seg_size).await.unwrap();
+            let targets = v.reclaim_targets();
             let segs = v.inner.read_segments.borrow();
-            segs.iter().map(|s| s.used.get()).sum()
-        };
+            let used: std::collections::HashMap<u16, u64> =
+                segs.iter().map(|s| (s.id, s.used.get())).collect();
+            (targets.iter().map(|id| used[id]).sum(), used)
+        }
+        let (surveyed, used) = expected(&v).await;
         let stats = v.reclaim_all_dead_stats().await.unwrap();
-        assert!(stats.completed_segments > 0, "{stats:?}");
-        println!(
-            "receipt: scanned={} source={} held={held}",
-            stats.scanned_bytes, stats.source_bytes
+        assert!(
+            surveyed > stats.source_bytes,
+            "the fixture must survey a segment it does not compact: {stats:?}"
         );
-        // Record bytes, counted once per pass over them, and never the padding
-        // a preallocated segment carries past its last record. The store holds
-        // `held` bytes of records; the reclaim surveys every segment once, then
-        // walks each segment it compacts twice more - once to classify, once to
-        // move - so the total is a whole multiple of what is there, not a
-        // number somewhere between the two units.
-        // Exactly two passes over what the compacted segment held: the
-        // classification walk and the relocation walk. The survey walked the
-        // store first, and its reads are in here too - which is why the
-        // fixture keeps everything in the one segment that gets compacted.
+        assert!(stats.completed_segments > 0, "{stats:?}");
+        let after = segment_ids(&v);
+        let removed: u64 = used
+            .iter()
+            .filter(|(id, _)| !after.contains(id))
+            .map(|(_, bytes)| bytes)
+            .sum();
+        assert_eq!(stats.source_bytes, removed, "{stats:?}");
         assert_eq!(
             stats.scanned_bytes,
-            stats.source_bytes * 2,
-            "expected two passes over {} bytes, the receipt reports {}",
-            stats.source_bytes,
-            stats.scanned_bytes
+            surveyed + 2 * removed,
+            "survey {surveyed} plus two passes over {removed}: {stats:?}"
         );
+
     }
 
     /// The credit is the whole point: a compaction that allocated first and
@@ -9116,6 +9153,85 @@ mod tests {
         v.compact_segment(first).await.unwrap();
         assert!(!segment_ids(&v).contains(&first));
         assert!(!segment_path(dir.path(), first).exists());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_never_lands_naming_a_segment_a_compaction_removed() {
+        // The capture names the source's live records; the compaction moves
+        // them, unlinks the source and removes the old snapshot while this
+        // one is between its capture and its write. What lands must not
+        // name the source: its keys would stay on disk past the erasure.
+        let dir = TempDir::new().unwrap();
+        let (v, targets) = segments_with_live_and_dead(dir.path()).await;
+        let source = targets[0];
+        assert!(
+            v.inner.index.borrow().iter().any(|(_, e)| e.segment_id == source),
+            "the capture must name the source"
+        );
+        use crate::failpoint::snapshot_gate::{Point, close, entered};
+        let gate = close(dir.path(), Point::BeforeLock);
+        let parked = entered(dir.path(), Point::BeforeLock);
+        let (written, ()) = tokio::join!(v.write_snapshot(), async {
+            while entered(dir.path(), Point::BeforeLock) == parked {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            v.compact_segment(source).await.unwrap();
+            assert!(!segment_path(dir.path(), source).exists());
+            drop(gate);
+        });
+        written.unwrap();
+        let landed = crate::snapshot::read(dir.path()).expect("a snapshot landed");
+        let ids = segment_ids(&v);
+        let stale: Vec<_> = landed
+            .entries
+            .iter()
+            .filter(|(_, e)| !ids.contains(&e.segment_id))
+            .map(|(k, e)| (String::from_utf8_lossy(k).into_owned(), e.segment_id))
+            .collect();
+        assert!(stale.is_empty(), "the snapshot names removed segments: {stale:?}");
+    }
+
+    #[tokio::test]
+    async fn a_compaction_does_not_remove_the_snapshot_under_a_write_in_flight() {
+        // The write has passed its check and holds the snapshot lock. The
+        // compaction can unlink its source, but not remove the old snapshot
+        // until the write has landed - or the write would land after the
+        // removal, naming the source.
+        let dir = TempDir::new().unwrap();
+        let (v, targets) = segments_with_live_and_dead(dir.path()).await;
+        let source = targets[0];
+        use crate::failpoint::snapshot_gate::{Point, close, entered};
+        let gate = close(dir.path(), Point::Holding);
+        let parked = entered(dir.path(), Point::Holding);
+        let (written, ()) = tokio::join!(v.write_snapshot(), async {
+            while entered(dir.path(), Point::Holding) == parked {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let compaction = v.compact_segment(source);
+            tokio::pin!(compaction);
+            // Bounded only so a compaction that never waits is given every
+            // chance to finish first; one that waits for the lock cannot.
+            let finished_first =
+                tokio::time::timeout(std::time::Duration::from_millis(200), &mut compaction)
+                    .await
+                    .is_ok();
+            drop(gate);
+            if !finished_first {
+                compaction.await.unwrap();
+            }
+        });
+        written.unwrap();
+        let ids = segment_ids(&v);
+        assert!(!ids.contains(&source));
+        if let Some(landed) = crate::snapshot::read(dir.path()) {
+            let stale: Vec<_> = landed
+                .entries
+                .iter()
+                .filter(|(_, e)| !ids.contains(&e.segment_id))
+                .map(|(_, e)| e.segment_id)
+                .collect();
+            assert!(stale.is_empty(), "the snapshot names removed segments: {stale:?}");
+        }
     }
 
     /// `segment_at` over a hand-built inventory: holes (ids present but not

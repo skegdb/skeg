@@ -371,6 +371,92 @@ pub mod rotation_gate {
     }
 }
 
+/// Gates a test can close in front of the file write of one store's
+/// snapshot, after its entries are captured: the only way to put a
+/// compaction between the two without a timing guess. Keyed by the store's
+/// directory and the point, so a test closing one stops no other.
+#[cfg(any(test, feature = "failpoints"))]
+pub mod snapshot_gate {
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex};
+
+    /// Where the write stops.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Point {
+        /// Captured and durable, before the snapshot lock.
+        BeforeLock,
+        /// Holding the snapshot lock, checked, before the file is written.
+        Holding,
+    }
+
+    type Key = (PathBuf, Point);
+
+    #[derive(Default)]
+    struct State {
+        closed: HashSet<Key>,
+        entered: HashMap<Key, u64>,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+    static OPENED: Condvar = Condvar::new();
+
+    fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+        let mut g = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(g.get_or_insert_with(State::default))
+    }
+
+    /// Closed until the returned guard is dropped.
+    pub struct Closed(Key);
+
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            with(|s| s.closed.remove(&self.0));
+            OPENED.notify_all();
+        }
+    }
+
+    /// Close the gate at `point` for the store in `dir`.
+    #[must_use]
+    pub fn close(dir: &Path, point: Point) -> Closed {
+        let key = (dir.to_path_buf(), point);
+        with(|s| s.closed.insert(key.clone()));
+        Closed(key)
+    }
+
+    /// How many snapshot writes of the store in `dir` have reached `point`.
+    #[must_use]
+    pub fn entered(dir: &Path, point: Point) -> u64 {
+        with(|s| s.entered.get(&(dir.to_path_buf(), point)).copied().unwrap_or(0))
+    }
+
+    /// Called by the snapshot write, on a blocking thread.
+    pub(crate) fn pass(dir: &Path, point: Point) {
+        let key = (dir.to_path_buf(), point);
+        let mut g = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g.get_or_insert_with(State::default).entered.entry(key.clone()).or_insert(0) += 1;
+        while g.as_ref().is_some_and(|s| s.closed.contains(&key)) {
+            g = OPENED.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// The snapshot gates are open unless a test closed one.
+#[cfg(not(any(test, feature = "failpoints")))]
+pub(crate) async fn wait_before_snapshot_write(_dir: &std::path::Path, _holding: bool) {}
+
+/// Stop here while a test holds this store's snapshot gate at this point.
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) async fn wait_before_snapshot_write(dir: &std::path::Path, holding: bool) {
+    let point = if holding {
+        snapshot_gate::Point::Holding
+    } else {
+        snapshot_gate::Point::BeforeLock
+    };
+    let dir = dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || snapshot_gate::pass(&dir, point)).await;
+}
+
 /// The rotation gate is open unless a test closed it.
 #[cfg(not(any(test, feature = "failpoints")))]
 pub(crate) fn wait_at_rotation_prep() {}
