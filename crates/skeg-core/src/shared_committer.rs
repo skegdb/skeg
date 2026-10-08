@@ -201,6 +201,12 @@ struct EntryInner {
 }
 
 impl SharedCommitterEntry {
+    /// Whether `other` is a handle on this same entry.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Where this file's next append will be written.
     #[must_use]
     pub fn frontier(&self) -> u64 {

@@ -149,6 +149,16 @@ impl GroupCommitter {
         }
     }
 
+    /// Whether `other` is a handle on this same committer.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (CommitterImpl::PerFile(a), CommitterImpl::PerFile(b)) => Arc::ptr_eq(&a.tx, &b.tx),
+            (CommitterImpl::DeviceGlobal(a), CommitterImpl::DeviceGlobal(b)) => a.same(b),
+            _ => false,
+        }
+    }
+
     /// Submit a pre-encoded record for a write at the given durability.
     ///
     /// Returns `(start_offset, padded_size_bytes)` once the containing

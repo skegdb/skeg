@@ -119,6 +119,36 @@ mod tests {
         assert_eq!(governor.reserved_bytes(), 0);
     }
 
+    /// A memory budget that cannot be established is not "busy": a client
+    /// told BACKPRESSURE retries an answer that will not change.
+    #[tokio::test]
+    #[ignore = "audit 2026-10-08 S2: red while every memory refusal at login is answered BACKPRESSURE"]
+    async fn a_memory_budget_that_cannot_be_known_is_not_answered_as_busy() {
+        #[derive(Debug)]
+        struct Unknowable;
+        impl MemorySource for Unknowable {
+            fn headroom(&self) -> Headroom {
+                Headroom::Unknown
+            }
+        }
+        struct Quick;
+        impl TenantBackend for Quick {
+            fn has_tenant(&self, _: TenantId) -> bool {
+                true
+            }
+            fn verify_login(&self, _: &str, _: &[u8]) -> Option<TenantId> {
+                Some(TenantId::ZERO)
+            }
+        }
+        let governor = Arc::new(MemoryGovernor::new(Arc::new(Unknowable), None, Some(0)).unwrap());
+        let result = verify(Arc::new(Quick), governor.clone(), "u".into(), vec![]).await;
+        assert!(
+            !matches!(result, Err(line) if line.starts_with("BACKPRESSURE")),
+            "a refusal that cannot clear was answered as retryable: {result:?}"
+        );
+        assert_eq!(governor.reserved_bytes(), 0);
+    }
+
     #[tokio::test]
     async fn full_worker_pool_refuses_without_starting_or_reserving() {
         let workers = Arc::new(tokio::sync::Semaphore::new(2));

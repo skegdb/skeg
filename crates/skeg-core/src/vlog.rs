@@ -265,6 +265,10 @@ impl Drop for Reservation {
     }
 }
 
+/// Sealed committers a store keeps waiting for a barrier before a rotation
+/// flushes the oldest itself.
+const MAX_SEALING: usize = 8;
+
 struct VLogInner {
     dir: PathBuf,
     max_seg_size: u64,
@@ -283,6 +287,11 @@ struct VLogInner {
     /// standalone `VLog` gets its own counter (single shard = already global).
     tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
     active: RefCell<ActiveState>,
+    /// The committers of segments a rotation sealed, while they can still owe
+    /// a sync for bytes a `Relaxed` batch left behind. A barrier over the
+    /// store is a barrier over these too, and each leaves the list only once
+    /// a flush of it has succeeded. At most [`MAX_SEALING`].
+    sealing: RefCell<std::collections::VecDeque<GroupCommitter>>,
     /// Serialises segment rotation. Appends run concurrently (the shard spawns a
     /// task per request, plus the compaction/reclaim drivers), so two of them
     /// can both observe the active segment full and both try to create the same
@@ -1945,6 +1954,7 @@ impl VLog {
                     reserved: Arc::new(AtomicU64::new(0)),
                     committer,
                 }),
+                sealing: RefCell::new(std::collections::VecDeque::new()),
                 snapshotted: Cell::new(None),
                 publication: tokio::sync::RwLock::new(()),
                 rotate_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -2684,8 +2694,22 @@ impl VLog {
     /// Returns an error if the flush fails. An `Err` means the barrier did not
     /// happen and no caller may treat it as one.
     pub async fn flush(&self) -> Result<()> {
-        let committer = { self.inner.active.borrow().committer.clone() };
-        committer.flush().await?;
+        self.durable_barrier().await
+    }
+
+    /// Every byte written to the store before this call is on stable storage
+    /// when it returns `Ok(())`: the active segment's and every sealed one's
+    /// that could still owe a sync. A sealed committer leaves the list only
+    /// once a flush of it has succeeded, so a failure is met again by the
+    /// next barrier and never forgotten.
+    async fn durable_barrier(&self) -> Result<()> {
+        let active = { self.inner.active.borrow().committer.clone() };
+        let sealed: Vec<GroupCommitter> = self.inner.sealing.borrow().iter().cloned().collect();
+        for committer in &sealed {
+            committer.flush().await?;
+            self.inner.sealing.borrow_mut().retain(|c| !c.same(committer));
+        }
+        active.flush().await?;
         Ok(())
     }
 
@@ -2740,6 +2764,11 @@ impl VLog {
         // Writing the file is not part of the instant: what the file says is
         // already decided, so writes can resume while it lands on disk.
         drop(capture);
+        // Every entry above names a record written before this point. The
+        // barrier makes each of them durable, in the active segment and in any
+        // sealed one, and a snapshot is only ever written over it: what it
+        // names survives whatever it survives.
+        self.durable_barrier().await?;
         tokio::task::spawn_blocking(move || {
             snapshot::write(&dir, hwm, hwm_offset, max_ts, &entries)
         })
@@ -3629,6 +3658,25 @@ impl VLog {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        // A snapshot written before this names the keys the source held, and
+        // an unlink is only in the page cache until its directory is synced:
+        // until both removals are durable, a power loss brings the erased
+        // bytes back. A failure leaves the segment in the inventory, and the
+        // next pass finds the name gone and makes the removal durable.
+        let dir = self.inner.dir.clone();
+        let removal_sync = crate::failpoint::reclaim_hit(
+            crate::failpoint::ReclaimFailpoint::SourceRemovalSync,
+            crate::failpoint::file_key(&file),
+        );
+        tokio::task::spawn_blocking(move || {
+            snapshot::remove(&dir)?;
+            if removal_sync {
+                return Err(std::io::Error::other("reclaim failpoint: removal sync refused"));
+            }
+            skeg_platform::sync_dir(&dir)
+        })
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))??;
         self.inner
             .read_segments
             .borrow_mut()
@@ -3636,8 +3684,6 @@ impl VLog {
         self.inner
             .layout_revision
             .set(self.inner.layout_revision.get() + 1);
-        // Any existing snapshot may reference the now-removed segment.
-        let _ = snapshot::remove(&self.inner.dir);
         // The source is gone, so now the segment is finished and its dead
         // bytes are given back.
         tally.completed(source_bytes, moved_bytes);
@@ -4020,6 +4066,17 @@ impl VLog {
         if !needs {
             return Ok(());
         }
+        // Past MAX_SEALING sealed committers awaiting a barrier, the oldest is
+        // made durable here, and a rotation whose oldest cannot be is refused
+        // before anything is created.
+        let oldest = {
+            let sealing = self.inner.sealing.borrow();
+            if sealing.len() >= MAX_SEALING { sealing.front().cloned() } else { None }
+        };
+        if let Some(committer) = oldest {
+            committer.flush().await?;
+            self.inner.sealing.borrow_mut().retain(|c| !c.same(&committer));
+        }
 
         let old_id = self.inner.active.borrow().id;
         let new_id = old_id.checked_add(1).ok_or(Error::InvalidRecord {
@@ -4108,11 +4165,13 @@ impl VLog {
         // server's STATS handler, which has cheap access to both via
         // `segment_count()` and `disk_bytes_total()`; no per-rotation
         // gauge writes here.
-        *self.inner.active.borrow_mut() = ActiveState {
-            id: new_id,
-            reserved: Arc::new(AtomicU64::new(0)),
-            committer,
-        };
+        // The sealed segment can still owe a sync for bytes a Relaxed batch
+        // left behind: its committer stays where the store's barriers reach it.
+        let sealed = std::mem::replace(
+            &mut *self.inner.active.borrow_mut(),
+            ActiveState { id: new_id, reserved: Arc::new(AtomicU64::new(0)), committer },
+        );
+        self.inner.sealing.borrow_mut().push_back(sealed.committer);
         self.inner
             .layout_revision
             .set(self.inner.layout_revision.get() + 1);
@@ -8955,6 +9014,108 @@ mod tests {
         // `tests/reclaim_counters.rs`, which has a process to itself: they
         // are process-global, and every other test in this binary moves
         // them.
+    }
+
+    /// The store directory as the sync log names it.
+    fn dir_id(dir: &std::path::Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(dir).unwrap();
+        (m.dev(), m.ino())
+    }
+
+    /// A store whose first segment holds only overwritten records: its
+    /// compaction moves nothing, so it rotates nothing, and every directory
+    /// sync it makes is the one for the removal.
+    async fn a_segment_with_only_dead_records(dir: &std::path::Path) -> (VLog, u16) {
+        let v = VLog::open_with_max_segment(dir, 256).await.unwrap();
+        let value = b"a-value-of-known-length";
+        for key in [b"a", b"b"] {
+            v.set(key, value, Durability::Kernel).await.unwrap();
+        }
+        for key in [b"a", b"b"] {
+            v.set(key, b"a-longer-replacement-value", Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        let first = segment_ids(&v)[0];
+        assert!(segment_ids(&v).len() > 1, "the overwrites rotated");
+        (v, first)
+    }
+
+    #[tokio::test]
+    async fn a_compacted_segment_is_removed_durably() {
+        let dir = TempDir::new().unwrap();
+        let (v, first) = a_segment_with_only_dead_records(dir.path()).await;
+        let segments = segment_ids(&v).len();
+        let mark = skeg_platform::sync_log::mark();
+        v.compact_segment(first).await.unwrap();
+        assert_eq!(
+            segment_ids(&v).len(),
+            segments - 1,
+            "nothing was moved, nothing rotated"
+        );
+        assert!(!segment_path(dir.path(), first).exists());
+        assert!(
+            !skeg_platform::sync_log::since(mark, &[dir_id(dir.path())]).is_empty(),
+            "the unlink is only in the page cache until the directory is synced"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removal_whose_sync_fails_is_tried_again() {
+        use crate::failpoint::{
+            ReclaimFailpoint, arm_reclaim_at, disarm_reclaim_at, fired_reclaim_at,
+        };
+        let dir = TempDir::new().unwrap();
+        let (v, first) = a_segment_with_only_dead_records(dir.path()).await;
+        let key = crate::failpoint::file_key(&segment_file_of(&v, first));
+        arm_reclaim_at(ReclaimFailpoint::SourceRemovalSync, key);
+        let failed = v.compact_segment(first).await;
+        disarm_reclaim_at(ReclaimFailpoint::SourceRemovalSync, key);
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(fired_reclaim_at(ReclaimFailpoint::SourceRemovalSync, key));
+        // The sync comes after the unlink, and its failure keeps the segment
+        // known: the name is gone, the removal is not yet durable.
+        assert!(
+            !segment_path(dir.path(), first).exists(),
+            "the unlink came first"
+        );
+        assert!(
+            segment_ids(&v).contains(&first),
+            "a later pass has to finish it"
+        );
+        assert_eq!(
+            v.get(b"a").await.unwrap().as_deref(),
+            Some(&b"a-longer-replacement-value"[..])
+        );
+
+        let mark = skeg_platform::sync_log::mark();
+        v.compact_segment(first).await.unwrap();
+        assert!(!segment_ids(&v).contains(&first));
+        assert!(!skeg_platform::sync_log::since(mark, &[dir_id(dir.path())]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_cannot_be_removed_stops_the_compaction() {
+        // A snapshot written before the compaction names the keys the source
+        // held; one that stays on disk keeps them there.
+        let dir = TempDir::new().unwrap();
+        let (v, first) = a_segment_with_only_dead_records(dir.path()).await;
+        let blocker = crate::snapshot::snapshot_path(dir.path());
+        std::fs::create_dir(&blocker).unwrap();
+        std::fs::write(blocker.join("held"), b"x").unwrap();
+        let failed = v.compact_segment(first).await;
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            segment_ids(&v).contains(&first),
+            "a later pass has to finish it"
+        );
+
+        std::fs::remove_dir_all(&blocker).unwrap();
+        v.compact_segment(first).await.unwrap();
+        assert!(!segment_ids(&v).contains(&first));
+        assert!(!segment_path(dir.path(), first).exists());
     }
 
     /// `segment_at` over a hand-built inventory: holes (ids present but not

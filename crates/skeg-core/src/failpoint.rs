@@ -86,6 +86,11 @@ pub enum ReclaimFailpoint {
     /// rotation's blocking preparation: the step whose failure must leave the
     /// active segment exactly as it was, with nothing published.
     RotationSync,
+    /// The directory fsync after a source segment is unlinked: the step whose
+    /// failure must leave the segment in the inventory, so a later pass makes
+    /// the removal durable instead of reporting an erasure a power loss can
+    /// undo.
+    SourceRemovalSync,
 }
 
 impl ReclaimFailpoint {
@@ -97,6 +102,7 @@ impl ReclaimFailpoint {
             ReclaimFailpoint::SourceUnlink => 1 << 8,
             ReclaimFailpoint::DestinationSync => 1 << 9,
             ReclaimFailpoint::RotationSync => 1 << 10,
+            ReclaimFailpoint::SourceRemovalSync => 1 << 11,
         }
     }
 }
