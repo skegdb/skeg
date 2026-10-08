@@ -173,7 +173,8 @@ pub(super) struct ResidentSnapshot {
 }
 
 impl IndexLock {
-    pub(super) fn new(name: &str, vindex: Vindex) -> Self {
+    pub(super) fn new(name: &str, mut vindex: Vindex) -> Self {
+        vindex.settle_memory();
         let evictable = matches!(vindex.backend, VectorBackend::Disk(_));
         // Read before the move: nobody else can see the lock yet.
         let mirror: [ResidentCell; CELLS] = Default::default();
@@ -370,11 +371,12 @@ impl Drop for IndexReadGuard<'_> {
 
 impl Drop for IndexWriteGuard<'_> {
     fn drop(&mut self) {
-        // Publish while the lock is still held, release, then wake: a
-        // waiter woken before the release would try, fail, and wait once
-        // more. `notify_waiters`, not `notify_one`: every waiter gets its
+        // Settle the memory promise and publish while the lock is still
+        // held, release, then wake: a waiter woken before the release would
+        // try, fail, and wait once more. `notify_waiters`, not `notify_one`: every waiter gets its
         // own try, and a reader waking does not preclude a writer.
-        if let Some(guard) = self.guard.take() {
+        if let Some(mut guard) = self.guard.take() {
+            guard.settle_memory();
             self.lock.publish(&guard);
             drop(guard);
         }

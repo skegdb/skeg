@@ -413,6 +413,17 @@ impl MemoryGovernor {
         })
     }
 
+    /// A promise for heap already resident: see
+    /// [`MemoryReservation::reconcile_resident`].
+    pub(crate) fn charge_resident(self: &Arc<Self>, bytes: u64) -> MemoryReservation {
+        let mut held = MemoryReservation {
+            governor: Arc::clone(self),
+            bytes: 0,
+        };
+        held.reconcile_resident(bytes);
+        held
+    }
+
     /// Add a promise to the governor without creating a second RAII owner.
     /// [`MemoryReservation::resize`] uses this to grow an existing promise:
     /// creating a temporary reservation and dropping it again would either
@@ -585,6 +596,45 @@ impl MemoryReservation {
 }
 
 impl MemoryReservation {
+    /// Charge heap that is ALREADY resident, whether or not the budget has
+    /// room for it: this is accounting, not admission. An index loaded or a
+    /// maintenance result installed is memory the process holds; a promise
+    /// that left it out would hand those bytes to the next admission as room.
+    /// Past the budget the excess is counted, and every [`try_reserve`] and
+    /// growing [`resize`] after it is refused until the promises fall back
+    /// under. Never the way to admit an allocation that has not happened.
+    ///
+    /// [`try_reserve`]: MemoryGovernor::try_reserve
+    /// [`resize`]: Self::resize
+    pub(crate) fn reconcile_resident(&mut self, bytes: u64) {
+        if bytes <= self.bytes {
+            let _shrink_cannot_refuse = self.resize(bytes);
+            return;
+        }
+        let grow = bytes - self.bytes;
+        let held = self.governor.outstanding.fetch_add(grow, Ordering::AcqRel) + grow;
+        self.governor.peak.fetch_max(held, Ordering::AcqRel);
+        self.governor.watched(grow, 1);
+        self.bytes = bytes;
+        if let Ok(Some(usable)) = self.governor.usable()
+            && held > usable
+        {
+            let excess = (held - usable).min(grow);
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::MemoryResidentOverBudget);
+            skeg_telemetry::add_counter(
+                skeg_telemetry::Counter::MemoryResidentOverBudgetBytes,
+                excess,
+            );
+            tracing::warn!(
+                reserved = held,
+                usable,
+                excess,
+                "resident heap charged past the memory budget: admissions are \
+                 refused until it falls back under"
+            );
+        }
+    }
+
     /// Take `other`'s promise into this one, without a release/reacquire
     /// window: the total promised does not change. `Err` hands `other` back
     /// when it is another governor's.

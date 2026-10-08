@@ -581,10 +581,17 @@ pub enum Counter {
     /// open because no certification proves the engine wrote them (history,
     /// imports): the disk not collecting costs. Each open adds what it found.
     PayloadBlobsKeptAtOpen = 76,
+    /// Reconciliations that charged heap already resident past the memory
+    /// budget: an index loaded, or a maintenance result installed, that the
+    /// budget had no room for. Every admission after one is refused until
+    /// the promises fall back under.
+    MemoryResidentOverBudget = 77,
+    /// Bytes those reconciliations charged past the budget.
+    MemoryResidentOverBudgetBytes = 78,
 }
 
 impl Counter {
-    pub const COUNT: usize = 77;
+    pub const COUNT: usize = 79;
     pub const ALL: [Counter; Self::COUNT] = [
         Counter::CacheHits,
         Counter::CacheMisses,
@@ -663,6 +670,8 @@ impl Counter {
         Counter::PayloadIndexWriteFailures,
         Counter::IvfSidecarRejected,
         Counter::PayloadBlobsKeptAtOpen,
+        Counter::MemoryResidentOverBudget,
+        Counter::MemoryResidentOverBudgetBytes,
     ];
 
     #[inline]
@@ -745,6 +754,8 @@ impl Counter {
             Counter::PayloadIndexWriteFailures => "skeg_payload_index_write_failures_total",
             Counter::IvfSidecarRejected => "skeg_vindex_ivf_sidecar_rejected_total",
             Counter::PayloadBlobsKeptAtOpen => "skeg_payload_blobs_kept_at_open_total",
+            Counter::MemoryResidentOverBudget => "skeg_memory_resident_over_budget_total",
+            Counter::MemoryResidentOverBudgetBytes => "skeg_memory_resident_over_budget_bytes_total",
         }
     }
 }

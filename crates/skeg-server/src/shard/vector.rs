@@ -4271,6 +4271,49 @@ pub(in crate::shard) mod tests {
         searching.await.unwrap().unwrap();
     }
 
+    /// What the governor holds for `name` on a store with no payload and no
+    /// other index, with the heap it must cover: the promise belongs in
+    /// `[resident, chunked(resident)]`.
+    async fn promise_and_resident(shards: &ShardSet, name: &str) -> (u64, u64) {
+        let (resident, _) = resident_of(shards, name).await;
+        (shards.memory().reserved_bytes(), resident as u64)
+    }
+
+    fn covers(held: u64, resident: u64) -> bool {
+        let chunk = crate::shard::MEMORY_CHUNK;
+        resident <= held && held <= resident.div_ceil(chunk) * chunk
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_vector_promise_follows_the_heap_it_covers() {
+        // Every reading is taken before any is judged, so one run shows where
+        // the promise and the heap part.
+        let dir = tempfile::tempdir().unwrap();
+        let shards = one_pooled_shard(dir.path());
+        shards.vindex_create("mp", 8, 4, 1).await.unwrap();
+        for id in 0..5_000u64 {
+            shards.vset("mp", id, cluster_vec(id), 0, None, None).await.unwrap();
+        }
+        let mut seen = vec![("written", promise_and_resident(&shards, "mp").await)];
+        shards.vindex_consolidate("mp").await.unwrap();
+        seen.push(("consolidated", promise_and_resident(&shards, "mp").await));
+        // A write charges the whole heap, so the promise is as wide as the
+        // graph before the deletes shrink it.
+        shards.vset("mp", 5_000, cluster_vec(5_000), 0, None, None).await.unwrap();
+        seen.push(("written again", promise_and_resident(&shards, "mp").await));
+        for id in 0..4_500u64 {
+            shards.vdel("mp", id, 0).await.unwrap();
+        }
+        shards.vindex_consolidate("mp").await.unwrap();
+        seen.push(("deleted and consolidated", promise_and_resident(&shards, "mp").await));
+        shards.shutdown().await.expect("shutdown");
+        drop(shards);
+        let shards = one_pooled_shard(dir.path());
+        seen.push(("reopened", promise_and_resident(&shards, "mp").await));
+        let parted: Vec<_> = seen.iter().filter(|(_, (held, resident))| !covers(*held, *resident)).collect();
+        assert!(parted.is_empty(), "(held, resident) where they part: {parted:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_inventory_is_an_error_when_a_shard_cannot_answer() {
         // `open_indices` accepted only the answers

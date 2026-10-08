@@ -378,7 +378,8 @@ impl Vindex {
     }
 
     /// Grow only.  A write that has not committed must not shrink a promise
-    /// which still covers the old heap; post-commit true-up owns shrinking.
+    /// which still covers the old heap; [`Self::settle_memory`], at the
+    /// release of the write lock, owns shrinking.
     fn grow_into(
         promise: &mut Option<crate::memory::MemoryReservation>,
         governor: &Arc<crate::memory::MemoryGovernor>,
@@ -413,6 +414,37 @@ impl Vindex {
 
     fn chunked_memory(want: u64) -> u64 {
         want.div_ceil(MEMORY_CHUNK).saturating_mul(MEMORY_CHUNK)
+    }
+
+    /// Bring the vector promise to the heap the backend holds now, so it lies
+    /// in `[resident, chunked(resident)]`. Every release of the write lock
+    /// and every load passes through here, so a maintenance job that grew or
+    /// gave back heap, and an index loaded from disk, are charged for what
+    /// they hold rather than for what the last write asked.
+    ///
+    /// Short of the heap, the promise is reconciled to it exactly, past the
+    /// budget if need be: the heap exists already, and the excess makes the
+    /// next admission refuse. Wider than a whole chunk over it, it shrinks to
+    /// the chunk. In between it stays, so a write that grew it by a chunk is
+    /// not given back and asked for again on every row.
+    ///
+    /// What is covered is the backend's own estimate, `resident_bytes`:
+    /// graph, ids, quantised tier, delta and flush staging, tombstones,
+    /// retiring segments, IVF router and attributes. Not covered here:
+    /// `versions` (see `memory_breakdown`), the payload index (its own
+    /// promise), and allocator overhead.
+    fn settle_memory(&mut self) {
+        let resident = self.backend.resident_bytes();
+        let held = Self::reservation_bytes(&self.memory);
+        if held < resident {
+            match self.memory.as_mut() {
+                Some(promise) => promise.reconcile_resident(resident),
+                None => self.memory = Some(self.governor.charge_resident(resident)),
+            }
+        } else if held > Self::chunked_memory(resident) {
+            let _shrink_cannot_refuse =
+                Self::set_reservation(&mut self.memory, &self.governor, resident);
+        }
     }
 
     /// The chunked grow/shrink promise both `memory` and `payload_memory`
@@ -6795,6 +6827,18 @@ mod tests {
         Vindex::new_with_governor(backend, 1, Arc::clone(governor))
     }
 
+    /// What the governor holds for `g`'s own vector heap, checked against
+    /// the heap it covers: the share a test about another credit sets aside.
+    fn vector_share(g: &Vindex) -> u64 {
+        let held = Vindex::reservation_bytes(&g.memory);
+        let resident = g.backend.resident_bytes();
+        assert!(
+            resident <= held && held <= Vindex::chunked_memory(resident),
+            "the vector promise {held} does not cover its heap {resident}"
+        );
+        held
+    }
+
     /// A recovered index with `n` live rows and a matching payload blob per
     /// id, ready for `ensure_payload_loaded`'s slow rebuild path: no
     /// `payload.idx` on disk, so `allow_cache` never finds a cache to trust.
@@ -6941,10 +6985,10 @@ mod tests {
         // Computed from `memory_bytes()` directly, NOT from
         // `payload_heap_bytes()`: the assertion must not ask the same
         // function it is checking what the answer should be.
-        let (loaded_flag, directory_heap, delta_heap) = arc
+        let (loaded_flag, directory_heap, delta_heap, vector) = arc
             .with_read(|g| {
                 let (directory_heap, _mapped, delta_heap) = g.payload.memory_bytes();
-                (g.payload_loaded, directory_heap, delta_heap)
+                (g.payload_loaded, directory_heap, delta_heap, vector_share(g))
             })
             .await;
         assert!(loaded_flag);
@@ -6964,7 +7008,7 @@ mod tests {
         );
         assert_eq!(
             governor.reserved_bytes(),
-            Vindex::chunked_memory(directory_heap.saturating_add(delta_heap)),
+            Vindex::chunked_memory(directory_heap.saturating_add(delta_heap)) + vector,
             "the fast path's credit must cover directory and delta together"
         );
 
@@ -7075,18 +7119,18 @@ mod tests {
                 .expect("a generous budget must admit the whole rebuild");
         assert!(rebuilt);
 
-        let (loaded, delta, hits) = arc
+        let (loaded, delta, hits, vector) = arc
             .with_read(|g| {
                 let hits =
                     Filter::Eq("tag".into(), Value::Keyword("v7".into())).evaluate(&g.payload);
-                (g.payload_loaded, g.payload.memory_bytes().2, hits)
+                (g.payload_loaded, g.payload.memory_bytes().2, hits, vector_share(g))
             })
             .await;
         assert!(loaded, "a successful rebuild must mark the index loaded");
         assert_eq!(hits, vec![7], "the rebuild lost or misfiled a row");
         assert_eq!(
             governor.reserved_bytes(),
-            Vindex::chunked_memory(delta),
+            Vindex::chunked_memory(delta) + vector,
             "the promise was not trued up to the settled (chunked) delta after the rebuild"
         );
     }
@@ -7135,8 +7179,9 @@ mod tests {
             result = &mut first => panic!("the first rebuild published without parking: {result:?}"),
             () = wait_search_reached(SearchFailpoint::PayloadRebuildBeforePublish, "idx-two-concurrent") => {}
         }
+        let vector = arc.with_read(vector_share).await;
         assert!(
-            governor.reserved_bytes() > 0,
+            governor.reserved_bytes() > vector,
             "the first rebuild must hold its own credit while parked"
         );
 
@@ -7172,18 +7217,18 @@ mod tests {
             "the loser must be a clean no-op, not an error: {results:?}"
         );
 
-        let (loaded, delta, hits) = arc
+        let (loaded, delta, hits, vector) = arc
             .with_read(|g| {
                 let hits =
                     Filter::Eq("tag".into(), Value::Keyword("v9".into())).evaluate(&g.payload);
-                (g.payload_loaded, g.payload.memory_bytes().2, hits)
+                (g.payload_loaded, g.payload.memory_bytes().2, hits, vector_share(g))
             })
             .await;
         assert!(loaded);
         assert_eq!(hits, vec![9], "the winning rebuild lost or misfiled a row");
         assert_eq!(
             governor.reserved_bytes(),
-            Vindex::chunked_memory(delta),
+            Vindex::chunked_memory(delta) + vector,
             "the loser's credit leaked or double-booked against the winner's promise"
         );
     }
@@ -7235,8 +7280,9 @@ mod tests {
                 result = &mut rebuild => panic!("the rebuild published without parking: {result:?}"),
                 () = wait_search_reached(SearchFailpoint::PayloadRebuildBeforePublish, "idx-drop-leak") => {}
             }
+            let vector = arc.with_read(vector_share).await;
             assert!(
-                governor.reserved_bytes() > 0,
+                governor.reserved_bytes() > vector,
                 "the rebuild must hold its own credit while parked"
             );
 
@@ -7274,10 +7320,12 @@ mod tests {
                 rebuild.await.expect("the orphaned rebuild must not fail"),
                 "drop removes the map entry, not the rebuild's private snapshot"
             );
-            let payload_bytes = arc.with_read(|g| g.payload.memory_bytes().2).await;
+            let (payload_bytes, vector) = arc
+                .with_read(|g| (g.payload.memory_bytes().2, vector_share(g)))
+                .await;
             assert_eq!(
                 governor.reserved_bytes(),
-                Vindex::chunked_memory(payload_bytes),
+                Vindex::chunked_memory(payload_bytes) + vector,
                 "the orphaned Vindex must still own the published rebuild credit"
             );
         }
@@ -7863,6 +7911,154 @@ mod tests {
         // Shrinking back to zero releases the promise entirely.
         idx.reserve_payload_memory(&governor, 0).unwrap();
         assert_eq!(governor.reserved_bytes(), 0);
+    }
+
+    /// Heap already resident is charged even when the budget has no room for
+    /// it, and then nothing new is admitted: the promise is accounting, and
+    /// an admission past it would be memory the budget never had.
+    #[test]
+    fn resident_heap_past_the_budget_is_charged_and_refuses_what_follows() {
+        use super::*;
+
+        #[derive(Debug)]
+        struct FixedMemory(u64);
+        impl crate::memory::MemorySource for FixedMemory {
+            fn headroom(&self) -> crate::memory::Headroom {
+                crate::memory::Headroom::Known(self.0)
+            }
+        }
+
+        let governor = Arc::new(
+            crate::memory::MemoryGovernor::new(
+                Arc::new(FixedMemory(2 * MEMORY_CHUNK)),
+                None,
+                Some(0),
+            )
+            .unwrap(),
+        );
+        let mut flat = skeg_vector::FlatIndex::new(256, skeg_vector::QuantKind::F32);
+        for id in 0..3_000u64 {
+            flat.insert(id, &[id as f32; 256]);
+        }
+        let mut idx = Vindex::new_with_governor(
+            VectorBackend::Flat(Box::new(flat)),
+            1,
+            Arc::clone(&governor),
+        );
+        let resident = idx.backend.resident_bytes();
+        assert!(resident > 2 * MEMORY_CHUNK);
+        idx.reserve_memory(&governor, MEMORY_CHUNK).unwrap();
+        let over_before = skeg_telemetry::counter_value(
+            skeg_telemetry::Counter::MemoryResidentOverBudget,
+        );
+
+        idx.settle_memory();
+        assert_eq!(Vindex::reservation_bytes(&idx.memory), resident);
+        assert_eq!(governor.reserved_bytes(), resident);
+        assert!(
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::MemoryResidentOverBudget)
+                > over_before,
+            "the excess was not recorded"
+        );
+        assert!(governor.try_reserve(1).is_err(), "an admission past the excess");
+        assert!(
+            idx.reserve_write_memory(&governor, resident + 1024, None).is_err(),
+            "a write admitted past the excess"
+        );
+        assert_eq!(governor.reserved_bytes(), resident, "a refusal moved the promise");
+    }
+
+    /// `resident_bytes` is the backend's estimate, and the promise follows
+    /// it. The child below sets it beside what the allocator saw the whole
+    /// process take for the same index, for each shape the promise follows:
+    /// delta only, flushed run, consolidated graph, IVF router. The estimate
+    /// may fall short of the heap - capacity slack, maps, `versions` are its
+    /// known omissions - but never above it: a promise wider than the heap
+    /// would refuse writes for memory nobody holds.
+    #[test]
+    fn the_resident_estimate_never_exceeds_the_heap() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "shard::tests::resident_estimate_child",
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let rows: Vec<(String, u64, u64)> = stdout
+            .lines()
+            .filter_map(|l| l.split_once("RESIDENT-ESTIMATE ").map(|(_, m)| m))
+            .map(|m| {
+                let f: Vec<&str> = m.split(' ').collect();
+                (f[0].to_owned(), f[1].parse().unwrap(), f[2].parse().unwrap())
+            })
+            .collect();
+        let shapes: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(shapes, ["delta", "flushed", "consolidated", "ivf"], "{stdout}");
+        for (shape, estimate, heap) in &rows {
+            assert!(estimate <= heap, "{shape}: estimate {estimate} over the heap {heap}");
+            assert!(*estimate > 0, "{shape}: nothing estimated");
+        }
+    }
+
+    #[test]
+    #[ignore = "measures the whole process: run alone, by the test above"]
+    fn resident_estimate_child() {
+        use crate::counting_allocator::process_live_bytes;
+        let dir = tempfile::TempDir::new().unwrap();
+        let before = process_live_bytes();
+        let mut idx = DiskVamanaIndex::create_empty(dir.path(), 32, 32).unwrap();
+        idx.set_auto_flush(false);
+        let mut next = 0u64;
+        let mut fill = |idx: &mut DiskVamanaIndex| {
+            for _ in 0..4_000 {
+                idx.insert(next, &[next as f32; 32]).unwrap();
+                next += 1;
+            }
+        };
+        let measure = |idx: &DiskVamanaIndex, shape: &str| {
+            let heap = process_live_bytes() - before;
+            println!("RESIDENT-ESTIMATE {shape} {} {heap}", idx.resident_bytes());
+        };
+        fill(&mut idx);
+        measure(&idx, "delta");
+        let job = idx.flush_begin().unwrap().unwrap();
+        let built = job.build(dir.path()).unwrap();
+        idx.flush_finish(built).unwrap().expect_clean();
+        measure(&idx, "flushed");
+        fill(&mut idx);
+        let job = idx.consolidate_begin().unwrap().unwrap();
+        let built = job.build(dir.path()).unwrap();
+        idx.consolidate_finish(built).unwrap().expect_clean();
+        measure(&idx, "consolidated");
+        let job = idx.ivf_begin(0, 8).unwrap().unwrap();
+        let built = job.build().unwrap();
+        idx.ivf_finish(built).unwrap().expect_clean();
+        measure(&idx, "ivf");
+    }
+
+    /// An index is charged for what it holds from the moment its lock exists,
+    /// before any write: a loaded index is heap already.
+    #[test]
+    fn a_loaded_index_is_charged_before_its_first_write() {
+        use super::*;
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let mut flat = skeg_vector::FlatIndex::new(256, skeg_vector::QuantKind::F32);
+        for id in 0..3_000u64 {
+            flat.insert(id, &[id as f32; 256]);
+        }
+        let idx = Vindex::new_with_governor(
+            VectorBackend::Flat(Box::new(flat)),
+            1,
+            Arc::clone(&governor),
+        );
+        let resident = idx.backend.resident_bytes();
+        let _lock = index_lock::IndexLock::new("loaded", idx);
+        assert_eq!(governor.reserved_bytes(), resident);
     }
 
     /// The two admission promises are one logical decision.  In particular,
@@ -9352,9 +9548,11 @@ mod tests {
     #[tokio::test]
     async fn a_write_is_refused_once_the_memory_budget_is_gone() {
         let dir = TempDir::new().unwrap();
-        // 1 MiB of headroom against 1 KiB rows: the budget is reached in about
-        // a thousand rows, long before any test timeout.
-        let shards = shards_with_budget(dir.path(), 2, 1024 * 1024);
+        // 2 MiB of headroom against 1 KiB rows: the budget is reached in about
+        // two thousand rows, long before any test timeout. Not one chunk:
+        // each shard's empty index is charged its own few bytes, and a
+        // first write asking for a whole chunk beside them would not fit.
+        let shards = shards_with_budget(dir.path(), 2, 2 * 1024 * 1024);
         shards.vindex_create("m", 256, 4, 1).await.unwrap();
 
         let mut accepted = 0u64;
@@ -11172,6 +11370,7 @@ mod tests {
                 ),
             ));
 
+            let vector = arc.with_read(vector_share).await;
             let in_build = Arc::clone(&governor);
             let failed = try_off_thread_maintenance(
                 &arc,
@@ -11180,7 +11379,7 @@ mod tests {
                 |_| Ok(Some(())),
                 move |_| -> std::io::Result<()> {
                     assert!(
-                        in_build.reserved_bytes() > 0,
+                        in_build.reserved_bytes() > vector,
                         "build ran without its byte permit"
                     );
                     Err(std::io::Error::other("injected failure"))
@@ -11191,7 +11390,7 @@ mod tests {
             assert!(failed.unwrap_err().contains("injected failure"));
             assert_eq!(
                 governor.reserved_bytes(),
-                0,
+                vector,
                 "failure leaked the byte permit"
             );
 
@@ -11222,12 +11421,12 @@ mod tests {
             task.abort();
             let _ = task.await;
             assert!(
-                governor.reserved_bytes() > 0,
+                governor.reserved_bytes() > vector,
                 "aborting the async waiter released a permit while spawn_blocking still ran"
             );
             release_tx.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
-                while governor.reserved_bytes() != 0 {
+                while governor.reserved_bytes() != vector {
                     tokio::task::yield_now().await;
                 }
             })
@@ -11262,9 +11461,12 @@ mod tests {
             let merge = idx.maintenance_working_set_bytes(MaintenanceKind::RunsMerge);
             let flush = idx.maintenance_working_set_bytes(MaintenanceKind::Flush);
             assert!(merge > flush, "test shape must separate the two estimates");
+            // The index's own heap is charged when its lock is made; the
+            // room past it is what the two jobs are judged by.
+            let resident = idx.resident_bytes() as u64;
             let governor = Arc::new(
                 crate::memory::MemoryGovernor::new(
-                    Arc::new(FixedMemory(flush + (merge - flush) / 2)),
+                    Arc::new(FixedMemory(resident + flush + (merge - flush) / 2)),
                     None,
                     Some(0),
                 )
@@ -11288,7 +11490,7 @@ mod tests {
                 "flush never got its lower-rung turn"
             );
             assert_eq!(g.backend.run_count(), RUNS_MERGE_TRIGGER + 1);
-            assert_eq!(governor.reserved_bytes(), 0);
+            assert_eq!(governor.reserved_bytes(), vector_share(&g));
         }
 
         #[tokio::test]
