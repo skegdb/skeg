@@ -514,14 +514,27 @@ pub(super) fn run_shard(
 
                 let mut requests = tokio::task::JoinSet::new();
                 let mut failures = Vec::new();
-                while let Some(msg) = rx.recv().await {
-                    while let Some(done) = requests.try_join_next() {
-                        if let Err(e) = done {
-                            let failure = format!("shard {shard_id}: request task failed: {e}");
-                            error!("{failure}");
-                            failures.push(failure);
+                loop {
+                    // A finished task is reaped as soon as it ends, freed, and
+                    // only then does a converted write's credit go back: it
+                    // covered the task. An idle shard keeps none.
+                    let msg = tokio::select! {
+                        msg = rx.recv() => match msg {
+                            Some(msg) => msg,
+                            None => break,
+                        },
+                        Some(done) = requests.join_next(), if !requests.is_empty() => {
+                            match done {
+                                Ok(credit) => drop(credit),
+                                Err(e) => {
+                                    let failure = format!("shard {shard_id}: request task failed: {e}");
+                                    error!("{failure}");
+                                    failures.push(failure);
+                                }
+                            }
+                            continue;
                         }
-                    }
+                    };
                     // Block here once MAX_INFLIGHT_PER_SHARD tasks are running;
                     // this stops draining the inbox and propagates backpressure.
                     let permit = inflight
@@ -556,7 +569,7 @@ pub(super) fn run_shard(
                             );
                         }
                         #[cfg(any(test, feature = "failpoints"))]
-                        let released_key = credit.is_some().then(|| held_index(&req).to_owned());
+                        let applied_key = credit.is_some().then(|| held_index(&req).to_owned());
                         let resp = process(
                             crate::shard::worker::WorkerCx {
                                 vlog: &vlog,
@@ -577,12 +590,11 @@ pub(super) fn run_shard(
                             Some(&msg.reply),
                         )
                         .await;
-                        drop(credit);
                         #[cfg(any(test, feature = "failpoints"))]
-                        if let Some(key) = released_key {
+                        if let Some(key) = &applied_key {
                             crate::gate_at!(
-                                crate::failpoint::PlacementFailpoint::ConvertedWriteReleased,
-                                &key
+                                crate::failpoint::PlacementFailpoint::ConvertedWriteApplied,
+                                key
                             );
                         }
                         // VSearch is recorded once by the scatter in `vsearch`,
@@ -598,7 +610,18 @@ pub(super) fn run_shard(
                             skeg_telemetry::record_op(op, shard_id_u16, t0.elapsed());
                         }
                         let _ = msg.reply.send(resp);
+                        #[cfg(any(test, feature = "failpoints"))]
+                        if let Some(key) = &applied_key {
+                            crate::gate_at!(
+                                crate::failpoint::PlacementFailpoint::ConvertedWriteAnswered,
+                                key
+                            );
+                        }
                         drop(permit); // release on completion
+                        // Handed to the worker, which lets it go once it has
+                        // reaped this task: the answer, the task and what it
+                        // held are freed by then.
+                        credit
                     });
                 }
                 // Wake sleepers now. A loop already compacting, snapshotting

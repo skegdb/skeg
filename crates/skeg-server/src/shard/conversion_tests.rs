@@ -204,6 +204,10 @@ async fn a_converted_write_holds_its_credit_until_the_shard_is_done_with_it() {
     let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
     s.vindex_create_converted("held", 2, 1, G, None).await.unwrap();
     s.vset_converted("held", 2, vec![0.0, 1.0], 0, Some(1), None, credit(&s)).await.unwrap();
+    // That write's credit back once its task is reaped, before anything is
+    // set against what is reserved.
+    let written = budget.reserved();
+    settles(&budget, written - (1 << 20) + 1).await;
     for tombstone in [false, true] {
         let before = budget.reserved();
         let held = budget.charge("in flight", IN_FLIGHT).unwrap().into_reservation();
@@ -234,10 +238,10 @@ async fn a_converted_write_holds_its_credit_until_the_shard_is_done_with_it() {
     s.shutdown().await.unwrap();
 }
 
-/// A converted write that fails has released its credit by the time its
-/// caller hears of the failure.
+/// A converted write that fails releases its credit once the shard is done
+/// with it: its answer sent, its task reaped.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_converted_write_that_fails_has_released_its_credit_when_it_answers() {
+async fn a_converted_write_that_fails_releases_its_credit_once_reaped() {
     use crate::failpoint::WriteFailpoint::VectorCommit;
     let d = converting_store();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
@@ -250,11 +254,11 @@ async fn a_converted_write_that_fails_has_released_its_credit_when_it_answers() 
     assert!(crate::failpoint::fired_at(VectorCommit, "failing"));
     crate::failpoint::disarm_at(VectorCommit, "failing");
     assert!(failed.is_err());
-    assert!(budget.reserved() < before + IN_FLIGHT, "a failed write kept its credit: {}", budget.reserved());
+    settles(&budget, before + IN_FLIGHT).await;
     // Refused before the shard is asked: the index is not there.
     let held = budget.charge("in flight", IN_FLIGHT).unwrap().into_reservation();
     assert!(s.vdel_converted("absent", 1, 0, 3, held).await.is_err());
-    assert!(budget.reserved() < before + IN_FLIGHT, "a refused tombstone kept its credit");
+    settles(&budget, before + IN_FLIGHT).await;
     s.shutdown().await.unwrap();
 }
 
@@ -757,6 +761,48 @@ fn the_destination_alone_by_phase_and_owner() {
     }
 }
 
+/// A converted write's credit covers its request until the worker is done
+/// with it: held while the write, applied, has not answered; held once it has
+/// answered and its task has not ended; given back once the task is reaped,
+/// with no other message to the shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_converted_write_s_credit_lives_until_its_task_is_reaped() {
+    use crate::failpoint::PlacementFailpoint::{ConvertedWriteAnswered, ConvertedWriteApplied};
+    use crate::failpoint::{arm_gate_at, release_gate_at, wait_reached};
+    let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
+    let (_d, s) = destination_r(2, &budget).await;
+    // Every shard's first reservation step taken, and its tasks reaped.
+    for id in 1..=8 {
+        write_row(&s, &budget, id, true).await.unwrap();
+    }
+    for shard in 0..2 {
+        s.call_for_test(shard, ShardReq::Stats).await.unwrap();
+    }
+    let base = budget.reserved();
+    let bytes = crate::shard::conversion::row_write_bytes("r", 4, Some(8)).unwrap();
+    let id = 100u64;
+    let s = Arc::new(s);
+    // Applied, before it answers.
+    arm_gate_at(ConvertedWriteApplied, "r");
+    arm_gate_at(ConvertedWriteAnswered, "r");
+    let write = {
+        let (s, budget) = (Arc::clone(&s), Arc::clone(&budget));
+        tokio::spawn(async move { write_row(&s, &budget, id, true).await })
+    };
+    wait_reached(ConvertedWriteApplied, "r").await;
+    assert!(budget.reserved() >= base + bytes, "the credit went before the write answered");
+    release_gate_at(ConvertedWriteApplied, "r");
+    // Answered, its task not ended.
+    write.await.unwrap().unwrap();
+    wait_reached(ConvertedWriteAnswered, "r").await;
+    assert!(budget.reserved() >= base + bytes, "the credit went before its task ended");
+    release_gate_at(ConvertedWriteAnswered, "r");
+    // Reaped with nothing else sent to the shard.
+    settles(&budget, base + 1).await;
+    assert_eq!(budget.reserved(), base, "the credit outlived the reaping");
+    Arc::try_unwrap(s).ok().unwrap().shutdown().await.unwrap();
+}
+
 const CREDIT_HELD_CHILD: &str = "SKEG_TEST_CREDIT_HELD";
 
 /// A destination of `n` shards being converted, index `r` made, on the
@@ -820,7 +866,7 @@ fn the_credit_a_destination_holds_against_its_heap() {
     }
     use crate::convert::budget::Budget;
     use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
-    use crate::failpoint::{PlacementFailpoint::{ConvertedWriteHeld, ConvertedWriteReleased}, arm_gate_at, release_gate_at, wait_entries_at};
+    use crate::failpoint::{PlacementFailpoint::{ConvertedWriteHeld, ConvertedWriteApplied}, arm_gate_at, release_gate_at, wait_entries_at};
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "default".to_owned());
     println!("CREDIT-HELD env SKEG_ENTRY_CACHE={} SKEG_RERANK_CACHE_MB={}", env("SKEG_ENTRY_CACHE"), env("SKEG_RERANK_CACHE_MB"));
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -884,7 +930,7 @@ fn the_credit_a_destination_holds_against_its_heap() {
             }
         });
         let s = Arc::new(s);
-        arm_gate_at(ConvertedWriteReleased, "r");
+        arm_gate_at(ConvertedWriteApplied, "r");
         let (seen, heap_parked, credit_parked, shards) = crate::convert::unrecorded(|| {
             rt.block_on(async {
                 let watch = ProcessWatch::arm(&governor);
@@ -894,11 +940,11 @@ fn the_credit_a_destination_holds_against_its_heap() {
                     let (s, budget) = (Arc::clone(&s), Arc::clone(&budget));
                     writes.push(tokio::spawn(async move { write_row(&s, &budget, id, true).await }));
                 }
-                wait_entries_at(ConvertedWriteReleased, "r", PARKED).await;
+                wait_entries_at(ConvertedWriteApplied, "r", PARKED).await;
                 let heap_parked = process_live_bytes() - before;
                 let credit_parked = budget.reserved();
                 let seen = watch.finish();
-                release_gate_at(ConvertedWriteReleased, "r");
+                release_gate_at(ConvertedWriteApplied, "r");
                 for w in writes {
                     w.await.unwrap().unwrap();
                 }

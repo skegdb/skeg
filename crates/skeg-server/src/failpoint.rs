@@ -576,9 +576,11 @@ pub enum PlacementFailpoint {
     /// buffers, before it applies the write: a slow writer, with the caller
     /// free to give up meanwhile.
     ConvertedWriteHeld,
-    /// The shard worker, a converted write applied and its credit released,
-    /// before it answers and its task ends.
-    ConvertedWriteReleased,
+    /// The shard worker, a converted write applied, before it answers.
+    ConvertedWriteApplied,
+    /// The shard worker, a converted write answered, before its task ends
+    /// and is reaped.
+    ConvertedWriteAnswered,
     /// A converted record's write answered and its credit released by the
     /// shard, before its caller goes on: a caller slow to resume.
     ConvertedRecordAcked,
@@ -681,7 +683,8 @@ impl PlacementFailpoint {
             PlacementFailpoint::ConvertedWriteHeld => 1 << 1,
             PlacementFailpoint::ConvertedRecordAcked => 1 << 2,
             PlacementFailpoint::RoutedMergeStopped => 1 << 3,
-            PlacementFailpoint::ConvertedWriteReleased => 1 << 4,
+            PlacementFailpoint::ConvertedWriteApplied => 1 << 4,
+            PlacementFailpoint::ConvertedWriteAnswered => 1 << 5,
         }
     }
 }
