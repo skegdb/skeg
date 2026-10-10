@@ -183,13 +183,15 @@ fn shape(charge: u64, max: u64) -> Option<Shape> {
 
 #[derive(Debug)]
 pub(crate) struct Sorter {
-    charge: Charge,
     max: u64,
     shape: Shape,
     buf: Vec<Buffered>,
     pushed: u64,
     held: u64,
     scratch: Scratch,
+    /// Last: dropped after the records and the scratch it covers, on every
+    /// path, an error's included.
+    charge: Charge,
 }
 
 impl Sorter {
@@ -203,7 +205,7 @@ impl Sorter {
     pub(crate) fn new(budget: &Budget, dir: &Path, bytes: u64, max: u64) -> Result<Self, SpillError> {
         let shape = shape(bytes, max).ok_or_else(|| {
             SpillError::Refused(Refusal::Exceeds {
-                what: format!("an external sort of {bytes} bytes merging records of up to {max} bytes"),
+                what: format!("an external sort of {bytes} bytes merging records of up to {max} bytes").into(),
                 requested: max.saturating_add(HELD).saturating_mul(3).saturating_add(buf_size(bytes) * 3),
                 reserved: 0,
                 cap: bytes,
@@ -211,7 +213,7 @@ impl Sorter {
         })?;
         let charge = budget.charge("an external sort", bytes).map_err(SpillError::Refused)?;
         let scratch = Scratch::make(dir, shape.fan_in)?;
-        Ok(Self { charge, max, shape, buf: Vec::new(), pushed: 0, held: 0, scratch })
+        Ok(Self { max, shape, buf: Vec::new(), pushed: 0, held: 0, scratch, charge })
     }
 
     /// # Errors
@@ -220,7 +222,7 @@ impl Sorter {
         let bytes = key.len() as u64 + value.len() as u64;
         if bytes > self.max {
             return Err(SpillError::Refused(Refusal::Exceeds {
-                what: format!("a record of {bytes} bytes in an external sort of records up to {}", self.max),
+                what: format!("a record of {bytes} bytes in an external sort of records up to {}", self.max).into(),
                 requested: bytes,
                 reserved: self.held,
                 cap: self.max,
@@ -255,7 +257,7 @@ impl Sorter {
 
     /// Every run merged into one: the list of runs never outgrows the
     /// capacity it was made with.
-    // ponytail: merging all rewrites the oldest records at every compaction,
+    // Merging all rewrites the oldest records at every compaction,
     // I/O about N^2 / (charge * fan_in); rare at the charges a conversion
     // gives, quadratic at a few KiB. Levelled merges if a sort ever runs
     // on a small charge over a large corpus.

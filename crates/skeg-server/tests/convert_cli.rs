@@ -164,8 +164,15 @@ fn declaring_on_a_store_whose_path_is_not_utf8_works() {
 /// many more. The full list is not dumped on the terminal.
 #[test]
 fn many_undecided_records_are_summarized() {
+    // Under the diagnostics' examples and past them.
+    for n in [30, 70] {
+        summarized(n);
+    }
+}
+
+fn summarized(n: usize) {
     let (src, out) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
-    for shard in 0..30 {
+    for shard in 0..n {
         let s = src.path().join(format!("shard-{shard}"));
         std::fs::create_dir_all(&s).unwrap();
         std::fs::write(s.join(".skeg.lock"), b"").unwrap();
@@ -180,7 +187,9 @@ fn many_undecided_records_are_summarized() {
         .unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(3), "{err}");
-    assert!(err.contains("ended at: convert: INCOMPLETE: 30 records or files not decided"), "{err}");
+    assert!(err.contains(&format!("ended at: convert: INCOMPLETE: {n} records or files not decided\n")), "{err}");
     assert_eq!(err.lines().filter(|l| l.starts_with("not decided: ")).count(), 20, "{err}");
-    assert!(err.contains("... and 10 more not decided"), "{err}");
+    assert_eq!(err.lines().filter(|l| l.contains(" more not decided")).count(), 1, "{err}");
+    assert!(err.contains(&format!("\n... and {} more not decided\n", n - 20)), "{err}");
+    assert!(err.contains(&format!("\ndamage in the indexes: {n}\n")), "{err}");
 }

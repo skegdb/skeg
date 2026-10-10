@@ -108,8 +108,8 @@ async fn an_undecidable_record_leaves_the_conversion_incomplete() {
         };
         let h: Value = serde_json::from_slice(&std::fs::read(fixture(&format!("{store}.history.json"))).unwrap()).unwrap();
         let da3 = h["collisions"]["Da3"].as_u64().unwrap();
-        assert_eq!(why.last().map(String::as_str), Some("undecided in all: 1"), "{store}: {why:?}");
-        assert!(why[0].contains(&format!("row {da3} of docs")) && why[0].contains("not live"), "{store}: {why:?}");
+        assert_eq!(why.total, 1, "{store}: {why:?}");
+        assert!(why.examples[0].contains(&format!("row {da3} of docs")) && why.examples[0].contains("not live"), "{store}: {why:?}");
         let written: Vec<_> = std::fs::read_dir(&to).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert!(!written.iter().any(|n| n.to_string_lossy().starts_with("shard-")), "{store}: written {written:?}");
     }
@@ -263,8 +263,8 @@ async fn a_record_no_read_reaches_leaves_the_conversion_incomplete() {
     let Converted::Incomplete(why) = converted(&data, &out.path().join("converted")).await else {
         panic!("not incomplete");
     };
-    assert_eq!(why.last().map(String::as_str), Some("undecided in all: 1"), "{why:?}");
-    assert!(why[0].contains(&format!("shard-{wrong}")) && why[0].contains("no GET reaches"), "{why:?}");
+    assert_eq!(why.total, 1, "{why:?}");
+    assert!(why.examples[0].contains(&format!("shard-{wrong}")) && why.examples[0].contains("no GET reaches"), "{why:?}");
 }
 
 /// The records a conversion carries into the reserved namespace stay user
@@ -335,7 +335,7 @@ async fn a_damaged_record_before_valid_ones_leaves_the_conversion_incomplete() {
     damaged_log(src.path(), |bytes, b, _| bytes[b + 3] ^= 0x40).await;
     match outcome_of(src.path()).await {
         Converted::Incomplete(why) => {
-            assert!(why.iter().any(|w| w.contains("shard-0") && w.contains("damaged")), "{why:?}");
+            assert!(why.examples.iter().any(|w| w.contains("shard-0") && w.contains("damaged")), "{why:?}");
         }
         Converted::Verified(c) => panic!("verified with {} records", c.kv),
         Converted::OutOfBudget(r) => panic!("{r}"),
@@ -350,7 +350,7 @@ async fn an_unreadable_last_record_leaves_the_conversion_incomplete() {
     damaged_log(src.path(), |bytes, _, c| bytes[c + 3] ^= 0x40).await;
     match outcome_of(src.path()).await {
         Converted::Incomplete(why) => {
-            assert!(why.iter().any(|w| w.contains("shard-0") && w.contains("indeterminate")), "{why:?}");
+            assert!(why.examples.iter().any(|w| w.contains("shard-0") && w.contains("indeterminate")), "{why:?}");
         }
         Converted::Verified(c) => panic!("verified with {} records", c.kv),
         Converted::OutOfBudget(r) => panic!("{r}"),

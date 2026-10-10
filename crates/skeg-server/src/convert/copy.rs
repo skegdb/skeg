@@ -24,7 +24,7 @@ use std::io;
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 
-use super::budget::{Budget, Floor, KeyTable, Refusal, floor_bytes};
+use super::budget::{Budget, Refusal, floor_bytes};
 use super::source072::{self, Defect};
 use super::{Destination, SourceLocks};
 use crate::shard::{ShardError, ShardSet, row_write_bytes, shard_for, tombstone_write_bytes};
@@ -79,29 +79,31 @@ pub enum PrefixedKeys {
     Anonymous,
 }
 
-/// A source key's destination in the owner-prefixed key space, or `None`
-/// when only a declaration can say. A key shorter than an owner, or whose
-/// first sixteen bytes are zero, is the anonymous subject's and kept whole -
-/// the zeros are part of it, never taken for its owner.
-/// The length of [`destination_key`], without making it.
-pub(crate) fn destination_key_len(key: &[u8], prefixed: PrefixedKeys) -> Option<usize> {
+/// Whether the source key `parts` make gains the anonymous owner's zeros in
+/// the owner-prefixed key space, or `None` when only a declaration can say.
+/// A key shorter than an owner, or whose first sixteen bytes are zero, is
+/// the anonymous subject's and kept whole - the zeros are part of it, never
+/// taken for its owner.
+pub(crate) fn gains_owner(parts: &[&[u8]], prefixed: PrefixedKeys) -> Option<bool> {
     use skeg_core::keyspace::OWNER_LEN;
-    let anonymous = key.len() < OWNER_LEN || key[..OWNER_LEN] == [0u8; OWNER_LEN];
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    let anonymous = len < OWNER_LEN || parts.iter().flat_map(|p| p.iter()).take(OWNER_LEN).all(|b| *b == 0);
     match (anonymous, prefixed) {
-        (true, _) | (false, PrefixedKeys::Anonymous) => key.len().checked_add(OWNER_LEN),
-        (false, PrefixedKeys::Tenant) => Some(key.len()),
+        (true, _) | (false, PrefixedKeys::Anonymous) => Some(true),
+        (false, PrefixedKeys::Tenant) => Some(false),
         (false, PrefixedKeys::Undeclared) => None,
     }
 }
 
+/// The length of [`destination_key`], without making it.
+pub(crate) fn destination_key_len(key: &[u8], prefixed: PrefixedKeys) -> Option<usize> {
+    if gains_owner(&[key], prefixed)? { key.len().checked_add(skeg_core::keyspace::OWNER_LEN) } else { Some(key.len()) }
+}
+
+/// A source key's destination in the owner-prefixed key space, or `None`
+/// when only a declaration can say ([`gains_owner`]).
 pub(crate) fn destination_key(key: &[u8], prefixed: PrefixedKeys) -> Option<Vec<u8>> {
-    use skeg_core::keyspace::{OWNER_LEN, stored};
-    let anonymous = key.len() < OWNER_LEN || key[..OWNER_LEN] == [0u8; OWNER_LEN];
-    match (anonymous, prefixed) {
-        (true, _) | (false, PrefixedKeys::Anonymous) => Some(stored(0, key)),
-        (false, PrefixedKeys::Tenant) => Some(key.to_vec()),
-        (false, PrefixedKeys::Undeclared) => None,
-    }
+    Some(if gains_owner(&[key], prefixed)? { skeg_core::keyspace::stored(0, key) } else { key.to_vec() })
 }
 
 /// What was carried, once verified.
@@ -152,7 +154,7 @@ pub enum Converted {
     /// Carried and verified after a reopen.
     Verified(Carried),
     /// Not carried: what could not be decided, each said.
-    Incomplete(Vec<String>),
+    Incomplete(super::NotDecided),
 }
 
 /// The tenant an index belongs to: none for a plain name; for a scoped one,
@@ -193,6 +195,24 @@ fn defect_line(d: &Defect) -> String {
         Some(at) => format!("{} at byte {at}: {:?}: {}", d.file.display(), d.kind, d.detail),
         None => format!("{}: {:?}: {}", d.file.display(), d.kind, d.detail),
     }
+}
+
+/// The parts of the 0.7 key of a payload of row `id` of index `name`,
+/// little-endian: what [`blob_of`] reads back.
+pub(crate) fn legacy_payload_parts<'a>(tenant: &'a [u8; 16], name: &'a str, id: &'a [u8; 8]) -> [&'a [u8]; 4] {
+    [tenant, BLOB_MARKER, name.as_bytes(), id]
+}
+
+/// The parts of the key of a payload at a generation and version,
+/// little-endian: what [`blob_v2_of`] reads back.
+pub(crate) fn payload_parts<'a>(
+    tenant: &'a [u8; 16],
+    generation: &'a [u8; 16],
+    name: &'a str,
+    id: &'a [u8; 8],
+    version: &'a [u8; 8],
+) -> [&'a [u8]; 6] {
+    [tenant, BLOB_MARKER_V2, generation, name.as_bytes(), id, version]
 }
 
 /// `(tenant, name, id)` of a 0.7 payload blob key naming an index of the
@@ -264,15 +284,27 @@ struct RowBuffer {
 #[cfg(test)]
 pub(crate) static FAIL_AFTER_ROW_BUFFER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Index `ix` replayed through the external sort ([`replay_index`]), each
-/// live row's vector read where the replay says it is.
-fn replay_rows(
+/// A row as its replay decides it.
+pub(super) enum Replayed<'a> {
+    /// Live: its version (zero for a legacy index), what its log declares
+    /// of its payload, its vector's bits.
+    Live { version: u64, payload: Option<source072::PayloadRef>, bits: &'a [u8] },
+    /// A tombstone at its version.
+    Tombstone(u64),
+}
+
+/// Index `ix` replayed through the external sort ([`replay_index`]) on
+/// `memory`, each live row's vector read where the replay says it is into
+/// one buffer charged on `budget` and handed to `each`: no row is kept here.
+pub(super) fn replay_vectors(
     locks: &SourceLocks,
     ix: &source072::plan::IndexPlan,
     budget: &Budget,
     scratch: &std::path::Path,
+    memory: source072::plan::ReplayMemory,
     defects: &mut Vec<Defect>,
-) -> io::Result<Replay> {
+    mut each: impl FnMut(u64, Replayed<'_>) -> io::Result<()>,
+) -> io::Result<()> {
     use super::fold::IdState;
     use super::source072::plan::{Decided, VectorFiles, replay_index};
     use super::source072::stream::StreamError;
@@ -281,14 +313,12 @@ fn replay_rows(
     // has held the segments to the registry's dim - and charged before it
     // is: an index of no row, or one whose dim does not hold, makes none.
     let mut row: Option<RowBuffer> = None;
-    let mut out = Replay::default();
-    replay_index(locks, ix, budget, scratch, super::writer::REPLAY, defects, |id, decided| {
+    replay_index(locks, ix, budget, scratch, memory, defects, |id, decided| {
         let (at, version, payload) = match decided {
             Decided::Legacy(Some(at)) => (at, 0, None),
             Decided::Versioned(IdState { live: Some((at, version)), payload, .. }) => (at, version, payload),
             Decided::Versioned(IdState { tombstone: Some(version), .. }) => {
-                out.tombstones.insert(id, version);
-                return Ok(());
+                return each(id, Replayed::Tombstone(version)).map_err(StreamError::Io);
             }
             Decided::Legacy(None) | Decided::Versioned(_) => return Ok(()),
         };
@@ -305,23 +335,126 @@ fn replay_rows(
         }
         let buf = &mut row.as_mut().expect("made above").buf;
         files.read(at, buf)?;
-        out.rows.insert(id, (buf.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(), version));
-        // A Blob or Cleared: the fold keeps nothing for an unchanged one.
-        if let Some(p) = payload {
-            out.refs.insert(id, p);
+        each(id, Replayed::Live { version, payload, bits: buf }).map_err(StreamError::Io)
+    })
+    .map_err(stream_error)
+}
+
+/// Index `ix` replayed ([`replay_vectors`]), every row kept.
+fn replay_rows(
+    locks: &SourceLocks,
+    ix: &source072::plan::IndexPlan,
+    budget: &Budget,
+    scratch: &std::path::Path,
+    defects: &mut Vec<Defect>,
+) -> io::Result<Replay> {
+    let mut out = Replay::default();
+    replay_vectors(locks, ix, budget, scratch, super::writer::REPLAY, defects, |id, replayed| {
+        match replayed {
+            Replayed::Live { version, payload, bits } => {
+                out.rows.insert(id, (bits.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(), version));
+                // A Blob or Cleared: the fold keeps nothing for an unchanged one.
+                if let Some(p) = payload {
+                    out.refs.insert(id, p);
+                }
+            }
+            Replayed::Tombstone(version) => {
+                out.tombstones.insert(id, version);
+            }
         }
         Ok(())
-    })
-    .map_err(stream_error)?;
+    })?;
     Ok(out)
 }
 
+/// A copy of a routed row in the verdict's sort: `(index, id, shard)`.
+pub(super) fn copy_key(name: &str, id: u64, shard: usize) -> Vec<u8> {
+    let mut k = Vec::with_capacity(2 + name.len() + 8 + 2);
+    k.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    k.extend_from_slice(name.as_bytes());
+    k.extend_from_slice(&id.to_be_bytes());
+    k.extend_from_slice(&(shard as u16).to_be_bytes());
+    k
+}
+
+pub(super) fn split_copy_key(k: &[u8]) -> Option<(&str, u64, usize)> {
+    let len = usize::from(u16::from_be_bytes(k.get(..2)?.try_into().ok()?));
+    let name = std::str::from_utf8(k.get(2..2 + len)?).ok()?;
+    let rest = k.get(2 + len..)?;
+    if rest.len() != 10 {
+        return None;
+    }
+    Some((name, u64::from_be_bytes(rest[..8].try_into().ok()?), usize::from(u16::from_be_bytes(rest[8..].try_into().ok()?))))
+}
+
+/// A copy's vector told apart by its digest: equal digests are not a proof
+/// that the bits are, which the writer checks again before it collapses
+/// the copies.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn copy_digest(name: &str, bits: &[u8]) -> [u8; 16] {
+    #[cfg(test)]
+    if name == COLLIDING {
+        return [0; 16];
+    }
+    xxhash_rust::xxh3::xxh3_128(bits).to_le_bytes()
+}
+
+/// An index whose copies' vector digests all collide, in a test build: what
+/// reaches the writer's own comparison.
+#[cfg(test)]
+pub(crate) const COLLIDING: &str = "colliding";
+
+/// A copy's payload told apart by its digest, as its vector is: the writer
+/// compares the bytes again.
+#[cfg_attr(not(test), allow(unused_variables))]
+pub(crate) fn payload_digest(name: &str, value: &[u8]) -> [u8; 16] {
+    #[cfg(test)]
+    if name == COLLIDING_PAYLOADS {
+        return [0; 16];
+    }
+    xxhash_rust::xxh3::xxh3_128(value).to_le_bytes()
+}
+
+/// An index whose copies' payload digests all collide, in a test build.
+#[cfg(test)]
+pub(crate) const COLLIDING_PAYLOADS: &str = "colliding-payloads";
+
+/// The copies of routed row `id` of `name`, on `shards`: said if their
+/// digests differ, and handed to the classifier as routed rows.
+fn hand_copies(
+    name: &str,
+    id: u64,
+    shards: &[usize],
+    differ: bool,
+    classifier: &mut super::classify::Classifier<'_>,
+    diagnostics: &mut super::diagnostics::Diagnostics,
+) -> io::Result<()> {
+    if differ {
+        diagnostics
+            .record(super::diagnostics::Undecided::RoutedCopiesDiffer, |w| {
+                write!(w, "copies of row {id} of {name} differ (")?;
+                let mut sep = "";
+                for s in shards {
+                    write!(w, "{sep}shard-{s}")?;
+                    sep = ", ";
+                }
+                w.write_str(")")
+            })
+            .map_err(io::Error::other)?;
+    }
+    for &shard in shards {
+        classifier.push_row(name, id, shard, 0, true, None)?;
+    }
+    Ok(())
+}
+
 /// The source's verdict with no row held: every index replayed, each row's
-/// fact pushed to the classifier as the replay decides it - its vector never
-/// read - and every key decided against those facts. What is left undecided
-/// is recorded into `diagnostics`, as the whole read records it; damage in
-/// any index is all that is said. A routed legacy index's copies are still
-/// held whole, to be told the same or not.
+/// fact pushed to the classifier as the replay decides it - a vector never
+/// read outside a routed index - and every key decided against those facts.
+/// What is left undecided is recorded into `diagnostics`, as the whole read
+/// records it; damage in any index is all that is said. A routed legacy
+/// index's copies are told the same or not by their vectors' digests,
+/// through a sort of their own: each vector read and none kept.
 ///
 /// # Errors
 /// An I/O error; the budget refusing (a [`Refusal`] inside).
@@ -330,8 +463,9 @@ async fn decide(
     plan: &source072::plan::VectorPlan,
     budget: &Budget,
     scratch: &std::path::Path,
+    prefixed: PrefixedKeys,
     diagnostics: &mut super::diagnostics::Diagnostics,
-) -> io::Result<()> {
+) -> io::Result<Option<super::classify::FloorCounts>> {
     use super::classify::{Classifier, Meta};
     use super::diagnostics::Undecided;
     use super::fold::IdState;
@@ -368,24 +502,32 @@ async fn decide(
         generations.entry(ix.name.as_str()).or_insert(ix.generation);
     }
     let routed_names: BTreeSet<String> = routers.keys().cloned().collect();
-    let mut classifier = Classifier::new(Meta { generations, routed: &routed_names }, n, budget, scratch)?;
+    let mut classifier = Classifier::new(Meta { generations, routed: &routed_names }, n, prefixed, budget, scratch)?;
     // Every index replayed before any is decided: damage anywhere decides
     // the outcome. A version out of order is its index's on that shard
     // alone: that replay is not taken.
     let mut damage = plan.defects.clone();
     let mut orders = Vec::with_capacity(plan.indexes.len());
-    type Copies = BTreeMap<u64, Vec<(usize, Vec<u32>)>>;
-    let mut copies: BTreeMap<String, Copies> = BTreeMap::new();
+    // Each copy of a routed row by (index, id, shard), with its vector's
+    // digest: no vector held. A shard whose replay is not taken keeps its
+    // copies out of every group.
+    let mut copies = match routers.keys().map(String::len).max() {
+        Some(longest) => Some(super::spill::Sorter::new(budget, scratch, super::classify::sort_charge(), (2 + longest + 8 + 2 + 16) as u64).map_err(super::classify::spill)?),
+        None => None,
+    };
+    let mut excluded: BTreeSet<(&str, usize)> = BTreeSet::new();
     for ix in &plan.indexes {
         let routed = routers.contains_key(&ix.name);
         // An index set aside - no tenant, or routed and current - pushes
         // nothing; its replay still looks for damage.
         let taken = index_tenant(&ix.name).is_ok() && !(routed && ix.generation != 0);
         let mut found = Vec::new();
-        let mut held = Vec::new();
         if taken && routed {
-            let replay = replay_rows(locks, ix, budget, scratch, &mut found)?;
-            held.extend(replay.rows.into_iter().map(|(id, (v, _))| (id, v)));
+            let copies = copies.as_mut().expect("made for every routed index");
+            replay_vectors(locks, ix, budget, scratch, super::classify::replay_memory(), &mut found, |id, replayed| match replayed {
+                Replayed::Live { bits, .. } => copies.push(&copy_key(&ix.name, id, ix.shard), &copy_digest(&ix.name, bits)).map_err(super::classify::spill),
+                Replayed::Tombstone(_) => Ok(()),
+            })?;
         } else {
             let on = |id: u64| shard_for(&id.to_le_bytes(), n) == ix.shard;
             replay_index(locks, ix, budget, scratch, super::classify::replay_memory(), &mut found, |id, decided| {
@@ -414,11 +556,7 @@ async fn decide(
         let order = order.into_iter().next().map(|d| Defect { file: std::path::PathBuf::from(format!("shard-{}", ix.shard)), ..d });
         if order.is_some() {
             classifier.exclude(&ix.name, ix.shard);
-        } else if !held.is_empty() {
-            let ids = copies.entry(ix.name.clone()).or_default();
-            for (id, v) in held {
-                ids.entry(id).or_default().push((ix.shard, v));
-            }
+            excluded.insert((ix.name.as_str(), ix.shard));
         }
         orders.push(order);
     }
@@ -426,7 +564,7 @@ async fn decide(
         for d in &damage {
             diagnostics.record(Undecided::IndexDamage, |w| write!(w, "{}", DefectLine(d))).map_err(io::Error::other)?;
         }
-        return Ok(());
+        return Ok(None);
     }
     if let Some(e) = router_error {
         return Err(e);
@@ -472,26 +610,43 @@ async fn decide(
             diagnostics.record(Undecided::VersionOrder, |w| write!(w, "{}", DefectLine(&d))).map_err(io::Error::other)?;
         }
     }
-    // One logical row per routed id, and only if every copy is the same.
-    for (name, ids) in &copies {
-        for (id, cs) in ids {
-            if !cs.iter().all(|(_, v)| *v == cs[0].1) {
-                let on: Vec<String> = cs.iter().map(|(s, _)| format!("shard-{s}")).collect();
-                diagnostics
-                    .record(Undecided::RoutedCopiesDiffer, |w| write!(w, "copies of row {id} of {name} differ ({})", on.join(", ")))
-                    .map_err(io::Error::other)?;
+    // One logical row per routed id, and only if every copy is the same:
+    // each group's shards - at most one per shard - and its first digest.
+    if let Some(copies) = copies {
+        let mut merge = copies.finish().map_err(super::classify::spill)?;
+        let mut group: Option<(String, u64, [u8; 16])> = None;
+        let mut shards: Vec<usize> = Vec::new();
+        let mut differ = false;
+        while let Some(r) = merge.next() {
+            let (k, v) = r?;
+            let (name, id, shard) = split_copy_key(k).ok_or_else(|| io::Error::other("a copy record that does not read"))?;
+            let digest: [u8; 16] = v.try_into().map_err(|_| io::Error::other("a copy record that does not read"))?;
+            if excluded.contains(&(name, shard)) {
+                continue;
             }
-            for (shard, _) in cs {
-                classifier.push_row(name, *id, *shard, 0, true, None)?;
+            match &group {
+                Some((g, i, first)) if g == name && *i == id => differ |= *first != digest,
+                _ => {
+                    if let Some((g, i, _)) = group.take() {
+                        hand_copies(&g, i, &shards, differ, &mut classifier, diagnostics)?;
+                    }
+                    group = Some((name.to_owned(), id, digest));
+                    shards.clear();
+                    differ = false;
+                }
             }
+            shards.push(shard);
         }
+        if let Some((g, i, _)) = group.take() {
+            hand_copies(&g, i, &shards, differ, &mut classifier, diagnostics)?;
+        }
+        merge.close()?;
     }
-    drop(copies);
     #[cfg(test)]
     if HAND_ONLY.load(std::sync::atomic::Ordering::Acquire) {
-        return Ok(());
+        return Ok(None);
     }
-    classifier.finish(locks, budget, scratch, diagnostics).await
+    classifier.finish(locks, budget, scratch, diagnostics).await.map(Some)
 }
 
 /// Stop the verdict once every fact is handed, before the keys are read: a
@@ -503,11 +658,38 @@ pub(crate) static HAND_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::
 /// decided; `Err` is an I/O failure, or the budget refusing (a [`Refusal`]
 /// inside it). The indexes are planned and replayed through the external
 /// sort under `scratch`, on `budget`.
+#[cfg(test)]
 pub(crate) async fn read_source(
     locks: &SourceLocks,
     budget: &Budget,
     scratch: &std::path::Path,
 ) -> io::Result<Result<SourceContent, super::diagnostics::Report>> {
+    Ok(read_counted(locks, budget, scratch, PrefixedKeys::Undeclared).await?.map(|(content, _)| content))
+}
+
+/// [`read_source`], and what the destination's floor is made of as the
+/// verdict decided it, each record's destination as `prefixed` makes it.
+/// The verdict alone, nothing read again: the counts it made, if it made
+/// them, and what it left undecided.
+#[cfg(test)]
+pub(crate) async fn verdict(
+    locks: &SourceLocks,
+    budget: &Budget,
+    scratch: &std::path::Path,
+    prefixed: PrefixedKeys,
+) -> io::Result<(Option<super::classify::FloorCounts>, Option<super::diagnostics::Report>)> {
+    let mut diagnostics = super::diagnostics::Diagnostics::new(budget).map_err(io::Error::other)?;
+    let plan = source072::plan::plan_vectors(locks, budget).map_err(stream_error)?;
+    let counts = decide(locks, &plan, budget, scratch, prefixed, &mut diagnostics).await?;
+    Ok((counts, (!diagnostics.is_empty()).then(|| diagnostics.into_report())))
+}
+
+pub(crate) async fn read_counted(
+    locks: &SourceLocks,
+    budget: &Budget,
+    scratch: &std::path::Path,
+    prefixed: PrefixedKeys,
+) -> io::Result<Result<(SourceContent, super::classify::FloorCounts), super::diagnostics::Report>> {
     use super::diagnostics::{Diagnostics, Undecided};
     let n = locks.shard_count();
     // What leaves the source undecided, held on the budget before anything
@@ -516,12 +698,13 @@ pub(crate) async fn read_source(
     let plan = source072::plan::plan_vectors(locks, budget).map_err(stream_error)?;
     // The verdict first, no row held: only a source decided whole is read
     // with its values below.
-    decide(locks, &plan, budget, scratch, &mut diagnostics).await?;
+    let counts = decide(locks, &plan, budget, scratch, prefixed, &mut diagnostics).await?;
     #[cfg(test)]
     super::classified(&locks.named);
     if !diagnostics.is_empty() {
         return Ok(Err(diagnostics.into_report()));
     }
+    let counts = counts.ok_or_else(|| io::Error::other("a verdict decided whole with nothing counted"))?;
     // The source read again with every row's vector, for the readers not
     // yet streamed: anything undecided here that the verdict did not say is
     // the two disagreeing, an error.
@@ -695,8 +878,7 @@ pub(crate) async fn read_source(
     }
     // What the classification decided, read again with the values for the
     // readers not yet streamed: a key undecided here and not there is the
-    // two disagreeing, an error - but for routed copies' payloads, compared
-    // by value, which only this read sees.
+    // two disagreeing, an error.
     let mut undecided: Vec<String> = Vec::new();
     let names: BTreeSet<&str> = content.indexes.keys().map(String::as_str).collect();
     let mut payloads = BTreeMap::new();
@@ -817,9 +999,7 @@ pub(crate) async fn read_source(
                 payloads.insert((name.clone(), *id), p.clone());
             }
         } else {
-            diagnostics
-                .record(Undecided::RoutedPayloadsDiffer, |w| write!(w, "payloads of row {id} of {name} differ between its copies"))
-                .map_err(io::Error::other)?;
+            undecided.push(format!("payloads of row {id} of {name} differ between its copies"));
         }
     }
     // A current index's log and value log must agree: a payload the log
@@ -848,7 +1028,7 @@ pub(crate) async fn read_source(
     }
     content.payloads = payloads;
     content.kv = kv;
-    Ok(Ok(content))
+    Ok(Ok((content, counts)))
 }
 
 
@@ -1200,7 +1380,9 @@ pub(crate) async fn write(
     let (s, open) = open_destination(dest.path(), n, false, budget).await?;
     let cap = budget.cap();
     let routed: BTreeSet<String> = content.routed.iter().map(|r| r.name.clone()).collect();
-    let streamed = |name: &str| writer == Writer::Streaming && !routed.contains(name);
+    // A routed index's rows are joined across shards and streamed whatever
+    // the writer; the others are streamed when it streams.
+    let streamed = |name: &str| writer == Writer::Streaming || routed.contains(name);
     let result = async {
         let mut records = super::trace::phase("write-kv", Some(&governor));
         if writer == Writer::Streaming {
@@ -1315,7 +1497,7 @@ pub(crate) async fn write(
         }
         indexes.ok();
         drop(indexes);
-        if writer == Writer::Streaming {
+        if writer == Writer::Streaming || !routed.is_empty() {
             let mut vectors = super::trace::phase("write-vectors-streamed", Some(&governor));
             let plan = super::source072::plan::plan_vectors(locks, budget).map_err(|e| write_failed(e.into()))?;
             if let Some(d) = plan.defects.first() {
@@ -1323,7 +1505,16 @@ pub(crate) async fn write(
             }
             let stats = super::writer::WriterStats::default();
             let scratch = dest.path().parent().unwrap_or(dest.path());
-            let r = super::writer::write_vectors(&s, locks, &plan, &routed, budget, scratch, &stats).await;
+            let r = async {
+                if writer == Writer::Streaming {
+                    super::writer::write_vectors(&s, locks, &plan, &routed, budget, scratch, &stats).await?;
+                }
+                for name in &routed {
+                    super::writer::write_routed(&s, locks, &plan, name, budget, scratch, &stats).await?;
+                }
+                Ok(())
+            }
+            .await;
             use std::sync::atomic::Ordering::Relaxed;
             for (c, v) in [
                 ("source_shards", &stats.source_shards),
@@ -1408,7 +1599,7 @@ async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, bud
     #[cfg(test)]
     if read_only && REFUSE_VERIFYING_REOPEN.load(std::sync::atomic::Ordering::Acquire) {
         let requested = scratch.saturating_add(resident);
-        return Err(io::Error::other(Refusal::Exceeds { what: opened_for.to_owned(), requested, reserved: budget.reserved(), cap: budget.cap() }));
+        return Err(io::Error::other(Refusal::Exceeds { what: opened_for.to_owned().into(), requested, reserved: budget.reserved(), cap: budget.cap() }));
     }
     // The shards open at once: every one's recovery together.
     let mut open = budget
@@ -1718,8 +1909,11 @@ pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) ->
 /// writes: every shard's value cache, each shard's key index of the records
 /// and payload blobs it will hold, and a row cache per segment the flushes
 /// can make; what opening it holds is charged at each open
-/// ([`open_destination`]). `None` if a size overflows.
-fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) -> Option<(Floor, Vec<KeyTable>)> {
+/// ([`open_destination`]). `None` if a size overflows. Of the whole read:
+/// the oracle the floor the verdict counts is held to.
+#[cfg(test)]
+fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) -> Option<(super::budget::Floor, Vec<super::budget::KeyTable>)> {
+    use super::budget::{Floor, KeyTable};
     let flush = crate::shard::FLUSH_ROWS as u64;
     let mut tables = vec![KeyTable::default(); n];
     let mut add = |shard: usize, len: u64| -> Option<()> {
@@ -1775,10 +1969,10 @@ pub(crate) async fn convert(
     let mut read = super::trace::phase("read-source", Some(&governor));
     // The sort the replays spill to lives beside the destination.
     let scratch = dest.path().parent().unwrap_or(dest.path());
-    let content = match read_source(locks, budget, scratch).await {
+    let (content, counts) = match read_counted(locks, budget, scratch, prefixed).await {
         Ok(Ok(c)) => c,
         // The run ends here: its outcome leaves the budget with it.
-        Ok(Err(report)) => return Ok(Converted::Incomplete(report.into_lines())),
+        Ok(Err(report)) => return Ok(Converted::Incomplete(report.into_not_decided())),
         Err(e) => {
             return match e.get_ref().and_then(|inner| inner.downcast_ref::<Refusal>()) {
                 Some(refused) => {
@@ -1798,11 +1992,18 @@ pub(crate) async fn convert(
     drop(read);
     let (kv, declared) = match destination_kv(&content, prefixed) {
         Ok(d) => d,
-        Err(why) => return Ok(Converted::Incomplete(why)),
+        Err(why) => return Ok(Converted::Incomplete(super::NotDecided::listed(why))),
     };
     // What the engine holds outside its own promises, charged before it is
     // opened and held until the verification has closed it again.
-    let floor = match budget.charge_size("the engine's floor (caches, key index, recovery)", floor_of(&content, &kv, n).and_then(|(f, t)| floor_bytes(&f, &t))) {
+    // The floor from what the verdict counted; the whole read, until it
+    // goes, the oracle every conversion under test is held to.
+    #[cfg(test)]
+    {
+        let counted = counts.floor().map(|(f, t)| (f, t.to_vec()));
+        assert_eq!(counted, floor_of(&content, &kv, n), "the floor counted and the floor of the whole read differ");
+    }
+    let floor = match budget.charge_size("the engine's floor (caches, key index, recovery)", counts.floor().and_then(|(f, t)| floor_bytes(&f, t))) {
         Ok(c) => c,
         Err(refused) => {
             super::trace::refused(&refused);
@@ -1849,7 +2050,7 @@ pub(crate) async fn convert(
     drop(verified);
     drop((floor, inboxes));
     if !wrong.is_empty() {
-        return Ok(Converted::Incomplete(wrong));
+        return Ok(Converted::Incomplete(super::NotDecided::listed(wrong)));
     }
     Ok(Converted::Verified(Carried {
         indexes: content.indexes.len(),
@@ -1898,6 +2099,10 @@ mod classify_tests;
 mod mixed_tests;
 
 #[cfg(test)]
+#[path = "floor_tests.rs"]
+mod floor_tests;
+
+#[cfg(test)]
 #[path = "verify_source_tests.rs"]
 mod verify_source_tests;
 
@@ -1908,3 +2113,7 @@ mod link_bridge_tests;
 #[cfg(test)]
 #[path = "cc2_bridge_tests.rs"]
 mod cc2_bridge_tests;
+
+#[cfg(test)]
+#[path = "cc2_routed_bridge_tests.rs"]
+mod cc2_routed_bridge_tests;

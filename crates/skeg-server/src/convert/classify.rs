@@ -1,7 +1,8 @@
 //! The source's keys decided against the rows its indexes keep, streamed:
-//! every key of every shard read from the store's index - no value, no list
-//! of them - and each one shaped like a payload of an index joined with that
-//! row's copies through one external sort by (index, id). What is left
+//! every key of every shard read from the store's index - no value but a
+//! routed row's payload, read for its digest, and no list of them - and each
+//! one shaped like a payload of an index joined with that row's copies
+//! through one external sort by (index, id). What is left
 //! undecided goes into the run's diagnostics; the decisions are those of the
 //! whole read, word for word.
 //!
@@ -58,7 +59,7 @@ fn handed(f: impl FnOnce() -> Handed) {
 }
 
 /// The classifier's sort charge.
-fn sort_charge() -> u64 {
+pub(crate) fn sort_charge() -> u64 {
     #[cfg(test)]
     if SMALL_SORTS.load(std::sync::atomic::Ordering::Acquire) {
         return SMALL_SORT;
@@ -91,7 +92,7 @@ pub(crate) struct Meta<'a> {
     pub routed: &'a BTreeSet<String>,
 }
 
-fn spill(e: SpillError) -> io::Error {
+pub(crate) fn spill(e: SpillError) -> io::Error {
     match e {
         SpillError::Io(e) => e,
         SpillError::Refused(r) => io::Error::other(r),
@@ -206,11 +207,32 @@ impl skeg_core::verify::Boundaries for Joined {
     }
 }
 
+/// A source shard its verification could not read: which, and the store's
+/// own error. Nothing is made for it past that error: its size is the
+/// type's, whatever the paths and names.
+#[derive(Debug)]
+pub(crate) struct Unverified {
+    pub shard: usize,
+    pub source: io::Error,
+}
+
+impl std::fmt::Display for Unverified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "shard-{} of the source could not be verified: {}", self.shard, self.source)
+    }
+}
+
+impl std::error::Error for Unverified {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Shard `shard` verified beneath its directory as held: every file opened
 /// there, nothing waited on; what the verification holds charged first.
 fn verify(locks: &SourceLocks, shard: usize, budget: &Budget, scratch: &std::path::Path) -> io::Result<Checked> {
     let mut charge = budget.charge("verifying a source shard", VERIFYING_FIXED).map_err(refused)?;
-    let (dir, _lock, path) = locks.shard_dir(shard)?;
+    let (dir, _lock, _) = locks.shard_dir(shard)?;
     let mut joined = Joined(Some(Sorter::new(budget, scratch, BOUNDARIES_SORT, 19 + 1).map_err(spill)?));
     let mut refusal = None;
     let verified = skeg_core::verify::verify_store_within(
@@ -229,7 +251,7 @@ fn verify(locks: &SourceLocks, shard: usize, budget: &Budget, scratch: &std::pat
         (Err(_), Some(r)) => Err(refused(r)),
         // A refusal the join's sort met, as it came.
         (Err(e), None) if e.get_ref().is_some_and(|i| i.is::<super::budget::Refusal>()) => Err(e),
-        (Err(e), None) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        (Err(e), None) => Err(io::Error::new(e.kind(), Unverified { shard, source: e })),
     }
 }
 
@@ -255,6 +277,9 @@ struct RowFact {
     version: u64,
     routed: bool,
     declared: Option<PayloadRef>,
+    /// A routed copy's payload on its shard, by its digest: `None` while no
+    /// key there holds one.
+    payload: Option<[u8; 16]>,
 }
 
 fn read_row(shard: usize, v: &[u8]) -> Option<RowFact> {
@@ -266,38 +291,52 @@ fn read_row(shard: usize, v: &[u8]) -> Option<RowFact> {
         (2, 18) => Some(PayloadRef::Blob(u64::from_le_bytes(v[10..18].try_into().ok()?))),
         _ => return None,
     };
-    Some(RowFact { shard, version, routed, declared })
+    Some(RowFact { shard, version, routed, declared, payload: None })
 }
 
 /// A key fact's value: its shape - a 0.8 blob of a generation and version,
-/// or a 0.7 one - its tenant, and whether its shard reaches it.
-fn key_value(tenant: u128, current: Option<(u128, u64)>, reached: bool) -> Vec<u8> {
-    let mut v = Vec::with_capacity(1 + 16 + 24 + 1);
+/// or a 0.7 one, with its value's digest where its index is routed - its
+/// tenant, and whether its shard reaches it.
+fn key_value(tenant: u128, shape: Shape, reached: bool) -> Vec<u8> {
+    let mut v = Vec::with_capacity(1 + 16 + 24);
     v.push(u8::from(reached));
     v.extend_from_slice(&tenant.to_le_bytes());
-    if let Some((generation, version)) = current {
-        v.extend_from_slice(&generation.to_le_bytes());
-        v.extend_from_slice(&version.to_le_bytes());
+    match shape {
+        Shape::Current(generation, version) => {
+            v.extend_from_slice(&generation.to_le_bytes());
+            v.extend_from_slice(&version.to_le_bytes());
+        }
+        Shape::Legacy(Some(digest)) => v.extend_from_slice(&digest),
+        Shape::Legacy(None) => {}
     }
     v
+}
+
+#[derive(Clone, Copy)]
+enum Shape {
+    /// A 0.8 blob of a generation and version.
+    Current(u128, u64),
+    /// A 0.7 key, and its value's digest where its index is routed.
+    Legacy(Option<[u8; 16]>),
 }
 
 struct KeyFact {
     shard: usize,
     reached: bool,
     tenant: u128,
-    current: Option<(u128, u64)>,
+    shape: Shape,
 }
 
 fn read_key(shard: usize, v: &[u8]) -> Option<KeyFact> {
     let reached = *v.first()? != 0;
     let tenant = u128::from_le_bytes(v.get(1..17)?.try_into().ok()?);
-    let current = match v.len() {
-        17 => None,
-        41 => Some((u128::from_le_bytes(v[17..33].try_into().ok()?), u64::from_le_bytes(v[33..41].try_into().ok()?))),
+    let shape = match v.len() {
+        17 => Shape::Legacy(None),
+        33 => Shape::Legacy(Some(v[17..33].try_into().ok()?)),
+        41 => Shape::Current(u128::from_le_bytes(v[17..33].try_into().ok()?), u64::from_le_bytes(v[33..41].try_into().ok()?)),
         _ => return None,
     };
-    Some(KeyFact { shard, reached, tenant, current })
+    Some(KeyFact { shard, reached, tenant, shape })
 }
 
 /// Every key of every shard of the source decided against the rows `kept`,
@@ -318,7 +357,7 @@ pub(crate) async fn classify(
 ) -> io::Result<()> {
     let n = locks.shard_count();
     let meta = Meta { generations: kept.indexes.iter().map(|(name, ix)| (name.as_str(), ix.generation)).collect(), routed: kept.routed };
-    let mut classifier = Classifier::new(meta, n, budget, scratch)?;
+    let mut classifier = Classifier::new(meta, n, super::copy::PrefixedKeys::Undeclared, budget, scratch)?;
     // The rows, as the indexes keep them.
     for (name, ix) in kept.indexes {
         if kept.routed.contains(name) {
@@ -334,7 +373,87 @@ pub(crate) async fn classify(
             classifier.push_row(name, *id, shard, 0, true, None)?;
         }
     }
-    classifier.finish(locks, budget, scratch, diagnostics).await
+    classifier.finish(locks, budget, scratch, diagnostics).await.map(drop)
+}
+
+/// What the destination's floor is made of, as the verdict decides it: each
+/// destination key on the shard that will hold it - a record as the
+/// declaration transforms it, a carried payload's blob on its row's shard -
+/// and each index's rows. Charged, names and tables, while it lives; of a
+/// source left undecided it says nothing.
+pub(crate) struct FloorCounts {
+    pub(crate) tables: Vec<super::budget::KeyTable>,
+    /// Every index's rows, by name.
+    pub(crate) rows: Vec<(String, u64)>,
+    /// The records whose destination only a declaration can say.
+    pub(crate) undeclared: u64,
+    overflowed: bool,
+    prefixed: super::copy::PrefixedKeys,
+    _charge: super::budget::Charge,
+}
+
+impl FloorCounts {
+    /// Charged before anything is held: a table per shard and an entry per
+    /// index name.
+    pub(crate) fn new(names: &BTreeMap<&str, u128>, n: usize, prefixed: super::copy::PrefixedKeys, budget: &Budget) -> io::Result<Self> {
+        let entry = std::mem::size_of::<(String, u64)>() as u64;
+        let tables = (n as u64).checked_mul(std::mem::size_of::<super::budget::KeyTable>() as u64);
+        let bytes = tables.and_then(|t| names.keys().try_fold(t, |b, name| b.checked_add(entry)?.checked_add(name.len() as u64)));
+        let _charge = budget.charge_size("the floor's counts", bytes).map_err(refused)?;
+        let mut rows = Vec::with_capacity(names.len());
+        rows.extend(names.keys().map(|name| ((*name).to_owned(), 0)));
+        Ok(Self { tables: vec![super::budget::KeyTable::default(); n], rows, undeclared: 0, overflowed: false, prefixed, _charge })
+    }
+
+    /// A record carried under the source key `parts` make: on the shard its
+    /// destination key routes to, with that key's length, the key never made.
+    pub(crate) fn record(&mut self, parts: &[&[u8]]) {
+        let Some(gains) = super::copy::gains_owner(parts, self.prefixed) else {
+            self.undeclared = self.undeclared.saturating_add(1);
+            return;
+        };
+        let owner = skeg_core::keyspace::owner_prefix(skeg_core::keyspace::ANONYMOUS);
+        let owner: &[u8] = if gains { &owner } else { &[] };
+        let len = parts.iter().map(|p| p.len() as u64).sum::<u64>() + owner.len() as u64;
+        let shard = crate::shard::shard_for_parts(std::iter::once(owner).chain(parts.iter().copied()), self.tables.len());
+        self.add(shard, len);
+    }
+
+    /// Row `id` of index `name` carried, with a payload or not.
+    pub(crate) fn row(&mut self, name: &str, id: u64, payload: bool) {
+        match self.rows.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
+            Ok(i) => match self.rows[i].1.checked_add(1) {
+                Some(r) => self.rows[i].1 = r,
+                None => self.overflowed = true,
+            },
+            Err(_) => self.overflowed = true,
+        }
+        if payload {
+            // tenant, marker, generation, name, id, version
+            let len = (16 + 3 + 16 + 8 + 8 + name.len()) as u64;
+            self.add(shard_for(&id.to_le_bytes(), self.tables.len()), len);
+        }
+    }
+
+    fn add(&mut self, shard: usize, len: u64) {
+        self.overflowed |= self.tables[shard].add(len).is_none();
+    }
+
+    /// The floor these counts make, and its key tables: `None` when a
+    /// record's destination is undeclared or a count overflowed.
+    pub(crate) fn floor(&self) -> Option<(super::budget::Floor, &[super::budget::KeyTable])> {
+        if self.undeclared != 0 || self.overflowed {
+            return None;
+        }
+        let shards = self.tables.len() as u64;
+        let floor = super::budget::Floor {
+            shards,
+            value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
+            segments: super::budget::segments(shards, self.rows.iter().map(|(_, r)| *r))?,
+            row_cache_per_segment: skeg_vector::configured_rerank_cache_budget_bytes(),
+        };
+        Some((floor, &self.tables))
+    }
 }
 
 /// The source's keys decided against the row facts pushed to it, through one
@@ -342,6 +461,7 @@ pub(crate) async fn classify(
 pub(crate) struct Classifier<'a> {
     meta: Meta<'a>,
     n: usize,
+    counts: FloorCounts,
     sorter: Sorter,
     /// The shards of each index whose replay is not taken: their facts,
     /// already pushed, are passed over as if never pushed.
@@ -353,12 +473,13 @@ impl<'a> Classifier<'a> {
     ///
     /// # Errors
     /// The budget refusing the sort; an I/O error making its scratch.
-    pub(crate) fn new(meta: Meta<'a>, n: usize, budget: &Budget, scratch: &std::path::Path) -> io::Result<Self> {
+    pub(crate) fn new(meta: Meta<'a>, n: usize, prefixed: super::copy::PrefixedKeys, budget: &Budget, scratch: &std::path::Path) -> io::Result<Self> {
         let longest = meta.generations.keys().map(|name| name.len()).max().unwrap_or(0) as u64;
+        let counts = FloorCounts::new(&meta.generations, n, prefixed, budget)?;
         // A fact's key and its longest value.
         let max = 2 + longest + 8 + 1 + 2 + 41;
         let sorter = Sorter::new(budget, scratch, sort_charge(), max).map_err(spill)?;
-        Ok(Self { meta, n, sorter, excluded: BTreeMap::new() })
+        Ok(Self { meta, n, counts, sorter, excluded: BTreeMap::new() })
     }
 
     /// Row `id` of index `name` held on `shard`, which is not the shard that
@@ -409,8 +530,8 @@ impl<'a> Classifier<'a> {
     /// # Errors
     /// An I/O error; the budget refusing a shard's open or a count (a
     /// [`super::budget::Refusal`] inside).
-    pub(crate) async fn finish(self, locks: &SourceLocks, budget: &Budget, scratch: &std::path::Path, diagnostics: &mut Diagnostics) -> io::Result<()> {
-        let Self { meta, n, mut sorter, excluded } = self;
+    pub(crate) async fn finish(self, locks: &SourceLocks, budget: &Budget, scratch: &std::path::Path, diagnostics: &mut Diagnostics) -> io::Result<FloorCounts> {
+        let Self { meta, n, mut counts, mut sorter, excluded } = self;
         let taken = |name: &str, shard: usize| !excluded.get(name).is_some_and(|s| s.contains(&shard));
         let names: BTreeSet<&str> = meta.generations.keys().copied().collect();
         // The keys, shard by shard: what needs no row decided here.
@@ -463,7 +584,7 @@ impl<'a> Classifier<'a> {
                         }
                         if names.contains(name) {
                             return sorter
-                                .push(&sort_key(name, id, KEY, shard), &key_value(tenant, Some((generation, version)), reached))
+                                .push(&sort_key(name, id, KEY, shard), &key_value(tenant, Shape::Current(generation, version), reached))
                                 .map_err(spill);
                         }
                         if !reached {
@@ -477,10 +598,23 @@ impl<'a> Classifier<'a> {
                                 })
                                 .map_err(refused);
                         }
+                        counts.record(&[key]);
                         return Ok(());
                     }
                     if let Some((tenant, name, id)) = blob_of(key, &names) {
-                        return sorter.push(&sort_key(name, id, KEY, shard), &key_value(tenant, None, reached)).map_err(spill);
+                        // A routed row's copies are held to one payload: each
+                        // one read under credit for its digest, none kept.
+                        let digest = if meta.routed.contains(name) {
+                            match kv.value(key, budget) {
+                                Ok(Some((value, _charge))) => Some(super::copy::payload_digest(name, &value)),
+                                Ok(None) => return Err(io::Error::other("a listed key has no value")),
+                                Err(super::source072::stream::StreamError::Refused(r)) => return Err(refused(r)),
+                                Err(super::source072::stream::StreamError::Io(e)) => return Err(e),
+                            }
+                        } else {
+                            None
+                        };
+                        return sorter.push(&sort_key(name, id, KEY, shard), &key_value(tenant, Shape::Legacy(digest), reached)).map_err(spill);
                     }
                     if !reached {
                         return diagnostics
@@ -489,6 +623,7 @@ impl<'a> Classifier<'a> {
                             })
                             .map_err(refused);
                     }
+                    counts.record(&[key]);
                     Ok(())
                 })();
                 if let Err(e) = r {
@@ -512,6 +647,10 @@ impl<'a> Classifier<'a> {
             if group.as_ref().is_none_or(|(g, i)| g != name || *i != id) {
                 if let Some((g, i)) = group.take() {
                     declared(&g, i, &rows, held, &meta, diagnostics)?;
+                    routed_payloads(&g, i, &rows, diagnostics)?;
+                    if !rows.is_empty() {
+                        counts.row(&g, i, held);
+                    }
                 }
                 group = Some((name.to_owned(), id));
                 rows.clear();
@@ -531,36 +670,68 @@ impl<'a> Classifier<'a> {
                     .map_err(refused)?,
                 KEY => {
                     let key = read_key(shard, v).ok_or_else(|| io::Error::other("a key fact that does not read"))?;
-                    held |= decide_key(name, id, &key, &rows, &meta, n, diagnostics)?;
+                    // A decided key a GET reaches is also a record: the
+                    // destination answers it as the source did.
+                    let is = decide_key(name, id, &key, &mut rows, &meta, n, diagnostics)?;
+                    held |= matches!(is, KeyIs::Payload);
+                    if key.reached && !matches!(is, KeyIs::Said) {
+                        let (tenant, id) = (key.tenant.to_le_bytes(), id.to_le_bytes());
+                        match key.shape {
+                            Shape::Current(generation, version) => {
+                                let (generation, version) = (generation.to_le_bytes(), version.to_le_bytes());
+                                counts.record(&super::copy::payload_parts(&tenant, &generation, name, &id, &version));
+                            }
+                            Shape::Legacy(_) => counts.record(&super::copy::legacy_payload_parts(&tenant, name, &id)),
+                        }
+                    }
                 }
                 _ => return Err(io::Error::other("a fact of no species")),
             }
         }
         if let Some((g, i)) = group.take() {
             declared(&g, i, &rows, held, &meta, diagnostics)?;
+            routed_payloads(&g, i, &rows, diagnostics)?;
+            if !rows.is_empty() {
+                counts.row(&g, i, held);
+            }
         }
         merge.close()?;
-        Ok(())
+        Ok(counts)
     }
 }
 
+/// What a key shaped like a payload is, against its row's copies.
+enum KeyIs {
+    /// The row's payload.
+    Payload,
+    /// A record of the user's that only looks like one, carried as a record.
+    Record,
+    /// Undecided, and said.
+    Said,
+}
+
 /// One key shaped like a payload of index `name`'s row `id`, against that
-/// row's copies: whether it is the row's payload.
+/// row's copies: the row's payload, a record that only looks like one, or
+/// undecided and said. A routed copy's payload is set on its row.
 fn decide_key(
     name: &str,
     id: u64,
     key: &KeyFact,
-    rows: &[RowFact],
+    rows: &mut [RowFact],
     meta: &Meta<'_>,
     n: usize,
     diagnostics: &mut Diagnostics,
-) -> io::Result<bool> {
+) -> io::Result<KeyIs> {
     let shard = key.shard;
     let index_generation = meta.generations[name];
     let owner = index_tenant(name).map_err(io::Error::other)?;
     let tenant = key.tenant;
     let on_its_shard = shard_for(&id.to_le_bytes(), n) == shard;
-    if let Some((generation, version)) = key.current {
+    let digest = match key.shape {
+        Shape::Legacy(digest) => digest,
+        Shape::Current(..) => None,
+    };
+    if let Shape::Current(generation, version) = key.shape {
         if index_generation != generation {
             diagnostics
                 .record(Undecided::BlobOfNoIndexGeneration, |w| {
@@ -571,7 +742,7 @@ fn decide_key(
                     )
                 })
                 .map_err(refused)?;
-            return Ok(false);
+            return Ok(KeyIs::Said);
         }
         if tenant != owner {
             diagnostics
@@ -583,11 +754,11 @@ fn decide_key(
                     )
                 })
                 .map_err(refused)?;
-            return Ok(false);
+            return Ok(KeyIs::Said);
         }
         let current = rows.iter().any(|r| !r.routed && r.version == version);
         if current && on_its_shard {
-            return Ok(true);
+            return Ok(KeyIs::Payload);
         }
         diagnostics
             .record(Undecided::OrphanBlob, |w| {
@@ -598,7 +769,7 @@ fn decide_key(
                 )
             })
             .map_err(refused)?;
-        return Ok(false);
+        return Ok(KeyIs::Said);
     }
     if index_generation != 0 {
         diagnostics
@@ -610,7 +781,7 @@ fn decide_key(
                 )
             })
             .map_err(refused)?;
-        return Ok(false);
+        return Ok(KeyIs::Said);
     }
     if tenant != owner {
         diagnostics
@@ -622,11 +793,12 @@ fn decide_key(
                 )
             })
             .map_err(refused)?;
-        return Ok(false);
+        return Ok(KeyIs::Said);
     }
     if meta.routed.contains(name) {
-        if rows.iter().any(|r| r.routed && r.shard == shard) {
-            return Ok(true);
+        if let Some(r) = rows.iter_mut().find(|r| r.routed && r.shard == shard) {
+            r.payload = digest;
+            return Ok(KeyIs::Payload);
         }
         diagnostics
             .record(Undecided::LegacyBlobWithoutCopy, |w| {
@@ -637,11 +809,11 @@ fn decide_key(
                 )
             })
             .map_err(refused)?;
-        return Ok(false);
+        return Ok(KeyIs::Said);
     }
     let live = rows.iter().any(|r| !r.routed);
     if on_its_shard && live {
-        return Ok(true);
+        return Ok(KeyIs::Payload);
     }
     if on_its_shard {
         diagnostics
@@ -653,7 +825,7 @@ fn decide_key(
                 )
             })
             .map_err(refused)?;
-        return Ok(false);
+        return Ok(KeyIs::Said);
     }
     if !key.reached {
         diagnostics
@@ -661,8 +833,23 @@ fn decide_key(
                 write!(w, "shard-{shard} holds a payload-shaped record of {name} {id} no read reaches")
             })
             .map_err(refused)?;
+        return Ok(KeyIs::Said);
     }
-    Ok(false)
+    Ok(KeyIs::Record)
+}
+
+/// A routed row's copies against one another: the same payload on every
+/// copy's shard, absent and empty told apart.
+fn routed_payloads(name: &str, id: u64, rows: &[RowFact], diagnostics: &mut Diagnostics) -> io::Result<()> {
+    let mut copies = rows.iter().filter(|r| r.routed);
+    if let Some(first) = copies.next()
+        && copies.any(|r| r.payload != first.payload)
+    {
+        diagnostics
+            .record(Undecided::RoutedPayloadsDiffer, |w| write!(w, "payloads of row {id} of {name} differ between its copies"))
+            .map_err(refused)?;
+    }
+    Ok(())
 }
 
 /// What a current index's log declares of row `id`'s payload against

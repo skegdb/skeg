@@ -675,3 +675,19 @@ async fn a_record_whose_scan_window_does_not_fit_refuses_the_open_before_it_is_r
     }
     assert_eq!(budget.reserved(), 0);
 }
+
+/// A routed copy's bounds: refused where a sum or a conversion does not
+/// fit, or the name a copy's key; a copy fits only at the index's width and
+/// a payload at most the largest measured.
+#[test]
+fn routed_bounds_refuse_what_does_not_fit_and_fit_only_the_width() {
+    let b = routed_bounds(1, 2, 5).unwrap();
+    assert_eq!(b, RoutedBounds { width: 8, record: 14, sorted: 1 + 12 + 14 });
+    assert!(b.fits(8, None) && b.fits(8, Some(0)) && b.fits(8, Some(5)));
+    assert!(!b.fits(8, Some(6)) && !b.fits(12, None) && !b.fits(4, Some(0)));
+    assert_eq!(routed_bounds(usize::from(u16::MAX), 0, 0).map(|b| b.sorted), Some(u64::from(u16::MAX) + 12 + 1));
+    assert_eq!(routed_bounds(usize::from(u16::MAX) + 1, 0, 0), None);
+    assert_eq!(routed_bounds(1, usize::MAX / 4 + 1, 0), None);
+    assert_eq!(routed_bounds(1, usize::MAX / 4, 0), None);
+    assert_eq!(routed_bounds(1, 0, u64::MAX), None);
+}

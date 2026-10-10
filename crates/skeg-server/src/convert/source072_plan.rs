@@ -42,7 +42,7 @@ struct Held(Charge);
 impl Held {
     fn grow(&mut self, bytes: usize) -> Result<(), StreamError> {
         let want = self.0.bytes().checked_add(bytes as u64).ok_or_else(|| {
-            StreamError::Refused(Refusal::Overflow { what: "the source's plan".to_owned() })
+            StreamError::Refused(Refusal::Overflow { what: "the source's plan".into() })
         })?;
         self.0.resize(want).map_err(StreamError::Refused)
     }
@@ -87,7 +87,7 @@ fn read_small(locks: &SourceLocks, rel: &Path, budget: &Budget) -> Result<Option
     let len = f.metadata()?.len();
     if len > SMALL_FILE_LIMIT {
         return Err(StreamError::Refused(Refusal::Exceeds {
-            what: format!("the control file {} of the source, longer than a control file is read", rel.display()),
+            what: format!("the control file {} of the source, longer than a control file is read", rel.display()).into(),
             requested: len,
             reserved: 0,
             cap: SMALL_FILE_LIMIT,

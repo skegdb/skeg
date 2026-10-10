@@ -567,3 +567,41 @@ fn every_reader_and_the_lent_record_are_charged_past_the_fixed_part() {
     m.close().unwrap();
     assert_eq!(b.reserved(), 0);
 }
+
+const SORTER_DROP_CHILD: &str = "SKEG_SORTER_DROP_CHILD";
+
+/// A sorter dropped with records in its buffer - as an error leaves it -
+/// gives back its credit only once the records are freed: every thread of a
+/// child of its own watched, within the credit at every allocation and every
+/// release of it.
+#[test]
+fn a_sorter_dropped_with_records_lets_its_credit_go_last() {
+    if std::env::var_os(SORTER_DROP_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::spill::tests::a_sorter_dropped_with_records_lets_its_credit_go_last", "--exact", "--nocapture", "--test-threads=1"])
+            .env(SORTER_DROP_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("SORTER-DROP ")).collect();
+        assert_eq!(lines.len(), 1, "{stdout}");
+        assert!(lines[0].contains(" held>0=true deficit=0 after=0"), "{}", lines[0]);
+        return;
+    }
+    let b = Budget::new(1 << 30).unwrap();
+    let governor = b.governor();
+    let dir = tempfile::TempDir::new().unwrap();
+    let records = records(100, 7);
+    let (held, seen) = crate::convert::unrecorded(|| {
+        let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+        let mut s = Sorter::new(&b, dir.path(), 32 * KIB, MAX).unwrap();
+        for (k, v) in &records {
+            s.push(k, v).unwrap();
+        }
+        let held = !s.buf.is_empty();
+        drop(s);
+        (held, watch.finish())
+    });
+    println!("SORTER-DROP held>0={held} deficit={} after={}", seen.deficit, b.reserved());
+}

@@ -204,7 +204,7 @@ impl RecordBuf {
             self.bytes = Vec::new();
             self.charge
                 .resize(self.window.checked_add(len as u64).ok_or_else(|| {
-                    StreamError::Refused(Refusal::Overflow { what: "a log record's buffer".to_owned() })
+                    StreamError::Refused(Refusal::Overflow { what: "a log record's buffer".into() })
                 })?)
                 .map_err(StreamError::Refused)?;
             self.bytes = vec![0; len];

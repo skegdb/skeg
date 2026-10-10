@@ -758,9 +758,8 @@ pub struct OpenBound {
 }
 
 /// [`OpenBound::resident`]: a store's own structures, and each segment's.
-// ponytail: an allowance, measured at about 77 KiB for a store of one
-// segment, most of it one buffer the first read allocates; a caller's
-// allocator check fails if the structures outgrow it.
+// An allowance for a store's own structures, most of it one buffer the
+// first read allocates; a caller's allocator check fails if they outgrow it.
 const OPEN_FIXED: u64 = 256 << 10;
 pub(crate) const OPEN_PER_SEGMENT: u64 = 4 << 10;
 

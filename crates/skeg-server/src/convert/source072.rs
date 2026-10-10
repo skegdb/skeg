@@ -652,7 +652,7 @@ pub(crate) fn read_exactly(mut r: impl Read, len: u64, file: &Path) -> io::Resul
     let changed = |how: &str| {
         io::Error::new(io::ErrorKind::InvalidData, format!("{} changed while it was read: {how}", file.display()))
     };
-    // ponytail: the whole file in memory; stream the rows when a source's
+    // The whole file in memory; stream the rows when a source's
     // largest vectors.bin outgrows the memory a conversion may take.
     let mut buf = Vec::with_capacity(usize::try_from(len).map_err(|_| changed("too large to read"))?);
     r.by_ref().take(len).read_to_end(&mut buf)?;

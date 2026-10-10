@@ -530,6 +530,424 @@ async fn a_store_being_converted_writes_no_snapshot_of_its_own() {
     }
 }
 
+/// A store of this build whose every shard holds a compaction due: one key
+/// overwritten until its values fill several small sealed segments, all but
+/// the last of them dead; marked as being converted when `converting`.
+async fn compaction_due(converting: bool) -> tempfile::TempDir {
+    let d = tempfile::TempDir::new().unwrap();
+    // Opened once: its manifest declares the owner-prefixed key space.
+    ShardSet::open(d.path(), N).unwrap().shutdown().await.unwrap();
+    let records: Vec<(Vec<u8>, Vec<u8>)> = (0..64u8).map(|i| (b"overwritten".to_vec(), vec![i; 8 << 10])).collect();
+    for shard in 0..N {
+        crate::convert::test_store::put_within(d.path(), shard, &records, 64 << 10).await;
+    }
+    if converting {
+        std::fs::write(d.path().join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+    }
+    d
+}
+
+/// Each shard's sealed segment files and their sizes: all but its last,
+/// the active one, which an open may preallocate.
+fn segments(root: &std::path::Path) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for shard in 0..N {
+        let mut names: Vec<(String, u64)> = std::fs::read_dir(root.join(format!("shard-{shard}")))
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".seg"))
+            .map(|e| (format!("shard-{shard}/{}", e.file_name().to_string_lossy()), e.metadata().unwrap().len()))
+            .collect();
+        names.sort();
+        names.pop();
+        out.extend(names);
+    }
+    out
+}
+
+/// `s`'s compaction loops woken until one compacts a segment.
+async fn compacts(s: &ShardSet) {
+    use std::sync::atomic::Ordering::Acquire;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while s.compaction_probe_for_test().worked.load(Acquire) == 0 {
+        assert!(std::time::Instant::now() < deadline, "no loop compacted a segment that was due");
+        s.trigger_compaction_tick_for_test();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// A store being converted runs no compaction of its own, though one is due
+/// on every shard: no loop started, no segment touched. The same store
+/// opened to be served is the control: a loop per shard, and a tick that
+/// compacts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_being_converted_runs_no_compaction_though_one_is_due() {
+    use std::sync::atomic::Ordering::Acquire;
+    for converting in [false, true] {
+        let d = compaction_due(converting).await;
+        let before = segments(d.path());
+        assert!(before.len() >= 2 * N, "no sealed segments: {before:?}");
+        let s = if converting {
+            let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+            s.set_converted(Bytes::from_static(b"k"), Bytes::from_static(b"v"), credit(&s)).await.unwrap();
+            // Woken as an interval would, for long enough that a loop, had
+            // one started, would have compacted: none is there to.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < until {
+                s.trigger_compaction_tick_for_test();
+                assert_eq!(s.compaction_probe_for_test().worked.load(Acquire), 0, "a store being converted compacted a segment");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            s
+        } else {
+            let s = ShardSet::open(d.path(), N).unwrap();
+            compacts(&s).await;
+            s
+        };
+        s.shutdown().await.unwrap();
+        let probe = s.compaction_probe_for_test();
+        assert_eq!(probe.loops.load(Acquire), if converting { 0 } else { N }, "converting={converting}");
+        if converting {
+            assert_eq!(probe.passes.load(Acquire), 0);
+            let after = segments(d.path());
+            assert!(before.iter().all(|seg| after.contains(seg)), "a segment was rewritten: {before:?} -> {after:?}");
+        }
+    }
+}
+
+/// A conversion that stopped part way leaves its store marked: no ordinary
+/// open, and an open for the conversion again runs no compaction, the
+/// compaction still due. Only once published - its declarations made - is it
+/// opened to be served, and compacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversion_left_marked_runs_no_compaction_until_published() {
+    use crate::conversion_marker::{CONVERTED, CONVERTING, Declared, Manifest, Security};
+    use std::sync::atomic::Ordering::Acquire;
+    let d = compaction_due(true).await;
+    for _ in 0..2 {
+        let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+        s.trigger_compaction_tick_for_test();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        s.shutdown().await.unwrap();
+        assert_eq!(s.compaction_probe_for_test().loops.load(Acquire), 0);
+        assert!(ShardSet::open(d.path(), N).is_err(), "a store still marked opens to be served");
+    }
+    let manifest = Manifest {
+        converter: "0.8.0".into(),
+        source: "ab".repeat(32),
+        report: "cd".repeat(32),
+        security: Security { auth: Declared::None, quotas: Declared::None },
+    };
+    std::fs::write(d.path().join(CONVERTED), manifest.encode().unwrap()).unwrap();
+    std::fs::remove_file(d.path().join(CONVERTING)).unwrap();
+    let s = ShardSet::open(d.path(), N).unwrap();
+    compacts(&s).await;
+    s.shutdown().await.unwrap();
+    assert_eq!(s.compaction_probe_for_test().loops.load(Acquire), N);
+}
+
+const DESTINATION_MEMORY_CHILD: &str = "SKEG_TEST_DESTINATION_MEMORY";
+
+/// Each index structure summed over the shards, and the credit the index
+/// holds for them.
+async fn census(s: &ShardSet, name: &str) -> std::collections::BTreeMap<&'static str, (u64, u64)> {
+    let mut out = std::collections::BTreeMap::new();
+    for shard in 0..s.n_shards() {
+        match s.call_for_test(shard, ShardReq::Census { name: name.to_owned() }).await.unwrap() {
+            ShardResp::Census(v) => {
+                for (k, l, c) in v {
+                    let e = out.entry(k).or_insert((0, 0));
+                    *e = (e.0 + l, e.1 + c);
+                }
+            }
+            _ => panic!("not a census"),
+        }
+    }
+    out
+}
+
+/// F4b, first block: the destination alone - no source replay, no sort - as
+/// the ME3 baseline has it (index `r`, 3 shards, dim 4), each row written
+/// once by `vset_converted`, with its payload or none, at scales on both
+/// sides of the flush. At each phase - the index empty, the rows written,
+/// after the server's own flush has run to completion, after every shard's
+/// inbox has drained, after shutdown - the process heap, the credit the
+/// destination holds, and each structure's length and capacity. A
+/// measurement, not a gate: one line per phase, read by the F4b report.
+#[test]
+#[ignore = "F4b measurement: --include-ignored, in a process of its own"]
+fn the_destination_alone_by_phase_and_owner() {
+    if std::env::var_os(DESTINATION_MEMORY_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["shard::conversion_tests::the_destination_alone_by_phase_and_owner", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+            .env(DESTINATION_MEMORY_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("DEST-MEM ")).collect();
+        for l in stdout.lines().filter(|l| l.contains("DEST-MEM-ENV ")) {
+            println!("{l}");
+        }
+        assert_eq!(lines.len(), 3 * 2 * 5, "{stdout}");
+        for l in lines {
+            println!("{l}");
+        }
+        return;
+    }
+    use crate::counting_allocator::process_live_bytes;
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "default".to_owned());
+    println!("DEST-MEM-ENV SKEG_ENTRY_CACHE={} SKEG_RERANK_CACHE_MB={}", env("SKEG_ENTRY_CACHE"), env("SKEG_RERANK_CACHE_MB"));
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    for rows in [1_000u64, 5_000, 10_000] {
+        for payload in [false, true] {
+            let d = converting_store();
+            let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+            let base = process_live_bytes();
+            let s = ShardSet::open_for_conversion(d.path(), 3, false, Arc::clone(&governor)).unwrap();
+            let line = |phase: &str, census: &std::collections::BTreeMap<&'static str, (u64, u64)>| {
+                let structures: Vec<String> = census.iter().map(|(k, (l, c))| format!("{k}={l}/{c}")).collect();
+                println!(
+                    "DEST-MEM rows={rows} payload={payload} phase={phase} heap={} reserved={} {}",
+                    process_live_bytes() - base,
+                    governor.reserved_bytes(),
+                    structures.join(" ")
+                );
+            };
+            rt.block_on(async {
+                s.vindex_create_scoped("r", 4, 4, 1).await.unwrap();
+                line("empty", &census(&s, "r").await);
+                for id in 1..=rows {
+                    let credit = governor.try_reserve(1 << 16).unwrap();
+                    let p = payload.then(|| Bytes::from(id.to_le_bytes().to_vec()));
+                    s.vset_converted("r", id, vec![id as f32, 1.0, 0.0, 0.5], 0, None, p, credit).await.unwrap();
+                }
+                line("written", &census(&s, "r").await);
+                // The server's own flush, every shard until it has none left
+                // to run: the phase is taken once it has completed.
+                for shard in 0..3 {
+                    while let ShardResp::Count(1) = s.call_for_test(shard, ShardReq::FlushNow { name: "r".into() }).await.unwrap() {}
+                }
+                // A flush still building off the shard's thread: the phase
+                // waits for it to finish, nothing in the delta or flushing.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let flushed = loop {
+                    let c = census(&s, "r").await;
+                    if c["delta"].0 == 0 && c["flushing"].0 == 0 {
+                        break c;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "the flush never finished: {c:?}");
+                    for shard in 0..3 {
+                        s.call_for_test(shard, ShardReq::FlushNow { name: "r".into() }).await.unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                };
+                line("flushed", &flushed);
+                // A request behind every one sent, on every shard: each inbox
+                // has drained when it returns.
+                for shard in 0..3 {
+                    s.call_for_test(shard, ShardReq::Stats).await.unwrap();
+                }
+                let drained = census(&s, "r").await;
+                line("drained", &drained);
+                s.shutdown().await.unwrap();
+                line("shutdown", &drained);
+            });
+        }
+    }
+}
+
+const CREDIT_HELD_CHILD: &str = "SKEG_TEST_CREDIT_HELD";
+
+/// A destination of `n` shards being converted, index `r` made, on the
+/// governor of `budget`.
+async fn destination_r(n: usize, budget: &crate::convert::budget::Budget) -> (tempfile::TempDir, ShardSet) {
+    let d = converting_store();
+    let s = ShardSet::open_for_conversion(d.path(), n, false, budget.governor()).unwrap();
+    s.vindex_create_scoped("r", 4, 4, 1).await.unwrap();
+    (d, s)
+}
+
+/// Row `id`'s converted write on the credit the converter takes for it.
+async fn write_row(s: &ShardSet, budget: &crate::convert::budget::Budget, id: u64, payload: bool) -> Result<(), ShardError> {
+    let p = payload.then(|| Bytes::from(id.to_le_bytes().to_vec()));
+    let bytes = crate::shard::conversion::row_write_bytes("r", 4, p.as_ref().map(Bytes::len)).unwrap();
+    let credit = budget.charge("a converted row", bytes).unwrap().into_reservation();
+    s.vset_converted("r", id, vec![id as f32, 1.0, 0.0, 0.5], 0, None, p, credit).await
+}
+
+/// `s`'s server flush run on every shard to completion.
+async fn flushed(s: &ShardSet) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        for shard in 0..s.n_shards() {
+            while let ShardResp::Count(1) = s.call_for_test(shard, ShardReq::FlushNow { name: "r".into() }).await.unwrap() {}
+        }
+        let c = census(s, "r").await;
+        if c["delta"].0 == 0 && c["flushing"].0 == 0 {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "the flush never finished: {c:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// F4b, second block. The credit a destination actually holds against its
+/// heap, every thread of a child of its own watched:
+/// - rows written on the converter's per-row credit and flushed, at a scale
+///   inside the index's first reservation step and one past it: the deficit
+///   is what no held credit covers;
+/// - writes parked after their credit is released and before they answer
+///   (E19), on two shards: what that window holds past the credit;
+/// - one authority for both shards: a write held on one leaves the other's
+///   credit refused, given once the first has drained.
+/// A measurement: one line per case, read by the F4b report.
+#[test]
+#[ignore = "F4b measurement: --include-ignored, in a process of its own"]
+fn the_credit_a_destination_holds_against_its_heap() {
+    if std::env::var_os(CREDIT_HELD_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["shard::conversion_tests::the_credit_a_destination_holds_against_its_heap", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+            .env(CREDIT_HELD_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        for l in stdout.lines().filter(|l| l.contains("CREDIT-HELD ")) {
+            println!("{l}");
+        }
+        return;
+    }
+    use crate::convert::budget::Budget;
+    use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
+    use crate::failpoint::{PlacementFailpoint::{ConvertedWriteHeld, ConvertedWriteReleased}, arm_gate_at, release_gate_at, wait_entries_at};
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "default".to_owned());
+    println!("CREDIT-HELD env SKEG_ENTRY_CACHE={} SKEG_RERANK_CACHE_MB={}", env("SKEG_ENTRY_CACHE"), env("SKEG_RERANK_CACHE_MB"));
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    // The credit held against the heap, written and flushed.
+    for rows in [10_000u64, 40_000] {
+        for (payload, floor) in [(false, false), (true, false), (false, true), (true, true)] {
+            let budget = Budget::new(1 << 34).unwrap();
+            let governor = budget.governor();
+            // The floor `convert` charges for these rows, held as it holds it.
+            let _floor = floor.then(|| {
+                use crate::convert::budget::{Floor, KeyTable, floor_bytes, segments};
+                let mut tables = vec![KeyTable::default(); 3];
+                if payload {
+                    for id in 1..=rows {
+                        tables[shard_for(&id.to_le_bytes(), 3)].add((crate::shard::BLOB_KEY_FIXED + 1) as u64).unwrap();
+                    }
+                }
+                let f = Floor {
+                    shards: 3,
+                    value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
+                    segments: segments(3, [rows]).unwrap(),
+                    row_cache_per_segment: skeg_vector::configured_rerank_cache_budget_bytes(),
+                };
+                budget.charge("the engine's floor", floor_bytes(&f, &tables).unwrap()).unwrap()
+            });
+            let (_d, s) = rt.block_on(destination_r(3, &budget));
+            let (seen, heap_peak, heap_end, held_end, index) = crate::convert::unrecorded(|| {
+                rt.block_on(async {
+                    let watch = ProcessWatch::arm(&governor);
+                    process_reset_peak();
+                    for id in 1..=rows {
+                        write_row(&s, &budget, id, payload).await.unwrap();
+                    }
+                    flushed(&s).await;
+                    let index = census(&s, "r").await["memory"].0;
+                    let seen = watch.finish();
+                    let heap_peak = process_peak_bytes() - seen.unwatched;
+                    let heap_end = process_live_bytes() - seen.unwatched;
+                    (seen, heap_peak, heap_end, budget.reserved(), index)
+                })
+            });
+            rt.block_on(s.shutdown()).unwrap();
+            println!(
+                "CREDIT-HELD case=written rows={rows} payload={payload} floor={floor} deficit={} heap_peak={heap_peak} heap_end={heap_end} credit_end={held_end} index_memory={index} credit_peak={} after={}",
+                seen.deficit,
+                budget.peak(),
+                budget.reserved()
+            );
+        }
+    }
+    // E19: writes parked between their credit's release and their answer.
+    {
+        const PARKED: u64 = 96;
+        let budget = Budget::new(1 << 34).unwrap();
+        let governor = budget.governor();
+        let (_d, s) = rt.block_on(destination_r(2, &budget));
+        // Every shard's first reservation step taken before the watch.
+        rt.block_on(async {
+            for id in 1..=8 {
+                write_row(&s, &budget, id, true).await.unwrap();
+            }
+        });
+        let s = Arc::new(s);
+        arm_gate_at(ConvertedWriteReleased, "r");
+        let (seen, heap_parked, credit_parked, shards) = crate::convert::unrecorded(|| {
+            rt.block_on(async {
+                let watch = ProcessWatch::arm(&governor);
+                let before = process_live_bytes();
+                let mut writes = Vec::new();
+                for id in 100..100 + PARKED {
+                    let (s, budget) = (Arc::clone(&s), Arc::clone(&budget));
+                    writes.push(tokio::spawn(async move { write_row(&s, &budget, id, true).await }));
+                }
+                wait_entries_at(ConvertedWriteReleased, "r", PARKED).await;
+                let heap_parked = process_live_bytes() - before;
+                let credit_parked = budget.reserved();
+                let seen = watch.finish();
+                release_gate_at(ConvertedWriteReleased, "r");
+                for w in writes {
+                    w.await.unwrap().unwrap();
+                }
+                let shards: std::collections::BTreeSet<usize> = (100..100 + PARKED).map(|id| shard_for(&id.to_le_bytes(), 2)).collect();
+                (seen, heap_parked, credit_parked, shards.len())
+            })
+        });
+        let drained = budget.reserved();
+        rt.block_on(Arc::try_unwrap(s).ok().unwrap().shutdown()).unwrap();
+        println!(
+            "CREDIT-HELD case=e19 parked={PARKED} shards={shards} deficit={} heap_parked={heap_parked} credit_parked={credit_parked} credit_drained={drained} after={}",
+            seen.deficit,
+            budget.reserved()
+        );
+    }
+    // One authority: a write held on one shard, the other's credit refused.
+    {
+        let budget = Budget::new(1 << 34).unwrap();
+        let (_d, s) = rt.block_on(destination_r(2, &budget));
+        let bytes = crate::shard::conversion::row_write_bytes("r", 4, Some(8)).unwrap();
+        // Ids on each shard; each shard's first reservation step taken.
+        let on = |shard: usize| (1u64..).find(|id| shard_for(&id.to_le_bytes(), 2) == shard).unwrap();
+        let (a, b) = (on(0), on(1));
+        rt.block_on(async {
+            write_row(&s, &budget, a, true).await.unwrap();
+            write_row(&s, &budget, b, true).await.unwrap();
+        });
+        // Room for one row's credit and a half, no more.
+        let filler = budget.charge("filler", budget.cap() - budget.reserved() - bytes - bytes / 2).unwrap();
+        let s = Arc::new(s);
+        arm_gate_at(ConvertedWriteHeld, "r");
+        let (refused, given) = rt.block_on(async {
+            let held = {
+                let (s, budget) = (Arc::clone(&s), Arc::clone(&budget));
+                tokio::spawn(async move { write_row(&s, &budget, a + 2, true).await })
+            };
+            crate::failpoint::wait_reached(ConvertedWriteHeld, "r").await;
+            let refused = budget.charge("the other shard's row", bytes).is_err();
+            release_gate_at(ConvertedWriteHeld, "r");
+            held.await.unwrap().unwrap();
+            let given = budget.charge("the other shard's row", bytes).is_ok();
+            (refused, given)
+        });
+        drop(filler);
+        rt.block_on(Arc::try_unwrap(s).ok().unwrap().shutdown()).unwrap();
+        println!("CREDIT-HELD case=one-authority refused={refused} given_after_drain={given} after={}", budget.reserved());
+    }
+}
+
 const RECORD_WATCH_CHILD: &str = "SKEG_TEST_CONVERTED_RECORD_WATCH";
 
 /// The record scenarios: records, writes in flight, value bytes, parked.

@@ -1009,6 +1009,12 @@ pub(crate) mod counting_allocator {
         PROCESS_PEAK.load(Ordering::Acquire)
     }
 
+    /// Give back to an enclosing window the peak it had before an inner one
+    /// reset it.
+    pub fn process_raise_peak(to: isize) {
+        PROCESS_PEAK.fetch_max(to, Ordering::AcqRel);
+    }
+
     /// Bytes this thread has allocated and not freed, as the allocator saw it.
     #[must_use]
     pub fn live_bytes() -> isize {

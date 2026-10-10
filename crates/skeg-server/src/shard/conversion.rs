@@ -30,9 +30,8 @@ pub(crate) struct IndexContents {
 
 /// What any request holds in flight besides its own fields: the reply's
 /// oneshot and the worker's task, whose future is all of `process`.
-// ponytail: a declared allowance - both sizes are the compiler's, about
-// 4.6 KiB in a debug build here; the process watch over converted writes
-// held in flight fails if they outgrow it.
+// A declared allowance - both sizes are the compiler's; the process watch
+// over converted writes held in flight fails if they outgrow it.
 pub(crate) const REQUEST_IN_FLIGHT: usize = 6 << 10;
 
 /// What a converted row holds while it is written, the payload's blob
@@ -327,7 +326,7 @@ pub(super) async fn on_set_converted(cx: WorkerCx<'_>, key: Bytes, value: Bytes)
 
 pub(super) async fn on_contents(cx: WorkerCx<'_>) -> ShardResp {
     let WorkerCx { vlog, vindexes, .. } = cx;
-    // ponytail: the whole shard in memory, enough for verifying a
+    // The whole shard in memory, enough for verifying a
     // conversion; stream it when a converted store outgrows that.
     let mut keys = vlog.keys();
     keys.sort_unstable();

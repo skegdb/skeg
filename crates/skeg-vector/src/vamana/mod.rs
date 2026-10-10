@@ -3697,6 +3697,43 @@ impl DiskVamanaIndex {
     /// Also corrects an omission `resident_bytes` had: `versions` is counted
     /// here and was not there.
     #[must_use]
+    /// Each per-row and per-segment structure: its name, length and
+    /// capacity (for the caches, their heap twice). For a measurement that
+    /// sets what a structure holds against the credit covering it; it only
+    /// reads.
+    #[doc(hidden)]
+    pub fn census(&self) -> Vec<(&'static str, usize, usize)> {
+        let mut v = vec![
+            ("payload_refs", self.payload_refs.len(), self.payload_refs.capacity()),
+            ("delta", self.delta.len(), self.delta.capacity()),
+            ("delta_ver", self.delta_ver.len(), self.delta_ver.capacity()),
+            ("flushing", self.flushing.len(), self.flushing.capacity()),
+            ("flushing_ver", self.flushing_ver.len(), self.flushing_ver.capacity()),
+            ("tombstones", self.tombstones.len(), self.tombstones.capacity()),
+            ("runs", self.runs.len(), self.runs.capacity()),
+        ];
+        let (mut ids, mut versions, mut map, mut row_cache, mut entry_cache) = ((0, 0), (0, 0), (0, 0), 0, 0);
+        for seg in std::iter::once(&self.base).chain(self.runs.iter()) {
+            ids = (ids.0 + seg.ids.len(), ids.1 + seg.ids.capacity());
+            versions = (versions.0 + seg.versions.len(), versions.1 + seg.versions.capacity());
+            map = (map.0 + seg.id_to_main_row.len(), map.1 + seg.id_to_main_row.capacity());
+            if let Some(c) = &seg.row_cache {
+                row_cache += c.lock().expect("row cache poisoned").heap_bytes(self.dim) as usize;
+            }
+            if let Some(c) = &seg.entry_cache {
+                entry_cache += c.lock().expect("entry cache poisoned").heap_bytes() as usize;
+            }
+        }
+        v.extend([
+            ("segment_ids", ids.0, ids.1),
+            ("segment_versions", versions.0, versions.1),
+            ("segment_id_to_main_row", map.0, map.1),
+            ("row_cache_heap", row_cache, row_cache),
+            ("entry_cache_heap", entry_cache, entry_cache),
+        ]);
+        v
+    }
+
     pub fn memory_breakdown(&self) -> IndexMemory {
         let row_bytes = (self.dim * std::mem::size_of::<f32>() + 24) as u64;
         let mutable_heap = (self.delta.len() + self.flushing.len()) as u64 * row_bytes;

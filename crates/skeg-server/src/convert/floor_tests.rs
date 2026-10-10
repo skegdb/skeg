@@ -1,0 +1,628 @@
+//! The engine's floor from what the verdict decided: each destination key
+//! counted on the shard that will hold it, as long as the declaration makes
+//! it; each carried payload on its row's shard; each index's rows. Counted
+//! by hand here, never by the code under test.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use super::*;
+use crate::convert::budget::{KeyTable, segments};
+use crate::convert::classify::FloorCounts;
+use crate::convert::test_store::{self, Index};
+use crate::convert::{create_destination, lock_source};
+
+const N: usize = 3;
+const NAME: &str = "docs";
+const ROWS: u64 = 16;
+
+/// A payload blob's key in the destination: tenant, marker, generation,
+/// name, id, version.
+fn blob_len(name: &str) -> u64 {
+    (16 + 3 + 16 + name.len() + 8 + 8) as u64
+}
+
+fn zeros_then(rest: &[u8]) -> Vec<u8> {
+    let mut k = vec![0u8; 16];
+    k.extend_from_slice(rest);
+    k
+}
+
+/// Three records: a short key, a key whose first sixteen bytes are zero,
+/// and one whose first sixteen are not - a tenant's or the anonymous
+/// subject's, as declared. The short one and the prefixed one are picked so
+/// that their owner's zeros move them to another shard.
+fn records() -> Vec<Vec<u8>> {
+    let moved = |k: &Vec<u8>| shard_for(&zeros_then(k), N) != shard_for(k, N);
+    let short = (0u8..).map(|i| vec![b'a', i]).find(moved).unwrap();
+    let prefixed = (0u8..)
+        .map(|i| {
+            let mut k = vec![7u8; 16];
+            k.push(i);
+            k
+        })
+        .find(moved)
+        .unwrap();
+    vec![short, zeros_then(b"z"), prefixed]
+}
+
+/// Whether a GET reaches row `id`'s payload key: the key routes to the shard
+/// the row is on.
+fn reached(id: u64) -> bool {
+    shard_for(&test_store::payload_key(NAME, id), N) == shard_for(&id.to_le_bytes(), N)
+}
+
+/// The rows with a payload: one whose key a GET reaches and one it does not,
+/// each `p`, and an empty one.
+fn payloads() -> [(u64, Vec<u8>); 3] {
+    let on = (0..ROWS).find(|&i| reached(i)).unwrap();
+    let off = (0..ROWS).find(|&i| !reached(i)).unwrap();
+    let empty = (0..ROWS).find(|&i| i != on && i != off).unwrap();
+    [(on, b"p".to_vec()), (off, b"p".to_vec()), (empty, Vec::new())]
+}
+
+fn carried() -> Vec<(&'static str, u64)> {
+    payloads().iter().map(|(id, _)| (NAME, *id)).collect()
+}
+
+/// Index `docs`, rows 0..ROWS on the shards their ids route to, the
+/// [`payloads`] on theirs; the records each on the shard its key routes to.
+async fn store(root: &Path, extra: &[(usize, Vec<u8>, Vec<u8>)]) {
+    let mut shards = vec![Vec::new(); N];
+    for id in 0..ROWS {
+        shards[shard_for(&id.to_le_bytes(), N)].push((id, vec![id as f32, 1.0]));
+    }
+    test_store::write(root, N, &[Index { name: NAME, dim: 2, shards }]);
+    let mut by_shard: Vec<Vec<(Vec<u8>, Vec<u8>)>> = vec![Vec::new(); N];
+    for (id, p) in payloads() {
+        by_shard[shard_for(&id.to_le_bytes(), N)].push((test_store::payload_key(NAME, id), p));
+    }
+    for k in records() {
+        by_shard[shard_for(&k, N)].push((k, b"v".to_vec()));
+    }
+    for (s, k, v) in extra {
+        by_shard[*s].push((k.clone(), v.clone()));
+    }
+    for (s, records) in by_shard.iter().enumerate() {
+        test_store::put_within(root, s, records, 1 << 20).await;
+    }
+}
+
+/// The tables the floor wants for these destination keys and payload rows. A
+/// payload whose source key a GET reaches is also a record under that key.
+fn tables(keys: &[Vec<u8>], payloads: &[(&str, u64)]) -> Vec<KeyTable> {
+    let mut t = vec![KeyTable::default(); N];
+    let reached = payloads.iter().map(|(name, id)| test_store::payload_key(name, *id)).filter(|k| {
+        let id = u64::from_le_bytes(k[k.len() - 8..].try_into().unwrap());
+        shard_for(k, N) == shard_for(&id.to_le_bytes(), N)
+    });
+    for k in keys.iter().cloned().chain(reached.map(|k| zeros_then(&k))) {
+        let k = &k;
+        let s = &mut t[shard_for(k, N)];
+        s.keys += 1;
+        s.key_bytes += k.len() as u64;
+    }
+    for (name, id) in payloads {
+        let s = &mut t[shard_for(&id.to_le_bytes(), N)];
+        s.keys += 1;
+        s.key_bytes += blob_len(name);
+    }
+    t
+}
+
+async fn counted(root: &Path, prefixed: PrefixedKeys) -> (SourceContent, FloorCounts, Arc<Budget>) {
+    let locks = lock_source(root).unwrap();
+    let budget = crate::convert::budget::test_budget();
+    let scratch = tempfile::TempDir::new().unwrap();
+    match read_counted(&locks, &budget, scratch.path(), prefixed).await.unwrap() {
+        Ok((content, counts)) => (content, counts, budget),
+        Err(report) => panic!("undecided: {:?}", report.examples()),
+    }
+}
+
+/// Each destination key on the shard that will hold it, its length the
+/// transformed key's: the declaration moves a prefixed key, and every
+/// anonymous key gains its owner's sixteen zeros. Payloads present or empty
+/// are carried, absent ones are not; every live row counted once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_counts_are_the_destinations_keys_payloads_and_rows() {
+    let src = tempfile::TempDir::new().unwrap();
+    store(src.path(), &[]).await;
+    let [short, zero, prefixed] = <[Vec<u8>; 3]>::try_from(records()).unwrap();
+    let payloads = carried();
+    for (declared, last) in [(PrefixedKeys::Tenant, prefixed.clone()), (PrefixedKeys::Anonymous, zeros_then(&prefixed))] {
+        let keys = [zeros_then(&short), zeros_then(&zero), last];
+        let (_, counts, _) = counted(src.path(), declared).await;
+        assert_eq!(counts.tables, tables(&keys, &payloads), "{declared:?}");
+        assert_eq!(counts.rows, vec![(NAME.to_owned(), ROWS)], "{declared:?}");
+        assert_eq!(counts.undeclared, 0, "{declared:?}");
+        assert!(counts.floor().is_some(), "{declared:?}");
+    }
+    // The shard is the transformed key's, not the source's: both keys move.
+    assert_ne!(shard_for(&zeros_then(&short), N), shard_for(&short, N));
+    assert_ne!(shard_for(&zeros_then(&prefixed), N), shard_for(&prefixed, N));
+}
+
+/// Without a declaration a prefixed key has no destination: the counts say
+/// so, and no floor is made of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undeclared_prefixed_key_leaves_no_floor() {
+    let src = tempfile::TempDir::new().unwrap();
+    store(src.path(), &[]).await;
+    let (_, counts, _) = counted(src.path(), PrefixedKeys::Undeclared).await;
+    assert_eq!(counts.undeclared, 1);
+    assert!(counts.floor().is_none());
+}
+
+/// A conversion the declaration does not decide is INCOMPLETE before any
+/// floor is asked: the asks are the verdict's and the read's alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversion_without_a_declaration_asks_no_floor() {
+    let src = tempfile::TempDir::new().unwrap();
+    store(src.path(), &[]).await;
+    let locks = lock_source(src.path()).unwrap();
+    let read = Budget::new(1 << 30).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    drop(read_counted(&locks, &read, scratch.path(), PrefixedKeys::Undeclared).await.unwrap().unwrap());
+    let reading = read.asks().seen.load(std::sync::atomic::Ordering::Acquire);
+    drop(locks);
+    let out = tempfile::TempDir::new().unwrap();
+    let locks = lock_source(src.path()).unwrap();
+    let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+    let budget = Budget::new(1 << 30).unwrap();
+    match convert(&locks, &dest, PrefixedKeys::Undeclared, &budget, Writer::Streaming).await.unwrap() {
+        Converted::Incomplete(why) => assert!(why.examples.iter().any(|w| w.contains("--declare-prefixed-keys")), "{why:?}"),
+        other => panic!("{:?}", matches!(other, Converted::Verified(_))),
+    }
+    assert_eq!(budget.asks().seen.load(std::sync::atomic::Ordering::Acquire), reading, "an ask past the read");
+}
+
+/// A record shaped like a payload of a live row but on another shard than
+/// the row's, where its own key routes: a user's record, carried and counted
+/// as one; the row's payload is not counted for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payload_shaped_record_off_its_rows_shard_is_counted_as_a_record() {
+    let id = (0..ROWS).find(|&i| !reached(i) && payloads().iter().all(|(p, _)| *p != i)).unwrap();
+    let key = test_store::payload_key(NAME, id);
+    let at = shard_for(&key, N);
+    assert_ne!(at, shard_for(&id.to_le_bytes(), N), "the record must be off its row's shard");
+    let src = tempfile::TempDir::new().unwrap();
+    store(src.path(), &[(at, key.clone(), b"mine".to_vec())]).await;
+    let [short, zero, prefixed] = <[Vec<u8>; 3]>::try_from(records()).unwrap();
+    let keys = [zeros_then(&short), zeros_then(&zero), prefixed, zeros_then(&key)];
+    let (_, counts, _) = counted(src.path(), PrefixedKeys::Tenant).await;
+    assert_eq!(counts.tables, tables(&keys, &carried()));
+    assert_eq!(counts.rows, vec![(NAME.to_owned(), ROWS)]);
+}
+
+/// Rows pushed by a replay later not taken are not counted: the counts are
+/// of what the verdict keeps, after every exclusion.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_excluded_replay_counts_no_row() {
+    use crate::convert::classify::{Classifier, Meta};
+    let src = tempfile::TempDir::new().unwrap();
+    store(src.path(), &[]).await;
+    let locks = lock_source(src.path()).unwrap();
+    let budget = crate::convert::budget::test_budget();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let routed = std::collections::BTreeSet::new();
+    let meta = Meta { generations: [(NAME, 0u128)].into(), routed: &routed };
+    let mut c = Classifier::new(meta, N, PrefixedKeys::Tenant, &budget, scratch.path()).unwrap();
+    let on = |id: u64| shard_for(&id.to_le_bytes(), N);
+    for id in 0..ROWS {
+        c.push_row(NAME, id, on(id), 0, false, None).unwrap();
+    }
+    c.exclude(NAME, 0);
+    let mut diagnostics = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
+    let counts = c.finish(&locks, &budget, scratch.path(), &mut diagnostics).await.unwrap();
+    let kept = (0..ROWS).filter(|&id| on(id) != 0).count() as u64;
+    assert!(kept > 0 && kept < ROWS, "the case proves nothing");
+    assert_eq!(counts.rows, vec![(NAME.to_owned(), kept)]);
+}
+
+/// The counts hold their credit while they live - their names and their
+/// tables - and give it back when dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_counts_hold_their_credit_while_they_live() {
+    let src = tempfile::TempDir::new().unwrap();
+    store(src.path(), &[]).await;
+    let (content, counts, budget) = counted(src.path(), PrefixedKeys::Tenant).await;
+    drop(content);
+    let held = budget.reserved();
+    let least = (N * std::mem::size_of::<KeyTable>() + NAME.len()) as u64;
+    assert!(held >= least, "{held} reserved, the counts hold at least {least}");
+    drop(counts);
+    assert_eq!(budget.reserved(), 0, "credit outlived the counts");
+}
+
+/// A shard's segments: two per index and shard, and a run per full flush of
+/// the index's rows; at the flush's edges and past what a u64 holds.
+#[test]
+fn segments_are_counted_at_the_flushs_edges() {
+    let flush = crate::shard::FLUSH_ROWS as u64;
+    for (rows, runs) in [(0, 0), (flush - 1, 0), (flush, 1), (flush + 1, 1), (2 * flush, 2)] {
+        assert_eq!(segments(3, [rows]), Some(6 + runs), "{rows}");
+    }
+    assert_eq!(segments(3, [flush, flush - 1, 0]), Some(3 * 6 + 1));
+    assert_eq!(segments(3, []), Some(0));
+    assert_eq!(segments(u64::MAX / 2 + 1, [0]), None, "2 x shards overflows");
+    assert_eq!(segments(u64::MAX / 2, [0]), Some(u64::MAX - 1));
+    assert_eq!(segments(u64::MAX / 2, [0, 0]), None, "the sum overflows");
+}
+
+/// A key table's count and bytes are checked: past a u64, no table.
+#[test]
+fn a_key_table_refuses_what_overflows() {
+    let mut t = KeyTable { keys: 1, key_bytes: u64::MAX - 1 };
+    assert_eq!(t.add(1), Some(()));
+    assert_eq!(t, KeyTable { keys: 2, key_bytes: u64::MAX });
+    assert_eq!(t.add(1), None);
+    let mut t = KeyTable { keys: u64::MAX, key_bytes: 0 };
+    assert_eq!(t.add(0), None);
+}
+
+/// A count past a u64 - a table's bytes, an index's rows - leaves no floor,
+/// the counts kept as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_past_a_u64_leaves_no_floor() {
+    let src = tempfile::TempDir::new().unwrap();
+    store(src.path(), &[]).await;
+    let (_, mut counts, _) = counted(src.path(), PrefixedKeys::Tenant).await;
+    let key = b"k".to_vec();
+    let at = shard_for(&zeros_then(&key), N);
+    counts.tables[at] = KeyTable { keys: 0, key_bytes: u64::MAX };
+    counts.record(&[key.as_slice()]);
+    assert_eq!(counts.tables[at], KeyTable { keys: 0, key_bytes: u64::MAX });
+    assert!(counts.floor().is_none(), "a table's bytes past a u64");
+    let (_, mut counts, _) = counted(src.path(), PrefixedKeys::Tenant).await;
+    counts.rows[0].1 = u64::MAX;
+    counts.row(NAME, 0, false);
+    assert!(counts.floor().is_none(), "an index's rows past a u64");
+    let (_, mut counts, _) = counted(src.path(), PrefixedKeys::Tenant).await;
+    counts.row("no such index", 0, false);
+    assert!(counts.floor().is_none(), "a row of an index the counts do not name");
+}
+
+/// Counting a record, a prefixed one or a payload's key, allocates nothing:
+/// its destination key is never made, its shard and length taken from the
+/// source key's parts.
+#[tokio::test(flavor = "multi_thread")]
+async fn counting_a_key_allocates_nothing() {
+    let src = tempfile::TempDir::new().unwrap();
+    store(src.path(), &[]).await;
+    let [short, zero, prefixed] = <[Vec<u8>; 3]>::try_from(records()).unwrap();
+    for declared in [PrefixedKeys::Tenant, PrefixedKeys::Anonymous, PrefixedKeys::Undeclared] {
+        let (_, mut counts, _) = counted(src.path(), declared).await;
+        let none = Budget::new(1).unwrap();
+        let (tenant, generation, id, version) = (7u128.to_le_bytes(), 3u128.to_le_bytes(), 1u64.to_le_bytes(), 2u64.to_le_bytes());
+        let excess = crate::counting_allocator::excess_over(&none.governor(), || {
+            for k in [&short, &zero, &prefixed] {
+                counts.record(&[k.as_slice()]);
+            }
+            counts.record(&crate::convert::copy::legacy_payload_parts(&tenant, NAME, &id));
+            counts.record(&crate::convert::copy::payload_parts(&tenant, &generation, NAME, &id, &version));
+            counts.row(NAME, 1, true);
+        });
+        assert_eq!(excess, 0, "{declared:?}");
+    }
+}
+
+/// A key's shard from its parts is the shard of the key they make, at every
+/// split and across the hash's length classes.
+#[test]
+fn a_key_s_shard_from_its_parts_is_the_whole_key_s() {
+    for len in [0usize, 1, 3, 4, 8, 9, 16, 17, 128, 129, 240, 241, 255, 256, 1024, 1025] {
+        let key: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+        for n in [1usize, 2, 3, 7, 8] {
+            for cut in [0, len / 3, len / 2, len] {
+                let (a, b) = key.split_at(cut);
+                assert_eq!(crate::shard::shard_for_parts([a, b], n), shard_for(&key, n), "len {len} cut {cut} n {n}");
+            }
+        }
+    }
+}
+
+const FLOOR_WATCH_CHILD: &str = "SKEG_FLOOR_WATCH_CHILD";
+/// Shards and index names enough that the counts' own memory is far past
+/// what an allocator's rounding hides.
+const WIDE: usize = 64;
+const NAMES: usize = 40;
+
+fn long_names() -> Vec<String> {
+    (0..NAMES).map(|i| format!("ix{i:0>120}")).collect()
+}
+
+/// A store of [`NAMES`] indexes of long names, rows 0..ROWS each, every
+/// shard's log in small segments.
+async fn named_store(root: &Path) {
+    let names = long_names();
+    let indexes: Vec<Index> = names
+        .iter()
+        .map(|name| {
+            let mut shards = vec![Vec::new(); N];
+            for id in 0..ROWS {
+                shards[shard_for(&id.to_le_bytes(), N)].push((id, vec![id as f32, 1.0]));
+            }
+            Index { name, dim: 2, shards }
+        })
+        .collect();
+    test_store::write(root, N, &indexes);
+    // One record, on the shard its key routes to.
+    let at = shard_for(b"k", N);
+    for s in 0..N {
+        let records = if s == at { vec![(b"k".to_vec(), b"v".to_vec())] } else { Vec::new() };
+        test_store::put_within(root, s, &records, 1 << 20).await;
+    }
+}
+
+/// The bytes the counts' own buffers hold: their tables, their entries and
+/// each name, by capacity.
+fn held_by(counts: &crate::convert::classify::FloorCounts) -> u64 {
+    (counts.tables.capacity() * std::mem::size_of::<KeyTable>()
+        + counts.rows.capacity() * std::mem::size_of::<(String, u64)>()
+        + counts.rows.iter().map(|(n, _)| n.capacity()).sum::<usize>()) as u64
+}
+
+/// The errors these paths return, each of a size fixed by its type: a
+/// refusal naming a charge's literal, or a shard its verification could not
+/// read, over an error of the platform's. `None` for anything else.
+fn expected_error(e: &std::io::Error) -> Option<&'static str> {
+    use crate::convert::classify::Unverified;
+    let inner = e.get_ref()?;
+    if let Some(Refusal::Exceeds { what, .. } | Refusal::Overflow { what }) = inner.downcast_ref::<Refusal>() {
+        return matches!(what, std::borrow::Cow::Borrowed(_)).then_some("refusal");
+    }
+    let u = inner.downcast_ref::<Unverified>()?;
+    (u.source.raw_os_error().is_some() && u.source.get_ref().is_none()).then_some("unverified")
+}
+
+/// The counts' memory against their credit, every thread of a child of its
+/// own watched, one watch a phase: made, held and dropped, holding exactly
+/// their buffers' credit and nothing past it; held past the read's content
+/// and dropped after it; their charge refused, by the ask, by the cap and by
+/// an overflow; the verdict refused at every ask, by caps too small and
+/// failing on I/O after the counts are made. An error of an expected type
+/// holds at most `E` past the credit - what `io::Error` adds around its
+/// payload, measured once in this build, and the largest payload's type -
+/// whatever its text; once dropped, the heap is back where the watch began.
+#[test]
+fn the_counts_live_within_their_credit_and_leave_none() {
+    if std::env::var_os(FLOOR_WATCH_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::copy::floor_tests::the_counts_live_within_their_credit_and_leave_none", "--exact", "--nocapture", "--test-threads=1"])
+            .env(FLOOR_WATCH_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("FLOOR-WATCH ")).collect();
+        for phase in ["made", "held", "refused", "refused-by-cap", "overflow", "io-error"] {
+            assert_eq!(lines.iter().filter(|l| l.contains(&format!(" phase={phase} "))).count(), 1, "{phase}: {stdout}");
+        }
+        assert!(lines.iter().filter(|l| l.contains(" phase=verdict-refused ")).count() > 10, "{stdout}");
+        assert!(lines.iter().any(|l| l.contains(" phase=verdict-by-cap ")), "no cap refused the verdict: {stdout}");
+        let field = |l: &str, k: &str| -> i64 { l.split(&format!(" {k}=")).nth(1).unwrap().split(' ').next().unwrap().trim().parse().unwrap() };
+        let e = stdout.lines().find_map(|l| l.split("FLOOR-E ").nth(1)).expect("no E").trim().parse::<i64>().unwrap();
+        for l in &lines {
+            // The heap where the watch began or below: what was made before
+            // it and freed during it is not the phase's.
+            assert!(l.contains(" ok=true ") && l.contains(" after=0 ") && field(l, "heap") <= 0, "{l}");
+            let cap = if l.contains(" phase=made ") || l.contains(" phase=held ") { 0 } else { e };
+            assert!(field(l, "deficit") <= cap, "past the credit and E = {cap}: {l}");
+        }
+        return;
+    }
+    use crate::convert::classify::{FloorCounts, Unverified};
+    use crate::counting_allocator::{ProcessWatch, process_live_bytes};
+    // What `io::Error` adds around a payload, measured once on each type
+    // these paths return: the same box whatever the payload.
+    let wrap = |make: &dyn Fn() -> std::io::Error, size: usize| -> u64 {
+        let before = process_live_bytes();
+        let e = make();
+        let wrap = (process_live_bytes() - before) as u64 - size as u64;
+        drop(e);
+        wrap
+    };
+    let refusal = wrap(&|| std::io::Error::other(Refusal::Overflow { what: "".into() }), std::mem::size_of::<Refusal>());
+    let unverified = wrap(
+        &|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, Unverified { shard: 0, source: std::io::Error::from_raw_os_error(13) }),
+        std::mem::size_of::<Unverified>(),
+    );
+    assert_eq!(refusal, unverified, "the wrapper depends on its payload");
+    let e_cap = refusal + std::mem::size_of::<Refusal>().max(std::mem::size_of::<Unverified>()) as u64;
+    println!("FLOOR-E {e_cap}");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let names = long_names();
+    let map: std::collections::BTreeMap<&str, u128> = names.iter().map(|n| (n.as_str(), 0u128)).collect();
+    // The counts alone, on a budget holding nothing else: their buffers'
+    // credit, exactly, is all there is.
+    let budget = Budget::new(1 << 30).unwrap();
+    let governor = budget.governor();
+    let (ok, heap, seen) = crate::convert::unrecorded(|| {
+        let watch = ProcessWatch::arm(&governor);
+        let counts = FloorCounts::new(&map, WIDE, PrefixedKeys::Anonymous, &budget).unwrap();
+        let ok = budget.reserved() == held_by(&counts) && counts.tables.len() == WIDE && counts.rows.len() == NAMES;
+        drop(counts);
+        let seen = watch.finish();
+        (ok, process_live_bytes() - seen.unwatched, seen)
+    });
+    println!("FLOOR-WATCH phase=made ok={ok} deficit={} after={} heap={heap}", seen.deficit, budget.reserved());
+    // Their charge refused: by the ask, by a cap below it, by an overflow.
+    let least = {
+        let b = Budget::new(1 << 30).unwrap();
+        let c = FloorCounts::new(&map, WIDE, PrefixedKeys::Anonymous, &b).unwrap();
+        held_by(&c)
+    };
+    let refusals: [(&str, Box<dyn Fn() -> std::sync::Arc<Budget>>); 2] = [
+        ("refused", Box::new(|| {
+            let b = Budget::new(1 << 30).unwrap();
+            b.asks().refuse.store(0, std::sync::atomic::Ordering::Release);
+            b
+        })),
+        ("refused-by-cap", Box::new(move || Budget::new(least - 1).unwrap())),
+    ];
+    // A phase's error, watched: whether it is the one expected, the heap past
+    // where the watch began once it is dropped, the watch.
+    let judged = |e: Option<std::io::Error>, want: &str, watch: ProcessWatch| -> (bool, isize, crate::counting_allocator::Watched) {
+        let seen = watch.finish();
+        let ok = e.as_ref().and_then(expected_error) == Some(want);
+        drop(e);
+        (ok, process_live_bytes() - seen.unwatched, seen)
+    };
+    for (phase, make) in &refusals {
+        let budget = make();
+        let governor = budget.governor();
+        let (ok, heap, seen) = crate::convert::unrecorded(|| {
+            let watch = ProcessWatch::arm(&governor);
+            let e = FloorCounts::new(&map, WIDE, PrefixedKeys::Anonymous, &budget).err();
+            judged(e, "refusal", watch)
+        });
+        println!("FLOOR-WATCH phase={phase} ok={ok} deficit={} after={} heap={heap}", seen.deficit, budget.reserved());
+    }
+    {
+        let budget = Budget::new(1 << 30).unwrap();
+        let governor = budget.governor();
+        let (ok, heap, seen) = crate::convert::unrecorded(|| {
+            let watch = ProcessWatch::arm(&governor);
+            let e = budget.charge_size("the floor's counts", None).map_err(std::io::Error::other).err();
+            let overflow = e.as_ref().is_some_and(|e| matches!(e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()), Some(Refusal::Overflow { .. })));
+            let (ok, heap, seen) = judged(e, "refusal", watch);
+            (ok && overflow, heap, seen)
+        });
+        println!("FLOOR-WATCH phase=overflow ok={ok} deficit={} after={} heap={heap}", seen.deficit, budget.reserved());
+    }
+    drop(map);
+    let src = tempfile::TempDir::new().unwrap();
+    rt.block_on(named_store(src.path()));
+    let locks = lock_source(src.path()).unwrap();
+    let read = |budget: &Budget, want: &str| -> (bool, isize, crate::counting_allocator::Watched) {
+        let governor = budget.governor();
+        let scratch = tempfile::TempDir::new().unwrap();
+        crate::convert::unrecorded(|| {
+            rt.block_on(async {
+                let watch = ProcessWatch::arm(&governor);
+                let e = read_counted(&locks, budget, scratch.path(), PrefixedKeys::Anonymous).await.err();
+                judged(e, want, watch)
+            })
+        })
+    };
+    // Every ask of the verdict and the read after it refused in turn; the
+    // ask of the counts' own charge found among them.
+    let asks = {
+        let roomy = Budget::new(1 << 30).unwrap();
+        let scratch = tempfile::TempDir::new().unwrap();
+        drop(rt.block_on(read_counted(&locks, &roomy, scratch.path(), PrefixedKeys::Anonymous)).unwrap().unwrap());
+        roomy.asks().seen.load(std::sync::atomic::Ordering::Acquire)
+    };
+    let mut counts_ask = None;
+    for k in 0..asks {
+        let budget = Budget::new(1 << 30).unwrap();
+        budget.asks().refuse.store(k, std::sync::atomic::Ordering::Release);
+        let scratch = tempfile::TempDir::new().unwrap();
+        let named = rt.block_on(read_counted(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous)).err().is_some_and(|e| {
+            matches!(e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()), Some(Refusal::Exceeds { what, .. }) if what == "the floor's counts")
+        });
+        if named {
+            counts_ask = Some(k);
+        }
+        let budget = Budget::new(1 << 30).unwrap();
+        budget.asks().refuse.store(k, std::sync::atomic::Ordering::Release);
+        let (ok, heap, seen) = read(&budget, "refusal");
+        println!("FLOOR-WATCH phase=verdict-refused ask={k} ok={ok} deficit={} after={} heap={heap}", seen.deficit, budget.reserved());
+    }
+    let counts_ask = counts_ask.expect("no ask was the counts' own");
+    // Caps too small for the whole run: refused by the governor itself.
+    for shift in 10..26 {
+        let probe = Budget::new(1 << shift).unwrap();
+        let scratch = tempfile::TempDir::new().unwrap();
+        if rt.block_on(read_counted(&locks, &probe, scratch.path(), PrefixedKeys::Anonymous)).is_err() {
+            let budget = Budget::new(1 << shift).unwrap();
+            let (ok, heap, seen) = read(&budget, "refusal");
+            println!("FLOOR-WATCH phase=verdict-by-cap cap={} ok={ok} deficit={} after={} heap={heap}", 1u64 << shift, seen.deficit, budget.reserved());
+        }
+    }
+    // The decided read: the counts held past its content, holding exactly
+    // their buffers' credit, then dropped, the credit going after them.
+    {
+        let budget = Budget::new(1 << 30).unwrap();
+        let governor = budget.governor();
+        let scratch = tempfile::TempDir::new().unwrap();
+        let (content, counts) = rt.block_on(read_counted(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous)).unwrap().unwrap();
+        let (ok, heap, seen) = crate::convert::unrecorded(|| {
+            let watch = ProcessWatch::arm(&governor);
+            drop(content);
+            let ok = budget.reserved() == held_by(&counts) && counts.rows.len() == NAMES && counts.floor().is_some();
+            drop(counts);
+            let seen = watch.finish();
+            (ok, process_live_bytes() - seen.unwatched, seen)
+        });
+        println!("FLOOR-WATCH phase=held ok={ok} deficit={} after={} heap={heap}", seen.deficit, budget.reserved());
+    }
+    // A value log that cannot be read: the verdict's own error for that
+    // shard, after the counts are made.
+    use std::os::unix::fs::PermissionsExt;
+    drop(locks);
+    let seg = src.path().join(format!("shard-{}", N - 1)).join(skeg_core::segment::segment_file_name(0));
+    assert!(seg.exists(), "no segment to spoil");
+    std::fs::set_permissions(&seg, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::File::open(&seg).is_err();
+    let locks = lock_source(src.path()).unwrap();
+    let budget = Budget::new(1 << 30).unwrap();
+    let governor = budget.governor();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let (ok, heap, seen) = crate::convert::unrecorded(|| {
+        rt.block_on(async {
+            let watch = ProcessWatch::arm(&governor);
+            let e = read_counted(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous).await.err();
+            let asked = budget.asks().seen.load(std::sync::atomic::Ordering::Acquire);
+            let specific = e.as_ref().is_some_and(|e| {
+                e.kind() == std::io::ErrorKind::PermissionDenied
+                    && e.get_ref().and_then(|i| i.downcast_ref::<Unverified>()).is_some_and(|u| u.shard == N - 1 && u.source.raw_os_error() == Some(13))
+            });
+            let (ok, heap, seen) = judged(e, "unverified", watch);
+            (ok && specific && asked > counts_ask, heap, seen)
+        })
+    });
+    std::fs::set_permissions(&seg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    println!("FLOOR-WATCH phase=io-error ok={} deficit={} after={} heap={heap}", ok && unreadable, seen.deficit, budget.reserved());
+}
+
+const WHOLE_READ_CHILD: &str = "SKEG_WHOLE_READ_CHILD";
+
+/// The decided read whole, every thread of a child of its own watched:
+/// within its credit at every allocation. Red: the materialised read holds
+/// about 0.97 MB outside it, whatever the indexes, until F4b/F5.
+#[test]
+#[ignore = "red until F4b/F5: the materialised whole read holds ~0.97 MB outside its credit (reports/f4a-processwatch-7e802e6)"]
+fn the_whole_read_lives_within_its_credit() {
+    if std::env::var_os(WHOLE_READ_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::copy::floor_tests::the_whole_read_lives_within_its_credit", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+            .env(WHOLE_READ_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("WHOLE-READ ")).collect();
+        assert_eq!(lines.len(), 1, "{stdout}");
+        assert!(lines[0].ends_with(" ok=true deficit=0 after=0"), "{}", lines[0]);
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let src = tempfile::TempDir::new().unwrap();
+    rt.block_on(named_store(src.path()));
+    let locks = lock_source(src.path()).unwrap();
+    let budget = Budget::new(1 << 30).unwrap();
+    let governor = budget.governor();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let (ok, seen) = crate::convert::unrecorded(|| {
+        rt.block_on(async {
+            let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+            let read = read_counted(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous).await;
+            let ok = matches!(read, Ok(Ok(_)));
+            drop(read);
+            (ok, watch.finish())
+        })
+    });
+    println!("WHOLE-READ ok={ok} deficit={} after={}", seen.deficit, budget.reserved());
+}

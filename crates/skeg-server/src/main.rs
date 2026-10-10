@@ -246,13 +246,9 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
     match &report.outcome {
         skeg_server::convert::Outcome::Incomplete(why) => {
             // A routed index can leave hundreds of thousands: the first ones
-            // say what kind, the count says how many.
-            const SHOWN: usize = 20;
-            for w in why.iter().take(SHOWN) {
-                eprintln!("not decided: {w}");
-            }
-            if why.len() > SHOWN {
-                eprintln!("... and {} more not decided", why.len() - SHOWN);
+            // say what kind, the counts say how many.
+            for line in why.summary(20) {
+                eprintln!("{line}");
             }
         }
         skeg_server::convert::Outcome::Verified(c) => {

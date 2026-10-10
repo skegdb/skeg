@@ -154,7 +154,7 @@ mod on {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     static OPEN: AtomicU64 = AtomicU64::new(0);
     static CONTENDED: AtomicU64 = AtomicU64::new(0);
-    // ponytail: one mutex for the process, a few pushes per request and
+    // One mutex for the process, a few pushes per request and
     // shard, contention counted; per-thread buffers if the overhead run
     // shows it.
     static BUF: Mutex<(Vec<Record>, u64)> = Mutex::new((Vec::new(), 0));

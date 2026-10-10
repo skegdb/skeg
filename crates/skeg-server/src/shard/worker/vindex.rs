@@ -814,6 +814,35 @@ pub(in crate::shard) async fn on_payload_loaded(cx: WorkerCx<'_>, name: String) 
     }
 }
 
+/// Test-only, like the request it answers: what one index holds, structure
+/// by structure, and the credit it holds for it.
+#[cfg(test)]
+pub(in crate::shard) async fn on_census(cx: WorkerCx<'_>, name: String) -> ShardResp {
+    let WorkerCx { vindexes, .. } = cx;
+    let entry = vindexes.read().get(&name).cloned();
+    match entry {
+        Some(entry) => ShardResp::Census(
+            entry
+                .with_read(|idx| {
+                    let mut out: Vec<(&'static str, u64, u64)> = match &idx.backend {
+                        crate::shard::VectorBackend::Disk(i) => {
+                            i.census().into_iter().map(|(n, l, c)| (n, l as u64, c as u64)).collect()
+                        }
+                        crate::shard::VectorBackend::Flat(_) => Vec::new(),
+                    };
+                    let held = |r: &Option<crate::memory::MemoryReservation>| r.as_ref().map_or(0, |r| r.bytes());
+                    out.push(("memory", held(&idx.memory), held(&idx.memory)));
+                    out.push(("payload_memory", held(&idx.payload_memory), held(&idx.payload_memory)));
+                    let resident = idx.backend.approx_ram_bytes();
+                    out.push(("resident_bytes", resident, resident));
+                    out
+                })
+                .await,
+        ),
+        None => ShardResp::Err(format!("missing index: {name}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{INFO_WALK_MAX_ENTRIES, disk_bytes};

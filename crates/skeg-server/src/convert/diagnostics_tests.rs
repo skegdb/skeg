@@ -252,3 +252,55 @@ fn the_report_holds_nothing_past_its_charge_at_any_instant() {
     let seen = watch.finish();
     println!("DIAGNOSTICS-WATCH deficit={} reserved={}", seen.deficit, b.reserved());
 }
+
+/// The outcome a run hands back keeps the examples, each kind's count and
+/// the total apart, at and past the examples' limit, over two kinds.
+#[test]
+fn the_outcome_keeps_examples_kinds_and_total_apart() {
+    for (unreached, orphans) in [(0u64, 1u64), (3, 2), (EXAMPLES as u64, 0), (EXAMPLES as u64 - 1, 2), (70, 3)] {
+        let b = roomy();
+        let mut d = Diagnostics::new(&b).unwrap();
+        record_n(&mut d, Undecided::RecordUnreached, unreached);
+        record_n(&mut d, Undecided::OrphanBlob, orphans);
+        let n = d.into_report().into_not_decided();
+        let total = unreached + orphans;
+        assert_eq!(n.total, total, "{unreached}+{orphans}");
+        assert_eq!(n.examples.len() as u64, total.min(EXAMPLES as u64), "{unreached}+{orphans}");
+        assert!(n.examples.iter().all(|e| e.starts_with("occurrence ")), "a summary line among the examples: {n:?}");
+        let kinds: Vec<_> = [(Undecided::OrphanBlob, orphans), (Undecided::RecordUnreached, unreached)]
+            .into_iter()
+            .filter(|(_, c)| *c > 0)
+            .map(|(k, c)| (k.name(), c))
+            .collect();
+        assert_eq!(n.kinds, kinds, "{unreached}+{orphans}");
+    }
+}
+
+/// What a terminal shows: at most twenty examples, the omitted number
+/// against the total - not against the examples kept - and each kind.
+#[test]
+fn the_terminal_shows_twenty_examples_and_how_many_more() {
+    for total in [1u64, 19, 20, 21, EXAMPLES as u64, EXAMPLES as u64 + 1, 1000] {
+        let b = roomy();
+        let mut d = Diagnostics::new(&b).unwrap();
+        record_n(&mut d, Undecided::RecordUnreached, total - 1);
+        record_n(&mut d, Undecided::ClearedBlobHeld, 1);
+        let lines = d.into_report().into_not_decided().summary(20);
+        let shown = total.min(20);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("not decided: ")).count() as u64, shown, "{total}: {lines:?}");
+        let more: Vec<_> = lines.iter().filter(|l| l.contains(" more not decided")).collect();
+        if total > shown {
+            assert_eq!(more, [&format!("... and {} more not decided", total - shown)], "{total}");
+        } else {
+            assert!(more.is_empty(), "{total}: {lines:?}");
+        }
+        let kinds: Vec<_> = lines.iter().filter(|l| !l.starts_with("not decided: ") && !l.starts_with("... and ")).cloned().collect();
+        let mut want = vec![format!("{}: {}", Undecided::RecordUnreached.name(), total - 1), format!("{}: 1", Undecided::ClearedBlobHeld.name())];
+        want.retain(|l| !l.ends_with(": 0"));
+        assert_eq!(kinds, want, "{total}");
+    }
+    let listed = crate::convert::NotDecided::listed(vec!["a".into(), "b".into()]);
+    assert_eq!(listed.total, 2);
+    assert_eq!(listed.summary(20), ["not decided: a", "not decided: b"]);
+    assert_eq!(listed.summary(1), ["not decided: a", "... and 1 more not decided"]);
+}

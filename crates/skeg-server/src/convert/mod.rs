@@ -388,7 +388,7 @@ pub use declare::{CheckedFile, DeclareError, DeclareOutcome, DeclareReached, dec
 pub use destination::{Destination, DestinationError, Reached, check_destination, create_destination};
 pub use digest::{Change, SourceDigest, differences};
 pub use budget::DEFAULT_BUDGET;
-pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, Outcome, Phase, Report, SourceCheck, run, run_with, run_with_writer};
+pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, NotDecided, Outcome, Phase, Report, SourceCheck, run, run_with, run_with_writer};
 
 /// A converted destination of eight shards preallocates its segments
 /// (~4 GiB): the tests that make one take turns, so a test machine's disk

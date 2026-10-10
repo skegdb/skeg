@@ -147,7 +147,8 @@ pub(super) fn run_shard(
     workers: usize,
     mmap_tier: bool,
     mmap_graph: bool,
-    #[cfg(test)] snapshot_tick: Arc<crate::shard::SnapshotProbe>,
+    #[cfg(test)] snapshot_tick: Arc<crate::shard::LoopProbe>,
+    #[cfg(test)] compaction_tick: Arc<crate::shard::LoopProbe>,
     quota: Arc<crate::quota::TenantVectorQuota>,
     memory: Arc<crate::memory::MemoryGovernor>,
     disk_counter: skeg_core::SharedTenantDisk,
@@ -370,31 +371,54 @@ pub(super) fn run_shard(
                 // the shard accepts writes; a serve-mode shard skips both.
                 if !read_only {
                     // Background compaction: reclaim dead space on this shard.
-                    // Telemetry tick each time a compaction run starts.
-                    let cvlog = vlog.clone();
-                    let mut stop = background_stop_rx.clone();
-                    background.spawn_local(async move {
-                        loop {
-                            tokio::select! {
-                                _ = tokio::time::sleep(COMPACTION_INTERVAL) => {}
-                                changed = stop.changed() => {
-                                    let _ = changed;
-                                    break;
+                    // Telemetry tick each time a compaction run starts. Not
+                    // while converting: what it reads and rewrites is not the
+                    // conversion's to charge, and the store is not served
+                    // until the conversion is done.
+                    if !converting {
+                        let cvlog = vlog.clone();
+                        let mut stop = background_stop_rx.clone();
+                        #[cfg(test)]
+                        let compaction_tick = compaction_tick.clone();
+                        #[cfg(test)]
+                        compaction_tick.loops.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        background.spawn_local(async move {
+                            loop {
+                                #[cfg(test)]
+                                tokio::select! {
+                                    _ = tokio::time::sleep(COMPACTION_INTERVAL) => {}
+                                    _ = compaction_tick.tick.notified() => {}
+                                    changed = stop.changed() => {
+                                        let _ = changed;
+                                        break;
+                                    }
                                 }
+                                #[cfg(not(test))]
+                                tokio::select! {
+                                    _ = tokio::time::sleep(COMPACTION_INTERVAL) => {}
+                                    changed = stop.changed() => {
+                                        let _ = changed;
+                                        break;
+                                    }
+                                }
+                                match cvlog.maybe_compact().await {
+                                    Ok(Some(_seg_id)) => {
+                                        #[cfg(test)]
+                                        compaction_tick.worked.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                        skeg_telemetry::tick_counter(
+                                            skeg_telemetry::Counter::CompactionRunsTotal,
+                                        );
+                                    }
+                                    Ok(None) => { /* nothing to compact this tick */ }
+                                    Err(e) => {
+                                        error!("shard {shard_id}: compaction failed: {e}");
+                                    }
+                                }
+                                #[cfg(test)]
+                                compaction_tick.passes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                             }
-                            match cvlog.maybe_compact().await {
-                                Ok(Some(_seg_id)) => {
-                                    skeg_telemetry::tick_counter(
-                                        skeg_telemetry::Counter::CompactionRunsTotal,
-                                    );
-                                }
-                                Ok(None) => { /* nothing to compact this tick */ }
-                                Err(e) => {
-                                    error!("shard {shard_id}: compaction failed: {e}");
-                                }
-                            }
-                        }
-                    });
+                        });
+                    }
 
                     // Background snapshot: keep restart recovery fast. Not
                     // while converting, as at the open.
@@ -531,6 +555,8 @@ pub(super) fn run_shard(
                                 held_index(&req)
                             );
                         }
+                        #[cfg(any(test, feature = "failpoints"))]
+                        let released_key = credit.is_some().then(|| held_index(&req).to_owned());
                         let resp = process(
                             crate::shard::worker::WorkerCx {
                                 vlog: &vlog,
@@ -552,6 +578,13 @@ pub(super) fn run_shard(
                         )
                         .await;
                         drop(credit);
+                        #[cfg(any(test, feature = "failpoints"))]
+                        if let Some(key) = released_key {
+                            crate::gate_at!(
+                                crate::failpoint::PlacementFailpoint::ConvertedWriteReleased,
+                                &key
+                            );
+                        }
                         // VSearch is recorded once by the scatter in `vsearch`,
                         // not once per shard: it is the only op that fans out to
                         // every worker, so a per-shard tick multiplies the count
@@ -701,6 +734,8 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         ShardReq::PayloadLoaded { .. } => None,
         #[cfg(test)]
         ShardReq::FlushNow { .. } => None,
+        #[cfg(test)]
+        ShardReq::Census { .. } => None,
         ShardReq::Get(..) | ShardReq::MgetBatch(..) | ShardReq::MgetBounded(..) => Some(Op::Get),
         // The size probe is not an operation a client asked for: it is the
         // first half of the `MgetBounded` that follows it, and counting both
@@ -803,6 +838,8 @@ async fn process(
         ShardReq::PayloadLoaded { name } => {
             crate::shard::worker::vindex::on_payload_loaded(cx, name).await
         }
+        #[cfg(test)]
+        ShardReq::Census { name } => crate::shard::worker::vindex::on_census(cx, name).await,
         ShardReq::WantsIvf { name } => crate::shard::worker::vindex::on_wants_ivf(cx, name).await,
         ShardReq::VindexCheck { name } => {
             crate::shard::worker::vindex::on_vindex_check(cx, name).await

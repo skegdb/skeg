@@ -29,7 +29,7 @@ async fn a_0_8_write_into_a_legacy_index_leaves_the_conversion_incomplete() {
     let d = unpack();
     let Converted::Incomplete(why) = convert_variant(d.path(), "M-c").await else { panic!("verified") };
     assert!(
-        why.iter().any(|w| w.contains("legacy") && w.contains("generation zero")),
+        why.examples.iter().any(|w| w.contains("legacy") && w.contains("generation zero")),
         "{why:?}"
     );
 }
@@ -39,7 +39,7 @@ async fn a_legacy_index_rewritten_by_0_8_leaves_the_conversion_incomplete() {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     let d = unpack();
     let Converted::Incomplete(why) = convert_variant(d.path(), "M-d").await else { panic!("verified") };
-    assert!(why.iter().any(|w| w.contains("legacy") && w.contains("current layout")), "{why:?}");
+    assert!(why.examples.iter().any(|w| w.contains("legacy") && w.contains("current layout")), "{why:?}");
 }
 
 /// The independent reader on the current index 0.8-pre wrote (M-ab,
@@ -186,7 +186,7 @@ async fn a_payload_the_log_declares_and_no_blob_holds_leaves_the_conversion_inco
         vlog.flush().await.unwrap();
     }
     let Converted::Incomplete(why) = convert_variant(d.path(), "M-ab").await else { panic!("verified") };
-    assert!(why.iter().any(|w| w.contains("row 8 of fresh") && w.contains("declares")), "{why:?}");
+    assert!(why.examples.iter().any(|w| w.contains("row 8 of fresh") && w.contains("declares")), "{why:?}");
 }
 
 /// An index registered on some shards and on one neither registered nor
@@ -212,7 +212,7 @@ async fn an_index_missing_from_one_shard_leaves_the_conversion_incomplete() {
     std::fs::write(&file, b).unwrap();
     std::fs::remove_dir_all(shard3.join("vindex-fresh")).unwrap();
     let Converted::Incomplete(why) = convert_variant(d.path(), "M-ab").await else { panic!("verified") };
-    assert!(why.iter().any(|w| w.contains("fresh") && w.contains("shard-3") && w.contains("7 of 8")), "{why:?}");
+    assert!(why.examples.iter().any(|w| w.contains("fresh") && w.contains("shard-3") && w.contains("7 of 8")), "{why:?}");
 }
 
 /// A catalogue operation the source left unfinished: the engine resolves it
@@ -223,5 +223,5 @@ async fn an_unfinished_catalogue_operation_leaves_the_conversion_incomplete() {
     let d = unpack();
     crate::catalog_intent::record(&d.path().join("M-ab").join("data"), crate::catalog_intent::Op::Create, "other").unwrap();
     let Converted::Incomplete(why) = convert_variant(d.path(), "M-ab").await else { panic!("verified") };
-    assert!(why.iter().any(|w| w.contains("create") && w.contains("other") && w.contains("unfinished")), "{why:?}");
+    assert!(why.examples.iter().any(|w| w.contains("create") && w.contains("other") && w.contains("unfinished")), "{why:?}");
 }

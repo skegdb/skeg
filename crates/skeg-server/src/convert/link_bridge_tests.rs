@@ -41,7 +41,7 @@ fn link_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
     let mut diagnostics = Diagnostics::new(&budget).unwrap();
     HANDED.with(|h| *h.borrow_mut() = Some(Vec::new()));
     HAND_ONLY.store(true, std::sync::atomic::Ordering::Release);
-    let decided = rt.block_on(decide(&locks, &plan, &budget, scratch.path(), &mut diagnostics));
+    let decided = rt.block_on(decide(&locks, &plan, &budget, scratch.path(), PrefixedKeys::Undeclared, &mut diagnostics));
     HAND_ONLY.store(false, std::sync::atomic::Ordering::Release);
     let handed = HANDED.with(|h| h.borrow_mut().take()).unwrap();
     crate::convert::classify::SMALL_SORTS.store(false, std::sync::atomic::Ordering::Release);

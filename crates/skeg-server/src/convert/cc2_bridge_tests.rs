@@ -1,11 +1,14 @@
-//! The CC2 bridge's way in: one row of a current index on a store of two
-//! shards - placed on its shard or another, live, cleared or deleted at
-//! its version - and at most one blob of it, under the owner or another,
-//! of the index's generation or another, holding bytes or none. Each case
-//! is written to disk as a store holds it and read by the product's own
-//! `read_source`; one line per case of the kinds left undecided, then the
-//! count. Run by skeg-verification's `check_cc2_bridge.py`, which judges it
-//! against the composition model's independent classifier.
+//! The CC2 bridge's way in: one row of a current index on a store of the
+//! case's shards - placed on its shard or another, live, cleared or deleted
+//! at its version - at most one blob of it, under the owner or another, of
+//! the index's generation or another, holding bytes or none, and the case's
+//! records, each on the shard its key routes to or another. Each case is
+//! written to disk as a store holds it, decided by the product's verdict
+//! alone under the case's declaration - its outcome, kinds and floor counts
+//! - and read by its own `read_source`; one line per case, then the count.
+//! Run by skeg-verification's `check_cc2_bridge.py`, which judges it
+//! against the composition model's independent classifier and an oracle of
+//! the counts written from the formats.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,7 +21,6 @@ use crate::convert::test_store;
 use crate::convert::source072::plan::replay_bridge_tests::{NAME, write_case};
 
 const CASES: &str = "SKEG_CC2_BRIDGE_CASES";
-const SHARDS: usize = 2;
 const ID: u64 = 1;
 const VERSION: u64 = 2;
 
@@ -27,12 +29,13 @@ fn flag(case: &Value, k: &str) -> bool {
 }
 
 /// The case's store under `root`: every shard the index at `generation`,
-/// the row's record in the log of the shard it is placed on, and the blob
-/// on the row's own shard.
+/// the row's record in the log of the shard it is placed on, the blob on
+/// the row's own shard, each record where it is placed.
 async fn write_store(root: &Path, case: &Value) {
+    let shards = case["shards"].as_u64().unwrap() as usize;
     let generation = case["generation"].as_u64().unwrap();
-    let own = shard_for(&ID.to_le_bytes(), SHARDS);
-    let placed = if flag(case, "wrong") { (own + 1) % SHARDS } else { own };
+    let own = shard_for(&ID.to_le_bytes(), shards);
+    let placed = if flag(case, "wrong") { (own + 1) % shards } else { own };
     let record = match case["ref"].as_str().unwrap() {
         "delete" => json!(["delete", ID, VERSION]),
         "cleared" => json!(["insert", ID, VERSION, "cleared", 7]),
@@ -40,20 +43,80 @@ async fn write_store(root: &Path, case: &Value) {
         other => panic!("a reference not understood: {other}"),
     };
     std::fs::create_dir_all(root).unwrap();
-    for s in 0..SHARDS {
+    for s in 0..shards {
         let wal = if s == placed { vec![record.clone()] } else { Vec::new() };
         let one = tempfile::TempDir::new().unwrap();
         write_case(one.path(), &json!({ "generation": generation, "layers": [[]], "wal": wal }));
         std::fs::rename(one.path().join("shard-0"), root.join(format!("shard-{s}"))).unwrap();
     }
-    test_store::ensure_logs(root, SHARDS).await;
+    // Every shard's log, in segments small enough to scan quickly.
+    for s in 0..shards {
+        test_store::put_within(root, s, &[], 1 << 20).await;
+    }
+    let mut puts = vec![Vec::new(); shards];
+    for r in case["records"].as_array().unwrap() {
+        let hex = r["hex"].as_str().unwrap();
+        let key: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let at = shard_for(&key, shards);
+        let at = match r["placed"].as_str().unwrap() {
+            "own" => at,
+            "other" => (at + 1) % shards,
+            other => panic!("a placing not understood: {other}"),
+        };
+        puts[at].push((key, b"v".to_vec()));
+    }
     if flag(case, "blob") {
         let tenant: u128 = if flag(case, "foreign") { 9 } else { 0 };
         let blob_generation = case["blob_generation"].as_u64().unwrap();
         let key = crate::shard::payload_blob_key(tenant, crate::shard::IndexGeneration::new(u128::from(blob_generation)), NAME, ID, VERSION);
         let bytes = if flag(case, "empty") { Vec::new() } else { b"p".to_vec() };
-        test_store::put(root, own, &[(key, bytes)]).await;
+        puts[own].push((key, bytes));
     }
+    for (s, records) in puts.iter().enumerate() {
+        if !records.is_empty() {
+            test_store::put_within(root, s, records, 1 << 20).await;
+        }
+    }
+}
+
+fn kinds_of(report: &crate::convert::diagnostics::Report) -> BTreeMap<String, u64> {
+    Undecided::ALL.iter().filter(|k| report.count(**k) > 0).map(|k| (format!("{k:?}"), report.count(*k))).collect()
+}
+
+/// The verdict alone under the case's declaration: its outcome and kinds,
+/// and the counts it made, decided whole or not.
+fn verdict_of(rt: &tokio::runtime::Runtime, locks: &crate::convert::SourceLocks, case: &Value) -> Value {
+    let prefixed = match case["prefixed"].as_str().unwrap() {
+        "tenant" => PrefixedKeys::Tenant,
+        "anonymous" => PrefixedKeys::Anonymous,
+        "undeclared" => PrefixedKeys::Undeclared,
+        other => panic!("a declaration not understood: {other}"),
+    };
+    let budget = Budget::new(1 << 30).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let seen = match rt.block_on(verdict(locks, &budget, scratch.path(), prefixed)) {
+        Ok((counts, report)) => {
+            let counts = counts.map(|c| {
+                let floor = c.floor().map(|(f, _)| {
+                    json!({ "shards": f.shards, "value_cache_per_shard": f.value_cache_per_shard,
+                            "segments": f.segments, "row_cache_per_segment": f.row_cache_per_segment })
+                });
+                json!({
+                    "tables": c.tables.iter().map(|t| json!([t.keys, t.key_bytes])).collect::<Vec<_>>(),
+                    "rows": c.rows.iter().map(|(n, r)| json!([n, r])).collect::<Vec<_>>(),
+                    "undeclared": c.undeclared,
+                    "floor": floor,
+                })
+            });
+            match report {
+                None => json!({ "outcome": "WHOLE", "kinds": {}, "counts": counts }),
+                Some(r) => json!({ "outcome": "INCOMPLETE", "kinds": kinds_of(&r), "counts": counts }),
+            }
+        }
+        Err(e) => json!({ "outcome": "ERROR", "kinds": {}, "counts": null, "error": e.to_string() }),
+    };
+    assert_eq!(budget.reserved(), 0, "the verdict kept credit");
+    seen
 }
 
 fn cc2_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
@@ -61,19 +124,16 @@ fn cc2_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
     let root = d.path().join("data");
     rt.block_on(write_store(&root, case));
     let locks = crate::convert::lock_source(&root).unwrap();
+    let verdict = verdict_of(rt, &locks, case);
     let budget = Budget::new(1 << 30).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     // An error is an outcome too: the read refusing to decide, said as such.
     let (outcome, kinds, error) = match rt.block_on(read_source(&locks, &budget, scratch.path())) {
         Ok(Ok(_)) => ("WHOLE", BTreeMap::new(), None),
-        Ok(Err(report)) => {
-            let kinds: BTreeMap<String, u64> =
-                Undecided::ALL.iter().filter(|k| report.count(**k) > 0).map(|k| (format!("{k:?}"), report.count(*k))).collect();
-            ("INCOMPLETE", kinds, None)
-        }
+        Ok(Err(report)) => ("INCOMPLETE", kinds_of(&report), None),
         Err(e) => ("ERROR", BTreeMap::new(), Some(e.to_string())),
     };
-    json!({ "name": case["name"], "outcome": outcome, "kinds": kinds, "error": error, "credit_after": budget.reserved() })
+    json!({ "name": case["name"], "outcome": outcome, "kinds": kinds, "error": error, "credit_after": budget.reserved(), "verdict": verdict })
 }
 
 /// Every case of the file `SKEG_CC2_BRIDGE_CASES` names, read in order, one

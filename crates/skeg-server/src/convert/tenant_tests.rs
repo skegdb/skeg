@@ -117,7 +117,7 @@ async fn a_blob_whose_tenant_is_not_its_indexs_leaves_the_conversion_incomplete(
     store(src.path(), &[(shard_for(&3u64.to_le_bytes(), N), k, b"crossed".to_vec())]).await;
     match convert_at(src.path(), &out.path().join("c")).await {
         Converted::Incomplete(why) => {
-            assert!(why.iter().any(|w| w.contains("row 3") && w.contains("tenant")), "{why:?}");
+            assert!(why.examples.iter().any(|w| w.contains("row 3") && w.contains("tenant")), "{why:?}");
         }
         Converted::Verified(_) => panic!("verified"),
         Converted::OutOfBudget(r) => panic!("{r}"),
@@ -133,7 +133,7 @@ async fn a_scoped_name_that_names_no_tenant_leaves_the_conversion_incomplete() {
     test_store::ensure_logs(src.path(), N).await;
     match convert_at(src.path(), &out.path().join("c")).await {
         Converted::Incomplete(why) => {
-            assert!(why.iter().any(|w| w.contains("nothex::docs") && w.contains("names no tenant")), "{why:?}");
+            assert!(why.examples.iter().any(|w| w.contains("nothex::docs") && w.contains("names no tenant")), "{why:?}");
         }
         Converted::Verified(_) => panic!("verified"),
         Converted::OutOfBudget(r) => panic!("{r}"),
@@ -210,7 +210,7 @@ async fn a_scoped_prefix_that_is_not_ascii_leaves_the_conversion_incomplete() {
     test_store::ensure_logs(src.path(), N).await;
     match convert_at(src.path(), &out.path().join("c")).await {
         Converted::Incomplete(why) => {
-            assert!(why.iter().any(|w| w.contains(&name) && w.contains("names no tenant")), "{why:?}");
+            assert!(why.examples.iter().any(|w| w.contains(&name) && w.contains("names no tenant")), "{why:?}");
         }
         Converted::Verified(_) => panic!("verified"),
         Converted::OutOfBudget(r) => panic!("{r}"),
@@ -230,7 +230,7 @@ async fn a_scoped_prefix_in_uppercase_leaves_the_conversion_incomplete() {
     test_store::ensure_logs(src.path(), N).await;
     match convert_at(src.path(), &out.path().join("c")).await {
         Converted::Incomplete(why) => {
-            assert!(why.iter().any(|w| w.contains(&name) && w.contains("names no tenant")), "{why:?}");
+            assert!(why.examples.iter().any(|w| w.contains(&name) && w.contains("names no tenant")), "{why:?}");
         }
         Converted::Verified(_) => panic!("verified"),
         Converted::OutOfBudget(r) => panic!("{r}"),

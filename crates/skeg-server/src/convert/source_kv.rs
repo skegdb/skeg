@@ -50,8 +50,8 @@ use super::source072::stream::StreamError;
 
 /// What measuring a shard holds before its scan's window: the shard's
 /// directory, path and lock handle.
-// ponytail: an allowance, measured at 256 bytes; the allocator check over
-// the open fails if it is outgrown.
+// An allowance; the allocator check over the open fails if it is
+// outgrown.
 pub(crate) const MEASURING_FIXED: u64 = 4 << 10;
 
 /// What an open of `bound` leaves held - the key index and the store's own
@@ -107,7 +107,7 @@ impl SourceKv {
         };
         let (index, opening) = match open_bytes(&bound) {
             Some(b) => b,
-            None => return Err(StreamError::Refused(super::budget::Refusal::Overflow { what: "a source shard's key index".to_owned() })),
+            None => return Err(StreamError::Refused(super::budget::Refusal::Overflow { what: "a source shard's key index".into() })),
         };
         let mut charge = budget.charge("a source shard's key index and its recovery", opening).map_err(StreamError::Refused)?;
         drop(measuring);
@@ -121,6 +121,12 @@ impl SourceKv {
     /// them is made.
     pub(crate) fn for_each_key(&self, f: impl FnMut(&[u8])) {
         self.vlog.for_each_key(f);
+    }
+
+    /// The size of the record at `key`, its value within it; `None` when the
+    /// shard holds no such key.
+    pub(crate) fn record_size(&self, key: &[u8]) -> Option<u32> {
+        self.vlog.record_size(key)
     }
 
     /// The value at `key`, with the credit that covers it; `None` when the

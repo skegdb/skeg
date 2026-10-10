@@ -8,6 +8,7 @@
 
 use std::fmt;
 
+use super::NotDecided;
 use super::budget::{Budget, Charge, Refusal};
 
 /// Examples kept, over every kind together.
@@ -215,7 +216,7 @@ impl Diagnostics {
     /// # Errors
     /// A count that would pass `u64::MAX`; nothing is changed then.
     pub(crate) fn record(&mut self, kind: Undecided, render: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result) -> Result<(), Refusal> {
-        let overflow = || Refusal::Overflow { what: "a count of undecided records".to_owned() };
+        let overflow = || Refusal::Overflow { what: "a count of undecided records".into() };
         let count = self.counts[kind as usize].checked_add(1).ok_or_else(overflow)?;
         let total = self.total.checked_add(1).ok_or_else(overflow)?;
         self.counts[kind as usize] = count;
@@ -299,12 +300,15 @@ impl Report {
         &self.lines[..self.shown]
     }
 
-    /// The lines, out of the report and its charge: the outcome a run
-    /// hands back as it ends, never kept inside one.
-    pub(crate) fn into_lines(self) -> Vec<String> {
-        let Self { lines, _charge, .. } = self;
+    /// The examples, each kind's count and the total, out of the report and
+    /// its charge: the outcome a run hands back as it ends, never kept
+    /// inside one.
+    pub(crate) fn into_not_decided(self) -> NotDecided {
+        let Self { mut lines, shown, counts, total, _charge } = self;
         drop(_charge);
-        lines
+        lines.truncate(shown);
+        let kinds = Undecided::ALL.iter().filter(|k| counts[**k as usize] > 0).map(|k| (k.name(), counts[*k as usize])).collect();
+        NotDecided { examples: lines, kinds, total }
     }
 
     pub(crate) fn total(&self) -> u64 {

@@ -16,11 +16,15 @@ use crate::memory::{Headroom, MemoryGovernor, MemoryRejected, MemoryReservation,
 /// The budget when the operator gives none.
 pub const DEFAULT_BUDGET: u64 = 1 << 30;
 
+/// What a refusal names: a charge's literal, which allocates nothing, or a
+/// text made for the refusal.
+pub type What = std::borrow::Cow<'static, str>;
+
 /// Why a conversion did not take memory it asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    Exceeds { what: String, requested: u64, reserved: u64, cap: u64 },
-    Overflow { what: String },
+    Exceeds { what: What, requested: u64, reserved: u64, cap: u64 },
+    Overflow { what: What },
 }
 
 impl std::fmt::Display for Refusal {
@@ -67,10 +71,10 @@ pub(crate) struct Asks {
 
 #[cfg(test)]
 impl Asks {
-    fn refused(&self, what: &str, requested: u64, reserved: u64, cap: u64) -> Result<(), Refusal> {
+    fn refused(&self, what: &'static str, requested: u64, reserved: u64, cap: u64) -> Result<(), Refusal> {
         use std::sync::atomic::Ordering;
         if self.seen.fetch_add(1, Ordering::AcqRel) == self.refuse.load(Ordering::Acquire) {
-            return Err(Refusal::Exceeds { what: what.to_owned(), requested, reserved, cap });
+            return Err(Refusal::Exceeds { what: what.into(), requested, reserved, cap });
         }
         Ok(())
     }
@@ -87,12 +91,12 @@ pub struct Charge {
     asks: Arc<Asks>,
 }
 
-fn refusal(what: &str, cap: u64, rejected: MemoryRejected) -> Refusal {
+fn refusal(what: &'static str, cap: u64, rejected: MemoryRejected) -> Refusal {
     match rejected {
         MemoryRejected::NoHeadroom { reserved, requested, .. } => {
-            Refusal::Exceeds { what: what.to_owned(), requested, reserved, cap }
+            Refusal::Exceeds { what: what.into(), requested, reserved, cap }
         }
-        MemoryRejected::ArithmeticOverflow { .. } | MemoryRejected::Unknown => Refusal::Overflow { what: what.to_owned() },
+        MemoryRejected::ArithmeticOverflow { .. } | MemoryRejected::Unknown => Refusal::Overflow { what: what.into() },
     }
 }
 
@@ -158,7 +162,7 @@ impl Budget {
     pub fn charge_size(&self, what: &'static str, bytes: Option<u64>) -> Result<Charge, Refusal> {
         match bytes {
             Some(bytes) => self.charge(what, bytes),
-            None => Err(Refusal::Overflow { what: what.to_owned() }),
+            None => Err(Refusal::Overflow { what: what.into() }),
         }
     }
 }
@@ -250,7 +254,7 @@ pub fn key_index_bytes(keys: u64, key_bytes: u64) -> Option<u64> {
 
 /// What the engine opened for a conversion holds outside its own promises,
 /// besides the key index of each shard.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Floor {
     pub shards: u64,
     pub value_cache_per_shard: u64,
@@ -263,6 +267,29 @@ pub struct Floor {
 pub struct KeyTable {
     pub keys: u64,
     pub key_bytes: u64,
+}
+
+impl KeyTable {
+    /// One key of `len` bytes more; `None`, the table unchanged, past a u64.
+    pub fn add(&mut self, len: u64) -> Option<()> {
+        let keys = self.keys.checked_add(1)?;
+        let key_bytes = self.key_bytes.checked_add(len)?;
+        *self = Self { keys, key_bytes };
+        Some(())
+    }
+}
+
+/// The segments a destination of `shards` shards can make for indexes of
+/// these rows: per index, two on each shard and a run per full flush of its
+/// rows. `None` past a u64.
+#[must_use]
+pub fn segments(shards: u64, rows: impl IntoIterator<Item = u64>) -> Option<u64> {
+    let flush = crate::shard::FLUSH_ROWS as u64;
+    let mut segments = 0u64;
+    for r in rows {
+        segments = segments.checked_add(shards.checked_mul(2)?.checked_add(r / flush)?)?;
+    }
+    Some(segments)
 }
 
 #[must_use]

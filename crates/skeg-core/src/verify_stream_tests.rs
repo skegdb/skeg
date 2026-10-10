@@ -314,7 +314,7 @@ async fn a_snapshot_that_cannot_be_opened_is_an_error_not_an_absence() {
     let p = crate::snapshot::snapshot_path(d.path());
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::File::open(&p).is_ok() {
-        return; // ponytail: run as root, permissions prove nothing.
+        return; // Run as root, permissions prove nothing.
     }
     let by_path = verify_store_within(crate::vlog::Root::Path(d.path()), &mut |_| ControlFlow::Continue(()), &mut InMemory::default());
     let held = skeg_platform::Dir::open(d.path()).unwrap();

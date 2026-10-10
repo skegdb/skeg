@@ -174,7 +174,7 @@ fn measure(cap: u64, build: impl FnOnce(&Path)) {
     let heap_peak = u64::try_from(process_peak_bytes() - before).expect("a peak below what was held before is not a measure");
     let outcome = match &report.outcome {
         super::Outcome::Verified(_) => "verified".to_owned(),
-        super::Outcome::Incomplete(why) => format!("incomplete:{}", why.len()),
+        super::Outcome::Incomplete(why) => format!("incomplete:{}", why.total),
         super::Outcome::Failed => format!("failed:{}", report.stopped.1.replace(' ', "_")),
         super::Outcome::OutOfBudget(r) => format!("resources:{}", r.to_string().replace(' ', "_")),
     };

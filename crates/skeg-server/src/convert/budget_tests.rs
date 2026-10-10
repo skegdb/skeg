@@ -22,7 +22,7 @@ fn a_charge_past_the_cap_is_refused_with_its_numbers_and_takes_nothing() {
     let refused = b.charge("vectors.bin of shard-3", 4 * MIB).unwrap_err();
     assert_eq!(
         refused,
-        Refusal::Exceeds { what: "vectors.bin of shard-3".to_owned(), requested: 4 * MIB, reserved: 7 * MIB, cap: 10 * MIB }
+        Refusal::Exceeds { what: "vectors.bin of shard-3".into(), requested: 4 * MIB, reserved: 7 * MIB, cap: 10 * MIB }
     );
     assert_eq!(b.reserved(), 7 * MIB, "a refusal took credit");
     assert!(refused.to_string().contains("vectors.bin of shard-3"), "{refused}");
@@ -33,7 +33,7 @@ fn a_size_that_overflows_is_refused_by_name_not_wrapped() {
     let b = Budget::new(10 * MIB).unwrap();
     assert_eq!(rows_bytes(u64::MAX, 1024), None);
     assert_eq!(rows_bytes(1 << 62, 4), None);
-    assert_eq!(b.charge_size("rows of mg", None).unwrap_err(), Refusal::Overflow { what: "rows of mg".to_owned() });
+    assert_eq!(b.charge_size("rows of mg", None).unwrap_err(), Refusal::Overflow { what: "rows of mg".into() });
     assert_eq!(b.reserved(), 0);
 }
 

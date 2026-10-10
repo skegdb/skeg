@@ -88,7 +88,13 @@ pub(crate) fn payload_key(name: &str, id: u64) -> Vec<u8> {
 
 /// Records written into shard `shard`'s log.
 pub(crate) async fn put(root: &Path, shard: usize, records: &[(Vec<u8>, Vec<u8>)]) {
-    let vlog = skeg_core::vlog::VLog::open(&root.join(format!("shard-{shard}"))).await.unwrap();
+    put_within(root, shard, records, skeg_core::segment::MAX_SEGMENT_SIZE).await;
+}
+
+/// Records written into shard `shard`'s log, its segments preallocated to
+/// `max_segment` bytes: a source every pass over it reads in little.
+pub(crate) async fn put_within(root: &Path, shard: usize, records: &[(Vec<u8>, Vec<u8>)], max_segment: u64) {
+    let vlog = skeg_core::vlog::VLog::open_with_max_segment(&root.join(format!("shard-{shard}")), max_segment).await.unwrap();
     for (k, v) in records {
         vlog.set(k, v, skeg_core::Durability::Kernel).await.unwrap();
     }

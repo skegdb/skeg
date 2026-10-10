@@ -46,13 +46,45 @@ pub enum Outcome {
     Failed,
     /// Damage or ambiguity in the source, or a destination that did not read
     /// back as the source: each said. Nothing published.
-    Incomplete(Vec<String>),
+    Incomplete(NotDecided),
     /// Carried, verified after a reopen, published.
     Verified(Carried),
     /// The memory budget could not hold what the conversion needed: said
     /// with its numbers. Nothing about the source is implied, nothing
     /// published.
     OutOfBudget(super::budget::Refusal),
+}
+
+/// What a run left undecided: the examples it kept, each kind's count and
+/// the total, apart - a count is never read off the lines shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotDecided {
+    /// The first occurrences, in the order they were found.
+    pub examples: Vec<String>,
+    /// Each kind found and its count, in the kinds' order; empty for a list
+    /// whose every line is one finding.
+    pub kinds: Vec<(&'static str, u64)>,
+    /// Every occurrence, the examples among them.
+    pub total: u64,
+}
+
+impl NotDecided {
+    /// Findings listed whole: each line one, none omitted.
+    pub(crate) fn listed(examples: Vec<String>) -> Self {
+        Self { total: examples.len() as u64, examples, kinds: Vec::new() }
+    }
+
+    /// What a terminal shows: the first `shown` examples, how many more
+    /// there are, each kind's count.
+    pub fn summary(&self, shown: usize) -> Vec<String> {
+        let mut lines: Vec<String> = self.examples.iter().take(shown).map(|e| format!("not decided: {e}")).collect();
+        let omitted = self.total.saturating_sub(lines.len() as u64);
+        if omitted > 0 {
+            lines.push(format!("... and {omitted} more not decided"));
+        }
+        lines.extend(self.kinds.iter().map(|(kind, n)| format!("{kind}: {n}")));
+        lines
+    }
 }
 
 /// What became of the source.
@@ -258,7 +290,7 @@ pub fn run_with_writer(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, mem
                 Report {
                     destination: marked,
                     outcome: Outcome::Incomplete(why.clone()),
-                    ..stop(Phase::Convert, format!("INCOMPLETE: {} records or files not decided", why.len()))
+                    ..stop(Phase::Convert, format!("INCOMPLETE: {} records or files not decided", why.total))
                 },
                 Some(&destination),
             );

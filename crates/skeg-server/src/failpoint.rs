@@ -85,6 +85,10 @@ pub enum WriteFailpoint {
     /// One record the converter carries into its destination. Keyed by the
     /// record's key, as text.
     ConvertedRecordWrite,
+    /// The routed writer's measure of its largest payload record, taken as
+    /// none: what a shard whose payloads grew between the measure and the
+    /// replay would show. Keyed by the index.
+    RoutedLargestUnderstated,
 }
 
 impl WriteFailpoint {
@@ -109,6 +113,7 @@ impl WriteFailpoint {
             WriteFailpoint::ProvenancePublish => 1 << 13,
             WriteFailpoint::ProvenanceDirSync => 1 << 14,
             WriteFailpoint::ConvertedRecordWrite => 1 << 15,
+            WriteFailpoint::RoutedLargestUnderstated => 1 << 16,
         }
     }
 }
@@ -571,9 +576,16 @@ pub enum PlacementFailpoint {
     /// buffers, before it applies the write: a slow writer, with the caller
     /// free to give up meanwhile.
     ConvertedWriteHeld,
+    /// The shard worker, a converted write applied and its credit released,
+    /// before it answers and its task ends.
+    ConvertedWriteReleased,
     /// A converted record's write answered and its credit released by the
     /// shard, before its caller goes on: a caller slow to resume.
     ConvertedRecordAcked,
+    /// The routed writer's merge thread, returned - its channel closed, its
+    /// error if any decided - before it is joined. SYNCHRONOUS: the thread
+    /// parks.
+    RoutedMergeStopped,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -668,6 +680,8 @@ impl PlacementFailpoint {
             PlacementFailpoint::OwnerMapPublish => 1 << 0,
             PlacementFailpoint::ConvertedWriteHeld => 1 << 1,
             PlacementFailpoint::ConvertedRecordAcked => 1 << 2,
+            PlacementFailpoint::RoutedMergeStopped => 1 << 3,
+            PlacementFailpoint::ConvertedWriteReleased => 1 << 4,
         }
     }
 }
@@ -980,6 +994,15 @@ mod placement_gate_state {
         PLACEMENT.enter(fp.bit(), key, &fp).await;
     }
 
+    /// [`gate_at`] for a site that is not async: parks the thread.
+    ///
+    /// # Panics
+    ///
+    /// If the gate is armed and never released; see `KeyedGate::enter_blocking`.
+    pub fn gate_blocking_at(fp: PlacementFailpoint, key: &str) {
+        PLACEMENT.enter_blocking(fp.bit(), key, &fp);
+    }
+
     /// Wait until the site guarded by `fp` for `key` is parked in the gate.
     ///
     /// # Panics
@@ -1009,7 +1032,8 @@ mod placement_gate_state {
 
 #[cfg(any(test, feature = "failpoints"))]
 pub use placement_gate_state::{
-    arm_gate_at, fired_gate_at, gate_at, release_gate_at, wait_entries_at, wait_reached,
+    arm_gate_at, fired_gate_at, gate_at, gate_blocking_at, release_gate_at, wait_entries_at,
+    wait_reached,
 };
 
 #[cfg(any(test, feature = "failpoints"))]
@@ -1115,6 +1139,28 @@ macro_rules! gate_at {
 #[macro_export]
 #[cfg(not(any(test, feature = "failpoints")))]
 macro_rules! gate_at {
+    ($fp:expr, $key:expr) => {{
+        let _: $crate::failpoint::PlacementFailpoint = $fp;
+        let _ = &$key;
+    }};
+}
+
+/// Park the calling THREAD at the gate `$fp` for `$key` if it is armed: for
+/// a site that is not async. The production expansion carries no branch and
+/// no call.
+#[macro_export]
+#[cfg(any(test, feature = "failpoints"))]
+macro_rules! gate_blocking_at {
+    ($fp:expr, $key:expr) => {
+        $crate::failpoint::gate_blocking_at($fp, $key)
+    };
+}
+
+/// The disabled expansion: still names the variant, so a renamed point fails
+/// to compile instead of quietly never parking.
+#[macro_export]
+#[cfg(not(any(test, feature = "failpoints")))]
+macro_rules! gate_blocking_at {
     ($fp:expr, $key:expr) => {{
         let _: $crate::failpoint::PlacementFailpoint = $fp;
         let _ = &$key;

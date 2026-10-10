@@ -134,7 +134,7 @@ async fn undecided(root: &Path) -> Vec<String> {
     let locks = lock_source(root).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     match convert(&locks, &dest, PrefixedKeys::Tenant, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap() {
-        Converted::Incomplete(why) => why,
+        Converted::Incomplete(why) => why.examples,
         other => panic!("not left undecided: {other:?}"),
     }
 }
@@ -229,7 +229,7 @@ async fn mixed_undecided(data: &Path) -> Vec<String> {
     let locks = lock_source(data).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     match convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap() {
-        Converted::Incomplete(why) => why,
+        Converted::Incomplete(why) => why.examples,
         other => panic!("not left undecided: {other:?}"),
     }
 }
@@ -432,7 +432,7 @@ async fn a_current_row_off_its_shard_naming_a_blob_is_undecided() {
         let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
         let outcome = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap();
         let Converted::Incomplete(why) = outcome else { panic!("blob {blob}: not left undecided: {outcome:?}") };
-        assert!(names(&why, &[&format!("row {id} of fresh is on shard-2, where no read of it goes")]), "blob {blob}: {why:?}");
+        assert!(names(&why.examples, &[&format!("row {id} of fresh is on shard-2, where no read of it goes")]), "blob {blob}: {why:?}");
         drop(locks);
         assert_eq!(tree(&data), before, "blob {blob}: the source changed");
         assert!(dest.path().join(crate::conversion_marker::CONVERTING).exists(), "blob {blob}: no longer a conversion in progress");
@@ -876,6 +876,9 @@ const VERDICT_WATCH_CHILD: &str = "SKEG_TEST_VERDICT_WATCH_CHILD";
 /// the sorts' buffers full to slightly different points at their spills.
 const VERDICT_JITTER: i64 = 16 << 10;
 
+/// The keys of each shard of the routed verdict's store at every scale.
+const ROUTED_KEYS: u64 = 8_400;
+
 /// A legacy store of `rows` rows on their shards, left undecided by one
 /// record keyed like the payload of a row not live.
 fn undecided_rows(root: &Path, rows: u64) {
@@ -934,6 +937,103 @@ fn the_verdict_holds_no_row_whatever_the_rows() {
             })
         });
         println!("VERDICT-WATCH rows={rows} undecided={undecided} deficit={} heap={heap}", seen.deficit);
+    }
+}
+
+/// A routed legacy store of `rows` rows, every fourth copied the same on the
+/// next shard, each copy with its payload - left undecided, when `stray`, by
+/// a record keyed like the payload of a row on a shard holding no copy of
+/// it. Records of no index, each on the shard that reaches it, bring every
+/// shard to [`ROUTED_KEYS`] keys of one length and values of one length
+/// whatever the rows: each shard's key index the same at every scale.
+pub(super) fn routed_rows(root: &Path, rows: u64, stray: bool) {
+    let mut shards = vec![Vec::new(); N];
+    // Each copy's payload on its shard, the same on every copy.
+    let mut payloads = vec![Vec::new(); N];
+    for id in 1..=rows {
+        let v = vec![id as f32, 1.0, 0.0, 0.5];
+        let home = (id % N as u64) as usize;
+        shards[home].push((id, v.clone()));
+        let payload = (test_store::payload_key("r", id), id.to_le_bytes().to_vec());
+        if id % 4 == 0 {
+            shards[(home + 1) % N].push((id, v));
+            payloads[(home + 1) % N].push(payload.clone());
+        }
+        payloads[home].push(payload);
+    }
+    // Row 1 is on shard 1 alone.
+    if stray {
+        payloads[2].push((test_store::payload_key("r", 1), 1u64.to_le_bytes().to_vec()));
+    }
+    for i in 0.. {
+        if payloads.iter().all(|p| p.len() as u64 >= ROUTED_KEYS) {
+            break;
+        }
+        let key = test_store::payload_key("q", i);
+        let on = &mut payloads[shard_for(&key, N)];
+        if (on.len() as u64) < ROUTED_KEYS {
+            on.push((key, i.to_le_bytes().to_vec()));
+        }
+    }
+    let (key_len, value_len) = (payloads[0][0].0.len(), payloads[0][0].1.len());
+    for p in &payloads {
+        assert_eq!(p.len() as u64, ROUTED_KEYS, "the keys of a shard");
+        assert!(p.iter().all(|(k, v)| k.len() == key_len && v.len() == value_len), "a record of another length");
+    }
+    test_store::write(root, N, &[Index { name: "r", dim: 4, shards }]);
+    std::fs::write(root.join("router-r.bin"), test_store::router_v1(N as u32, 4, 7, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for (shard, records) in payloads.iter().enumerate() {
+        rt.block_on(test_store::put(root, shard, records));
+    }
+    rt.block_on(test_store::ensure_logs(root, N));
+}
+
+/// The verdict of a routed source left undecided, read in a child of its
+/// own: within its credit at every allocation, and for ten times the rows
+/// the process's heap at its most within [`VERDICT_JITTER`] - no copy held
+/// to tell the copies the same.
+#[test]
+fn the_routed_verdict_holds_no_copy_whatever_the_rows() {
+    if std::env::var_os(VERDICT_WATCH_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::copy::classify_tests::the_routed_verdict_holds_no_copy_whatever_the_rows", "--exact", "--nocapture", "--test-threads=1"])
+            .env(VERDICT_WATCH_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("ROUTED-VERDICT-WATCH ")).collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        let heap = |l: &str| -> i64 { l.split("heap=").nth(1).unwrap().trim().parse().unwrap() };
+        for l in &lines {
+            assert!(l.contains(" undecided=true deficit=0 "), "{l}");
+        }
+        assert!(heap(lines[1]) <= heap(lines[0]) + VERDICT_JITTER, "the heap grew with the rows: {lines:?}");
+        return;
+    }
+    crate::convert::classify::SMALL_SORTS.store(true, std::sync::atomic::Ordering::Release);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for rows in [2_000u64, 20_000] {
+        let src = tempfile::TempDir::new().unwrap();
+        routed_rows(src.path(), rows, true);
+        let budget = Budget::new(1 << 30).unwrap();
+        let governor = budget.governor();
+        let locks = lock_source(src.path()).unwrap();
+        let scratch = tempfile::TempDir::new().unwrap();
+        let (undecided, (seen, heap)) = crate::convert::unrecorded(|| {
+            rt.block_on(async {
+                let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+                crate::counting_allocator::process_reset_peak();
+                let read = read_source(&locks, &budget, scratch.path()).await;
+                let undecided = matches!(&read, Ok(Err(r)) if r.count(Undecided::LegacyBlobWithoutCopy) == 1 && r.total() == 1);
+                drop(read);
+                let heap = crate::counting_allocator::process_peak_bytes();
+                let seen = watch.finish();
+                (undecided, (seen, heap - seen.unwatched))
+            })
+        });
+        println!("ROUTED-VERDICT-WATCH rows={rows} undecided={undecided} deficit={} heap={heap}", seen.deficit);
     }
 }
 

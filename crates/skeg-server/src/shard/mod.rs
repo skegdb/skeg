@@ -1344,7 +1344,7 @@ const SHARD_INBOX_CAPACITY: usize = 4096;
 /// The channel keeps requests in blocks of 32 slots, and a block it has
 /// filled stays allocated for reuse after its requests are gone, so this is
 /// the shard's to hold for the run, not any one request's.
-// ponytail: 32 slots is tokio's block today, and its few words of header
+// 32 slots is tokio's block today, and its few words of header
 // stay inside the two spare blocks up to the inbox's capacity; the inbox
 // test at that capacity fails if the layout grows.
 pub(crate) fn inbox_bytes(in_flight: usize) -> Option<u64> {
@@ -1379,6 +1379,19 @@ pub fn shard_for(key: &[u8], n_shards: usize) -> usize {
     debug_assert!(n_shards >= 1);
     #[allow(clippy::cast_possible_truncation)]
     let idx = (xxh3_64(key) % n_shards as u64) as usize;
+    idx
+}
+
+/// [`shard_for`] of the key `parts` make, the key never made.
+#[must_use]
+pub(crate) fn shard_for_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>, n_shards: usize) -> usize {
+    debug_assert!(n_shards >= 1);
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
+    for p in parts {
+        hash.update(p);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let idx = (hash.digest() % n_shards as u64) as usize;
     idx
 }
 
@@ -2043,6 +2056,12 @@ enum ShardReq {
     },
     #[cfg(test)]
     PayloadLoaded {
+        name: String,
+    },
+    /// Test-only: each structure of one index with its length and
+    /// capacity, and the credit the index holds for it.
+    #[cfg(test)]
+    Census {
         name: String,
     },
     /// `(key, tenant)`: tenant `0` is the unscoped default.
@@ -2736,6 +2755,11 @@ enum ShardResp {
     Vector(Option<Vec<f32>>),
     /// The answer to `VindexIdentity`.
     VindexIdentity(IdentityAnswer),
+    /// The answer to `Census`: `(structure, length, capacity)`, then the
+    /// index's promises as `("memory", bytes, bytes)`, `("payload_memory",
+    /// ..)` and its `("resident_bytes", ..)`.
+    #[cfg(test)]
+    Census(Vec<(&'static str, u64, u64)>),
     /// VSEARCH result for this shard's fragment: `(vec_id, cosine, payload,
     /// version)` hits. `payload` is `Some` only when the request set
     /// `want_payload`; otherwise always `None`, so the non-payload path
@@ -4863,19 +4887,24 @@ struct ShardSetInner {
     /// also force a snapshot, so shutdown tests can distinguish drain from
     /// abort without waiting for the production five-minute interval.
     #[cfg(test)]
-    snapshot_tick: Arc<SnapshotProbe>,
+    snapshot_tick: Arc<LoopProbe>,
+    /// Test-only wakeup for the periodic compaction task, as for snapshots.
+    #[cfg(test)]
+    compaction_tick: Arc<LoopProbe>,
 }
 
-/// Test-only view of the periodic snapshot loops, over every shard.
+/// Test-only view of one kind of periodic background loop, over every shard.
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct SnapshotProbe {
+pub(crate) struct LoopProbe {
     /// Wakes one loop, as its interval would.
     pub tick: tokio::sync::Notify,
     /// Loops started.
     pub loops: std::sync::atomic::AtomicUsize,
     /// Passes the loops finished.
     pub passes: std::sync::atomic::AtomicUsize,
+    /// Passes that did the loop's work: a segment compacted.
+    pub worked: std::sync::atomic::AtomicUsize,
 }
 
 /// The SHARED placement authority for one index, held for the whole span in
@@ -5097,8 +5126,18 @@ impl ShardSet {
     }
 
     #[cfg(test)]
-    fn snapshot_probe_for_test(&self) -> &SnapshotProbe {
+    fn snapshot_probe_for_test(&self) -> &LoopProbe {
         &self.inner.snapshot_tick
+    }
+
+    #[cfg(test)]
+    fn trigger_compaction_tick_for_test(&self) {
+        self.inner.compaction_tick.tick.notify_one();
+    }
+
+    #[cfg(test)]
+    fn compaction_probe_for_test(&self) -> &LoopProbe {
+        &self.inner.compaction_tick
     }
 
     /// `base_dir/shard-{id}/`.
@@ -5426,7 +5465,9 @@ impl ShardSet {
         }
 
         #[cfg(test)]
-        let snapshot_tick = Arc::new(SnapshotProbe::default());
+        let snapshot_tick = Arc::new(LoopProbe::default());
+        #[cfg(test)]
+        let compaction_tick = Arc::new(LoopProbe::default());
 
         for id in 0..n_shards {
             let dir = base_dir.join(format!("shard-{id}"));
@@ -5441,6 +5482,8 @@ impl ShardSet {
             let lock = locks.remove(&id);
             #[cfg(test)]
             let snapshot_tick = snapshot_tick.clone();
+            #[cfg(test)]
+            let compaction_tick = compaction_tick.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("skeg-shard-{id}"))
                 .spawn(move || {
@@ -5456,6 +5499,8 @@ impl ShardSet {
                         mmap_graph,
                         #[cfg(test)]
                         snapshot_tick,
+                        #[cfg(test)]
+                        compaction_tick,
                         quota,
                         memory,
                         disk_counter,
@@ -5573,6 +5618,8 @@ impl ShardSet {
                 placement: parking_lot::Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 snapshot_tick,
+                #[cfg(test)]
+                compaction_tick,
             }),
         };
         // Every shard has now applied the decision against its own registry (it
@@ -7035,10 +7082,10 @@ mod tests {
                 crate::memory::Headroom::Known(self.0)
             }
         }
-        // Smaller than one chunk: even the directory alone, rounded up,
-        // cannot be admitted.
+        // Room for the resident vectors but smaller than one chunk: even the
+        // directory alone, rounded up, cannot be admitted.
         let governor = Arc::new(
-            crate::memory::MemoryGovernor::new(Arc::new(FixedMemory(100)), None, Some(0)).unwrap(),
+            crate::memory::MemoryGovernor::new(Arc::new(FixedMemory(1000)), None, Some(0)).unwrap(),
         );
         let (arc, vlog, vdir) =
             fast_path_vindex_with_valid_cache(dir.path(), &governor, 20, 2_000, "idx").await;
@@ -7049,15 +7096,20 @@ mod tests {
             "an exhausted budget must refuse the cache load"
         );
 
-        let (loaded, delta) = arc
-            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2))
+        let (loaded, delta, vector) = arc
+            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2, vector_share(g)))
             .await;
         assert!(!loaded, "a refused fast-path load left payload_loaded set");
         assert_eq!(
             delta, 0,
             "a refused fast-path load published a partial index"
         );
-        assert_eq!(governor.reserved_bytes(), 0, "the refused credit leaked");
+        assert!(vector < 1000, "the refusal came from the resident vectors");
+        assert_eq!(
+            governor.reserved_bytes(),
+            vector,
+            "the refused credit leaked"
+        );
     }
 
     /// A rebuild that would out-grow the budget must be refused before ANY
@@ -7076,10 +7128,10 @@ mod tests {
                 crate::memory::Headroom::Known(self.0)
             }
         }
-        // Smaller than one chunk: even the first row's estimate, rounded up,
-        // cannot be admitted.
+        // Room for the resident vectors but smaller than one chunk: even the
+        // first row's estimate, rounded up, cannot be admitted.
         let governor = Arc::new(
-            crate::memory::MemoryGovernor::new(Arc::new(FixedMemory(100)), None, Some(0)).unwrap(),
+            crate::memory::MemoryGovernor::new(Arc::new(FixedMemory(1000)), None, Some(0)).unwrap(),
         );
         let (arc, scope) = cold_vindex_with_blobs(&vlog, &governor, 8, "idx").await;
         let vdir = dir.path().join("vindex-idx");
@@ -7091,12 +7143,17 @@ mod tests {
             "an exhausted budget must refuse the rebuild"
         );
 
-        let (loaded, delta) = arc
-            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2))
+        let (loaded, delta, vector) = arc
+            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2, vector_share(g)))
             .await;
         assert!(!loaded, "a refused rebuild left payload_loaded set");
         assert_eq!(delta, 0, "a refused rebuild published a partial index");
-        assert_eq!(governor.reserved_bytes(), 0, "the refused credit leaked");
+        assert!(vector < 1000, "the refusal came from the resident vectors");
+        assert_eq!(
+            governor.reserved_bytes(),
+            vector,
+            "the refused credit leaked"
+        );
     }
 
     /// The ordinary case: a generous budget rebuilds every row, publishes
@@ -11337,7 +11394,12 @@ mod tests {
                 !began.load(Ordering::Acquire),
                 "begin allocated before admission"
             );
-            assert_eq!(governor.reserved_bytes(), 0, "a refusal leaked a permit");
+            let vector = arc.with_read(vector_share).await;
+            assert_eq!(
+                governor.reserved_bytes(),
+                vector,
+                "a refusal leaked a permit"
+            );
         }
 
         #[tokio::test]

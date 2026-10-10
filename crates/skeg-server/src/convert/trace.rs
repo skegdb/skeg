@@ -15,7 +15,9 @@
 //! phase adds up as it goes - rows, bytes, jobs - never a record per row.
 //!
 //! Phases nest: the peak of an inner phase is its own window, and the outer
-//! one reports the most held across all of it.
+//! one reports the most held across all of it. Under `cargo test` a line also
+//! carries `heap_peak=`, the most the process's heap grew past what was live
+//! when the phase began, in the same nested windows.
 
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -42,6 +44,10 @@ pub(crate) struct Phase<'a> {
     outer_peak: u64,
     counters: Vec<(&'static str, u64)>,
     outcome: &'static str,
+    /// What was live when the phase began, and the enclosing window's heap
+    /// peak then.
+    #[cfg(test)]
+    heap: (isize, isize),
 }
 
 /// Open a phase, with the run's authority when it has one.
@@ -52,7 +58,26 @@ pub(crate) fn phase<'a>(name: &'static str, governor: Option<&'a MemoryGovernor>
             g.reset_peak();
         }
     }
-    Phase { name, governor, start_ms: unix_ms(), started: Instant::now(), outer_peak, counters: Vec::new(), outcome: "error" }
+    #[cfg(test)]
+    let heap = {
+        use crate::counting_allocator::{process_live_bytes, process_peak_bytes, process_reset_peak};
+        let outer = process_peak_bytes();
+        if on() {
+            process_reset_peak();
+        }
+        (process_live_bytes(), outer)
+    };
+    Phase {
+        name,
+        governor,
+        start_ms: unix_ms(),
+        started: Instant::now(),
+        outer_peak,
+        counters: Vec::new(),
+        outcome: "error",
+        #[cfg(test)]
+        heap,
+    }
 }
 
 impl Phase<'_> {
@@ -93,6 +118,13 @@ impl Drop for Phase<'_> {
         );
         for (c, v) in &self.counters {
             line.push_str(&format!(" {c}={v}"));
+        }
+        #[cfg(test)]
+        {
+            use crate::counting_allocator::{process_peak_bytes, process_raise_peak};
+            let peak = process_peak_bytes();
+            line.push_str(&format!(" heap_peak={}", peak - self.heap.0));
+            process_raise_peak(self.heap.1.max(peak));
         }
         eprintln!("{line}");
         if let Some(g) = self.governor {

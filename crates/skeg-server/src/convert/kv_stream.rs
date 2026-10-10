@@ -52,9 +52,8 @@ const SORT: u64 = 16 << 20;
 
 /// What the set running the writes keeps around each one's future: its
 /// node, and the set's own stub and queue.
-// ponytail: a declared allowance - futures-util's node is about 80 bytes
-// around the future; the watch over writes parked once answered fails if it
-// outgrows it.
+// A declared allowance - futures-util's node around the future; the watch
+// over writes parked once answered fails if it outgrows it.
 const NODE: u64 = 128;
 
 /// The size of the futures `f` makes.

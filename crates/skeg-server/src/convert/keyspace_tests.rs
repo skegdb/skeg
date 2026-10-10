@@ -59,7 +59,7 @@ async fn a_key_spelling_a_tenant_without_a_declaration_leaves_the_conversion_inc
     store(src.path(), &[(spelled(T, b"k"), b"v".to_vec()), (b"short".to_vec(), b"s".to_vec())]).await;
     let (c, _) = convert_at(src.path(), &out.path().join("c"), PrefixedKeys::Undeclared).await;
     let Converted::Incomplete(why) = c else { panic!("{c:?}") };
-    assert!(why.iter().any(|w| w.contains("1 key") && w.contains("--declare-prefixed-keys")), "{why:?}");
+    assert!(why.examples.iter().any(|w| w.contains("1 key") && w.contains("--declare-prefixed-keys")), "{why:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -117,6 +117,6 @@ async fn a_record_landing_on_a_carried_payload_key_leaves_the_conversion_incompl
     // Refused before the create that would have taken it.
     crate::shard::provenance::take_forced(&name);
     let Converted::Incomplete(why) = c else { panic!("verified: {c:?}") };
-    assert!(why.iter().any(|w| w.contains("no index of the source has") && w.contains("row 1 of")), "{why:?}");
+    assert!(why.examples.iter().any(|w| w.contains("no index of the source has") && w.contains("row 1 of")), "{why:?}");
     assert!(!out.path().join("c").join("shard-0").join(format!("vindex-{name}")).exists(), "written before refusing");
 }
