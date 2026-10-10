@@ -54,6 +54,7 @@ mod format;
 mod ivf;
 mod fsx;
 mod lsm;
+mod sized_table;
 #[cfg(test)]
 mod base_protocol_trace;
 mod precedence;
@@ -85,6 +86,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+use sized_table::SizedTable;
 pub use wal::{PayloadRef, delta_log_records_versions, insert_record_bytes};
 use wal::{
     DELTA_LOG_FILE, DeltaWalFormat, DeltaWalOp, decode_wal, encode_wal_record, write_framed_wal,
@@ -107,16 +109,6 @@ use crate::visited::VisitedBitset;
 /// Internal dense vector id (0..n).
 pub type VecId = u32;
 
-/// The heap a hash table of `capacity` (as it reports it) with `slot`-byte
-/// entries holds: the buckets that capacity is 7/8 of, at least 4, each with
-/// its control byte, and the trailing group of control bytes.
-fn table_bytes(capacity: usize, slot: usize) -> usize {
-    if capacity == 0 {
-        return 0;
-    }
-    let buckets = (capacity * 8).div_ceil(7).next_power_of_two().max(4);
-    buckets * (slot + 1) + 16
-}
 
 /// Maximum out-degree the `Node` can physically hold.
 const MAX_R: usize = 64;
@@ -2811,14 +2803,14 @@ pub struct DiskVamanaIndex {
     last_vacuum_seq: u64,
     dir: PathBuf,
     /// Streaming inserts since open / last consolidation: external id -> f32.
-    delta: AHashMap<u64, Vec<f32>>,
+    delta: SizedTable<u64, Vec<f32>>,
     /// The version of each `delta` row, kept beside it rather than inside it
     /// so the f32 buffers stay contiguous `Vec<f32>` values the fold and the
     /// flat scan can hand out by slice.
     ///
     /// INVARIANT: the same key set as `delta`. Every mutation of either goes
     /// through `apply_insert` / `apply_delete`, which touch both.
-    delta_ver: AHashMap<u64, u64>,
+    delta_ver: SizedTable<u64, u64>,
     /// What the newest WAL record for a row said about its payload blob.
     ///
     /// Only rows the WAL still covers are in here - the delta and, during an
@@ -2832,17 +2824,17 @@ pub struct DiskVamanaIndex {
     /// Entries only exist for a record that said something. `Unchanged` -
     /// every record written before the field meant anything, and every write
     /// that makes no claim about the payload - is the ABSENCE of an entry.
-    payload_refs: AHashMap<u64, PayloadRef>,
+    payload_refs: SizedTable<u64, PayloadRef>,
     /// Staging buffer for an in-flight OFF-THREAD flush: the delta entries moved
     /// aside by `flush_begin` while their run is built off-thread. Searched with
     /// precedence `delta > flushing > runs > base`, so the batch stays visible
     /// during the build; `flush_finish` clears it once the run is spliced in.
     /// Empty except during an off-thread flush.
-    flushing: AHashMap<u64, Vec<f32>>,
+    flushing: SizedTable<u64, Vec<f32>>,
     /// Versions of the `flushing` rows. Same key set, same reason as
     /// `delta_ver`: a row moved aside by a flush must not lose its version on
     /// the way into a run.
-    flushing_ver: AHashMap<u64, u64>,
+    flushing_ver: SizedTable<u64, u64>,
     /// Bumped every time the WAL is REPLACED rather than appended to.
     ///
     /// A background fold captures a byte offset into the WAL at `begin` and
@@ -2864,7 +2856,7 @@ pub struct DiskVamanaIndex {
     /// Accepted: the stripe lock on the shard side is what stops a straggler
     /// arriving that late, and persisting a tombstone version would mean
     /// keeping every delete for ever.
-    tombstones: AHashMap<u64, u64>,
+    tombstones: SizedTable<u64, u64>,
     live_count: usize,
     /// Append-only log of delta mutations, replayed on `open` so streaming
     /// inserts/deletes survive a restart. `consolidate` truncates it.
@@ -3289,14 +3281,14 @@ impl DiskVamanaIndex {
             run_seq: run_seq_next,
             last_vacuum_seq: u64::MAX,
             dir: dir.to_path_buf(),
-            delta: AHashMap::new(),
-            delta_ver: AHashMap::new(),
-            payload_refs: AHashMap::new(),
-            flushing: AHashMap::new(),
-            flushing_ver: AHashMap::new(),
+            delta: SizedTable::new(),
+            delta_ver: SizedTable::new(),
+            payload_refs: SizedTable::new(),
+            flushing: SizedTable::new(),
+            flushing_ver: SizedTable::new(),
             wal_epoch: 0,
             auto_flush: true,
-            tombstones: AHashMap::new(),
+            tombstones: SizedTable::new(),
             live_count,
             delta_log,
             wal_records,
@@ -3701,17 +3693,16 @@ impl DiskVamanaIndex {
     }
 
     /// The mutable rows' heap: the delta's and the staging's vectors, and
-    /// their tables, versions and payload references at their capacity.
+    /// their tables, versions and payload references at the buckets each
+    /// holds, deleted slots included.
     fn mutable_heap(&self) -> usize {
         let vectors = (self.delta.len() + self.flushing.len()) * self.dim * std::mem::size_of::<f32>();
-        let rows = std::mem::size_of::<(u64, Vec<f32>)>();
-        let versions = std::mem::size_of::<(u64, u64)>();
         vectors
-            + table_bytes(self.delta.capacity(), rows)
-            + table_bytes(self.flushing.capacity(), rows)
-            + table_bytes(self.delta_ver.capacity(), versions)
-            + table_bytes(self.flushing_ver.capacity(), versions)
-            + table_bytes(self.payload_refs.capacity(), std::mem::size_of::<(u64, PayloadRef)>())
+            + self.delta.heap_bytes()
+            + self.flushing.heap_bytes()
+            + self.delta_ver.heap_bytes()
+            + self.flushing_ver.heap_bytes()
+            + self.payload_refs.heap_bytes()
     }
 
     /// The per-row columns and maps beside the rows: tombstones, the pending
@@ -3721,12 +3712,17 @@ impl DiskVamanaIndex {
         let segments: usize = std::iter::once(&self.base)
             .chain(self.runs.iter())
             .map(|s| {
+                // Built whole and never removed from: its capacity gives its
+                // buckets exactly.
                 (s.ids.capacity() + s.versions.capacity()) * std::mem::size_of::<u64>()
-                    + table_bytes(s.id_to_main_row.capacity(), std::mem::size_of::<(u64, VecId)>())
+                    + sized_table::table_bytes(
+                        sized_table::buckets_for(s.id_to_main_row.capacity()),
+                        std::mem::size_of::<(u64, VecId)>(),
+                    )
             })
             .sum();
         segments
-            + table_bytes(self.tombstones.capacity(), std::mem::size_of::<(u64, u64)>())
+            + self.tombstones.heap_bytes()
             + self.retiring_heap_bytes()
             + self.attr.as_ref().map_or(0, |a| a.capacity() * 8)
     }
@@ -4717,41 +4713,32 @@ pub(super) mod row_cache_probe {
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // test sizes are tiny
 mod tests {
 
-    /// `resident_bytes` grows at least as the heap the index's rows take: the
-    /// delta's vectors and its tables at their capacity, the versions and
-    /// payload references, every segment's ids, versions and map - measured
-    /// by the allocator, rows written and then flushed, between two scales so
-    /// that what is fixed per index cancels. The per-segment caches have
-    /// their own charge and are taken out.
+    /// `resident_bytes` grows at least as the heap the index's written rows
+    /// take - the delta's vectors and its tables, versions and payload
+    /// references at their buckets - measured by this thread's allocator
+    /// between two scales, so that what is fixed per index cancels. Written
+    /// rows only: a flush builds on rayon's threads, which this thread's
+    /// count does not see; the flushed segments are measured process-wide by
+    /// the destination's own measurement in skeg-server.
     #[test]
-    fn resident_bytes_grows_as_the_rows_heap() {
+    fn resident_bytes_grows_as_the_written_rows_heap() {
         use super::*;
         use crate::counting_allocator::live_bytes;
         let dim = 16;
-        let caches = |idx: &DiskVamanaIndex| -> isize {
-            idx.census().iter().filter(|(n, _, _)| n.ends_with("_cache_heap")).map(|(_, l, _)| *l as isize).sum()
-        };
         let mut grown = Vec::new();
         for rows in [1_000u64, 5_000] {
             let tmp = tempfile::TempDir::new().unwrap();
             let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
             idx.set_auto_flush(false);
-            let (live0, res0, caches0) = (live_bytes(), idx.resident_bytes() as isize, caches(&idx));
+            let (live0, res0) = (live_bytes(), idx.resident_bytes() as isize);
             for id in 0..rows {
                 idx.insert_with_payload(id, &vec![id as f32; dim], VectorVersion::new(1), PayloadRef::Blob(id)).unwrap();
             }
-            let written = (live_bytes() - live0, idx.resident_bytes() as isize - res0);
-            let job = idx.flush_begin().unwrap().expect("a delta to flush");
-            let built = job.build(tmp.path()).unwrap();
-            idx.flush_finish(built).unwrap().expect_clean();
-            let flushed = (live_bytes() - live0 - (caches(&idx) - caches0), idx.resident_bytes() as isize - res0);
-            grown.push((rows, written, flushed));
+            grown.push((live_bytes() - live0, idx.resident_bytes() as isize - res0));
         }
-        let [(_, w1, f1), (_, w5, f5)] = <[_; 2]>::try_from(grown).unwrap();
-        for (what, small, large) in [("written", w1, w5), ("flushed", f1, f5)] {
-            let (heap, resident) = (large.0 - small.0, large.1 - small.1);
-            assert!(resident >= heap, "{what}: over 4 000 rows resident grew {resident}, the heap {heap}");
-        }
+        let (heap, resident) = (grown[1].0 - grown[0].0, grown[1].1 - grown[0].1);
+        assert!(heap > 0, "nothing grew: the test proves nothing");
+        assert!(resident >= heap, "over 4 000 written rows resident grew {resident}, the heap {heap}");
     }
 
     /// The semantic entry cache is the base's alone - the only segment a

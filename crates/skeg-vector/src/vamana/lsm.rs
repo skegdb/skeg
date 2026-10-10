@@ -16,6 +16,7 @@ use ahash::{AHashMap, AHashSet};
 use crate::VectorVersion;
 
 use super::build::{build_disk_graph, disk_build_config};
+use super::sized_table::SizedTable;
 use super::reclaim::{Pending, TombstoneKeep, may_drop_folded_wal, tombstone_keep};
 
 use super::format::{GRAPH_FILE, HEADER_LEN, save_segment};
@@ -1356,8 +1357,8 @@ impl DiskVamanaIndex {
         self.run_dirs.push(seq);
         // The staging goes with its capacity: the next begin mostly takes the
         // delta whole rather than refilling these.
-        self.flushing = AHashMap::new();
-        self.flushing_ver = AHashMap::new();
+        self.flushing = SizedTable::new();
+        self.flushing_ver = SizedTable::new();
         // A payload reference is for the WAL record of a row in the delta;
         // the flushed rows' records were compacted away above. Those written
         // again or anew during the build keep theirs. Pruned only here, past
