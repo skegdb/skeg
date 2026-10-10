@@ -787,7 +787,7 @@ pub(crate) mod counting_allocator {
             let watch = WATCH.load(Ordering::Acquire);
             unsafe { base.cast::<u64>().write(watch) };
             if watch != 0 {
-                margin_moved(-(layout.size() as i64));
+                margin_moved(-(layout.size() as i64), deficit_trace::ALLOC);
             }
             add(layout.size() as isize);
             unsafe { base.add(head) }
@@ -799,7 +799,7 @@ pub(crate) mod counting_allocator {
             let base = unsafe { pointer.sub(head) };
             let watch = unsafe { base.cast::<u64>().read() };
             if watch != 0 && watch == WATCH.load(Ordering::Acquire) {
-                margin_moved(layout.size() as i64);
+                margin_moved(layout.size() as i64, deficit_trace::ALLOC);
             }
             add(-(layout.size() as isize));
             unsafe { System.dealloc(base, full) };
@@ -823,7 +823,7 @@ pub(crate) mod counting_allocator {
                 // A block the watch counted moves by the difference; one
                 // from before it is new to it, whole.
                 let counted = if was == watch { layout.size() as i64 } else { 0 };
-                margin_moved(counted - new_size as i64);
+                margin_moved(counted - new_size as i64, deficit_trace::ALLOC);
             }
             add(new_size as isize - layout.size() as isize);
             unsafe { moved.add(head) }
@@ -927,10 +927,108 @@ pub(crate) mod counting_allocator {
     /// The lowest `MARGIN` reached after a move that could lower it.
     static LOWEST: AtomicI64 = AtomicI64::new(0);
 
-    fn margin_moved(delta: i64) {
+    fn margin_moved(delta: i64, kind: u8) {
         let after = MARGIN.fetch_add(delta, Ordering::AcqRel) + delta;
         if delta < 0 {
-            LOWEST.fetch_min(after, Ordering::AcqRel);
+            let lowest = LOWEST.fetch_min(after, Ordering::AcqRel);
+            if after < lowest && after < 0 {
+                deficit_trace::record(kind, -after, -delta);
+            }
+        }
+    }
+
+    /// Where a watch's deficit grew: each time it reaches a new most, the
+    /// event - an allocation or a release of credit - its deficit and bytes,
+    /// and the return addresses of the stack that made it, read from the
+    /// frame pointers into a buffer laid down before, nothing allocated.
+    /// Symbolised after the measurement (the parent runs `atos` on the
+    /// addresses printed with the image's base). Diagnosis only: a
+    /// qualification watches with this disarmed.
+    pub mod deficit_trace {
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
+
+        pub const ALLOC: u8 = 1;
+        pub const CREDIT: u8 = 2;
+        const EVENTS: usize = 128;
+        const FRAMES: usize = 48;
+
+        static ARMED: AtomicBool = AtomicBool::new(false);
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        static KIND: [AtomicU8; EVENTS] = [const { AtomicU8::new(0) }; EVENTS];
+        static DEFICIT: [AtomicI64; EVENTS] = [const { AtomicI64::new(0) }; EVENTS];
+        static BYTES: [AtomicI64; EVENTS] = [const { AtomicI64::new(0) }; EVENTS];
+        struct Frames(UnsafeCell<[[usize; FRAMES]; EVENTS]>);
+        // SAFETY: each slot is written by the one thread that took its index
+        // from `NEXT`, and read only once tracing is disarmed.
+        unsafe impl Sync for Frames {}
+        static STACKS: Frames = Frames(UnsafeCell::new([[0; FRAMES]; EVENTS]));
+
+        pub fn arm() {
+            NEXT.store(0, Ordering::Release);
+            ARMED.store(true, Ordering::Release);
+        }
+
+        pub(super) fn record(kind: u8, deficit: i64, bytes: i64) {
+            if !ARMED.load(Ordering::Acquire) {
+                return;
+            }
+            let i = NEXT.fetch_add(1, Ordering::AcqRel);
+            if i >= EVENTS {
+                return;
+            }
+            KIND[i].store(kind, Ordering::Release);
+            DEFICIT[i].store(deficit, Ordering::Release);
+            BYTES[i].store(bytes, Ordering::Release);
+            // SAFETY: slot `i` is this thread's alone; the walk reads the
+            // frame records the arm64 ABI keeps linked through x29, stopping
+            // at a null, misaligned or non-increasing link.
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                let slot = &mut (*STACKS.0.get())[i];
+                let mut fp: usize;
+                std::arch::asm!("mov {}, x29", out(reg) fp);
+                for frame in slot.iter_mut() {
+                    if fp == 0 || fp % 8 != 0 {
+                        break;
+                    }
+                    let lr = *((fp + 8) as *const usize);
+                    let next = *(fp as *const usize);
+                    *frame = lr;
+                    if next <= fp {
+                        break;
+                    }
+                    fp = next;
+                }
+            }
+        }
+
+        /// Disarm and print each event: `DEFICIT-EVENT kind deficit bytes
+        /// base addr...`, `base` the image's load address.
+        pub fn print() {
+            ARMED.store(false, Ordering::Release);
+            let n = NEXT.load(Ordering::Acquire).min(EVENTS);
+            let base = image_base();
+            for i in 0..n {
+                // SAFETY: tracing is disarmed: no slot is written any more.
+                let frames = unsafe { (*STACKS.0.get())[i] };
+                let addrs: Vec<String> = frames.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
+                println!(
+                    "DEFICIT-EVENT kind={} deficit={} bytes={} base={base:#x} {}",
+                    if KIND[i].load(Ordering::Acquire) == CREDIT { "credit" } else { "alloc" },
+                    DEFICIT[i].load(Ordering::Acquire),
+                    BYTES[i].load(Ordering::Acquire),
+                    addrs.join(" ")
+                );
+            }
+        }
+
+        fn image_base() -> usize {
+            unsafe extern "C" {
+                fn _dyld_get_image_header(index: u32) -> *const u8;
+            }
+            // SAFETY: image 0 is this executable, loaded for the process's life.
+            unsafe { _dyld_get_image_header(0) as usize }
         }
     }
 
@@ -988,7 +1086,7 @@ pub(crate) mod counting_allocator {
     /// A move of `governor`'s credit by `delta` bytes, for a watch on it.
     pub fn credit_moved(governor: *const crate::memory::MemoryGovernor, delta: i64) {
         if std::ptr::eq(WATCHED_GOVERNOR.load(Ordering::Acquire), governor) {
-            margin_moved(delta);
+            margin_moved(delta, deficit_trace::CREDIT);
         }
     }
 

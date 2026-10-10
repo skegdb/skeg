@@ -591,6 +591,13 @@ impl Vindex {
         }
     }
 
+    /// Start from a promise already taken: what the index allocates as it is
+    /// made, promised before. Settled to its resident bytes from there.
+    fn with_memory(mut self, promise: crate::memory::MemoryReservation) -> Self {
+        self.memory = Some(promise);
+        self
+    }
+
     /// Say what this copy's persistence is, instead of taking the one
     /// `new_at` derives from the backend. The create path uses this to
     /// carry what the REQUEST said; nothing else should need it.
@@ -5714,7 +5721,27 @@ impl ShardSet {
         self.call(shard, req).await
     }
 
+    /// What every message to a shard is sent as. A store being converted
+    /// runs on one budget: a request without credit of its own carries one
+    /// for its task and its reply, taken here - before the reply's channel
+    /// is made - and given back when the shard reaps the task.
+    fn admit(&self, req: ShardReq) -> Result<ShardReq, ShardError> {
+        match req {
+            ShardReq::Held { .. } => Ok(req),
+            req if self.inner.converting => {
+                let credit = self
+                    .inner
+                    .memory
+                    .try_reserve(conversion::request_bytes())
+                    .map_err(|e| ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(e)))?;
+                Ok(ShardReq::Held { req: Box::new(req), credit })
+            }
+            req => Ok(req),
+        }
+    }
+
     async fn call(&self, shard: usize, req: ShardReq) -> Result<ShardResp, ShardError> {
+        let req = self.admit(req)?;
         let (tx, rx) = oneshot::channel();
         // A bounded `send` awaits if the shard inbox is full: backpressure.
         self.sender(shard)?
@@ -9605,11 +9632,10 @@ mod tests {
     #[tokio::test]
     async fn a_write_is_refused_once_the_memory_budget_is_gone() {
         let dir = TempDir::new().unwrap();
-        // 2 MiB of headroom against 1 KiB rows: the budget is reached in about
-        // two thousand rows, long before any test timeout. Not one chunk:
-        // each shard's empty index is charged its own few bytes, and a
-        // first write asking for a whole chunk beside them would not fit.
-        let shards = shards_with_budget(dir.path(), 2, 2 * 1024 * 1024);
+        // 4 MiB of headroom against 1 KiB rows: the budget is reached in a
+        // few thousand rows, long before any test timeout. Room for both
+        // shards making the index at once, each with its write buffer.
+        let shards = shards_with_budget(dir.path(), 2, 4 * 1024 * 1024);
         shards.vindex_create("m", 256, 4, 1).await.unwrap();
 
         let mut accepted = 0u64;
@@ -9624,7 +9650,7 @@ mod tests {
             }
         }
         let err = refusal.unwrap_or_else(|| {
-            panic!("{accepted} rows went in under a 1 MiB budget and none was refused")
+            panic!("{accepted} rows went in under a 4 MiB budget and none was refused")
         });
         let msg = format!("{err}");
         assert!(

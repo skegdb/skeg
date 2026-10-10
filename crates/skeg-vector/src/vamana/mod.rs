@@ -1177,6 +1177,23 @@ fn entry_cache_enabled() -> bool {
     *ON.get_or_init(|| !std::env::var("SKEG_ENTRY_CACHE").is_ok_and(|v| v == "0"))
 }
 
+/// The bytes an index's base entry cache holds, from its layout; zero
+/// under `SKEG_ENTRY_CACHE=0`. What the index allocates when it is made or
+/// opened, for a holder to promise first.
+#[must_use]
+pub fn entry_cache_bytes() -> usize {
+    if entry_cache_enabled() { EntrySlotCache::BYTES } else { 0 }
+}
+
+/// What making an empty index allocates and frees again: the writer of its
+/// vectors file, the writer of its graph (a `BufWriter`'s default 8 KiB),
+/// and 4 KiB for the paths and headers around them. For a holder to promise
+/// before, beside [`entry_cache_bytes`].
+#[must_use]
+pub fn create_scratch_bytes() -> usize {
+    format::VECTOR_WRITE_BUFFER_BYTES + (8 << 10) + (4 << 10)
+}
+
 fn new_entry_cache() -> Option<std::sync::Mutex<EntrySlotCache>> {
     entry_cache_enabled().then(|| std::sync::Mutex::new(EntrySlotCache::new()))
 }
@@ -3690,6 +3707,19 @@ impl DiskVamanaIndex {
             + self.maps_heap()
             + self.ivf.as_ref().map_or(0, |r| r.heap_bytes())
             + self.entry_cache.as_ref().map_or(0, |_| EntrySlotCache::BYTES)
+            + self.own_heap()
+    }
+
+    /// What the index's own fields hold beside its rows and segments: the
+    /// slots of its run list and their directory numbers, its directory's
+    /// path, and the ids a fold in flight covers.
+    fn own_heap(&self) -> usize {
+        self.runs.capacity() * std::mem::size_of::<Segment>()
+            + self.run_dirs.capacity() * std::mem::size_of::<u64>()
+            + self.dir.capacity()
+            + self.fold_covered.as_ref().map_or(0, |(_, ids)| {
+                sized_table::table_bytes(sized_table::buckets_for(ids.capacity()), std::mem::size_of::<u64>())
+            })
     }
 
     /// The mutable rows' heap: the delta's and the staging's vectors, and
@@ -4739,6 +4769,60 @@ mod tests {
         let (heap, resident) = (grown[1].0 - grown[0].0, grown[1].1 - grown[0].1);
         assert!(heap > 0, "nothing grew: the test proves nothing");
         assert!(resident >= heap, "over 4 000 written rows resident grew {resident}, the heap {heap}");
+    }
+
+    /// Every flushed segment's versions are in the index's count. A `Vec`'s
+    /// heap is its capacity times its element, so the columns' own
+    /// capacities are what they hold; the id map's buckets are exact for a
+    /// map built whole (the sizing Kani proves). Once those and the empty
+    /// tombstones are taken out, what the count has left covers the
+    /// versions: the term is checked alone, not through a total a margin
+    /// elsewhere could hide it in.
+    #[test]
+    fn a_flushed_segment_s_versions_are_counted() {
+        use super::*;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dim = 16;
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..2_000u64 {
+            idx.insert(id, &vec![id as f32; dim]).unwrap();
+        }
+        let job = idx.flush_begin().unwrap().expect("a delta to flush");
+        idx.flush_finish(job.build(tmp.path()).unwrap()).unwrap().expect_clean();
+        assert!(idx.tombstones.is_empty() && idx.retiring.is_empty() && idx.attr.is_none(), "the fixture must leave only the columns");
+        let segments = || std::iter::once(&idx.base).chain(idx.runs.iter());
+        let versions: usize = segments().map(|s| s.versions.capacity() * 8).sum();
+        let others: usize = segments()
+            .map(|s| {
+                s.ids.capacity() * 8
+                    + sized_table::table_bytes(sized_table::buckets_for(s.id_to_main_row.capacity()), std::mem::size_of::<(u64, VecId)>())
+            })
+            .sum();
+        assert!(versions >= 2_000 * 8, "no versions to count: {versions}");
+        assert!(
+            idx.maps_heap() >= others + versions,
+            "the columns' count {} leaves out versions {versions} over the rest {others}",
+            idx.maps_heap()
+        );
+    }
+
+    /// Making an empty index allocates no more, at its most, than its entry
+    /// cache and its making's scratch, and keeps no more than its resident
+    /// bytes: what a holder promises before is enough.
+    #[test]
+    #[ignore = "red: an empty index keeps 240 B its resident bytes leave out, not yet attributed (reports/f4b-integrated-write)"]
+    fn making_an_index_stays_within_what_is_promised_for_it() {
+        use super::*;
+        use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let before = live_bytes();
+        reset_peak();
+        let idx = DiskVamanaIndex::create_empty_with_tier(&tmp.path().join("v"), 4, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        let (kept, peak) = (live_bytes() - before, peak_bytes() - before);
+        let promised = (entry_cache_bytes() + create_scratch_bytes()) as isize;
+        assert!(peak <= promised, "making it took {peak}, {promised} promised");
+        assert!(kept <= idx.resident_bytes() as isize, "it kept {kept}, its resident bytes are {}", idx.resident_bytes());
     }
 
     /// The semantic entry cache is the base's alone - the only segment a

@@ -583,19 +583,37 @@ async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
         opening = opening.max(roomy.peak());
     }
     let replay = REPLAY.sort + 2 * REPLAY.window as u64 + (64 << 10);
-    let cap = opening.max(held + replay + (16 << 10) * 4);
-    let budget = Budget::new(cap).unwrap();
     let plan = {
         let scratch = Budget::new(64 << 20).unwrap();
         super::super::source072::plan::plan_vectors(&locks, &scratch).unwrap()
     };
-    let s = ShardSet::open_for_conversion(&dest, locks.shards().len(), false, budget.governor()).unwrap();
-    let mut created = std::collections::BTreeSet::new();
-    for ix in &plan.indexes {
-        if created.insert(ix.name.clone()) {
-            s.vindex_create_scoped(&ix.name, ix.dim, ix.kind.unwrap_or(4), 1).await.unwrap();
+    let create = |s: ShardSet| {
+        let plan = &plan;
+        async move {
+            let mut created = std::collections::BTreeSet::new();
+            for ix in &plan.indexes {
+                if created.insert(ix.name.clone()) {
+                    s.vindex_create_scoped(&ix.name, ix.dim, ix.kind.unwrap_or(4), 1).await.unwrap();
+                }
+            }
+            s
         }
-    }
+    };
+    // What the destination keeps once its indexes are made, and what their
+    // making needs at its peak, measured on a twin destination.
+    let (made, making) = {
+        let twin = out.path().join("twin");
+        std::fs::create_dir(&twin).unwrap();
+        std::fs::write(twin.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+        let roomy = Budget::new(1 << 30).unwrap();
+        let s = create(ShardSet::open_for_conversion(&twin, locks.shards().len(), false, roomy.governor()).unwrap()).await;
+        let made = roomy.reserved();
+        s.shutdown().await.unwrap();
+        (made, roomy.peak())
+    };
+    let cap = opening.max(held + made + replay + (16 << 10) * 4).max(making);
+    let budget = Budget::new(cap).unwrap();
+    let s = create(ShardSet::open_for_conversion(&dest, locks.shards().len(), false, budget.governor()).unwrap()).await;
     let stats = WriterStats::default();
     let r = write_vectors(&s, &locks, &plan, &std::collections::BTreeSet::new(), &budget, out.path(), &stats).await;
     assert!(matches!(r, Err(WriteError::Refused(_))), "not refused part way: {r:?}");

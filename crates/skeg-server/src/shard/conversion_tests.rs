@@ -192,6 +192,19 @@ async fn settles(budget: &crate::convert::budget::Budget, ceiling: u64) {
     }
 }
 
+/// The run's reservations once they have not moved for a while.
+async fn quiet(budget: &crate::convert::budget::Budget) -> u64 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let r = budget.reserved();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if budget.reserved() == r {
+            return r;
+        }
+        assert!(std::time::Instant::now() < deadline, "the credit never settled: {} reserved", budget.reserved());
+    }
+}
+
 /// The credit of a converted write is the write's, not its caller's: a
 /// caller that gives up while the shard still holds the write leaves the
 /// credit reserved until the shard is done with it - row and tombstone.
@@ -778,7 +791,9 @@ async fn a_converted_write_s_credit_lives_until_its_task_is_reaped() {
     for shard in 0..2 {
         s.call_for_test(shard, ShardReq::Stats).await.unwrap();
     }
-    let base = budget.reserved();
+    // The barrier's own requests hold credit until the shard drops them,
+    // just after they answer.
+    let base = quiet(&budget).await;
     let bytes = crate::shard::conversion::row_write_bytes("r", 4, Some(8)).unwrap();
     let id = 100u64;
     let s = Arc::new(s);
@@ -801,6 +816,77 @@ async fn a_converted_write_s_credit_lives_until_its_task_is_reaped() {
     settles(&budget, base + 1).await;
     assert_eq!(budget.reserved(), base, "the credit outlived the reaping");
     Arc::try_unwrap(s).ok().unwrap().shutdown().await.unwrap();
+}
+
+/// Making an index asks for what its making allocates before anything is
+/// built: on a budget without that room it is refused - no index, no
+/// directory on any shard, the credit as it was - and with the room it is
+/// made.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_s_making_is_refused_before_it_is_built_when_the_budget_is_short() {
+    let fixed = (skeg_vector::entry_cache_bytes() + skeg_vector::create_scratch_bytes()) as u64;
+    let d = converting_store();
+    let roomy = crate::convert::budget::Budget::new(1 << 34).unwrap();
+    let s = ShardSet::open_for_conversion(d.path(), 3, false, roomy.governor()).unwrap();
+    let opened = roomy.reserved();
+    s.shutdown().await.unwrap();
+    // Room for every shard's open and less than one index's making.
+    let budget = crate::convert::budget::Budget::new(opened + fixed / 2).unwrap();
+    let s = ShardSet::open_for_conversion(d.path(), 3, false, budget.governor()).unwrap();
+    let before = budget.reserved();
+    let refused = s.vindex_create_scoped("r", 4, 4, 1).await;
+    assert!(refused.is_err(), "made past its budget");
+    for shard in 0..3 {
+        assert!(!d.path().join(format!("shard-{shard}")).join("vindex-r").exists(), "shard {shard} built the index it was refused");
+    }
+    assert_eq!(budget.reserved(), before, "the refused making kept credit");
+    s.shutdown().await.unwrap();
+}
+
+const CREATE_WATCH_CHILD: &str = "SKEG_TEST_CREATE_WATCH";
+
+/// An index made on a store being converted promises its fixed resident
+/// bytes - its base's entry cache - before it allocates them: every thread
+/// of a child of its own watched against the destination's authority, the
+/// index's making within its credit at every allocation.
+#[test]
+#[ignore = "red: 15.8 KB of an index's making past its promise, not yet attributed (reports/f4b-integrated-write)"]
+fn an_index_s_fixed_bytes_are_promised_before_they_are_allocated() {
+    if std::env::var_os(CREATE_WATCH_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["shard::conversion_tests::an_index_s_fixed_bytes_are_promised_before_they_are_allocated", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+            .env(CREATE_WATCH_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("CREATE-WATCH ")).collect();
+        assert_eq!(lines.len(), 1, "{stdout}");
+        assert!(lines[0].contains(" deficit=0 "), "{}", lines[0]);
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
+    let governor = budget.governor();
+    let d = converting_store();
+    let s = ShardSet::open_for_conversion(d.path(), 3, false, budget.governor()).unwrap();
+    let trace = std::env::var_os("SKEG_DEFICIT_TRACE").is_some();
+    let seen = crate::convert::unrecorded(|| {
+        rt.block_on(async {
+            if trace {
+                crate::counting_allocator::deficit_trace::arm();
+            }
+            let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+            s.vindex_create_scoped("r", 4, 4, 1).await.unwrap();
+            watch.finish()
+        })
+    });
+    if trace {
+        crate::counting_allocator::deficit_trace::print();
+    }
+    let fixed = skeg_vector::entry_cache_bytes();
+    rt.block_on(s.shutdown()).unwrap();
+    println!("CREATE-WATCH fixed={fixed} deficit={} credit_after_close={}", seen.deficit, budget.reserved());
 }
 
 const CREDIT_HELD_CHILD: &str = "SKEG_TEST_CREDIT_HELD";
@@ -960,32 +1046,33 @@ fn the_credit_a_destination_holds_against_its_heap() {
             budget.reserved()
         );
     }
-    // One authority: a write held on one shard, the other's credit refused.
+    // One authority: a converted record held on one shard, the other
+    // shard's credit refused; given once the first is reaped. Records, not
+    // rows: no index promise moves the room between the two.
     {
         let budget = Budget::new(1 << 34).unwrap();
         let (_d, s) = rt.block_on(destination_r(2, &budget));
-        let bytes = crate::shard::conversion::row_write_bytes("r", 4, Some(8)).unwrap();
-        // Ids on each shard; each shard's first reservation step taken.
-        let on = |shard: usize| (1u64..).find(|id| shard_for(&id.to_le_bytes(), 2) == shard).unwrap();
-        let (a, b) = (on(0), on(1));
-        rt.block_on(async {
-            write_row(&s, &budget, a, true).await.unwrap();
-            write_row(&s, &budget, b, true).await.unwrap();
-        });
-        // Room for one row's credit and a half, no more.
-        let filler = budget.charge("filler", budget.cap() - budget.reserved() - bytes - bytes / 2).unwrap();
+        let a = (0u64..).map(|i| format!("k{i}").into_bytes()).find(|k| shard_for(k, 2) == 0).unwrap();
+        let bytes = crate::shard::kv_write_bytes(a.len(), 1).unwrap();
+        let record = |s: Arc<ShardSet>, budget: Arc<Budget>, k: Vec<u8>| async move {
+            let credit = budget.charge("a converted record", bytes).unwrap().into_reservation();
+            s.set_converted(Bytes::from(k), Bytes::from_static(b"v"), credit).await
+        };
         let s = Arc::new(s);
-        arm_gate_at(ConvertedWriteHeld, "r");
+        rt.block_on(record(Arc::clone(&s), Arc::clone(&budget), a.clone())).unwrap();
+        rt.block_on(settles(&budget, budget.reserved() - bytes + 1));
+        // Room for one record's credit and a half, no more.
+        let filler = budget.charge("filler", budget.cap() - budget.reserved() - bytes - bytes / 2).unwrap();
+        let before = budget.reserved();
+        arm_gate_at(ConvertedWriteHeld, "");
         let (refused, given) = rt.block_on(async {
-            let held = {
-                let (s, budget) = (Arc::clone(&s), Arc::clone(&budget));
-                tokio::spawn(async move { write_row(&s, &budget, a + 2, true).await })
-            };
-            crate::failpoint::wait_reached(ConvertedWriteHeld, "r").await;
-            let refused = budget.charge("the other shard's row", bytes).is_err();
-            release_gate_at(ConvertedWriteHeld, "r");
+            let held = tokio::spawn(record(Arc::clone(&s), Arc::clone(&budget), a.clone()));
+            crate::failpoint::wait_reached(ConvertedWriteHeld, "").await;
+            let refused = budget.charge("the other shard's record", bytes).is_err();
+            release_gate_at(ConvertedWriteHeld, "");
             held.await.unwrap().unwrap();
-            let given = budget.charge("the other shard's row", bytes).is_ok();
+            settles(&budget, before + 1).await;
+            let given = budget.charge("the other shard's record", bytes).is_ok();
             (refused, given)
         });
         drop(filler);

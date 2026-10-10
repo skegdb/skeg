@@ -240,10 +240,11 @@ impl ShardSet {
             if bucket.is_empty() {
                 continue;
             }
+            let req = self.admit(ShardReq::MgetBatch(bucket, tenant))?;
             let (tx, rx) = oneshot::channel();
             self.sender(shard)?
                 .send(ShardMsg {
-                    req: ShardReq::MgetBatch(bucket, tenant),
+                    req,
                     reply: tx,
                 })
                 .await
@@ -301,10 +302,11 @@ impl ShardSet {
             if bucket.is_empty() {
                 continue;
             }
+            let req = self.admit(ShardReq::ValueSizes(bucket, tenant))?;
             let (tx, rx) = oneshot::channel();
             self.sender(shard)?
                 .send(ShardMsg {
-                    req: ShardReq::ValueSizes(bucket, tenant),
+                    req,
                     reply: tx,
                 })
                 .await
@@ -364,10 +366,11 @@ impl ShardSet {
             if bucket.is_empty() {
                 continue;
             }
+            let req = self.admit(ShardReq::MgetBounded(bucket, tenant))?;
             let (tx, rx) = oneshot::channel();
             self.sender(shard)?
                 .send(ShardMsg {
-                    req: ShardReq::MgetBounded(bucket, tenant),
+                    req,
                     reply: tx,
                 })
                 .await

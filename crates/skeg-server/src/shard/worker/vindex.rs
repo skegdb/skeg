@@ -322,8 +322,19 @@ pub(in crate::shard) async fn on_vindex_create(
                         _ => QuantKind::Int8,
                     };
                     let kind = tier.to_wire().expect("disk tier has a VINDEX wire kind");
-                    match DiskVamanaIndex::create_empty_with_tier(&vdir, dim, l_search, tier) {
-                        Ok(mut idx) => {
+                    // What making the index allocates - its base's entry
+                    // cache, and the scratch of writing its empty base -
+                    // promised before, and refused with nothing built when
+                    // the budget has not the room; settled to its resident
+                    // bytes once it is made.
+                    let making = (skeg_vector::entry_cache_bytes() + skeg_vector::create_scratch_bytes()) as u64;
+                    let fixed = memory.try_reserve(making);
+                    match fixed.map(|fixed| (fixed, DiskVamanaIndex::create_empty_with_tier(&vdir, dim, l_search, tier))) {
+                        Err(refused) => Err(format!(
+                            "vindex '{}': making it needs {making} bytes the memory budget refused: {refused:?}",
+                            e.key()
+                        )),
+                        Ok((fixed, Ok(mut idx))) => {
                             idx.set_auto_flush(false); // flushed off-thread by the loop
                             e.insert(Arc::new(crate::shard::index_lock::IndexLock::new(
                                 &created_name,
@@ -333,11 +344,12 @@ pub(in crate::shard) async fn on_vindex_create(
                                     generation,
                                     Arc::clone(memory),
                                 )
-                                .with_persistence(persistence),
+                                .with_persistence(persistence)
+                                .with_memory(fixed),
                             )));
                             Ok(true)
                         }
-                        Err(err) => Err(format!("vindex disk create failed: {err}")),
+                        Ok((_, Err(err))) => Err(format!("vindex disk create failed: {err}")),
                     }
                 }
             } else {

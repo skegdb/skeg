@@ -738,7 +738,6 @@ impl ShardSet {
         let mut pending = Vec::with_capacity(targets.len());
         for &shard in &targets {
             let sender = self.sender(shard)?;
-            let (tx, rx) = oneshot::channel();
             let req = ShardReq::Vsearch {
                 name: name.to_owned(),
                 query: query.clone(),
@@ -752,6 +751,8 @@ impl ShardSet {
                 diag: trace.tag(shard),
             };
             trace.sending(shard);
+            let req = self.admit(req)?;
+            let (tx, rx) = oneshot::channel();
             match tokio::time::timeout_at(deadline, sender.send(ShardMsg { req, reply: tx })).await
             {
                 Ok(Ok(())) => trace.accepted(shard),
@@ -849,10 +850,10 @@ impl ShardSet {
             let mut pending = Vec::with_capacity(unsearched.len());
             for &shard in &unsearched {
                 let sender = self.sender(shard)?;
-                let (tx, rx) = oneshot::channel();
-                let req = ShardReq::VindexIdentity {
+                let req = self.admit(ShardReq::VindexIdentity {
                     name: name.to_owned(),
-                };
+                })?;
+                let (tx, rx) = oneshot::channel();
                 match tokio::time::timeout_at(deadline, sender.send(ShardMsg { req, reply: tx }))
                     .await
                 {

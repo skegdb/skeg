@@ -34,6 +34,12 @@ pub(crate) struct IndexContents {
 // over converted writes held in flight fails if they outgrow it.
 pub(crate) const REQUEST_IN_FLIGHT: usize = 6 << 10;
 
+/// What a request with no data of its own holds in flight on a store being
+/// converted: the request and [`REQUEST_IN_FLIGHT`].
+pub(crate) fn request_bytes() -> u64 {
+    (std::mem::size_of::<ShardReq>() + REQUEST_IN_FLIGHT) as u64
+}
+
 /// What a converted row holds while it is written, the payload's blob
 /// included: the request and the vector and payload it carries, the WAL
 /// record that encodes the vector, and the blob's key, record and

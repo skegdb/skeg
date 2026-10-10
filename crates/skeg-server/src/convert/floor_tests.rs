@@ -626,3 +626,110 @@ fn the_whole_read_lives_within_its_credit() {
     });
     println!("WHOLE-READ ok={ok} deficit={} after={}", seen.deficit, budget.reserved());
 }
+
+const WRITE_WATCH_CHILD: &str = "SKEG_WRITE_WATCH_CHILD";
+
+/// A legacy source of `rows` rows over two indexes of different widths,
+/// most rows on one shard, payloads of 8 to 512 bytes on some, and records:
+/// what the integrated measurement writes besides the routed fixture.
+async fn legacy_mixed(root: &Path, rows: u64) {
+    let mut a = vec![Vec::new(); N];
+    let mut b = vec![Vec::new(); N];
+    let mut by_shard: Vec<Vec<(Vec<u8>, Vec<u8>)>> = vec![Vec::new(); N];
+    for id in 0..rows {
+        let s = shard_for(&id.to_le_bytes(), N);
+        // Shard 0's rows all go to the wide index: one shard far heavier.
+        if s == 0 || id % 3 == 0 {
+            b[s].push((id, vec![id as f32; 32]));
+            if id % 2 == 0 {
+                by_shard[s].push((test_store::payload_key("wide", id), vec![7u8; 8 << (id % 7)]));
+            }
+        } else {
+            a[s].push((id, vec![id as f32, 1.0, 0.0, 0.5]));
+        }
+    }
+    test_store::write(root, N, &[Index { name: "narrow", dim: 4, shards: a }, Index { name: "wide", dim: 32, shards: b }]);
+    for i in 0..rows / 10 {
+        let k = format!("record-{i}").into_bytes();
+        by_shard[shard_for(&k, N)].push((k, vec![1u8; 40]));
+    }
+    for (s, records) in by_shard.iter().enumerate() {
+        test_store::put_within(root, s, records, 1 << 20).await;
+    }
+}
+
+/// F4b, third block: the whole write of a conversion - both writers, a
+/// legacy source of two indexes, unbalanced shards, payloads and records,
+/// and the routed one - every thread of a child of its own watched against
+/// the run's budget, with the floor and the inboxes charged as `convert`
+/// charges them and the rerank budget at zero: no credit the write does not
+/// own covers it. The source is read whole before the watch (F5/F6).
+#[test]
+#[ignore = "F4b measurement: --include-ignored, in a process of its own (SKEG_RERANK_CACHE_MB=0 set for the child)"]
+fn the_whole_write_holds_its_heap_within_its_credit() {
+    if std::env::var_os(WRITE_WATCH_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::copy::floor_tests::the_whole_write_holds_its_heap_within_its_credit", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+            .env(WRITE_WATCH_CHILD, "1")
+            .env("SKEG_RERANK_CACHE_MB", "0")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("WRITE-WATCH ")).collect();
+        assert_eq!(lines.len(), 2 * 2 * 2, "{stdout}");
+        for l in &lines {
+            println!("{l}");
+        }
+        for l in &lines {
+            assert!(l.contains(" ok=true ") && l.contains(" deficit=0 ") && l.ends_with(" reserved=0"), "{l}");
+        }
+        return;
+    }
+    use crate::convert::budget::floor_bytes;
+    use crate::counting_allocator::{ProcessWatch, process_peak_bytes, process_reset_peak};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    for (source, rows) in [("legacy", 2_000u64), ("legacy", 20_000), ("routed", 2_000), ("routed", 20_000)] {
+        for writer in [Writer::Materialised, Writer::Streaming] {
+            let src = tempfile::TempDir::new().unwrap();
+            if source == "legacy" {
+                rt.block_on(legacy_mixed(src.path(), rows));
+            } else {
+                super::classify_tests::routed_rows(src.path(), rows, false);
+            }
+            let locks = lock_source(src.path()).unwrap();
+            let n = locks.shard_count();
+            let budget = Budget::new(1 << 32).unwrap();
+            let governor = budget.governor();
+            let out = tempfile::TempDir::new().unwrap();
+            let (content, counts) = rt.block_on(read_counted(&locks, &budget, out.path(), PrefixedKeys::Undeclared)).unwrap().unwrap();
+            let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+            let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+            // What the run charges before it writes, as `convert` does.
+            let floor = budget.charge_size("the engine's floor", counts.floor().and_then(|(f, t)| floor_bytes(&f, t))).unwrap();
+            let inboxes = budget
+                .charge_size("the destination's inboxes", crate::shard::inbox_bytes(256).and_then(|b| b.checked_mul(n as u64)))
+                .unwrap();
+            governor.reset_peak();
+            let (ok, seen, heap) = crate::convert::unrecorded(|| {
+                rt.block_on(async {
+                    let watch = ProcessWatch::arm(&governor);
+                    process_reset_peak();
+                    let written = write(&locks, &dest, n, &content, &kv, &budget, writer, PrefixedKeys::Undeclared).await;
+                    let ok = written.is_ok();
+                    drop(written);
+                    let heap = process_peak_bytes();
+                    let seen = watch.finish();
+                    (ok, seen, heap - seen.unwatched)
+                })
+            });
+            let credit = budget.peak();
+            drop((floor, inboxes, kv, content, counts));
+            println!(
+                "WRITE-WATCH source={source} rows={rows} writer={writer:?} ok={ok} deficit={} heap={heap} credit_peak={credit} reserved={}",
+                seen.deficit,
+                budget.reserved()
+            );
+        }
+    }
+}

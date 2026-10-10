@@ -121,6 +121,7 @@ pub use quant::{
 pub use source::{InMemoryVectorSource, MmapVectorSource, VectorSource};
 pub use tq1_control::{SHADOW_EVERY, Tq1ProxyController};
 pub use turboquant::{FastRotation, Rotation, TurboQuant1, TurboQuant2, TurboQuant4};
+pub use vamana::{create_scratch_bytes, entry_cache_bytes};
 pub use vamana::{
     ConsolidateBuilt, ConsolidateJob, ConsolidatePace, DeletePatchBuilt, DeletePatchJob,
     DiskVamanaIndex, EntryCache, FinishOutcome, FinishResult, FlushBuilt, FlushJob, IndexMemory,
