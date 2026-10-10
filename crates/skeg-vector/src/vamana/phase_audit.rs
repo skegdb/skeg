@@ -870,7 +870,7 @@ fn strategy_comparison() {
     use std::time::Instant;
 
     let Fixture { corpus, n, dim, queries, q_used, disk, _tmp } = fixture();
-    assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0: the entry cache seeds one query from another");
+    assert!(disk.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0: the entry cache seeds one query from another");
     let arms = parse_arms(
         &std::env::var("SKEG_AUDIT_ARMS").unwrap_or_else(|_| {
             "ivf,gseeded:1024/100,gseeded:2048/100,gseeded:4096/100,gseeded:1024/200,gseeded:2048/200,gseeded:256/400,gseeded:1024/400".into()
@@ -1222,7 +1222,7 @@ fn pq128_against_tq2() {
 
     let Fixture { corpus, n, dim, queries, q_used, disk, _tmp } = fixture();
     let pq = fixture_with("SKEG_AUDIT_INDEX_PQ", QuantKind::Pq { m: 128, k: 256 });
-    assert!(disk.base.entry_cache.is_none() && pq.disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
+    assert!(disk.entry_cache.is_none() && pq.disk.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
     assert_eq!(pq.n, n);
     let tiers: [(&str, &DiskVamanaIndex); 2] = [("tq2", &disk), ("pq128", &pq.disk)];
     let budget = super::search::shortlist();
@@ -1655,7 +1655,7 @@ fn soar_second_assignment() {
         .collect();
 
     let Fixture { corpus, n, dim, queries, q_used, disk, _tmp } = fixture();
-    assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
+    assert!(disk.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
     let router = disk.ivf.as_ref().expect("a router");
     let n_cells = router.n_cells();
     let (reps, valid) = unit_reps(router.centroids(), dim);
@@ -1876,7 +1876,7 @@ fn soar_latency() {
     let b1 = envu("SKEG_SOAR_B1", 6144);
     let passes = envu("SKEG_BENCH_PASSES", 5);
     let Fixture { corpus, n, dim, queries, q_used, disk, _tmp } = fixture();
-    assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
+    assert!(disk.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
     assert_eq!(super::search::shortlist(), b, "prod must run at the same budget as soar: set SKEG_HYBRID_SHORTLIST");
     let router = disk.ivf.as_ref().expect("a router");
     let (reps, valid) = unit_reps(router.centroids(), dim);
@@ -2464,7 +2464,7 @@ fn cell_access_latency() {
     let passes: usize = std::env::var("SKEG_BENCH_PASSES").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
     let budget = super::search::shortlist();
     let Fixture { corpus, n, dim, queries, q_used, disk, _tmp } = fixture();
-    assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
+    assert!(disk.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
     let router = disk.ivf.as_ref().expect("a router");
     let members = CellMembers::build(router.n_cells(), |r| router.cell_of_row(u64::from(r)), &disk.base.ids);
     println!("{}", crate::allocator_identity());
@@ -2636,7 +2636,7 @@ fn cell_access_concurrency() {
     let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
     let digest = manifest.lines().find_map(|l| l.strip_prefix("index_digest ")).expect("manifest digest");
     let (queries, _nq, dim, disk) = index_only(digest);
-    assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
+    assert!(disk.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
     let n = disk.live_count;
     let raw = read_u64s(&export.join("sets.bin"));
     let mut sets: Vec<Vec<u64>> = Vec::new();
@@ -3806,7 +3806,7 @@ fn arrival_rate() {
     let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
     let digest = manifest.lines().find_map(|l| l.strip_prefix("index_digest ")).expect("digest");
     let (queries, _nq, dim, disk) = index_only(digest);
-    assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
+    assert!(disk.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
     let n = disk.live_count;
     let raw = read_u64s(&export.join("sets.bin"));
     let mut sets: Vec<Vec<u64>> = Vec::new();
@@ -4073,7 +4073,7 @@ fn integrated_final() {
     let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
     let digest = manifest.lines().find_map(|l| l.strip_prefix("index_digest ")).expect("manifest digest");
     let (queries, _nq, dim, disk) = index_only(digest);
-    assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
+    assert!(disk.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
     let raw = read_u64s(&export.join("sets.bin"));
     let mut sets: Vec<Vec<u64>> = Vec::new();
     let (mut p, count) = (1usize, raw[0] as usize);
@@ -4236,7 +4236,7 @@ fn integrated_arrival() {
     let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
     let digest = manifest.lines().find_map(|l| l.strip_prefix("index_digest ")).expect("manifest digest");
     let (queries, _nq, dim, disk) = index_only(digest);
-    assert!(disk.base.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
+    assert!(disk.entry_cache.is_none(), "set SKEG_ENTRY_CACHE=0");
     let raw = read_u64s(&export.join("sets.bin"));
     let mut sets: Vec<Vec<u64>> = Vec::new();
     let (mut p, count) = (1usize, raw[0] as usize);

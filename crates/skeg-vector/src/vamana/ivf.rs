@@ -347,6 +347,8 @@ impl DiskVamanaIndex {
     /// is the sentinel that says so.
     pub(super) fn adopt_base(&mut self, base: Segment) {
         self.base = base;
+        // Its rows are the old base's: a new base starts with a new cache.
+        self.entry_cache = super::new_entry_cache();
         self.ivf = None;
         self.attr = None;
         // Invalidating what describes the old base is half of it: a rebuild

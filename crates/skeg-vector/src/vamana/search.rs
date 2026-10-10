@@ -412,7 +412,7 @@ impl DiskVamanaIndex {
             // Semantic entry seeds (base segment only): where similar queries
             // landed before. Extra seeds only add candidates.
             if seg_idx == 0
-                && let Some(cache) = &seg.entry_cache
+                && let Some(cache) = &self.entry_cache
             {
                 match cache.lock().expect("entry cache poisoned").get(sketch) {
                     Some(rows) => {
@@ -684,7 +684,7 @@ impl DiskVamanaIndex {
         scored.truncate(k);
         // Remember where this query landed: its base-row winners become the
         // walk seeds of the next query with the same sketch.
-        if let Some(cache) = &self.base.entry_cache {
+        if let Some(cache) = &self.entry_cache {
             let rows: SmallVec<[VecId; 8]> = scored
                 .iter()
                 .filter_map(|&(_, id)| self.base.id_to_main_row.get(&id).copied())

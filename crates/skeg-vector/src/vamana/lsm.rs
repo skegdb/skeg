@@ -1354,8 +1354,17 @@ impl DiskVamanaIndex {
         };
         self.runs.push(built.run);
         self.run_dirs.push(seq);
-        self.flushing.clear();
-        self.flushing_ver.clear();
+        // The staging goes with its capacity: the next begin mostly takes the
+        // delta whole rather than refilling these.
+        self.flushing = AHashMap::new();
+        self.flushing_ver = AHashMap::new();
+        // A payload reference is for the WAL record of a row in the delta;
+        // the flushed rows' records were compacted away above. Those written
+        // again or anew during the build keep theirs. Pruned only here, past
+        // the commit: a flush that fails gives its rows back with theirs.
+        let delta = &self.delta;
+        self.payload_refs.retain(|id, _| delta.contains_key(id));
+        self.payload_refs.shrink_to_fit();
         self.flush_slot = None;
         // The splice above is the commit and cannot fail, so the only thing
         // left to report is whatever the WAL replacement left behind.
@@ -1758,8 +1767,74 @@ mod tests {
 
     use crate::QuantKind;
     use crate::vamana::tests::{fill_past_flush, folded_fixture, random_vectors, row};
-    use crate::vamana::wal::DELTA_WAL_V3_MAGIC;
+    use crate::vamana::wal::{DELTA_WAL_V3_MAGIC, PayloadRef};
     use crate::vamana::{VamanaConfig, VamanaIndex, cosine_f32, dist};
+
+    /// Row `id`'s vector in the flush tests below.
+    fn vec_of(id: u64) -> Vec<f32> {
+        (0..16).map(|d| (id as f32 + d as f32) / 100.0).collect()
+    }
+
+    /// A delta of rows each with a payload blob, for the flush tests below.
+    fn payload_rows(vdir: &Path, rows: u64) -> DiskVamanaIndex {
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(vdir, 16, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..rows {
+            idx.insert_with_payload(id, &vec_of(id), VectorVersion::new(1), PayloadRef::Blob(1000 + id)).unwrap();
+        }
+        idx
+    }
+
+    /// A committed flush keeps the payload references of the rows still in
+    /// the delta - written, or written again, while it built - and drops the
+    /// others, now in the run; its staging keeps no capacity. Reopened, the
+    /// rows of the delta keep their references.
+    #[test]
+    fn a_committed_flush_keeps_only_the_payload_refs_of_the_delta() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-refs");
+        let mut idx = payload_rows(&vdir, 100);
+        let job = idx.flush_begin().unwrap().expect("a delta to flush");
+        // During the build: a new row, a flushed row written again, a
+        // flushed row deleted.
+        idx.insert_with_payload(200, &vec_of(200), VectorVersion::new(1), PayloadRef::Blob(5)).unwrap();
+        idx.insert_with_payload(5, &vec_of(5), VectorVersion::new(2), PayloadRef::Blob(7)).unwrap();
+        assert!(idx.delete_versioned(6, VectorVersion::new(2)).unwrap());
+        idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+        let mut kept: Vec<u64> = idx.payload_refs.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, vec![5, 200], "the references of the flushed rows outlived the flush");
+        assert_eq!((idx.payload_ref_of(5), idx.payload_ref_of(200)), (PayloadRef::Blob(7), PayloadRef::Blob(5)));
+        assert_eq!((idx.flushing.capacity(), idx.flushing_ver.capacity()), (0, 0), "the staging kept its capacity");
+        drop(idx);
+        let idx = DiskVamanaIndex::open(&vdir).unwrap();
+        assert_eq!((idx.payload_ref_of(5), idx.payload_ref_of(200)), (PayloadRef::Blob(7), PayloadRef::Blob(5)));
+        assert!(idx.get(6).unwrap().is_none() && idx.get(0).unwrap().is_some());
+    }
+
+    /// A flush that fails before its commit, or whose job is dropped, gives
+    /// its rows back with every payload reference; the retry that commits
+    /// drops them.
+    #[test]
+    fn a_failed_or_abandoned_flush_keeps_every_payload_ref() {
+        use crate::failpoint::{self, WriteFailpoint};
+        let dir = tempfile::TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-refs-failed");
+        let mut idx = payload_rows(&vdir, 100);
+        let job = idx.flush_begin().unwrap().expect("a delta to flush");
+        let built = job.build(&vdir).unwrap();
+        failpoint::arm(WriteFailpoint::WalReplaceBeforeRename);
+        let failed = idx.flush_finish(built);
+        failpoint::disarm_all();
+        assert!(failed.is_err(), "the flush did not fail before its commit");
+        assert_eq!(idx.payload_refs.len(), 100, "a failed flush lost references of the rows it gave back");
+        assert_eq!(idx.payload_ref_of(9), PayloadRef::Blob(1009));
+        drop(idx.flush_begin().unwrap().expect("the rows given back"));
+        let job = idx.flush_begin().unwrap().expect("the rows of the dropped job given back");
+        assert_eq!(idx.payload_refs.len(), 100, "an abandoned flush lost references");
+        idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+        assert!(idx.payload_refs.is_empty(), "the committed retry kept the references");
+    }
 
     /// Runs whose retirement failed leave the served set but keep their ids
     /// in `retiring`: memory the index holds and must report. A retry that

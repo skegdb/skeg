@@ -107,6 +107,17 @@ use crate::visited::VisitedBitset;
 /// Internal dense vector id (0..n).
 pub type VecId = u32;
 
+/// The heap a hash table of `capacity` (as it reports it) with `slot`-byte
+/// entries holds: the buckets that capacity is 7/8 of, at least 4, each with
+/// its control byte, and the trailing group of control bytes.
+fn table_bytes(capacity: usize, slot: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = (capacity * 8).div_ceil(7).next_power_of_two().max(4);
+    buckets * (slot + 1) + 16
+}
+
 /// Maximum out-degree the `Node` can physically hold.
 const MAX_R: usize = 64;
 
@@ -1069,13 +1080,6 @@ struct Segment {
     /// wholesale - so the cache dies with its segment and can never serve a
     /// stale row. `None` when the budget is zero.
     row_cache: Option<std::sync::Mutex<RowSlotCache>>,
-    /// Semantic entry cache: query sketch -> the base rows where similar
-    /// queries landed, used as extra walk seeds so a repeated or similar
-    /// query starts near its answer instead of at the medoid. Extra seeds
-    /// only ADD candidates, so recall cannot drop; rows are segment-local
-    /// and the cache dies with its segment, so a fold can never leave a
-    /// stale row behind. `None` under `SKEG_ENTRY_CACHE=0`.
-    entry_cache: Option<std::sync::Mutex<EntrySlotCache>>,
     /// The generation id this segment was opened with. A router built from
     /// this segment is bound to this id, never to whatever the directory
     /// holds when the router is published.
@@ -1098,9 +1102,14 @@ struct EntrySlotCache {
 }
 
 impl EntrySlotCache {
+    const SLOTS: usize = 4096;
+    /// What one cache holds, from its layout: its slots at their inline size.
+    /// A slot never spills, its seeds taken eight at most.
+    const BYTES: usize = Self::SLOTS * std::mem::size_of::<Option<(u16, SmallVec<[VecId; 8]>)>>();
+
     fn new() -> EntrySlotCache {
         EntrySlotCache {
-            slots: vec![None; 4096],
+            slots: vec![None; Self::SLOTS],
         }
     }
 
@@ -1840,7 +1849,6 @@ fn open_segment(
             quant,
             vectors_file,
             row_cache: new_row_cache(dim, n as usize, rerank_cache_budget()),
-            entry_cache: new_entry_cache(),
             id: match ivf::base_generation_id(&bdir) {
                 Ok(Some(id)) => BaseId::Known(id),
                 Ok(None) => BaseId::Absent,
@@ -2779,6 +2787,13 @@ pub struct DiskVamanaIndex {
     l_search: usize,
     /// The immutable base segment. Future LSM runs join it as more segments.
     base: Segment,
+    /// Semantic entry cache of the base: query sketch -> the base rows where
+    /// similar queries landed, used as extra walk seeds so a repeated or
+    /// similar query starts near its answer instead of at the medoid. Extra
+    /// seeds only ADD candidates, so recall cannot drop. The base's alone - no
+    /// run is seeded from it - and made new with each base, so a fold can
+    /// never leave a stale row behind. `None` under `SKEG_ENTRY_CACHE=0`.
+    entry_cache: Option<std::sync::Mutex<EntrySlotCache>>,
     /// Additional immutable LSM runs, searched alongside `base`. Streaming
     /// writes flush from the delta into runs; `consolidate` folds them back.
     runs: Vec<Segment>,
@@ -3267,6 +3282,7 @@ impl DiskVamanaIndex {
             dim,
             l_search,
             base,
+            entry_cache: new_entry_cache(),
             runs,
             run_dirs: run_seqs,
             tier,
@@ -3671,32 +3687,50 @@ impl DiskVamanaIndex {
         // read at every release of the server's write lock on the index,
         // where walking a delta at the flush threshold would cost about
         // 10 us per insert and grow with the delta.
-        let row_bytes = self.dim * std::mem::size_of::<f32>() + 24;
-        let delta_bytes = (self.delta.len() + self.flushing.len()) * row_bytes;
-        let seg_bytes = |s: &Segment| {
-            s.nodes.len() * std::mem::size_of::<Node>()
-                + s.ids.len() * std::mem::size_of::<u64>()
-                + s.id_to_main_row.len() * 16
-                + s.quant.memory_bytes()
-        };
+        //
+        // Heap only, by capacity: a mapped graph or tier is not this
+        // process's heap, and a table holds its buckets whatever its length.
+        // Every term is O(1) per structure, O(segments) in all.
+        let seg_bytes = |s: &Segment| s.nodes.heap_mapped_bytes().0 as usize + s.quant.heap_mapped_bytes().0 as usize;
         seg_bytes(&self.base)
             + self.runs.iter().map(seg_bytes).sum::<usize>()
-            + delta_bytes
-            + self.tombstones.len() * 8
-            + self.retiring_heap_bytes()
+            + self.mutable_heap()
+            + self.maps_heap()
             + self.ivf.as_ref().map_or(0, |r| r.heap_bytes())
+            + self.entry_cache.as_ref().map_or(0, |_| EntrySlotCache::BYTES)
+    }
+
+    /// The mutable rows' heap: the delta's and the staging's vectors, and
+    /// their tables, versions and payload references at their capacity.
+    fn mutable_heap(&self) -> usize {
+        let vectors = (self.delta.len() + self.flushing.len()) * self.dim * std::mem::size_of::<f32>();
+        let rows = std::mem::size_of::<(u64, Vec<f32>)>();
+        let versions = std::mem::size_of::<(u64, u64)>();
+        vectors
+            + table_bytes(self.delta.capacity(), rows)
+            + table_bytes(self.flushing.capacity(), rows)
+            + table_bytes(self.delta_ver.capacity(), versions)
+            + table_bytes(self.flushing_ver.capacity(), versions)
+            + table_bytes(self.payload_refs.capacity(), std::mem::size_of::<(u64, PayloadRef)>())
+    }
+
+    /// The per-row columns and maps beside the rows: tombstones, the pending
+    /// retirements, the attribute column, and every segment's ids, versions
+    /// and id map, at their capacity.
+    fn maps_heap(&self) -> usize {
+        let segments: usize = std::iter::once(&self.base)
+            .chain(self.runs.iter())
+            .map(|s| {
+                (s.ids.capacity() + s.versions.capacity()) * std::mem::size_of::<u64>()
+                    + table_bytes(s.id_to_main_row.capacity(), std::mem::size_of::<(u64, VecId)>())
+            })
+            .sum();
+        segments
+            + table_bytes(self.tombstones.capacity(), std::mem::size_of::<(u64, u64)>())
+            + self.retiring_heap_bytes()
             + self.attr.as_ref().map_or(0, |a| a.capacity() * 8)
     }
 
-    /// [`resident_bytes`](Self::resident_bytes), truthfully split by where
-    /// each byte lives instead of folded into one number. The graph and the
-    /// quantised tier are heap by default and mapped only under
-    /// `--graph-mmap`/`--tier-mmap`; this reports whichever backing each
-    /// segment actually has, not the backing this index started with.
-    ///
-    /// Also corrects an omission `resident_bytes` had: `versions` is counted
-    /// here and was not there.
-    #[must_use]
     /// Each per-row and per-segment structure: its name, length and
     /// capacity (for the caches, their heap twice). For a measurement that
     /// sets what a structure holds against the credit covering it; it only
@@ -3712,16 +3746,14 @@ impl DiskVamanaIndex {
             ("tombstones", self.tombstones.len(), self.tombstones.capacity()),
             ("runs", self.runs.len(), self.runs.capacity()),
         ];
-        let (mut ids, mut versions, mut map, mut row_cache, mut entry_cache) = ((0, 0), (0, 0), (0, 0), 0, 0);
+        let (mut ids, mut versions, mut map, mut row_cache) = ((0, 0), (0, 0), (0, 0), 0);
+        let entry_cache = self.entry_cache.as_ref().map_or(0, |c| c.lock().expect("entry cache poisoned").heap_bytes() as usize);
         for seg in std::iter::once(&self.base).chain(self.runs.iter()) {
             ids = (ids.0 + seg.ids.len(), ids.1 + seg.ids.capacity());
             versions = (versions.0 + seg.versions.len(), versions.1 + seg.versions.capacity());
             map = (map.0 + seg.id_to_main_row.len(), map.1 + seg.id_to_main_row.capacity());
             if let Some(c) = &seg.row_cache {
                 row_cache += c.lock().expect("row cache poisoned").heap_bytes(self.dim) as usize;
-            }
-            if let Some(c) = &seg.entry_cache {
-                entry_cache += c.lock().expect("entry cache poisoned").heap_bytes() as usize;
             }
         }
         v.extend([
@@ -3734,20 +3766,24 @@ impl DiskVamanaIndex {
         v
     }
 
+    /// [`resident_bytes`](Self::resident_bytes), truthfully split by where
+    /// each byte lives instead of folded into one number. The graph and the
+    /// quantised tier are heap by default and mapped only under
+    /// `--graph-mmap`/`--tier-mmap`; this reports whichever backing each
+    /// segment actually has, not the backing this index started with.
+    ///
+    /// Also corrects an omission `resident_bytes` had: `versions` is counted
+    /// here and was not there.
+    #[must_use]
     pub fn memory_breakdown(&self) -> IndexMemory {
-        let row_bytes = (self.dim * std::mem::size_of::<f32>() + 24) as u64;
-        let mutable_heap = (self.delta.len() + self.flushing.len()) as u64 * row_bytes;
-
         let mut mem = IndexMemory {
-            mutable_heap,
+            mutable_heap: self.mutable_heap() as u64,
             // The router owns its member lists, so it is counted once here
             // whoever else holds a reference to them. The attribute column is
             // a per-row column like the id and version ones, and is counted
-            // with those.
+            // with those, as `resident_bytes` counts them.
             router_heap: self.ivf.as_ref().map_or(0, |r| r.heap_bytes()) as u64,
-            ids_versions_maps_heap: (self.tombstones.len() * 8) as u64
-                + self.retiring_heap_bytes() as u64
-                + self.attr.as_ref().map_or(0, |a| a.capacity() * 8) as u64,
+            ids_versions_maps_heap: self.maps_heap() as u64,
             ..IndexMemory::default()
         };
         for seg in std::iter::once(&self.base).chain(self.runs.iter()) {
@@ -3757,18 +3793,15 @@ impl DiskVamanaIndex {
             mem.graph_mapped += g_mapped;
             mem.quant_heap += q_heap;
             mem.quant_mapped += q_mapped;
-            mem.ids_versions_maps_heap += (seg.ids.len() * 8) as u64
-                + (seg.versions.len() * 8) as u64
-                + (seg.id_to_main_row.len() * 16) as u64;
             if let Some(cache) = &seg.row_cache {
                 mem.query_cache_heap += cache
                     .lock()
                     .expect("row cache poisoned")
                     .heap_bytes(self.dim);
             }
-            if let Some(cache) = &seg.entry_cache {
-                mem.query_cache_heap += cache.lock().expect("entry cache poisoned").heap_bytes();
-            }
+        }
+        if let Some(cache) = &self.entry_cache {
+            mem.query_cache_heap += cache.lock().expect("entry cache poisoned").heap_bytes();
         }
         mem
     }
@@ -4684,34 +4717,66 @@ pub(super) mod row_cache_probe {
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // test sizes are tiny
 mod tests {
 
-    /// `resident_bytes` counts the delta by row count, not by walking it:
-    /// exact because every row is `dim` floats, and O(1) because the
-    /// server reads it at every release of its write lock on the index.
+    /// `resident_bytes` grows at least as the heap the index's rows take: the
+    /// delta's vectors and its tables at their capacity, the versions and
+    /// payload references, every segment's ids, versions and map - measured
+    /// by the allocator, rows written and then flushed, between two scales so
+    /// that what is fixed per index cancels. The per-segment caches have
+    /// their own charge and are taken out.
     #[test]
-    fn resident_bytes_counts_the_delta_without_walking_it() {
+    fn resident_bytes_grows_as_the_rows_heap() {
         use super::*;
+        use crate::counting_allocator::live_bytes;
+        let dim = 16;
+        let caches = |idx: &DiskVamanaIndex| -> isize {
+            idx.census().iter().filter(|(n, _, _)| n.ends_with("_cache_heap")).map(|(_, l, _)| *l as isize).sum()
+        };
+        let mut grown = Vec::new();
+        for rows in [1_000u64, 5_000] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+            idx.set_auto_flush(false);
+            let (live0, res0, caches0) = (live_bytes(), idx.resident_bytes() as isize, caches(&idx));
+            for id in 0..rows {
+                idx.insert_with_payload(id, &vec![id as f32; dim], VectorVersion::new(1), PayloadRef::Blob(id)).unwrap();
+            }
+            let written = (live_bytes() - live0, idx.resident_bytes() as isize - res0);
+            let job = idx.flush_begin().unwrap().expect("a delta to flush");
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            let flushed = (live_bytes() - live0 - (caches(&idx) - caches0), idx.resident_bytes() as isize - res0);
+            grown.push((rows, written, flushed));
+        }
+        let [(_, w1, f1), (_, w5, f5)] = <[_; 2]>::try_from(grown).unwrap();
+        for (what, small, large) in [("written", w1, w5), ("flushed", f1, f5)] {
+            let (heap, resident) = (large.0 - small.0, large.1 - small.1);
+            assert!(resident >= heap, "{what}: over 4 000 rows resident grew {resident}, the heap {heap}");
+        }
+    }
+
+    /// The semantic entry cache is the base's alone - the only segment a
+    /// search seeds from it - so a run made by a flush holds none; and the
+    /// index's resident bytes count it at its configured size from the start.
+    #[test]
+    fn the_entry_cache_is_the_base_s_alone_and_counted() {
+        use super::*;
+        if !entry_cache_enabled() {
+            return;
+        }
         let tmp = tempfile::TempDir::new().unwrap();
         let dim = 16;
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(
-            tmp.path(),
-            dim,
-            64,
-            QuantKind::TurboQuant { bits: 2 },
-        )
-        .unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
         idx.set_auto_flush(false);
-        let empty = idx.resident_bytes();
-        for id in 0..37u64 {
+        let bytes = 4096 * std::mem::size_of::<Option<(u16, SmallVec<[VecId; 8]>)>>();
+        assert!(idx.resident_bytes() >= bytes, "an empty index's resident bytes leave its entry cache out");
+        for id in 0..300u64 {
             idx.insert(id, &vec![id as f32; dim]).unwrap();
         }
-        let walked: usize = idx
-            .delta
-            .values()
-            .chain(idx.flushing.values())
-            .map(|v| v.len() * 4 + 24)
-            .sum();
-        assert_eq!(walked, 37 * (dim * 4 + 24));
-        assert_eq!(idx.resident_bytes() - empty, walked);
+        let job = idx.flush_begin().unwrap().expect("a delta to flush");
+        idx.flush_finish(job.build(tmp.path()).unwrap()).unwrap().expect_clean();
+        assert_eq!(idx.runs.len(), 1);
+        let held: usize = idx.census().iter().filter(|(n, _, _)| *n == "entry_cache_heap").map(|(_, l, _)| *l).sum();
+        assert_eq!(held, bytes, "a run holds an entry cache of its own");
     }
 
     /// The logical size a `memory_breakdown` column reports is the same
