@@ -268,6 +268,9 @@ pub fn run_with_writer(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, mem
         scope
             .spawn(|| {
                 tokio::runtime::Builder::new_multi_thread()
+                    .thread_name("skeg-convert")
+                    .worker_threads(super::budget::CONVERT_WORKERS)
+                    .max_blocking_threads(super::budget::CONVERT_BLOCKING)
                     .enable_all()
                     .build()
                     .and_then(|rt| rt.block_on(copy::convert(&locks, &destination, prefixed, &budget, writer)))

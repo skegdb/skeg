@@ -745,3 +745,131 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
         }
     }
 }
+
+/// The threads this process runs now. `None` where the platform does not say.
+// The one platform call that answers it on macOS takes a raw buffer.
+#[allow(unsafe_code)]
+pub(crate) fn process_threads() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, (&raw mut info).cast(), size)
+        };
+        (got == size).then(|| info.pti_threadnum as usize)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:")?.trim().parse().ok())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// The names of this process's threads, by count: what a census attributes.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn thread_names() -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut list: libc::thread_act_array_t = std::ptr::null_mut();
+    let mut n: libc::mach_msg_type_number_t = 0;
+    let task = unsafe { libc::mach_task_self_ };
+    if unsafe { libc::task_threads(task, &raw mut list, &raw mut n) } != 0 {
+        return out;
+    }
+    for i in 0..n as usize {
+        let mut buf = [0 as libc::c_char; 64];
+        let name = unsafe {
+            let t = libc::pthread_from_mach_thread_np(*list.add(i));
+            if t == 0 || libc::pthread_getname_np(t, buf.as_mut_ptr(), buf.len()) != 0 {
+                String::from("?")
+            } else {
+                std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+            }
+        };
+        // Numbered names count as one kind.
+        let kind = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-' || c == '#').to_owned();
+        *out.entry(if kind.is_empty() { "(unnamed)".into() } else { kind }).or_insert(0) += 1;
+    }
+    unsafe {
+        libc::vm_deallocate(task, list as libc::vm_address_t, (n as usize * std::mem::size_of::<libc::thread_act_t>()) as libc::vm_size_t);
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+fn thread_names() -> std::collections::BTreeMap<String, usize> {
+    std::collections::BTreeMap::new()
+}
+
+const THREADS_CHILD: &str = "SKEG_TEST_THREADS_CENSUS";
+
+/// A conversion runs within the threads it declares - its runtime's, each
+/// shard's and their blocking threads - whatever its requests ask for: the
+/// process's threads at their peak while it runs, both sources, both
+/// writers, in a child of its own so that the harness's threads are not
+/// counted, with the threads by name at the peak.
+#[test]
+fn a_conversion_runs_within_the_threads_it_declares() {
+    if std::env::var_os(THREADS_CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::copy::floor_tests::a_conversion_runs_within_the_threads_it_declares", "--exact", "--nocapture", "--test-threads=1"])
+            .env(THREADS_CHILD, "1")
+            .env_remove("SKEG_RERANK_CACHE_MB")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        println!("{stdout}");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("THREADS source=")).collect();
+        assert_eq!(lines.len(), 4, "{stdout}");
+        for l in lines {
+            assert!(l.contains(" within=true "), "a conversion ran over its declared threads: {l}");
+        }
+        return;
+    }
+    let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for (source, writer) in [("legacy", Writer::Materialised), ("legacy", Writer::Streaming), ("routed", Writer::Materialised), ("routed", Writer::Streaming)] {
+        let src = tempfile::TempDir::new().unwrap();
+        if source == "legacy" {
+            rt.block_on(legacy_mixed(src.path(), 2_000));
+        } else {
+            super::classify_tests::routed_rows(src.path(), 2_000, false);
+        }
+        let n = lock_source(src.path()).unwrap().shard_count();
+        let declared = crate::convert::budget::conversion_threads(n).unwrap();
+        let out = tempfile::TempDir::new().unwrap();
+        let before = process_threads().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let (mut peak, mut names) = (0, Default::default());
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let now = process_threads().unwrap();
+                    if now > peak {
+                        (peak, names) = (now, thread_names());
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                (peak, names)
+            })
+        };
+        let report = crate::convert::run_with_writer(src.path(), &out.path().join("converted"), PrefixedKeys::Undeclared, 1 << 34, writer);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (peak, names) = sampler.join().unwrap();
+        let after = process_threads().unwrap();
+        // The sampler is one of the threads it counts.
+        let within = peak - before <= declared + 1 && report.stopped.0 == crate::convert::Phase::Publish;
+        println!("THREADS source={source} writer={writer:?} before={before} peak={peak} after={after} declared={declared} within={within} outcome={:?}", report.stopped.0);
+        println!("THREADS-AT-PEAK {names:?}");
+        println!("THREADS-AFTER {:?}", thread_names());
+    }
+}

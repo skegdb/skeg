@@ -292,6 +292,24 @@ pub fn segments(shards: u64, rows: impl IntoIterator<Item = u64>) -> Option<u64>
     Some(segments)
 }
 
+/// The conversion runtime's workers.
+pub(crate) const CONVERT_WORKERS: usize = 2;
+/// The conversion runtime's blocking threads: its verify, and the worker a
+/// writer hands over while it blocks on its replay.
+pub(crate) const CONVERT_BLOCKING: usize = 2;
+/// The shared committer's thread and the blocking threads it was seen to
+/// keep: process-wide and shared with serving, so declared, not capped here.
+const COMMITTER_THREADS: usize = 3;
+
+/// The threads a conversion of `n_shards` shards runs beside its caller:
+/// the thread its runtime runs on, the runtime's workers and blocking
+/// threads, a writer's replay thread, and per shard its thread and its
+/// blocking threads, with the shared committer's. `None` on overflow.
+pub(crate) fn conversion_threads(n_shards: usize) -> Option<usize> {
+    let per_shard = 1usize.checked_add(crate::shard::SHARD_IO_CONVERTING)?;
+    (1 + CONVERT_WORKERS + CONVERT_BLOCKING + 1 + COMMITTER_THREADS).checked_add(n_shards.checked_mul(per_shard)?)
+}
+
 #[must_use]
 pub fn floor_bytes(f: &Floor, tables: &[KeyTable]) -> Option<u64> {
     // A table per shard, each rounded up on its own.

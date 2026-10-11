@@ -13690,6 +13690,10 @@ mod tests {
 /// batch, and the throughput measurement in the CHANGELOG says by how much.
 pub const VMSET_INFLIGHT: usize = 64;
 
+/// Blocking threads a shard's runtime may run while the store is being
+/// converted: its requests queue for them instead of each starting one.
+pub(crate) const SHARD_IO_CONVERTING: usize = 2;
+
 /// Item writes running inside [`ShardSet::vmset`], and the most that ever ran
 /// at once.
 ///

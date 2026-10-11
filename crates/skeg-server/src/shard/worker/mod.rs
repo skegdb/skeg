@@ -184,9 +184,12 @@ pub(super) fn run_shard(
         None => None,
     };
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    let mut rt = tokio::runtime::Builder::new_current_thread();
+    rt.thread_name("skeg-shard-io").enable_all();
+    if converting {
+        rt.max_blocking_threads(crate::shard::SHARD_IO_CONVERTING);
+    }
+    let rt = match rt.build()
     {
         Ok(rt) => rt,
         Err(e) => {

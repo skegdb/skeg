@@ -385,3 +385,4 @@ fn a_destination_that_cannot_be_is_refused_before_reading() {
     assert!(opened.is_empty(), "read before refusing: {opened:?}");
     assert_eq!(r.source, SourceCheck::NotTaken, "nothing digested");
 }
+

@@ -133,6 +133,7 @@ impl SharedCommitter {
             .name("skeg-shared-committer".into())
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
+                    .thread_name("skeg-committer-io")
                     .enable_all()
                     .build()
                     .expect("shared committer runtime build");
