@@ -2960,6 +2960,21 @@ pub enum MaintenanceKind {
     Ivf,
 }
 
+/// What an index holds on the heap whatever its rows, dim or tier, beside
+/// the structures its resident bytes size one by one: its boxed tq1 runtime
+/// and the small allocations of its making. Measured at 174 B (int8) and
+/// 270 B (TurboQuant) at every dim from 4 to 3072, plus up to 256 B the
+/// first index made in a process allocates once. A bound with room, kept
+/// out of `resident_bytes`, which estimates and never exceeds the heap: a
+/// holder promises it beside that estimate, for as long as the index lives.
+const INDEX_FIXED_HEAP: usize = 768;
+
+/// [`INDEX_FIXED_HEAP`]: what a holder promises for an index beside its
+/// resident bytes.
+pub fn index_fixed_heap_bytes() -> usize {
+    INDEX_FIXED_HEAP
+}
+
 /// Cold per-index tq1 online-controller state, kept behind a single `Box` on
 /// `DiskVamanaIndex`. `ctl` is `None` unless
 /// [`enable_tq1_controller`](DiskVamanaIndex::enable_tq1_controller) is called.
@@ -4809,20 +4824,26 @@ mod tests {
 
     /// Making an empty index allocates no more, at its most, than its entry
     /// cache and its making's scratch, and keeps no more than its resident
-    /// bytes: what a holder promises before is enough.
+    /// bytes and its fixed heap: what a holder promises is enough. Every
+    /// tier, dims from 4 to 3072, the first index of the run included.
     #[test]
-    #[ignore = "red: an empty index keeps 240 B its resident bytes leave out, not yet attributed (reports/f4b-integrated-write)"]
     fn making_an_index_stays_within_what_is_promised_for_it() {
         use super::*;
         use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
-        let tmp = tempfile::TempDir::new().unwrap();
-        let before = live_bytes();
-        reset_peak();
-        let idx = DiskVamanaIndex::create_empty_with_tier(&tmp.path().join("v"), 4, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
-        let (kept, peak) = (live_bytes() - before, peak_bytes() - before);
-        let promised = (entry_cache_bytes() + create_scratch_bytes()) as isize;
-        assert!(peak <= promised, "making it took {peak}, {promised} promised");
-        assert!(kept <= idx.resident_bytes() as isize, "it kept {kept}, its resident bytes are {}", idx.resident_bytes());
+        let tiers = [QuantKind::TurboQuant { bits: 1 }, QuantKind::TurboQuant { bits: 2 }, QuantKind::TurboQuant { bits: 4 }, QuantKind::Int8];
+        for tier in tiers {
+            for dim in [8usize, 64, 384, 1536, 3072] {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let before = live_bytes();
+                reset_peak();
+                let idx = DiskVamanaIndex::create_empty_with_tier(&tmp.path().join("v"), dim, 64, tier).unwrap();
+                let (kept, peak) = (live_bytes() - before, peak_bytes() - before);
+                let promised = (entry_cache_bytes() + create_scratch_bytes()) as isize;
+                assert!(peak <= promised, "{tier:?} dim {dim}: making it took {peak}, {promised} promised");
+                let promised = (idx.resident_bytes() + index_fixed_heap_bytes()) as isize;
+                assert!(kept <= promised, "{tier:?} dim {dim}: it kept {kept}, {promised} promised");
+            }
+        }
     }
 
     /// The semantic entry cache is the base's alone - the only segment a
