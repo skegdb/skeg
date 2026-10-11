@@ -415,6 +415,8 @@ impl IngressBudget {
                 Err(actual) => held = actual,
             }
         }
+        #[cfg(any(test, feature = "failpoints"))]
+        crate::gate_blocking_at!(crate::failpoint::PlacementFailpoint::IngressClassCharged, &format!("{self:p}/{bytes}"));
         match self.governor.try_reserve(bytes) {
             Ok(r) => Ok(r),
             Err(e) => {
@@ -681,6 +683,57 @@ mod tests {
 
     fn governor(h: Headroom) -> Arc<MemoryGovernor> {
         Arc::new(MemoryGovernor::new(Arc::new(Fixed(h)), None, Some(0)).expect("a governor"))
+    }
+
+    /// SA1. A charge on the class share parked before the governor is asked,
+    /// a peer charging and growing meanwhile, then the governor refusing the
+    /// parked one: its rollback takes back its own share and nothing of the
+    /// peer's, which then grows, shrinks and drops back to nothing, and the
+    /// refused one is admitted on retry once there is room.
+    #[test]
+    fn a_charge_the_governor_refuses_takes_back_only_its_own_class_share() {
+        use crate::failpoint::PlacementFailpoint::IngressClassCharged;
+        use crate::failpoint::{arm_gate_at, fired_gate_at, release_gate_at};
+
+        #[derive(Debug)]
+        struct Movable(AtomicU64);
+        impl MemorySource for Movable {
+            fn headroom(&self) -> Headroom {
+                Headroom::Known(self.0.load(Ordering::SeqCst))
+            }
+        }
+        let room = Arc::new(Movable(AtomicU64::new(1 << 30)));
+        let gov = Arc::new(MemoryGovernor::new(Arc::clone(&room) as Arc<dyn MemorySource>, None, Some(0)).unwrap());
+        let class = Arc::new(IngressBudget::new(Arc::clone(&gov), None, Some(64 * CHUNK_BYTES), None, u64::from(u32::MAX)));
+        let mut peer = class.try_accept().expect("the peer's floor");
+        let key = format!("{:p}/{FLOOR_BYTES}", Arc::as_ptr(&class));
+        arm_gate_at(IngressClassCharged, &key);
+        let parked = {
+            let class = Arc::clone(&class);
+            std::thread::spawn(move || class.try_accept().map(drop))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fired_gate_at(IngressClassCharged, &key) {
+            assert!(Instant::now() < deadline, "the charge never reached the class gate");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(class.held_bytes(), 2 * FLOOR_BYTES, "the parked charge holds its class share");
+        let grown = charge_for(CHUNK_BYTES as usize);
+        peer.grow_to(CHUNK_BYTES as usize).expect("the peer grows meanwhile");
+        // No room left for the parked charge's governor reservation.
+        room.0.store(gov.reserved_bytes(), Ordering::SeqCst);
+        release_gate_at(IngressClassCharged, &key);
+        assert!(matches!(parked.join().unwrap(), Err(IngressRejected::Governor(_))), "the governor refuses the parked charge");
+        assert_eq!(class.held_bytes(), grown, "the rollback took back more or less than its own share");
+        assert_eq!(gov.reserved_bytes(), grown);
+        peer.shrink_to(0);
+        assert_eq!(class.held_bytes(), FLOOR_BYTES);
+        drop(peer);
+        assert_eq!((class.held_bytes(), gov.reserved_bytes()), (0, 0));
+        room.0.store(1 << 30, Ordering::SeqCst);
+        let retried = class.try_accept().expect("admitted on retry");
+        assert_eq!(class.held_bytes(), FLOOR_BYTES);
+        drop(retried);
     }
 
     /// A budget whose cap is exactly `cap` bytes, over headroom four times

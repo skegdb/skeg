@@ -370,6 +370,63 @@ async fn flush_reply(
     ok
 }
 
+/// The connection's budget, kept until the pipelined commands it admitted
+/// have ended. Each such command runs in its own task, which a cancelled
+/// connection does not stop: the shard may still be building the reply, so
+/// the credit that reply was admitted against goes with the work, not with
+/// the connection.
+struct HeldForWork {
+    budget: Option<ConnectionBudget>,
+    work: Option<tokio::sync::mpsc::Sender<()>>,
+    done: Option<tokio::sync::mpsc::Receiver<()>>,
+}
+
+impl HeldForWork {
+    fn new(budget: ConnectionBudget) -> Self {
+        let (work, done) = tokio::sync::mpsc::channel(1);
+        Self { budget: Some(budget), work: Some(work), done: Some(done) }
+    }
+
+    /// Held by a spawned command until it ends. Nothing is ever sent on it.
+    fn token(&self) -> tokio::sync::mpsc::Sender<()> {
+        self.work.clone().expect("held until drop")
+    }
+}
+
+impl std::ops::Deref for HeldForWork {
+    type Target = ConnectionBudget;
+    fn deref(&self) -> &ConnectionBudget {
+        self.budget.as_ref().expect("held until drop")
+    }
+}
+
+impl std::ops::DerefMut for HeldForWork {
+    fn deref_mut(&mut self) -> &mut ConnectionBudget {
+        self.budget.as_mut().expect("held until drop")
+    }
+}
+
+impl Drop for HeldForWork {
+    fn drop(&mut self) {
+        drop(self.work.take());
+        let (Some(budget), Some(mut done)) = (self.budget.take(), self.done.take()) else {
+            return;
+        };
+        // Every token gone: no command outlives the connection.
+        if matches!(done.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)) {
+            return;
+        }
+        // Outside a runtime nothing can run the wait, and the commands'
+        // tasks cannot run either; the budget goes with them.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = done.recv().await;
+                drop(budget);
+            });
+        }
+    }
+}
+
 /// Per-connection driver. Loops until EOF / write error / fatal parse error.
 ///
 /// `budget` is this connection's share of the ingress class, taken at accept
@@ -379,9 +436,10 @@ pub async fn handle_connection_resp3(
     mut stream: TcpStream,
     shards: ShardSet,
     tenant_backend: Option<Arc<dyn TenantBackend>>,
-    mut budget: ConnectionBudget,
+    budget: ConnectionBudget,
     fp_key: Arc<str>,
 ) {
+    let mut budget = HeldForWork::new(budget);
     let peer = stream.peer_addr().ok();
     debug!(?peer, "RESP3 connection accepted");
 
@@ -471,7 +529,12 @@ pub async fn handle_connection_resp3(
                     let handle = match refused {
                         None => {
                             let (sh, be, t) = (shards.clone(), tenant_backend.clone(), tenant);
-                            (tokio::spawn(exec_pipelined(cmd, t, sh, be)), this_bound)
+                            let token = budget.token();
+                            let work = async move {
+                                let _token = token;
+                                exec_pipelined(cmd, t, sh, be).await
+                            };
+                            (tokio::spawn(work), this_bound)
                         }
                         Some(e) => {
                             skeg_telemetry::tick_counter(

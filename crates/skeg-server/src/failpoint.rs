@@ -591,6 +591,9 @@ pub enum PlacementFailpoint {
     /// A refused connection's answer, its task started, before it writes.
     /// Keyed by the listener's port.
     RefusalAnswering,
+    /// An ingress charge on the class share, before the governor is asked.
+    /// SYNCHRONOUS: the thread parks. Keyed by the class's address.
+    IngressClassCharged,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -689,6 +692,7 @@ impl PlacementFailpoint {
             PlacementFailpoint::ConvertedWriteApplied => 1 << 4,
             PlacementFailpoint::ConvertedWriteAnswered => 1 << 5,
             PlacementFailpoint::RefusalAnswering => 1 << 6,
+            PlacementFailpoint::IngressClassCharged => 1 << 7,
         }
     }
 }
@@ -705,6 +709,7 @@ const _: () = {
         ConvertedRecordAcked,
         RoutedMergeStopped,
         RefusalAnswering,
+        IngressClassCharged,
     ];
     let mut seen = 0u64;
     let mut i = 0;

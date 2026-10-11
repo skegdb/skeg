@@ -1602,3 +1602,45 @@ async fn refusal_answers_are_bounded_by_the_connection_limit_and_end_with_the_se
         drop(clients);
     }
 }
+
+/// SA2. A read whose connection is cancelled while the shard still holds its
+/// reply: the credit its reply was admitted against stays with the work
+/// until the shard lets the reply go. The connection is cancelled by a stop
+/// with no drain, which is how its task ends while a shard is mid-request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_s_credit_outlives_its_cancelled_connection_until_the_shard_lets_go() {
+    use skeg_server::failpoint::{SearchFailpoint::ShardHoldsTheReply, arm_search_gate_at, release_search_gate_at, wait_search_reached};
+    let _turn = REPLY_OVER_BUDGET_COUNTER_TESTS.lock().await;
+    let ingress = budget(4096 * CHUNK_BYTES, Duration::from_millis(50));
+    let (addr, fx) = resp3_server(&ingress, 8).await;
+    let name = format!("sa2-{}", addr.port());
+    let mut s = TcpStream::connect(addr).await.expect("connect");
+    s.write_all(&vindex_create_flat(&name, 4)).await.unwrap();
+    read_one_reply(&mut s, Duration::from_secs(10)).await;
+    s.write_all(&vset_with_payload(&name, 1, 4, 16)).await.unwrap();
+    read_one_reply(&mut s, Duration::from_secs(10)).await;
+    let idle = ingress.held_bytes();
+
+    arm_search_gate_at(ShardHoldsTheReply, &name);
+    s.write_all(&vsearch_withpayload(&name, 1, 4)).await.unwrap();
+    wait_search_reached(ShardHoldsTheReply, &name).await;
+    let admitted = ingress.held_bytes();
+    assert!(admitted > idle, "fixture: the read's reply was admitted against the class ({idle} -> {admitted})");
+
+    // Cancel the connection while the shard holds the reply.
+    let stopping = tokio::spawn(fx.stop());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let while_held = ingress.held_bytes();
+    release_search_gate_at(ShardHoldsTheReply, &name);
+    stopping.await.unwrap();
+    assert!(
+        while_held >= admitted - idle,
+        "the read's credit went back while the shard still held its reply: admitted {admitted} (idle {idle}), held {while_held}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ingress.held_bytes() != 0 {
+        assert!(Instant::now() < deadline, "the credit did not come back once the shard let go: {}", ingress.held_bytes());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(s);
+}
