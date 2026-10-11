@@ -29,9 +29,14 @@ async fn verify_with(
     let permit = workers
         .try_acquire_owned()
         .map_err(|_| "BACKPRESSURE authentication workers busy")?;
-    let reservation = memory
-        .try_reserve(bytes)
-        .map_err(|_| "BACKPRESSURE authentication memory busy")?;
+    // Busy only when the budget is momentarily full: a budget that cannot be
+    // known, or a cost that overflows it, will refuse the next login too.
+    let reservation = memory.try_reserve(bytes).map_err(|e| {
+        match crate::admission::AdmissionError::MemoryAtWrite(e).retryability() {
+            crate::admission::Retryability::Retryable => "BACKPRESSURE authentication memory busy",
+            crate::admission::Retryability::Permanent => "ERR authentication memory budget unavailable",
+        }
+    })?;
     tokio::task::spawn_blocking(move || {
         // Cancelling the connection cannot release either permit while Argon2 runs.
         let (_permit, _reservation) = (permit, reservation);
@@ -122,7 +127,6 @@ mod tests {
     /// A memory budget that cannot be established is not "busy": a client
     /// told BACKPRESSURE retries an answer that will not change.
     #[tokio::test]
-    #[ignore = "audit 2026-10-08 S2: red while every memory refusal at login is answered BACKPRESSURE"]
     async fn a_memory_budget_that_cannot_be_known_is_not_answered_as_busy() {
         #[derive(Debug)]
         struct Unknowable;
@@ -199,9 +203,93 @@ mod tests {
     async fn insufficient_memory_refuses_before_password_work() {
         let backend = slow();
         backend.released.store(true, Ordering::Release);
-        let result = verify(backend.clone(), memory(1), "u".into(), vec![]).await;
-        assert!(result.is_err(), "auth was admitted without memory");
+        let governor = memory(1);
+        let result = verify(backend.clone(), governor.clone(), "u".into(), vec![]).await;
+        // Momentarily full: a retry can be admitted once room is back.
+        assert_eq!(result, Err("BACKPRESSURE authentication memory busy"));
         assert!(!backend.entered.load(Ordering::Acquire));
+        assert_eq!(governor.reserved_bytes(), 0);
+    }
+
+    /// A cost the budget cannot add up is not busy either.
+    #[tokio::test]
+    async fn a_login_cost_past_what_the_budget_can_count_is_not_answered_as_busy() {
+        struct Huge;
+        impl TenantBackend for Huge {
+            fn has_tenant(&self, _: TenantId) -> bool {
+                true
+            }
+            fn login_memory_bytes(&self, _: &str) -> u64 {
+                u64::MAX - 1
+            }
+            fn verify_login(&self, _: &str, _: &[u8]) -> Option<TenantId> {
+                Some(TenantId::ZERO)
+            }
+        }
+        let governor = Arc::new(MemoryGovernor::new(Arc::new(Unlimited), None, Some(0)).unwrap());
+        let held = governor.try_reserve(16).unwrap();
+        let result = verify(Arc::new(Huge), governor.clone(), "u".into(), vec![]).await;
+        assert!(
+            !matches!(result, Err(line) if line.starts_with("BACKPRESSURE")),
+            "an overflowing cost was answered as retryable: {result:?}"
+        );
+        drop(held);
+        assert_eq!(governor.reserved_bytes(), 0);
+    }
+
+    /// A password worker that fails gives back its memory and its permit.
+    #[tokio::test]
+    async fn a_failed_password_worker_releases_its_memory_and_permit() {
+        struct Failing;
+        impl TenantBackend for Failing {
+            fn has_tenant(&self, _: TenantId) -> bool {
+                true
+            }
+            fn verify_login(&self, _: &str, _: &[u8]) -> Option<TenantId> {
+                panic!("the backend failed");
+            }
+        }
+        let workers = Arc::new(tokio::sync::Semaphore::new(1));
+        let governor = memory(256 << 20);
+        let result = verify_with(workers.clone(), Arc::new(Failing), governor.clone(), "u".into(), vec![]).await;
+        assert_eq!(result, Err("ERR authentication worker failed"));
+        assert_eq!(governor.reserved_bytes(), 0, "the failed worker kept its memory");
+        assert_eq!(workers.available_permits(), 1, "the failed worker kept its permit");
+    }
+
+    /// Password work holds its worker slot until it ends, even once its
+    /// caller has gone: a second login meanwhile is refused as busy.
+    #[tokio::test]
+    async fn a_running_password_job_holds_its_worker_until_it_ends() {
+        let workers = Arc::new(tokio::sync::Semaphore::new(1));
+        let backend = slow();
+        let governor = memory(256 << 20);
+        let job = tokio::spawn(verify_with(workers.clone(), backend.clone(), governor.clone(), "u".into(), vec![]));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !backend.entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        job.abort();
+        let _ = job.await;
+        // A second login let in would wait on the parked one's work: bounded,
+        // so a released slot fails here instead of hanging.
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            verify_with(workers.clone(), backend.clone(), governor.clone(), "u".into(), vec![]),
+        )
+        .await;
+        backend.released.store(true, Ordering::Release);
+        assert_eq!(second, Ok(Err("BACKPRESSURE authentication workers busy")), "a second login took the running job's slot");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while workers.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

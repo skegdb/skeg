@@ -588,6 +588,9 @@ pub enum PlacementFailpoint {
     /// error if any decided - before it is joined. SYNCHRONOUS: the thread
     /// parks.
     RoutedMergeStopped,
+    /// A refused connection's answer, its task started, before it writes.
+    /// Keyed by the listener's port.
+    RefusalAnswering,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -685,9 +688,32 @@ impl PlacementFailpoint {
             PlacementFailpoint::RoutedMergeStopped => 1 << 3,
             PlacementFailpoint::ConvertedWriteApplied => 1 << 4,
             PlacementFailpoint::ConvertedWriteAnswered => 1 << 5,
+            PlacementFailpoint::RefusalAnswering => 1 << 6,
         }
     }
 }
+
+// Two gates on one bit arm and release each other: refused at build time.
+#[cfg(any(test, feature = "failpoints"))]
+const _: () = {
+    use PlacementFailpoint::*;
+    let all = [
+        OwnerMapPublish,
+        ConvertedWriteHeld,
+        ConvertedWriteApplied,
+        ConvertedWriteAnswered,
+        ConvertedRecordAcked,
+        RoutedMergeStopped,
+        RefusalAnswering,
+    ];
+    let mut seen = 0u64;
+    let mut i = 0;
+    while i < all.len() {
+        assert!(seen & all[i].bit() == 0, "two placement gates share a bit");
+        seen |= all[i].bit();
+        i += 1;
+    }
+};
 
 #[cfg(any(test, feature = "failpoints"))]
 mod gate_state {
@@ -910,6 +936,11 @@ mod gate_state {
             }
         }
 
+        /// Tasks that have entered `bit` for `key` since it was armed.
+        pub fn entries(&self, bit: u64, key: &str) -> u64 {
+            self.with(|entries| entries.iter().find(|e| e.bit == bit && e.key == key).map_or(0, |e| *e.entries.borrow()))
+        }
+
         /// Wait until at least `wanted` tasks have entered one armed gate.
         /// This is stronger than [`Self::wait_reached`]: it distinguishes a
         /// real two-future overlap from a first task merely staying parked
@@ -1020,6 +1051,12 @@ mod placement_gate_state {
         PLACEMENT.wait_entries(fp.bit(), key, wanted, &fp).await;
     }
 
+    /// Tasks that have entered this keyed gate since it was armed.
+    #[must_use]
+    pub fn entries_at(fp: PlacementFailpoint, key: &str) -> u64 {
+        PLACEMENT.entries(fp.bit(), key)
+    }
+
     /// Let the parked site go on, and disarm it.
     pub fn release_gate_at(fp: PlacementFailpoint, key: &str) {
         PLACEMENT.release(fp.bit(), key);
@@ -1035,9 +1072,21 @@ mod placement_gate_state {
 
 #[cfg(any(test, feature = "failpoints"))]
 pub use placement_gate_state::{
-    arm_gate_at, fired_gate_at, gate_at, gate_blocking_at, release_gate_at, wait_entries_at,
-    wait_reached,
+    arm_gate_at, entries_at, fired_gate_at, gate_at, gate_blocking_at, release_gate_at,
+    wait_entries_at, wait_reached,
 };
+
+/// Refused connections' answers whose task is alive, by listener key.
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) static REFUSAL_ANSWERS_ALIVE: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Refused connections' answers alive on the listener `key`.
+#[cfg(any(test, feature = "failpoints"))]
+#[must_use]
+pub fn refusal_answers_alive(key: &str) -> usize {
+    REFUSAL_ANSWERS_ALIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).copied().unwrap_or(0)
+}
 
 #[cfg(any(test, feature = "failpoints"))]
 mod search_gate_state {

@@ -1562,3 +1562,43 @@ async fn pipelined_vgraph_count_2048_reads_are_reserved_not_left_uncharged() {
 
     fx.stop().await;
 }
+
+/// Refused connections are answered on the listener's own tasks: one per
+/// connection slot at most, each holding its slot until its answer is done,
+/// and none outliving the server - stopped with its answers still parked,
+/// they are drained or aborted with the connections. On both wires; the
+/// clients never read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusal_answers_are_bounded_by_the_connection_limit_and_end_with_the_server() {
+    use skeg_server::failpoint::{PlacementFailpoint::RefusalAnswering, arm_gate_at, entries_at, release_gate_at, wait_entries_at};
+    for native in [false, true] {
+        // A budget that admits no connection: every accept is refused.
+        let ingress = budget(1, Duration::ZERO);
+        let (addr, fx) = if native { native_server(&ingress, 1).await } else { resp3_server(&ingress, 1).await };
+        let key = key(addr);
+        arm_gate_at(RefusalAnswering, &key);
+        let mut clients = Vec::new();
+        for _ in 0..5 {
+            clients.push(TcpStream::connect(addr).await.expect("connect"));
+        }
+        wait_entries_at(RefusalAnswering, &key, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(entries_at(RefusalAnswering, &key), 1, "native={native}: more answers in flight than connection slots");
+        assert_eq!(skeg_server::failpoint::refusal_answers_alive(&key), 1, "native={native}: answers alive past the limit");
+        fx.stop().await;
+        // Stopped with its answer parked: no task of the server's is left,
+        // and no client's socket is held open by one.
+        let alive = skeg_server::failpoint::refusal_answers_alive(&key);
+        let mut held = 0;
+        for c in &mut clients {
+            let mut buf = [0u8; 64];
+            if tokio::time::timeout(Duration::from_secs(2), c.read(&mut buf)).await.is_err() {
+                held += 1;
+            }
+        }
+        release_gate_at(RefusalAnswering, &key);
+        assert_eq!(alive, 0, "native={native}: an answer outlived its server");
+        assert_eq!(held, 0, "native={native}: {held} client sockets still held open after the server stopped");
+        drop(clients);
+    }
+}

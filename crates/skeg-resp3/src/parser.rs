@@ -233,8 +233,8 @@ fn parse_aggregate(body: &[u8], kind: AggKind, depth: usize) -> ParseResult {
     } else {
         count
     };
-    let mut items = Vec::with_capacity(prealloc(frame_count, body.len()));
     let mut consumed = len_end + 2;
+    let mut items = Vec::with_capacity(prealloc(frame_count, body.len() - consumed));
     for _ in 0..frame_count {
         match parse_frame_depth(&body[consumed..], depth + 1)? {
             None => return Ok(None),
@@ -317,7 +317,7 @@ fn parse_blob_error(body: &[u8]) -> ParseResult {
         return Ok(None);
     }
     if &body[end..end + 2] != b"\r\n" {
-        return Ok(None);
+        return Err(ParseError::Protocol("length-prefixed frame missing trailing CRLF"));
     }
     let payload = std::str::from_utf8(&body[start..end]).map_err(|_| ParseError::InvalidUtf8)?;
     // Convention: "<CODE> <message>". Empty message if no space.
@@ -352,7 +352,7 @@ fn parse_verbatim(body: &[u8]) -> ParseResult {
         return Ok(None);
     }
     if &body[end..end + 2] != b"\r\n" {
-        return Ok(None);
+        return Err(ParseError::Protocol("length-prefixed frame missing trailing CRLF"));
     }
     if body[start + 3] != b':' {
         return Err(ParseError::InvalidVerbatim);

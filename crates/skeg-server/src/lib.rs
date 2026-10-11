@@ -501,10 +501,24 @@ impl Server {
                 WireProtocol::Native => RefusalWire::Native,
                 WireProtocol::Resp3 => RefusalWire::Resp3,
             };
-            let Some((budget, stream)) = admit_or_refuse(&ingress, stream, refusal_wire).await
-            else {
-                drop(permit);
-                continue;
+            let (budget, stream) = match admit_or_refuse(&ingress, stream, refusal_wire) {
+                Ok(admitted) => admitted,
+                // The answer is the listener's task like any connection's: it
+                // holds its connection slot until it is done, so refusals are
+                // bounded by the same limit, and it is drained at shutdown.
+                Err(answer) => {
+                    #[cfg(any(test, feature = "failpoints"))]
+                    let fp_key = Arc::clone(&fp_key);
+                    connections.spawn(async move {
+                        let _permit = permit;
+                        #[cfg(any(test, feature = "failpoints"))]
+                        let _alive = RefusalAlive::new(&fp_key);
+                        #[cfg(any(test, feature = "failpoints"))]
+                        crate::gate_at!(crate::failpoint::PlacementFailpoint::RefusalAnswering, &*fp_key);
+                        answer.await;
+                    });
+                    continue;
+                }
             };
             tune_socket(&stream);
             let shards = shards.clone();
@@ -594,26 +608,27 @@ fn raise_descriptor_limit() -> u64 {
 
 /// Take the connection's floor, or refuse the connection by name.
 ///
-/// Returns `None` when the peer was refused; the socket is answered and closed
-/// on a task of its own so a peer that never reads the answer cannot wedge the
-/// accept loop. That task holds one socket and one short string for at most a
-/// second, which is less than the connection would have cost admitted.
+/// Returns the answer to send when the peer was refused: the caller runs it on
+/// a task of the listener's, holding the connection's slot, so a peer that
+/// never reads the answer cannot wedge the accept loop. That task holds one
+/// socket and one short string for at most a second, which is less than the
+/// connection would have cost admitted.
 ///
 /// Answered BY NAME rather than shut in the peer's face: a connection dropped
 /// without a word looks to a client like a network fault, and the retry it
 /// schedules is the one thing a server out of room cannot afford.
-async fn admit_or_refuse(
+fn admit_or_refuse(
     ingress: &Arc<IngressBudget>,
     stream: TcpStream,
     wire: RefusalWire,
-) -> Option<(ConnectionBudget, TcpStream)> {
+) -> Result<(ConnectionBudget, TcpStream), impl std::future::Future<Output = ()> + Send + 'static> {
     match ingress.try_accept() {
-        Ok(budget) => Some((budget, stream)),
+        Ok(budget) => Ok((budget, stream)),
         Err(e) => {
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::IngressRefusedAccept);
             warn!("ingress refused a connection: {e}");
             let admission = crate::admission::AdmissionError::from(e);
-            tokio::spawn(async move {
+            Err(async move {
                 let mut stream = stream;
                 let bytes = match wire {
                     RefusalWire::Resp3 => format!("-{}\r\n", admission.wire_message()).into_bytes(),
@@ -633,8 +648,30 @@ async fn admit_or_refuse(
                     let _ = stream.shutdown().await;
                 };
                 let _ = tokio::time::timeout(Duration::from_secs(1), write).await;
-            });
-            None
+            })
+        }
+    }
+}
+
+/// One refused connection's answer alive on a listener, counted while it is.
+#[cfg(any(test, feature = "failpoints"))]
+struct RefusalAlive(String);
+
+#[cfg(any(test, feature = "failpoints"))]
+impl RefusalAlive {
+    fn new(key: &str) -> Self {
+        let mut alive = crate::failpoint::REFUSAL_ANSWERS_ALIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *alive.entry(key.to_owned()).or_default() += 1;
+        Self(key.to_owned())
+    }
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+impl Drop for RefusalAlive {
+    fn drop(&mut self) {
+        let mut alive = crate::failpoint::REFUSAL_ANSWERS_ALIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = alive.get_mut(&self.0) {
+            *n -= 1;
         }
     }
 }

@@ -454,6 +454,23 @@ mod tests {
         assert!(matches!(err, ParseError::FrameTooLarge { .. }), "{err:?}");
     }
 
+    /// The allowance is admitted exactly and refused one byte past it, and a
+    /// limit above the protocol ceiling is held at the ceiling, which is then
+    /// itself admitted exactly.
+    #[test]
+    fn a_payload_length_is_admitted_at_the_limit_and_refused_one_past_it() {
+        for (asked, limit) in [(4096, 4096), (u32::MAX, MAX_FRAME_SIZE), (MAX_FRAME_SIZE + 1, MAX_FRAME_SIZE)] {
+            assert_eq!(FrameParser::with_limit(asked).limit(), limit, "asked {asked}");
+            let mut parser = FrameParser::with_limit(asked);
+            let mut at = BytesMut::from(&make_raw_header(MAGIC, VERSION, Op::Ok as u8, limit)[..]);
+            assert!(parser.feed(&mut at).unwrap().is_none(), "asked {asked}: {limit} refused");
+            assert_eq!(parser.buffered_capacity(), 0, "asked {asked}");
+            let mut past = BytesMut::from(&make_raw_header(MAGIC, VERSION, Op::Ok as u8, limit + 1)[..]);
+            let err = FrameParser::with_limit(asked).feed(&mut past).unwrap_err();
+            assert_eq!(err, ParseError::FrameTooLarge { len: limit + 1, max: limit }, "asked {asked}");
+        }
+    }
+
     #[test]
     fn leftover_bytes_not_consumed() {
         let encoded = encode_get(1, b"key");
