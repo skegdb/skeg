@@ -4272,12 +4272,17 @@ pub(in crate::shard) mod tests {
         searching.await.unwrap().unwrap();
     }
 
-    /// What the governor holds for `name` on a store with no payload and no
-    /// other index, with the heap it must cover: the promise belongs in
-    /// `[resident, chunked(resident)]`.
+    /// What the governor holds for `name`'s engine on a store with no
+    /// payload and no other index - all it holds less what the shard keeps
+    /// for the index beside its engine - with the heap it must cover: the
+    /// promise belongs in `[resident, chunked(resident)]`.
     async fn promise_and_resident(shards: &ShardSet, name: &str) -> (u64, u64) {
         let (resident, _) = resident_of(shards, name).await;
-        (shards.memory().reserved_bytes(), resident as u64)
+        let beside = match shards.call_for_test(0, ShardReq::Census { name: name.to_owned() }).await.unwrap() {
+            ShardResp::Census(v) => v.iter().filter(|e| e.0 == "catalog_memory" || e.0 == "catalogue_memory").map(|e| e.1).sum::<u64>(),
+            _ => panic!("not a census"),
+        };
+        (shards.memory().reserved_bytes() - beside, resident as u64)
     }
 
     fn covers(held: u64, resident: u64) -> bool {
@@ -4313,6 +4318,68 @@ pub(in crate::shard) mod tests {
         seen.push(("reopened", promise_and_resident(&shards, "mp").await));
         let parted: Vec<_> = seen.iter().filter(|(_, (held, resident))| !covers(*held, *resident)).collect();
         assert!(parted.is_empty(), "(held, resident) where they part: {parted:?}");
+    }
+
+    /// Census lines of `name` on shard 0 (none once it is gone) and all the
+    /// governor holds.
+    async fn charges(shards: &ShardSet, name: &str) -> (std::collections::BTreeMap<&'static str, u64>, u64) {
+        let lines = match shards.call_for_test(0, ShardReq::Census { name: name.to_owned() }).await.unwrap() {
+            ShardResp::Census(v) => v.into_iter().map(|(k, l, _)| (k, l)).collect(),
+            _ => std::collections::BTreeMap::new(),
+        };
+        (lines, shards.memory().reserved_bytes())
+    }
+
+    /// What a shard keeps for an index beside its engine has two holders:
+    /// the catalogue entry, charged from create to drop whether the engine
+    /// is open or not, and the resident entry with the engine's fixed heap,
+    /// charged while the engine is open - again by a lazy reopen and by a
+    /// restart, and never twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_index_s_entries_are_charged_by_their_holders_across_evict_reopen_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "ev";
+        let catalogue = crate::shard::catalogue_entry_bytes(name);
+        let resident = crate::shard::resident_entry_bytes(name) + skeg_vector::index_fixed_heap_bytes() as u64;
+        let shards = one_pooled_shard(dir.path());
+        shards.vindex_create(name, 8, 4, 1).await.unwrap();
+        for id in 0..50u64 {
+            shards.vset(name, id, cluster_vec(id), 0, None, None).await.unwrap();
+        }
+        shards.vindex_consolidate(name).await.unwrap();
+        let mut seen = vec![("made", charges(&shards, name).await)];
+        let ctl = shards.control_handle();
+        for (evicted, reopened) in [("evicted", "reopened"), ("evicted again", "reopened again")] {
+            assert!(ctl.evict(0, name).await.unwrap(), "fixture: was resident");
+            seen.push((evicted, charges(&shards, name).await));
+            shards.vsearch(name, cluster_vec(1), 5, 0, 0, false, None).await.unwrap();
+            seen.push((reopened, charges(&shards, name).await));
+        }
+        shards.shutdown().await.unwrap();
+        drop(shards);
+        let shards = one_pooled_shard(dir.path());
+        seen.push(("restarted", charges(&shards, name).await));
+        shards.vindex_drop(name, 0).await.unwrap();
+        seen.push(("dropped", charges(&shards, name).await));
+
+        let wrong: Vec<_> = seen
+            .iter()
+            .filter(|(phase, (lines, reserved))| {
+                let line = |k| lines.get(k).copied().unwrap_or(0);
+                match *phase {
+                    "dropped" => !lines.is_empty() || *reserved != 0,
+                    p if p.starts_with("evicted") => {
+                        line("catalogue_memory") != catalogue || line("catalog_memory") != 0 || *reserved != catalogue
+                    }
+                    _ => {
+                        line("catalogue_memory") != catalogue
+                            || line("catalog_memory") != resident
+                            || *reserved != catalogue + resident + line("memory") + line("payload_memory")
+                    }
+                }
+            })
+            .collect();
+        assert!(wrong.is_empty(), "catalogue {catalogue}, resident {resident}; wrong phases: {wrong:#?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

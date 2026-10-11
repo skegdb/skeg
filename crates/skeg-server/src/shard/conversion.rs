@@ -40,6 +40,15 @@ pub(crate) fn request_bytes() -> u64 {
     (std::mem::size_of::<ShardReq>() + REQUEST_IN_FLIGHT) as u64
 }
 
+/// What a `vmset` of `n` rows holds beside the rows it carries: one answer
+/// slot per row, and up to [`super::VMSET_INFLIGHT`] rows in flight, each a
+/// task that sends its own request. `None` on overflow.
+pub(crate) fn vmset_in_flight_bytes(n: usize) -> Option<u64> {
+    let answers = n.checked_mul(std::mem::size_of::<Option<Result<(), ShardError>>>())?;
+    let flight = n.min(super::VMSET_INFLIGHT).checked_mul(std::mem::size_of::<ShardReq>().checked_add(REQUEST_IN_FLIGHT)?)?;
+    u64::try_from(answers.checked_add(flight)?).ok()
+}
+
 /// What a converted row holds while it is written, the payload's blob
 /// included: the request and the vector and payload it carries, the WAL
 /// record that encodes the vector, and the blob's key, record and

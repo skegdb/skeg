@@ -354,6 +354,21 @@ fn the_write_sizes_refuse_what_does_not_fit_and_allocate_nothing() {
     assert_eq!(excess, 0, "sizing a write allocated {excess} bytes outside any credit");
 }
 
+/// A batch pays an answer slot for every row and a request for every row in
+/// flight, the flight stopping at [`crate::shard::VMSET_INFLIGHT`]; `None`
+/// past what counts.
+#[test]
+fn a_batch_pays_an_answer_per_row_and_a_request_per_row_in_flight() {
+    use crate::shard::{VMSET_INFLIGHT, vmset_in_flight_bytes as b};
+    let answer = std::mem::size_of::<Option<Result<(), ShardError>>>() as u64;
+    let request = (std::mem::size_of::<ShardReq>() + crate::shard::conversion::REQUEST_IN_FLIGHT) as u64;
+    assert_eq!(b(0), Some(0));
+    assert_eq!(b(1).unwrap(), answer + request);
+    assert_eq!(b(VMSET_INFLIGHT).unwrap(), VMSET_INFLIGHT as u64 * (answer + request));
+    assert_eq!(b(VMSET_INFLIGHT + 1).unwrap() - b(VMSET_INFLIGHT).unwrap(), answer);
+    assert_eq!(b(usize::MAX), None);
+}
+
 const WATCH_CHILD: &str = "SKEG_TEST_CONVERTED_WRITE_WATCH";
 
 /// Converted rows and tombstones written each on the credit its sizing asks
@@ -818,6 +833,97 @@ async fn a_converted_write_s_credit_lives_until_its_task_is_reaped() {
     Arc::try_unwrap(s).ok().unwrap().shutdown().await.unwrap();
 }
 
+/// What every shard keeps for an index beside its engine is held from its
+/// making for as long as the index is, apart from the engine's own promise:
+/// still whole once rows have been written and flushed and the engine's
+/// promise has settled to its resident bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_s_catalogue_entries_stay_charged_beside_its_engine() {
+    let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
+    let (_d, s) = destination_r(3, &budget).await;
+    let entries = 3 * (crate::shard::catalog_entry_bytes("r") + skeg_vector::index_fixed_heap_bytes() as u64);
+    let beside = |c: &std::collections::BTreeMap<&str, (u64, u64)>| c["catalog_memory"].0 + c["catalogue_memory"].0;
+    assert_eq!(beside(&census(&s, "r").await), entries, "made");
+    for id in 1..=300 {
+        write_row(&s, &budget, id, true).await.unwrap();
+    }
+    flushed(&s).await;
+    let c = census(&s, "r").await;
+    assert_eq!(beside(&c), entries, "written and flushed");
+    assert!(c["memory"].0 > 0, "the engine's own promise is not held");
+    s.shutdown().await.unwrap();
+}
+
+const LEDGERS_CHILD: &str = "SKEG_TEST_LEDGERS_WATCH";
+
+/// A shard's create copies its ledgers - the provenance it publishes and
+/// the registry it reads back, rebuilds and writes - within what
+/// `create_ledgers_bytes` promises for them, alone: a shard naming many
+/// indexes with long names, watched in a child of its own against that
+/// promise and nothing else.
+#[test]
+fn a_create_s_ledgers_are_copied_within_their_promise() {
+    if std::env::var_os(LEDGERS_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["shard::conversion_tests::a_create_s_ledgers_are_copied_within_their_promise", "--exact", "--nocapture", "--test-threads=1"])
+            .env(LEDGERS_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("LEDGERS-WATCH ")).collect();
+        assert_eq!(lines.len(), 1, "{stdout}");
+        assert!(lines[0].contains(" deficit=0 "), "{}", lines[0]);
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let d = tempfile::TempDir::new().unwrap();
+    let dir = d.path();
+    let vlog = rt.block_on(skeg_core::VLog::open(dir)).unwrap();
+    let identity = |g: u128| IndexIdentity {
+        dim: 4,
+        kind: 4,
+        disk: true,
+        persistence: Persistence::Durable,
+        l_search: 64,
+        incarnation: Incarnation::from(IndexGeneration::new(g)),
+    };
+    let catalogue = parking_lot::RwLock::new(IdentityCatalogue::new());
+    let mut provenance = super::provenance::Provenance::load(dir);
+    let name = |i: usize| format!("{i:03}-{}", "n".repeat(200 + i % 40));
+    let made = 64;
+    for i in 0..made {
+        std::fs::create_dir(dir.join(format!("vindex-{}", name(i)))).unwrap();
+        catalogue.write().insert(name(i), Cataloged::recovered(&name(i), identity(i as u128 + 1), &crate::memory::MemoryGovernor::unlimited_for_tests()));
+        assert!(provenance.certify(&vlog, &name(i), IndexGeneration::new(i as u128 + 1)));
+    }
+    super::registry::persist_registry(dir, &catalogue).unwrap();
+    let new = name(made);
+    std::fs::create_dir(dir.join(format!("vindex-{new}"))).unwrap();
+    let ledgers = crate::shard::create_ledgers_bytes(dir, &catalogue.read(), &new);
+    catalogue.write().insert(new.clone(), Cataloged::recovered(&new, identity(made as u128 + 1), &crate::memory::MemoryGovernor::unlimited_for_tests()));
+    let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
+    let governor = budget.governor();
+    let trace = std::env::var_os("SKEG_DEFICIT_TRACE").is_some();
+    if trace {
+        crate::counting_allocator::deficit_trace::arm();
+    }
+    // What stays is the new entry's, charged as the index's own; the copies
+    // are what the promise covers while the create runs.
+    let stays = crate::shard::catalog_entry_bytes(&new);
+    let before = crate::counting_allocator::live_bytes();
+    let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+    let (_held, _stays) = (governor.try_reserve(ledgers).unwrap(), governor.try_reserve(stays).unwrap());
+    assert!(provenance.certify(&vlog, &new, IndexGeneration::new(made as u128 + 1)));
+    super::registry::persist_registry(dir, &catalogue).unwrap();
+    let seen = watch.finish();
+    let kept = crate::counting_allocator::live_bytes() - before;
+    if trace {
+        crate::counting_allocator::deficit_trace::print();
+    }
+    println!("LEDGERS-WATCH ledgers={ledgers} kept={kept} deficit={} ", seen.deficit);
+}
+
 /// Making an index asks for what its making allocates before anything is
 /// built: on a budget without that room it is refused - no index, no
 /// directory on any shard, the credit as it was - and with the room it is
@@ -845,12 +951,14 @@ async fn an_index_s_making_is_refused_before_it_is_built_when_the_budget_is_shor
 
 const CREATE_WATCH_CHILD: &str = "SKEG_TEST_CREATE_WATCH";
 
-/// An index made on a store being converted promises its fixed resident
-/// bytes - its base's entry cache - before it allocates them: every thread
-/// of a child of its own watched against the destination's authority, the
-/// index's making within its credit at every allocation.
+/// Indexes made on a store being converted promise what their making
+/// allocates before it is allocated - each base's entry cache, the scratch
+/// of writing it, what every shard keeps naming it and the copies its
+/// ledgers and catalogue intent take - every thread of a child of its own
+/// watched against the destination's authority, within credit at every
+/// allocation. Names short and long, and enough indexes that what each
+/// create copies of the ones before it shows.
 #[test]
-#[ignore = "red: 15.8 KB of an index's making past its promise, not yet attributed (reports/f4b-integrated-write)"]
 fn an_index_s_fixed_bytes_are_promised_before_they_are_allocated() {
     if std::env::var_os(CREATE_WATCH_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -878,6 +986,10 @@ fn an_index_s_fixed_bytes_are_promised_before_they_are_allocated() {
             }
             let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
             s.vindex_create_scoped("r", 4, 4, 1).await.unwrap();
+            for i in 0..12usize {
+                let name = format!("{i:02}-{}", "n".repeat(16 * i + 8));
+                s.vindex_create_scoped(&name, 4, 4, 1).await.unwrap();
+            }
             watch.finish()
         })
     });

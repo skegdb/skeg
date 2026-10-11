@@ -194,6 +194,30 @@ pub fn record(root: &Path, op: Op, name: &str) -> io::Result<()> {
     write(root, &entries)
 }
 
+/// The paths [`pending`], [`record`], [`clear`] and [`record_bytes`] build
+/// under `root`, at most at once: known without allocating, so promised
+/// before any of them is made.
+pub fn path_bytes(root: &Path) -> u64 {
+    3 * (root.as_os_str().len() + FILE.len() + 32) as u64
+}
+
+/// The most [`pending`], [`record`] or [`clear`] of `name` allocates at once
+/// over the file as it is, beside [`path_bytes`]: its text read, its entries
+/// and the text written. A line holds at least four bytes, so the file
+/// bounds its count.
+pub fn record_bytes(root: &Path, name: &str) -> io::Result<u64> {
+    let file = match std::fs::metadata(path(root)) {
+        Ok(m) => m.len().min(MAX_BYTES),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let lines = file / 4 + 2;
+    let named = name.len() as u64 + 16;
+    let text = file + MAX_LINE as u64 + 64;
+    let entries = 2 * lines * size_of::<(Op, String)>() as u64 + file + lines * 16 + named;
+    Ok(4 * text + entries)
+}
+
 /// Forget `name`, whatever it was doing. Idempotent.
 pub fn clear(root: &Path, name: &str) -> io::Result<()> {
     let mut entries = pending(root)?;

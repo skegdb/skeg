@@ -200,6 +200,7 @@ async fn deletes_whose_tombstones_a_delete_patch_reclaimed_leave_the_cached_sets
         let arc = std::sync::Arc::new(super::index_lock::IndexLock::new(
             "idx",
             super::Vindex::recovered(
+                "idx",
                 super::VectorBackend::Disk(Box::new(idx)),
                 entry.kind.unwrap(),
                 entry.generation,

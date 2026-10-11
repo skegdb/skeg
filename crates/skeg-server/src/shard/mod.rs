@@ -76,7 +76,7 @@ pub(crate) mod provenance;
 mod provenance_tests;
 #[cfg(test)]
 mod conversion_tests;
-pub(crate) use conversion::{ShardContents, blob_key_bytes, kv_write_bytes, row_write_bytes, tombstone_write_bytes};
+pub(crate) use conversion::{ShardContents, blob_key_bytes, kv_write_bytes, row_write_bytes, tombstone_write_bytes, vmset_in_flight_bytes};
 use std::collections::BTreeMap;
 
 use blobs::{
@@ -267,6 +267,10 @@ struct Vindex {
     /// do. Upgrade path, if the halving ever costs: subtract what is
     /// outstanding from the observed headroom inside the source.
     memory: Option<crate::memory::MemoryReservation>,
+    /// What the shard keeps for this index beside its engine
+    /// ([`catalog_entry_bytes`]), and for a disk index its engine's fixed
+    /// heap, held for as long as the index is.
+    catalog_memory: Option<crate::memory::MemoryReservation>,
     /// What this index has promised the process-wide governor for
     /// `payload`'s mutable delta heap (`shadowed`/`by_field`/`by_id`) -
     /// the same governor and the same chunked grow/shrink shape as
@@ -580,6 +584,7 @@ impl Vindex {
             governor,
             persistence,
             memory: None,
+            catalog_memory: None,
             payload_memory: None,
             kind,
             generation,
@@ -598,6 +603,13 @@ impl Vindex {
         self
     }
 
+    /// Hold what the shard keeps for this index beside its engine: given
+    /// back with the index, never settled with the engine's own promise.
+    fn with_catalog_memory(mut self, held: crate::memory::MemoryReservation) -> Self {
+        self.catalog_memory = Some(held);
+        self
+    }
+
     /// Say what this copy's persistence is, instead of taking the one
     /// `new_at` derives from the backend. The create path uses this to
     /// carry what the REQUEST said; nothing else should need it.
@@ -608,16 +620,25 @@ impl Vindex {
 
     /// A vindex reopened from disk: its payload index is empty and must be
     /// rebuilt from the stored blobs before a filtered search can use it.
+    /// What the shard keeps for it while it is open is already in the heap,
+    /// and charged as such - see [`resident_entry_bytes`].
     fn recovered(
+        name: &str,
         backend: VectorBackend,
         kind: u8,
         generation: IndexGeneration,
         governor: Arc<crate::memory::MemoryGovernor>,
     ) -> Self {
+        let fixed = match &backend {
+            VectorBackend::Disk(_) => skeg_vector::index_fixed_heap_bytes() as u64,
+            VectorBackend::Flat(_) => 0,
+        };
+        let held = governor.charge_resident(resident_entry_bytes(name) + fixed);
         Self {
             payload_loaded: false,
             ..Self::new_at(backend, kind, generation, governor)
         }
+        .with_catalog_memory(held)
     }
 
     /// The identity of this copy: fixed for the life of the entry, so a
@@ -686,7 +707,91 @@ fn index_is_busy_for_eviction(entry: &VectorEntry) -> bool {
 /// create, cut by a drop; an eviction leaves it alone. An identity probe
 /// reads this and nothing else - not a file, and not the per-index lock a
 /// search walk holds for its whole duration. See `WorkerCx::catalogue`.
-type IdentityCatalogue = HashMap<String, IndexIdentity>;
+type IdentityCatalogue = HashMap<String, Cataloged>;
+
+/// An index's entry in the identity catalogue. It holds what the shard
+/// keeps for the index whether its engine is open or not - see
+/// [`catalogue_entry_bytes`] - and gives it back when it leaves the
+/// catalogue, which only a drop does.
+#[derive(Debug)]
+pub(super) struct Cataloged {
+    identity: IndexIdentity,
+    _held: crate::memory::MemoryReservation,
+}
+
+impl Cataloged {
+    pub(super) fn new(identity: IndexIdentity, held: crate::memory::MemoryReservation) -> Self {
+        Self { identity, _held: held }
+    }
+
+    /// An entry recovery found: what it holds is already in the heap.
+    pub(super) fn recovered(name: &str, identity: IndexIdentity, governor: &Arc<crate::memory::MemoryGovernor>) -> Self {
+        Self::new(identity, governor.charge_resident(catalogue_entry_bytes(name)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(&self) -> u64 {
+        self._held.bytes()
+    }
+}
+
+impl std::ops::Deref for Cataloged {
+    type Target = IndexIdentity;
+    fn deref(&self) -> &IndexIdentity {
+        &self.identity
+    }
+}
+
+/// A heap copy of `name`, its allocation rounded up to the allocator's class.
+fn named(name: &str) -> usize {
+    name.len() + 16
+}
+
+/// A hash or B-tree entry's share of its table, growth and spare room
+/// included: a table holds at most about half again as many slots as it
+/// has entries once grown, and a B-tree node can be little over half full.
+const TABLE_SLOTS: usize = 3;
+
+/// What one shard keeps for an index beside its engine while the engine is
+/// open: the index's lock and its entry in the shard's map of resident
+/// indexes, each with a copy of the name.
+pub(super) fn resident_entry_bytes(name: &str) -> u64 {
+    let fixed = size_of::<index_lock::IndexLock>()
+        + 2 * size_of::<usize>()
+        + TABLE_SLOTS * (size_of::<(String, VectorEntry)>() + 1);
+    (fixed + 2 * named(name)) as u64
+}
+
+/// What one shard keeps for an index it holds, resident or not: its
+/// entries in the identity catalogue and in the provenance, each with a
+/// copy of the name.
+pub(super) fn catalogue_entry_bytes(name: &str) -> u64 {
+    let fixed = TABLE_SLOTS * (size_of::<(String, Cataloged)>() + 1) + TABLE_SLOTS * size_of::<provenance::Entry>();
+    (fixed + 2 * named(name)) as u64
+}
+
+/// Both of what one shard keeps for an index beside its engine.
+pub(super) fn catalog_entry_bytes(name: &str) -> u64 {
+    resident_entry_bytes(name) + catalogue_entry_bytes(name)
+}
+
+/// What a shard's create allocates for a while beside the index it makes:
+/// its provenance copied to be published, and its registry read back,
+/// rebuilt and written out - each a copy of every entry the shard names,
+/// the new one included, with the paths it tests along the way.
+pub(super) fn create_ledgers_bytes(dir: &Path, catalogue: &IdentityCatalogue, name: &str) -> u64 {
+    // Per entry: the registry's line read and written, its parsed entry, its
+    // slot in the rebuilt map and in the list written, and the provenance
+    // entry copied; the name in each, and the directory tested for it.
+    let entry = 2 * 64
+        + 2 * size_of::<registry::RegistryEntry>()
+        + TABLE_SLOTS * (size_of::<String>() + size_of::<(usize, u8, IndexGeneration)>())
+        + 2 * size_of::<(&str, usize, u8, IndexGeneration)>()
+        + TABLE_SLOTS * size_of::<provenance::Entry>();
+    let path = dir.as_os_str().len() + 32;
+    let per = |n: &str| (entry + 7 * named(n) + 2 * (path + named(n))) as u64;
+    catalogue.keys().map(|n| per(n)).sum::<u64>() + per(name) + 4 * path as u64
+}
 
 /// What one shard reports about one resident index, read off the
 /// [`IndexLock`]'s mirror without taking the lock.
@@ -6902,7 +7007,8 @@ mod tests {
     }
 
     /// What the governor holds for `g`'s own vector heap, checked against
-    /// the heap it covers: the share a test about another credit sets aside.
+    /// the heap it covers, and what it holds beside the engine: the share a
+    /// test about another credit sets aside.
     fn vector_share(g: &Vindex) -> u64 {
         let held = Vindex::reservation_bytes(&g.memory);
         let resident = g.backend.resident_bytes();
@@ -6910,7 +7016,7 @@ mod tests {
             resident <= held && held <= Vindex::chunked_memory(resident),
             "the vector promise {held} does not cover its heap {resident}"
         );
-        held
+        held + Vindex::reservation_bytes(&g.catalog_memory)
     }
 
     /// A recovered index with `n` live rows and a matching payload blob per
@@ -6947,6 +7053,7 @@ mod tests {
                 .expect("a blob to seed the rebuild with");
         }
         let vindex = Vindex::recovered(
+            "v",
             VectorBackend::Flat(Box::new(backend)),
             1,
             IndexGeneration::LEGACY,
@@ -7006,6 +7113,7 @@ mod tests {
             .unwrap();
 
         let vindex = Vindex::recovered(
+            "v",
             VectorBackend::Flat(Box::new(backend)),
             1,
             IndexGeneration::LEGACY,
@@ -7123,15 +7231,15 @@ mod tests {
             "an exhausted budget must refuse the cache load"
         );
 
-        let (loaded, delta, vector) = arc
-            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2, vector_share(g)))
+        let (loaded, delta, vector, engine) = arc
+            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2, vector_share(g), Vindex::reservation_bytes(&g.memory)))
             .await;
         assert!(!loaded, "a refused fast-path load left payload_loaded set");
         assert_eq!(
             delta, 0,
             "a refused fast-path load published a partial index"
         );
-        assert!(vector < 1000, "the refusal came from the resident vectors");
+        assert!(engine < 1000, "the refusal came from the resident vectors");
         assert_eq!(
             governor.reserved_bytes(),
             vector,
@@ -7170,12 +7278,12 @@ mod tests {
             "an exhausted budget must refuse the rebuild"
         );
 
-        let (loaded, delta, vector) = arc
-            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2, vector_share(g)))
+        let (loaded, delta, vector, engine) = arc
+            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2, vector_share(g), Vindex::reservation_bytes(&g.memory)))
             .await;
         assert!(!loaded, "a refused rebuild left payload_loaded set");
         assert_eq!(delta, 0, "a refused rebuild published a partial index");
-        assert!(vector < 1000, "the refusal came from the resident vectors");
+        assert!(engine < 1000, "the refusal came from the resident vectors");
         assert_eq!(
             governor.reserved_bytes(),
             vector,
@@ -12590,7 +12698,7 @@ mod tests {
                 let vlog = VLog::open(dir.path()).await.unwrap();
                 let entry = disk_entry(&dir.path().join(format!("vindex-{name}")), name, rows);
                 let catalogue: RwLock<IdentityCatalogue> = RwLock::new(HashMap::new());
-                catalogue.write().insert(name.to_owned(), entry.read().identity());
+                catalogue.write().insert(name.to_owned(), Cataloged::recovered(name, entry.read().identity(), &crate::memory::MemoryGovernor::unlimited_for_tests()));
                 persist_registry(dir.path(), &catalogue).unwrap();
                 let vindexes: RwLock<VindexSet> = RwLock::new(HashMap::from([(name.to_owned(), Arc::clone(&entry))]));
                 let shard = Shard {
@@ -13244,7 +13352,7 @@ mod tests {
         let catalogue: Arc<RwLock<IdentityCatalogue>> = Arc::new(RwLock::new(HashMap::new()));
         catalogue
             .write()
-            .insert("held".to_owned(), held.read().identity());
+            .insert("held".to_owned(), Cataloged::recovered("held", held.read().identity(), &crate::memory::MemoryGovernor::unlimited_for_tests()));
         // A walk on "held" keeps its lock for its whole duration.
         let release = hold_the_lock(&held);
         let writing = ShardLikeJob::run({

@@ -691,6 +691,12 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     for (source, rows) in [("legacy", 2_000u64), ("legacy", 20_000), ("routed", 2_000), ("routed", 20_000)] {
         for writer in [Writer::Materialised, Writer::Streaming] {
+            // `SKEG_WRITE_CASE=legacy:2000:Streaming` runs that case alone, for an attribution.
+            if let Some(only) = std::env::var_os("SKEG_WRITE_CASE") {
+                if only.to_string_lossy() != format!("{source}:{rows}:{writer:?}") {
+                    continue;
+                }
+            }
             let src = tempfile::TempDir::new().unwrap();
             if source == "legacy" {
                 rt.block_on(legacy_mixed(src.path(), rows));
@@ -713,6 +719,9 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
             governor.reset_peak();
             let (ok, seen, heap) = crate::convert::unrecorded(|| {
                 rt.block_on(async {
+                    if std::env::var_os("SKEG_DEFICIT_TRACE").is_some() {
+                        crate::counting_allocator::deficit_trace::arm();
+                    }
                     let watch = ProcessWatch::arm(&governor);
                     process_reset_peak();
                     let written = write(&locks, &dest, n, &content, &kv, &budget, writer, PrefixedKeys::Undeclared).await;
@@ -724,6 +733,9 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
                 })
             });
             let credit = budget.peak();
+            if std::env::var_os("SKEG_DEFICIT_TRACE").is_some() {
+                crate::counting_allocator::deficit_trace::print();
+            }
             drop((floor, inboxes, kv, content, counts));
             println!(
                 "WRITE-WATCH source={source} rows={rows} writer={writer:?} ok={ok} deficit={} heap={heap} credit_peak={credit} reserved={}",

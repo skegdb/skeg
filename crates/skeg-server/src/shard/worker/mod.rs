@@ -252,7 +252,7 @@ pub(super) fn run_shard(
             vindexes
                 .read()
                 .iter()
-                .map(|(name, entry)| (name.clone(), entry.read().identity()))
+                .map(|(name, entry)| (name.clone(), crate::shard::Cataloged::recovered(name, entry.read().identity(), &memory)))
                 .collect(),
         ));
         // The registry entry and the directory went during recovery, which is
@@ -285,7 +285,7 @@ pub(super) fn run_shard(
             indexes: catalogue
                 .read()
                 .iter()
-                .map(|(name, identity)| (name.clone(), *identity))
+                .map(|(name, identity)| (name.clone(), **identity))
                 .collect(),
             ..ShardReady::default()
         };

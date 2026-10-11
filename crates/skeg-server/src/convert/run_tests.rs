@@ -45,6 +45,18 @@ fn unpack_072() -> tempfile::TempDir {
 /// stays marked and the source unchanged.
 #[test]
 fn a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write() {
+    // The floor holds the rerank cache this variable sizes; the caps below
+    // are set against its default, so a run that sets it reruns without it.
+    if std::env::var_os("SKEG_RERANK_CACHE_MB").is_some() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::run::tests::a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write", "--exact", "--test-threads=1"])
+            .env_remove("SKEG_RERANK_CACHE_MB")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
     let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
     // 40 MiB: past the verdict's two sorts (about 34 MB), short of this
     // store's floor (about 128 MiB).

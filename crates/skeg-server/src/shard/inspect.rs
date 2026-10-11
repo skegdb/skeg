@@ -352,7 +352,7 @@ async fn served_matches(
                 .map_err(|e| InspectError::Engine { shard: o.shard, index: name.clone(), error: e.to_string() })?;
             let entry = std::sync::Arc::new(super::index_lock::IndexLock::new(
                 name,
-                Vindex::recovered(VectorBackend::Disk(Box::new(idx)), o.kind, o.generation, std::sync::Arc::clone(&governor)),
+                Vindex::recovered(name, VectorBackend::Disk(Box::new(idx)), o.kind, o.generation, std::sync::Arc::clone(&governor)),
             ));
             let rebuilt = ensure_payload_loaded(&vlogs[o.shard], &o.vdir, &entry, o.tenant, name, allow_cache, &governor)
                 .await

@@ -270,6 +270,7 @@ pub(super) fn recover_vindexes(
         let lock = crate::shard::index_lock::IndexLock::new(
             &entry.name,
             Vindex::recovered(
+                &entry.name,
                 VectorBackend::Disk(Box::new(idx)),
                 kind,
                 generation,
@@ -392,6 +393,7 @@ pub(super) async fn get_or_reopen(
     let entry: VectorEntry = Arc::new(crate::shard::index_lock::IndexLock::new(
         name,
         Vindex::recovered(
+            name,
             VectorBackend::Disk(Box::new(idx)),
             kind,
             registry.generation,

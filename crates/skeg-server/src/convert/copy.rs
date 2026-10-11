@@ -27,7 +27,7 @@ use futures_util::stream::{self, StreamExt};
 use super::budget::{Budget, Refusal, floor_bytes};
 use super::source072::{self, Defect};
 use super::{Destination, SourceLocks};
-use crate::shard::{ShardError, ShardSet, row_write_bytes, shard_for, tombstone_write_bytes};
+use crate::shard::{ShardError, ShardSet, row_write_bytes, shard_for, tombstone_write_bytes, vmset_in_flight_bytes};
 
 /// The 0.7 payload blob key: tenant, marker, name, id.
 const BLOB_MARKER: &[u8] = b"\0vp";
@@ -1490,6 +1490,9 @@ pub(crate) async fn write(
                 .map(|(id, v)| (*id, bits_to_f32(v), content.payloads.get(&(name.clone(), *id)).map(|p| Bytes::copy_from_slice(p))))
                 .collect();
             for chunk in rows.chunks(1024) {
+                let _flight = budget
+                    .charge_size("a converted batch in flight", vmset_in_flight_bytes(chunk.len()))
+                    .map_err(io::Error::other)?;
                 for r in s.vmset(name, chunk.to_vec(), tenant, None).await {
                     r.map_err(|e| write_failed(super::writer::shard_error(&format!("writing rows of {name}"), e, cap)))?;
                 }

@@ -198,10 +198,24 @@ impl ShardSet {
         if let Err(reason) = kind.validate_dim(dim) {
             return Err(ShardError::Storage(reason));
         }
-        let name = name.to_owned();
         let _catalog = self.inner.catalog.lock().await;
-        let root = self.inner.root.clone();
         let intent = |e: std::io::Error| ShardError::Storage(format!("catalogue intent: {e}"));
+        // What the create allocates here while it runs: the catalogue intent's
+        // paths, promised before the file is measured through one, then the
+        // intent recorded and cleared, and the name in every shard's request.
+        let reserve = |bytes| {
+            self.inner
+                .memory
+                .try_reserve(bytes)
+                .map_err(|e| ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(e)))
+        };
+        let _paths = reserve(crate::catalog_intent::path_bytes(&self.inner.root))?;
+        let _making = reserve(
+            crate::catalog_intent::record_bytes(&self.inner.root, name).map_err(intent)?
+                + ((self.inner.n + 3) * (name.len() + 16)) as u64,
+        )?;
+        let name = name.to_owned();
+        let root = self.inner.root.clone();
 
         // An existing name is refused HERE, before the fan-out, under the
         // catalogue lock. It used to be refused by the shards, and the undo

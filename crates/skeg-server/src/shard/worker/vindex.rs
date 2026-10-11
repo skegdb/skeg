@@ -53,7 +53,7 @@ pub(in crate::shard) async fn on_vindex_exists(cx: WorkerCx<'_>, name: String) -
 pub(in crate::shard) fn on_vindex_identity(cx: WorkerCx<'_>, name: &str) -> ShardResp {
     let WorkerCx { catalogue, .. } = cx;
     match catalogue.read().get(name) {
-        Some(identity) => ShardResp::VindexIdentity(IdentityAnswer::Present(*identity)),
+        Some(identity) => ShardResp::VindexIdentity(IdentityAnswer::Present(**identity)),
         None => ShardResp::VindexIdentity(IdentityAnswer::Absent),
     }
 }
@@ -288,6 +288,25 @@ pub(in crate::shard) async fn on_vindex_create(
     use std::collections::hash_map::Entry;
     // Kept for the rollback below: `name` is moved into `entry`.
     let created_name = name.clone();
+    // What the shard keeps for the index beside its engine, and the copies
+    // its ledgers take while the create commits: refused before anything is
+    // made when the budget has not the room.
+    let ledgers = crate::shard::create_ledgers_bytes(dir, &catalogue.read(), &created_name);
+    // A disk index's engine also holds a fixed heap its resident bytes
+    // leave out: held beside them for as long as the engine is open. The
+    // catalogue entry's share is held by the entry, until the drop.
+    let entry = crate::shard::resident_entry_bytes(&created_name)
+        + if disk { skeg_vector::index_fixed_heap_bytes() as u64 } else { 0 };
+    let listed = crate::shard::catalogue_entry_bytes(&created_name);
+    let (_ledgers, entry, listed) = match (memory.try_reserve(ledgers), memory.try_reserve(entry), memory.try_reserve(listed)) {
+        (Ok(ledgers), Ok(held), Ok(listed)) => (ledgers, held, listed),
+        (Err(refused), _, _) | (_, Err(refused), _) | (_, _, Err(refused)) => {
+            return ShardResp::Err(format!(
+                "vindex '{created_name}': its catalogue needs {} bytes the memory budget refused: {refused:?}",
+                ledgers + entry + listed
+            ));
+        }
+    };
     let result = match vindexes.write().entry(name) {
         Entry::Occupied(e) => Err(format!("vindex '{}' already exists", e.key())),
         Entry::Vacant(e) => {
@@ -345,7 +364,8 @@ pub(in crate::shard) async fn on_vindex_create(
                                     Arc::clone(memory),
                                 )
                                 .with_persistence(persistence)
-                                .with_memory(fixed),
+                                .with_memory(fixed)
+                                .with_catalog_memory(entry),
                             )));
                             Ok(true)
                         }
@@ -361,7 +381,8 @@ pub(in crate::shard) async fn on_vindex_create(
                         generation,
                         Arc::clone(memory),
                     )
-                    .with_persistence(persistence),
+                    .with_persistence(persistence)
+                    .with_catalog_memory(entry),
                 )));
                 Ok(false)
             }
@@ -390,7 +411,7 @@ pub(in crate::shard) async fn on_vindex_create(
                 // own commit already answers for the name.
                 return ShardResp::Done;
             };
-            catalogue.write().insert(created_name.clone(), identity);
+            catalogue.write().insert(created_name.clone(), crate::shard::Cataloged::new(identity, listed));
             // Before the create answers, so before the index takes a write:
             // a namespace is certified empty or not at all.
             provenance.lock().certify(vlog, &created_name, generation);
@@ -830,9 +851,11 @@ pub(in crate::shard) async fn on_payload_loaded(cx: WorkerCx<'_>, name: String) 
 /// by structure, and the credit it holds for it.
 #[cfg(test)]
 pub(in crate::shard) async fn on_census(cx: WorkerCx<'_>, name: String) -> ShardResp {
-    let WorkerCx { vindexes, .. } = cx;
+    let WorkerCx { vindexes, catalogue, .. } = cx;
     let entry = vindexes.read().get(&name).cloned();
+    let catalogued = catalogue.read().get(&name).map(|c| ("catalogue_memory", c.held(), c.held()));
     match entry {
+        None if catalogued.is_some() => ShardResp::Census(catalogued.into_iter().collect()),
         Some(entry) => ShardResp::Census(
             entry
                 .with_read(|idx| {
@@ -844,9 +867,11 @@ pub(in crate::shard) async fn on_census(cx: WorkerCx<'_>, name: String) -> Shard
                     };
                     let held = |r: &Option<crate::memory::MemoryReservation>| r.as_ref().map_or(0, |r| r.bytes());
                     out.push(("memory", held(&idx.memory), held(&idx.memory)));
+                    out.push(("catalog_memory", held(&idx.catalog_memory), held(&idx.catalog_memory)));
                     out.push(("payload_memory", held(&idx.payload_memory), held(&idx.payload_memory)));
                     let resident = idx.backend.approx_ram_bytes();
                     out.push(("resident_bytes", resident, resident));
+                    out.extend(catalogued);
                     out
                 })
                 .await,
