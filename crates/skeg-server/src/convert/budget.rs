@@ -1,13 +1,11 @@
-//! The conversion's memory: one budget for the whole run.
+//! Conversion memory: one budget for the run.
 //!
-//! A charge is taken before the bytes it covers exist - before a read, an
-//! allocation or a decode - and lives as long as they do. The engine opened
-//! for the conversion promises on the same governor, so the converter and
-//! the engine cannot both take the same room. What the engine holds outside
-//! its own promises is charged up front as its floor.
+//! Charge before the bytes exist (read, alloc, decode); held as long as they
+//! live. The engine promises on the same governor, so the two never take the
+//! same room. What the engine holds outside its promises is charged up front
+//! as its floor.
 //!
-//! This is logical accounting. What the process's allocator and the kernel
-//! do with the bytes is measured apart.
+//! Logical accounting only: allocator and kernel are measured apart.
 
 use std::sync::Arc;
 
@@ -125,10 +123,12 @@ impl Budget {
         Arc::clone(&self.governor)
     }
 
+    #[cfg(test)]
     pub fn reserved(&self) -> u64 {
         self.governor.reserved_bytes()
     }
 
+    #[cfg(test)]
     pub fn peak(&self) -> u64 {
         self.governor.peak_reserved_bytes()
     }
@@ -154,11 +154,10 @@ impl Budget {
         })
     }
 
-    /// A charge for a size computed with checked arithmetic: `None` is an
-    /// overflow, refused by name.
+    /// Charge a checked size. `None` is an overflow, refused by name.
     ///
     /// # Errors
-    /// The size overflowed, or the cap would be passed.
+    /// Overflow, or over the cap.
     pub fn charge_size(&self, what: &'static str, bytes: Option<u64>) -> Result<Charge, Refusal> {
         match bytes {
             Some(bytes) => self.charge(what, bytes),
@@ -182,12 +181,10 @@ impl Charge {
         self.reservation.resize(bytes).map_err(|e| refusal(self.what, self.cap, e))
     }
 
-    /// Take `other` into this charge: one credit, the sum of both, with no
-    /// release in between.
+    /// Merge `other` into this charge, no release in between.
     ///
     /// # Panics
-    ///
-    /// If `other` is another budget's.
+    /// `other` is another budget's.
     pub fn absorb(&mut self, other: Charge) {
         assert!(self.reservation.merge(other.reservation).is_ok(), "a charge of another budget");
     }
@@ -202,6 +199,7 @@ impl Charge {
     /// Hand `bytes` of this charge to whoever now holds the buffer they
     /// cover; `None` if this charge holds less.
     #[must_use]
+    #[cfg(test)]
     pub fn transfer(&mut self, what: &'static str, bytes: u64) -> Option<Charge> {
         let reservation = self.reservation.split(bytes)?;
         Some(Charge {
@@ -216,6 +214,7 @@ impl Charge {
 
 /// `rows` vectors of `dim` f32.
 #[must_use]
+#[cfg(test)]
 pub fn rows_bytes(rows: u64, dim: u32) -> Option<u64> {
     rows.checked_mul(u64::from(dim))?.checked_mul(4)
 }
@@ -279,9 +278,8 @@ impl KeyTable {
     }
 }
 
-/// The segments a destination of `shards` shards can make for indexes of
-/// these rows: per index, two on each shard and a run per full flush of its
-/// rows. `None` past a u64.
+/// Segments a destination of `shards` shards can make for these rows: per
+/// index, two per shard plus a run per full flush. `None` on overflow.
 #[must_use]
 pub fn segments(shards: u64, rows: impl IntoIterator<Item = u64>) -> Option<u64> {
     let flush = crate::shard::FLUSH_ROWS as u64;

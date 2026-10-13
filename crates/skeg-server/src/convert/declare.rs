@@ -1,20 +1,18 @@
-//! Updating the security declarations of a converted store: the `auth` and
-//! `quotas` lines of its `CONVERTED` manifest, and nothing else.
+//! Update a converted store's security declarations: the `auth` and `quotas`
+//! lines of its `CONVERTED` manifest, nothing else.
 //!
-//! Offline, under the locks of every shard (a running server holds them).
-//! Both declarations are given every time - `none` is a choice, never a
-//! default - and each file declared is checked before anything is written:
-//! an absolute path the manifest can hold (UTF-8, one line), opened without
-//! following a link and without blocking, a regular file, and read by the
-//! server's own parser - which must have read that very file. The pair is
-//! checked as the server would load it: the quotas the backend reads are
-//! always `<auth>.quotas`.
+//! Offline, under every shard's lock (a running server holds them). Both
+//! declarations are given every time: `none` is a choice, not a default.
+//! Each declared file is checked before anything is written: an absolute
+//! path the manifest can hold (UTF-8, one line), opened without following a
+//! link or blocking, a regular file, read by the server's own parser from
+//! that same descriptor. The pair is checked as the server loads it: quotas
+//! are always `<auth>.quotas`.
 //!
-//! The manifest is replaced by the usual durable publication: the new one
-//! written beside it (`CONVERTED.tmp`) and synced, renamed over it, the root
-//! synced. What a failure reached is known from what was done - not
-//! published, published but not certified, or certified - never from what
-//! the directory looks like afterwards.
+//! The manifest is replaced durably: written beside it (`CONVERTED.tmp`),
+//! synced, renamed over it, root synced. How far a failure got (not
+//! published, published but not certified, certified) is known from what was
+//! done, never from the directory's state afterwards.
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
@@ -73,9 +71,8 @@ impl std::error::Error for DeclareError {}
 /// Replace the security declarations of the converted store at `to`.
 ///
 /// # Errors
-///
-/// See [`DeclareError`]: every refusal before the write leaves the store as
-/// it was (`Unchanged`).
+/// See [`DeclareError`]. A refusal before the write leaves the store
+/// `Unchanged`.
 pub fn declare(to: &Path, wanted: &Security) -> Result<DeclareOutcome, DeclareError> {
     let unchanged = |error: io::Error| DeclareError { error, reached: DeclareReached::Unchanged, tmp_left: false };
     // Checked before the store is touched: what is declared, and the files.
@@ -158,10 +155,10 @@ fn check_declarations(wanted: &Security) -> io::Result<Vec<CheckedFile>> {
 /// opened and checked.
 type Parser<'a> = &'a dyn Fn(&Path, &mut std::fs::File) -> io::Result<()>;
 
-/// One declared file: a path the manifest can hold, a plain regular file
-/// opened without following a link or blocking on a FIFO, decoded by the
-/// server's own parser through that descriptor - and, once read, still the
-/// file the path names. What replaced it meanwhile is never opened nor read.
+/// One declared file: a path the manifest can hold, a regular file opened
+/// without following a link or blocking on a FIFO, parsed by the server's
+/// own parser through that descriptor, and still the file the path names
+/// once read. A replacement is never opened.
 fn check_file(what: &'static str, path: &Path, parse: Parser<'_>) -> io::Result<CheckedFile> {
     use std::os::unix::fs::MetadataExt;
     let refuse = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, format!("{what}: {msg}"));
@@ -188,9 +185,9 @@ fn check_file(what: &'static str, path: &Path, parse: Parser<'_>) -> io::Result<
     Ok(CheckedFile { what, path: path.to_path_buf(), identity })
 }
 
-/// The manifest in force, with the store checked to be a finished
-/// conversion, and whether an unpublished update left a temporary - a plain
-/// file, the only thing one leaves. Nothing is removed here.
+/// The manifest in force (store checked to be a finished conversion), and
+/// whether an unpublished update left a temporary (a plain file). Removes
+/// nothing.
 fn read_converted(root: &skeg_platform::Dir, to: &Path) -> io::Result<(Manifest, bool)> {
     let refuse = |msg: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {msg}", to.display()));
     match root.stat_at(OsStr::new(CONVERTING)) {
@@ -244,9 +241,9 @@ fn publish(root: &skeg_platform::Dir, to: &Path, bytes: &[u8]) -> Result<(), Dec
         root.rename_replacing(tmp, OsStr::new(CONVERTED))
     })();
     if let Err(error) = before_rename {
-        // Not published: the old manifest is in force. The temporary goes if
-        // this attempt made it - a name it could not create is someone
-        // else's, and is left as found - or the report says it stayed.
+        // Not published: the old manifest is in force. Remove the
+        // temporary if this attempt created it; a name it could not
+        // create is someone else's and stays. Otherwise report it left.
         let tmp_left = created
             && match root.remove_file(tmp) {
                 Ok(()) => false,

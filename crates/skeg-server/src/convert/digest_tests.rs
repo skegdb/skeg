@@ -2,6 +2,8 @@ use std::path::Path;
 
 use crate::convert::{SourceEvent, events_of, lock_source};
 
+// Lock once per test: relocking right after a release can meet it still under
+// way when another test spawns a process (see `acquire_eventually`).
 /// A minimal source: one shard directory with its lock file.
 fn source() -> tempfile::TempDir {
     let d = tempfile::TempDir::new().unwrap();
@@ -9,10 +11,6 @@ fn source() -> tempfile::TempDir {
     std::fs::write(d.path().join("shard-0").join(skeg_platform::LOCK_FILE), b"").unwrap();
     d
 }
-
-// One set of locks per test: taking them again right after releasing them
-// can meet the release still under way when another test spawns a process
-// (see `acquire_eventually`).
 
 fn listing(locks: &crate::convert::SourceLocks) -> Vec<u8> {
     let mut out = Vec::new();

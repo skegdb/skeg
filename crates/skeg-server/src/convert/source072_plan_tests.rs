@@ -139,7 +139,7 @@ fn every_qualified_store_replays_as_it_reads_whole() {
     }
 }
 
-/// The first `.join` of `rel` under `root` whose file name is `name`.
+/// Every file named `name` under `root`, sorted.
 fn find(root: &Path, name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(root).unwrap() {
@@ -210,8 +210,6 @@ fn damage_made_for_the_qualified_stores_reads_the_same_streamed() {
         same(&root, what, true);
     }
 }
-
-// ---- limits, buffers and the plan's own memory ----
 
 fn svi3_entry(name: &str, dim: u32, generation: u128) -> Vec<u8> {
     let mut e = (name.len() as u16).to_le_bytes().to_vec();

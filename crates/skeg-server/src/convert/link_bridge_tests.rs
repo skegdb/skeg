@@ -1,11 +1,9 @@
-//! The replay → classifier bridge's way in: the replay bridge's histories of
-//! one current index, each written to disk as a store holds it and decided
-//! by the product's own `decide` - every index replayed, each row's fact
-//! handed to the classifier as the replay decides it - up to the keys, which
-//! it does not read ([`super::HAND_ONLY`]). One line per case of the facts
-//! taken (handed and not excluded) and the kinds left undecided, then the
-//! count. Run by skeg-verification's
-//! `check_replay_classifier_bridge.py`.
+//! Replay-to-classifier bridge entry: the replay bridge's histories of one
+//! current index, each written to disk as a store holds it and decided by
+//! `decide` (every index replayed, each row's fact handed to the classifier)
+//! up to the keys, which it does not read ([`super::HAND_ONLY`]). Prints one
+//! line per case (facts taken, kinds left undecided), then the count, for an
+//! external checker.
 
 use std::collections::BTreeMap;
 

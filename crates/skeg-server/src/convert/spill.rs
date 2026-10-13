@@ -1,16 +1,16 @@
-//! An external sort on the run's budget: records sorted by key in a buffer
-//! that fits its charge, spilled to scratch runs when it is full, merged back
-//! in key order. Equal keys come out in the order they were pushed.
+//! External sort on the run's budget: records sorted by key in a buffer
+//! within its charge, spilled to scratch runs when full, merged back in key
+//! order. Equal keys keep push order.
 //!
-//! Everything the sorter holds is sized when it is made, from its charge and
-//! the largest record it admits: the buffer, the merge's readers, heads and
-//! output slot, a writer, and the list of runs - which is compacted into one
-//! run whenever it fills, so it never grows with the data.
+//! Everything is sized at creation from the charge and the largest record
+//! admitted: buffer, the merge's readers, heads and output slot, a writer,
+//! and the run list. The list is compacted into one run whenever it fills,
+//! so it never grows with the data.
 //!
-//! The scratch is a directory of the sorter's own; a run is its own only once
-//! created. A run file is a sequence of tagged records and an end tag; a run
-//! cut short, or naming a record past what the sorter admits, is an error
-//! before anything is allocated for it.
+//! The scratch is a directory of the sorter's own; a run is its own once
+//! created. A run file is tagged records plus an end tag. A run cut short,
+//! or holding a record larger than admitted, is an error before anything is
+//! allocated for it.
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -163,9 +163,9 @@ struct Shape {
 fn shape(charge: u64, max: u64) -> Option<Shape> {
     let buf = buf_size(charge);
     let record = max.checked_add(HELD)?;
-    // A merge: per run a buffer, a head and its reader, and its number twice
-    // (a compaction keeps the old list until the new run is written);
-    // once a writer and the output slot; and the sorter's fixed part.
+    // Merge cost: per run a buffer, a head, a reader and its number twice (a
+    // compaction keeps the old list until the new run is written); once a
+    // writer and the output slot; plus the sorter's fixed part.
     let per_run = buf.checked_add(record)?.checked_add(READER)?.checked_add(16)?;
     let once = buf.checked_add(record)?.checked_add(FIXED)?;
     let fan_in = charge.checked_sub(once)? / per_run;
@@ -195,13 +195,12 @@ pub(crate) struct Sorter {
 }
 
 impl Sorter {
-    /// A sorter of `bytes` of the run's budget for records of at most `max`
-    /// bytes, key and value together, spilling into a directory of its own
-    /// under `dir`.
+    /// A sorter with `bytes` of the budget for records of at most `max`
+    /// bytes (key plus value), spilling into its own directory under `dir`.
     ///
     /// # Errors
-    /// The budget cannot give `bytes`, or `bytes` cannot merge two runs of
-    /// such records; or the scratch directory cannot be made.
+    /// The budget cannot give `bytes`, `bytes` cannot merge two runs of such
+    /// records, or the scratch directory cannot be made.
     pub(crate) fn new(budget: &Budget, dir: &Path, bytes: u64, max: u64) -> Result<Self, SpillError> {
         let shape = shape(bytes, max).ok_or_else(|| {
             SpillError::Refused(Refusal::Exceeds {
@@ -255,12 +254,9 @@ impl Sorter {
         Ok(())
     }
 
-    /// Every run merged into one: the list of runs never outgrows the
-    /// capacity it was made with.
-    // Merging all rewrites the oldest records at every compaction,
-    // I/O about N^2 / (charge * fan_in); rare at the charges a conversion
-    // gives, quadratic at a few KiB. Levelled merges if a sort ever runs
-    // on a small charge over a large corpus.
+    /// Merge every run into one: the run list never outgrows its capacity.
+    // Rewrites the oldest records at every compaction: I/O about
+    // N^2 / (charge * fan_in), quadratic at a small charge.
     fn compact(&mut self) -> io::Result<()> {
         // The list stays the scratch's until each old run is gone: a merge
         // or a write that fails leaves every file to the cleanup.
@@ -353,13 +349,13 @@ impl RunReader {
     }
 }
 
-/// The merge of a sorter's runs, in key order; ties by run, then by order
-/// within the run. Records are lent: each borrow ends before the next, and
-/// before the merge - and with it the charge they are in.
+/// Merge of a sorter's runs in key order; ties by run, then by order within
+/// the run. Records are lent: each borrow ends before the next and before
+/// the merge, and so before the charge they are in.
 ///
-/// The sorter's last merge keeps of its charge what it can still hold
-/// ([`Merge::holds`]), released as records are lent and runs run out, each
-/// time after what it covered is freed.
+/// The last merge keeps of its charge what it can still hold
+/// ([`Merge::holds`]), released as records are lent and runs end, each time
+/// after what it covered is freed.
 #[derive(Debug)]
 pub(crate) struct Merge {
     heads: Vec<Option<Record>>,
@@ -420,10 +416,10 @@ impl Merge {
         m
     }
 
-    /// What this merge can still hold: its fixed part and the run numbers;
-    /// per run its reader's slots, and while the run is read its buffer and
-    /// a head; the records still in memory, with their slots; and the output
-    /// slot until the last record is let go.
+    /// What this merge can still hold: fixed part and run numbers; per run
+    /// its reader's slots, plus buffer and head while it is read; records
+    /// still in memory with their slots; the output slot until the last
+    /// record is let go.
     fn holds(&self) -> u64 {
         let numbers = self.owned.as_ref().map_or(0, |(scratch, _)| (scratch.runs.capacity() * std::mem::size_of::<u64>()) as u64);
         let reading = self.readers.iter().filter(|r| r.is_some()).count() as u64;
@@ -471,7 +467,7 @@ impl Merge {
         }
     }
 
-    /// Remove the scratch now, and say if it could not be.
+    /// Remove the scratch now.
     ///
     /// # Errors
     /// A run or the directory could not be removed.

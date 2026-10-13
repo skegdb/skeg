@@ -98,7 +98,7 @@ fn a_long_example_is_cut_at_its_limit_on_a_character_and_says_so() {
     let b = roomy();
     let mut d = Diagnostics::new(&b).unwrap();
     // Three-byte characters, so the limit falls inside one.
-    let long: String = std::iter::repeat('€').take(EXAMPLE_BYTES).collect();
+    let long: String = std::iter::repeat_n('€', EXAMPLE_BYTES).collect();
     d.record(Undecided::RecordUnreached, |w| w.write_str(&long)).unwrap();
     let e = &d.examples()[0];
     assert!(e.len() <= EXAMPLE_BYTES, "{} bytes", e.len());

@@ -1,32 +1,24 @@
-//! The destination's KV records written from the source's shards a record
-//! at a time, with what each holds charged before it is allocated and
-//! carried with it to the shard that writes it.
-//!
-//! # Shape
+//! Destination KV records written from the source's shards one record at a
+//! time. Each record's memory is charged before it is allocated and travels
+//! with it to the shard that writes it.
 //!
 //! Per source shard, one at a time:
 //!
-//! 1. its value log is opened ([`SourceKv`]), the open charged first;
-//! 2. its keys are put through the external sort ([`Sorter`]), straight from
-//!    the store's index: no list of them is made, and the index is not held
-//!    across a write;
-//! 3. from the sort, in key order: the record's destination key - the
-//!    source's key, under the declaration of whose its long keys are - its
-//!    share of the write charged before the key is made, its value read
-//!    under a charge of its own, both carried to the shard
+//! 1. open its value log ([`SourceKv`]), the open charged first;
+//! 2. push its keys through the external sort ([`Sorter`]) straight from the
+//!    store's index: no key list, index not held across a write;
+//! 3. from the sort, in key order: the destination key (source key under the
+//!    long-key declaration), its share of the write charged before the key is
+//!    made, its value read under its own charge, both sent to the shard
 //!    ([`ShardSet::set_converted`]), at most [`IN_FLIGHT`] at once.
 //!
-//! Every key of the source its shard reaches is written - a payload blob
-//! that happens to be reached as much as any other record, as the
-//! materialised path carries it. A key its shard does not reach is a row's
-//! payload blob, kept on the row's shard and carried with the row by the
-//! vector writer; what else could make a key undecidable is decided before
-//! this runs.
+//! Every key its shard reaches is written, a reached payload blob included,
+//! as the materialised path does. A key its shard does not reach is a row's
+//! payload blob: it stays on the row's shard and the vector writer carries
+//! it. Anything else undecidable was decided before this runs.
 //!
-//! # Scope of this piece
-//!
-//! The source is still read whole first, to decide it, and the destination
-//! is verified against that read: this piece writes the records streamed.
+//! The source is read whole first to decide it, and the destination is
+//! verified against that read. Only the record writes are streamed.
 
 use std::io;
 use std::path::Path;
@@ -50,10 +42,10 @@ pub(super) const IN_FLIGHT: usize = 256;
 /// The sort's charge, per source shard.
 const SORT: u64 = 16 << 20;
 
-/// What the set running the writes keeps around each one's future: its
-/// node, and the set's own stub and queue.
-// A declared allowance - futures-util's node around the future; the watch
-// over writes parked once answered fails if it outgrows it.
+/// What the set of in-flight writes keeps per future: its node, plus the
+/// set's stub and queue.
+// Allowance for futures-util's node; the watch over parked writes fails if
+// it is outgrown.
 const NODE: u64 = 128;
 
 /// The size of the futures `f` makes.
@@ -80,8 +72,8 @@ fn spill(e: SpillError) -> WriteError {
 /// Write every record of every source shard into `s`.
 ///
 /// # Errors
-/// [`WriteError::Refused`] when the budget or the engine refuses memory;
-/// [`WriteError::Io`] otherwise, an undecided record included.
+/// [`WriteError::Refused`]: budget or engine refuses memory.
+/// [`WriteError::Io`]: anything else, an undecided record included.
 pub(crate) async fn write_kv(
     s: &ShardSet,
     locks: &SourceLocks,
@@ -114,9 +106,9 @@ pub(crate) async fn write_kv(
         let write = |to: Bytes, value: Bytes, credit: MemoryReservation| async move {
             s.set_converted(to, value, credit).await.map_err(|e| shard_error("writing a KV record", e, cap))
         };
-        // The writes' futures outlive the credit each carries, which the
-        // shard releases before it answers: theirs is the writer's, charged
-        // before the set is made and held until it is gone.
+        // A write's future outlives the credit it carries (the shard
+        // releases that before answering). The futures are charged to the
+        // writer, before the set is made, until it is gone.
         let node = future_size(&write).checked_add(NODE);
         let _futures = budget.charge_size(
             "the KV writes' futures",
@@ -125,9 +117,8 @@ pub(crate) async fn write_kv(
         let mut writes = FuturesUnordered::new();
         while let Some(record) = merge.next() {
             let (key, _) = record?;
-            // A key its shard does not reach is a row's payload blob, kept on
-            // the row's shard and carried with the row; anything else of the
-            // kind left the source undecided before this ran.
+            // Off its shard: a row's payload blob, written with the row. Any
+            // other such key was decided before this ran.
             if shard_for(key, n) != shard {
                 continue;
             }
@@ -154,7 +145,6 @@ pub(crate) async fn write_kv(
             done?;
         }
         merge.close()?;
-        drop(kv);
     }
     Ok(())
 }

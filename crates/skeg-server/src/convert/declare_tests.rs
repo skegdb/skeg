@@ -141,6 +141,9 @@ fn a_declared_file_that_is_not_a_plain_readable_valid_file_is_refused() {
     assert!(std::process::Command::new("mkfifo").arg(f.join("fifo.kdb")).status().unwrap().success());
     let (bad_quotas_auth, bad_quotas) = auth_files(f, "badq.kdb");
     std::fs::write(&bad_quotas, b"this is not a quota line\n").unwrap();
+    // Declared beside its auth store, where a server reads it, and not there.
+    let (no_quotas_auth, no_quotas) = auth_files(f, "noq.kdb");
+    std::fs::remove_file(&no_quotas).unwrap();
     let cases: Vec<(&str, Security)> = vec![
         ("relative", sec(Declared::External(PathBuf::from("auth.kdb")), Declared::None)),
         ("missing", sec(ext(&f.join("missing.kdb")), Declared::None)),
@@ -149,7 +152,7 @@ fn a_declared_file_that_is_not_a_plain_readable_valid_file_is_refused() {
         ("a FIFO", sec(ext(&f.join("fifo.kdb")), Declared::None)),
         ("not an auth store", sec(ext(&f.join("garbage.kdb")), Declared::None)),
         ("quotas that do not parse", sec(ext(&bad_quotas_auth), ext(&bad_quotas))),
-        ("a missing quotas file declared", sec(ext(&auth), ext(&f.join("auth.kdb.quotas.missing")))),
+        ("a missing quotas file declared", sec(ext(&no_quotas_auth), ext(&no_quotas))),
     ];
     for (what, wanted) in cases {
         // A FIFO must be refused, not waited on.
@@ -163,6 +166,7 @@ fn a_declared_file_that_is_not_a_plain_readable_valid_file_is_refused() {
         let (r, same) = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what}: blocked"));
         let (reached, msg) = r.expect_err(what);
         assert_eq!(reached, DeclareReached::Unchanged, "{what}: {msg}");
+        assert!(!msg.contains("reads its quotas from"), "{what}: refused for where it is, not for what it is: {msg}");
         assert!(same, "{what}: the store changed");
     }
 }

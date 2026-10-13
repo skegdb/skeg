@@ -1,13 +1,11 @@
-//! The routed CC2 bridge's way in (DG1): row 1 of a routed legacy index
-//! copied on some of three shards - each copy's vector the row's or one ulp
-//! apart, its payload absent, empty or bytes - with records keyed like its
-//! payload on shards holding no copy, and a row of one copy beside it,
-//! before or after. Each case is written to disk as a store holds it, then
-//! decided by the verdict alone - its outcome, kinds and floor counts -
-//! read by the product's `read_source` and, on its own, written by the
-//! routed writer: one line per case of what each did, then the count. Run by
-//! skeg-verification's `check_cc2_routed_bridge.py`, which judges it
-//! against the composition model's independent routed classifier and join.
+//! Routed bridge entry: row 1 of a routed legacy index copied on some of
+//! three shards (each copy's vector the row's or one ulp apart; payload
+//! absent, empty or bytes), with records keyed like its payload on shards
+//! holding no copy, and a row of one copy beside it, before or after. Each
+//! case is written to disk as a store holds it, decided by the verdict alone
+//! (outcome, kinds, floor counts), read by `read_source` and written by the
+//! routed writer. Prints one line per case, then the count, for an external
+//! checker.
 
 use std::collections::BTreeMap;
 use std::path::Path;

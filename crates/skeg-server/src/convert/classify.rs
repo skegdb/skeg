@@ -1,13 +1,11 @@
-//! The source's keys decided against the rows its indexes keep, streamed:
-//! every key of every shard read from the store's index - no value but a
-//! routed row's payload, read for its digest, and no list of them - and each
-//! one shaped like a payload of an index joined with that row's copies
-//! through one external sort by (index, id). What is left
-//! undecided goes into the run's diagnostics; the decisions are those of the
-//! whole read, word for word.
+//! Streamed verdict on the source's keys against the rows its indexes keep.
+//! Keys come from each shard's index: no key list, no value except a routed
+//! row's payload (read for its digest). A payload-shaped key is joined with
+//! its row's copies by one external sort on (index, id). Undecided goes to
+//! the run's diagnostics. Decisions match the whole read word for word.
 //!
-//! A row fact is a copy the indexes keep, with its shard: a copy off its
-//! shard is undecided already, and speaks for no other.
+//! A row fact is a copy with its shard. A copy off its shard is already
+//! undecided and speaks for no other.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -21,12 +19,11 @@ use super::source072::PayloadRef;
 use super::spill::{SpillError, Sorter};
 use crate::shard::shard_for;
 
-/// The sort's charge.
+/// Sort buffer, bytes, before it spills.
 const SORT: u64 = 16 << 20;
 
-/// The verdict's sorts - the classifier's and its replays' - at a charge a
-/// small store spills past, so that a test of what the verdict holds is
-/// not a test of how full a sort's buffer is.
+/// A sort charge small enough that a small store spills: tests of the
+/// verdict's memory then do not depend on how full a buffer is.
 #[cfg(test)]
 pub(crate) static SMALL_SORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
@@ -58,7 +55,6 @@ fn handed(f: impl FnOnce() -> Handed) {
     });
 }
 
-/// The classifier's sort charge.
 pub(crate) fn sort_charge() -> u64 {
     #[cfg(test)]
     if SMALL_SORTS.load(std::sync::atomic::Ordering::Acquire) {
@@ -207,9 +203,8 @@ impl skeg_core::verify::Boundaries for Joined {
     }
 }
 
-/// A source shard its verification could not read: which, and the store's
-/// own error. Nothing is made for it past that error: its size is the
-/// type's, whatever the paths and names.
+/// A source shard that failed verification: which one, and the store's
+/// error. Fixed size, whatever the paths and names.
 #[derive(Debug)]
 pub(crate) struct Unverified {
     pub shard: usize,
@@ -236,7 +231,7 @@ fn verify(locks: &SourceLocks, shard: usize, budget: &Budget, scratch: &std::pat
     let mut joined = Joined(Some(Sorter::new(budget, scratch, BOUNDARIES_SORT, 19 + 1).map_err(spill)?));
     let mut refusal = None;
     let verified = skeg_core::verify::verify_store_within(
-        skeg_core::vlog::Root::Dir(&dir),
+        skeg_core::vlog::Root::Dir(dir),
         &mut |total| match charge.resize(total.saturating_add(VERIFYING_FIXED)) {
             Ok(()) => std::ops::ControlFlow::Continue(()),
             Err(r) => {
@@ -294,9 +289,8 @@ fn read_row(shard: usize, v: &[u8]) -> Option<RowFact> {
     Some(RowFact { shard, version, routed, declared, payload: None })
 }
 
-/// A key fact's value: its shape - a 0.8 blob of a generation and version,
-/// or a 0.7 one, with its value's digest where its index is routed - its
-/// tenant, and whether its shard reaches it.
+/// Key fact value: shape (0.8 blob with generation and version, or 0.7; plus
+/// the value's digest if the index is routed), tenant, reached by its shard.
 fn key_value(tenant: u128, shape: Shape, reached: bool) -> Vec<u8> {
     let mut v = Vec::with_capacity(1 + 16 + 24);
     v.push(u8::from(reached));
@@ -339,14 +333,13 @@ fn read_key(shard: usize, v: &[u8]) -> Option<KeyFact> {
     Some(KeyFact { shard, reached, tenant, shape })
 }
 
-/// Every key of every shard of the source decided against the rows `kept`,
-/// pushed from their maps:
-/// what is left undecided recorded into `diagnostics`. The value logs are
-/// checked whole first; one that is not intact is said and its keys not read.
+/// Decide every key of every shard against the rows `kept`, pushed from
+/// their maps; undecided goes to `diagnostics`. Value logs are checked whole
+/// first: a damaged one is reported and its keys not read.
 ///
 /// # Errors
-/// An I/O error; the budget refusing the sort, a shard's open or a count (a
-/// [`super::budget::Refusal`] inside).
+/// I/O, or a budget refusal (sort, shard open, count) as a
+/// [`super::budget::Refusal`] inside.
 #[cfg(test)]
 pub(crate) async fn classify(
     locks: &SourceLocks,
@@ -358,7 +351,6 @@ pub(crate) async fn classify(
     let n = locks.shard_count();
     let meta = Meta { generations: kept.indexes.iter().map(|(name, ix)| (name.as_str(), ix.generation)).collect(), routed: kept.routed };
     let mut classifier = Classifier::new(meta, n, super::copy::PrefixedKeys::Undeclared, budget, scratch)?;
-    // The rows, as the indexes keep them.
     for (name, ix) in kept.indexes {
         if kept.routed.contains(name) {
             continue;
@@ -376,16 +368,16 @@ pub(crate) async fn classify(
     classifier.finish(locks, budget, scratch, diagnostics).await.map(drop)
 }
 
-/// What the destination's floor is made of, as the verdict decides it: each
-/// destination key on the shard that will hold it - a record as the
-/// declaration transforms it, a carried payload's blob on its row's shard -
-/// and each index's rows. Charged, names and tables, while it lives; of a
-/// source left undecided it says nothing.
+/// Inputs of the destination's floor, as the verdict decides them: each
+/// destination key on its shard (records as the declaration transforms them,
+/// carried payload blobs on the row's shard) and each index's rows. Names
+/// and tables stay charged while it lives. Says nothing of an undecided
+/// source.
 pub(crate) struct FloorCounts {
     pub(crate) tables: Vec<super::budget::KeyTable>,
     /// Every index's rows, by name.
     pub(crate) rows: Vec<(String, u64)>,
-    /// The records whose destination only a declaration can say.
+    /// Rows per index, sorted by name: `row` binary-searches it.
     pub(crate) undeclared: u64,
     overflowed: bool,
     prefixed: super::copy::PrefixedKeys,
@@ -421,6 +413,7 @@ impl FloorCounts {
 
     /// Row `id` of index `name` carried, with a payload or not.
     pub(crate) fn row(&mut self, name: &str, id: u64, payload: bool) {
+        // An index it does not know leaves no floor either, as an overflow does.
         match self.rows.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
             Ok(i) => match self.rows[i].1.checked_add(1) {
                 Some(r) => self.rows[i].1 = r,
@@ -469,10 +462,10 @@ pub(crate) struct Classifier<'a> {
 }
 
 impl<'a> Classifier<'a> {
-    /// The sort's records sized by the longest index name `meta` has.
+    /// Records sized by the longest index name in `meta`.
     ///
     /// # Errors
-    /// The budget refusing the sort; an I/O error making its scratch.
+    /// Budget refusal, or I/O making the scratch.
     pub(crate) fn new(meta: Meta<'a>, n: usize, prefixed: super::copy::PrefixedKeys, budget: &Budget, scratch: &std::path::Path) -> io::Result<Self> {
         let longest = meta.generations.keys().map(|name| name.len()).max().unwrap_or(0) as u64;
         let counts = FloorCounts::new(&meta.generations, n, prefixed, budget)?;
@@ -482,22 +475,21 @@ impl<'a> Classifier<'a> {
         Ok(Self { meta, n, counts, sorter, excluded: BTreeMap::new() })
     }
 
-    /// Row `id` of index `name` held on `shard`, which is not the shard that
-    /// reads it.
+    /// Row `id` of `name` on `shard`, which is not the shard that reads it.
     ///
     /// # Errors
-    /// The sort refusing it or failing to spill.
+    /// Sort refusal or spill failure.
     pub(crate) fn push_off_row(&mut self, name: &str, id: u64, shard: usize) -> io::Result<()> {
         #[cfg(test)]
         handed(|| Handed::OffRow { name: name.to_owned(), id, shard });
         self.sorter.push(&sort_key(name, id, OFF_ROW, shard), &[]).map_err(spill)
     }
 
-    /// A tombstone of `id` of index `name` held on `shard`, which is not the
-    /// shard that writes it.
+    /// Tombstone of `id` of `name` on `shard`, which is not the shard that
+    /// writes it.
     ///
     /// # Errors
-    /// The sort refusing it or failing to spill.
+    /// Sort refusal or spill failure.
     pub(crate) fn push_off_tombstone(&mut self, name: &str, id: u64, shard: usize) -> io::Result<()> {
         #[cfg(test)]
         handed(|| Handed::OffTombstone { name: name.to_owned(), id, shard });
@@ -512,24 +504,24 @@ impl<'a> Classifier<'a> {
         self.excluded.entry(name.to_owned()).or_default().insert(shard);
     }
 
-    /// A copy of row `id` of index `name` kept on `shard`: its version, routed
-    /// or not, and what its log declares of its payload.
+    /// A copy of row `id` of `name` on `shard`: version, routed or not, and
+    /// what its log declares of its payload.
     ///
     /// # Errors
-    /// The sort refusing it or failing to spill.
+    /// Sort refusal or spill failure.
     pub(crate) fn push_row(&mut self, name: &str, id: u64, shard: usize, version: u64, routed: bool, declared: Option<PayloadRef>) -> io::Result<()> {
         #[cfg(test)]
         handed(|| Handed::Row { name: name.to_owned(), id, shard, version, routed, declared });
         self.sorter.push(&sort_key(name, id, ROW, shard), &row_value(version, routed, declared)).map_err(spill)
     }
 
-    /// Every key of every shard decided against the rows pushed: what is
-    /// left undecided recorded into `diagnostics`. The value logs are checked
-    /// whole first; one that is not intact is said and its keys not read.
+    /// Decide every key of every shard against the rows pushed; undecided
+    /// goes to `diagnostics`. Value logs are checked whole first: a damaged
+    /// one is reported and its keys not read.
     ///
     /// # Errors
-    /// An I/O error; the budget refusing a shard's open or a count (a
-    /// [`super::budget::Refusal`] inside).
+    /// I/O, or a budget refusal (shard open, count) as a
+    /// [`super::budget::Refusal`] inside.
     pub(crate) async fn finish(self, locks: &SourceLocks, budget: &Budget, scratch: &std::path::Path, diagnostics: &mut Diagnostics) -> io::Result<FloorCounts> {
         let Self { meta, n, mut counts, mut sorter, excluded } = self;
         let taken = |name: &str, shard: usize| !excluded.get(name).is_some_and(|s| s.contains(&shard));
@@ -710,9 +702,9 @@ enum KeyIs {
     Said,
 }
 
-/// One key shaped like a payload of index `name`'s row `id`, against that
-/// row's copies: the row's payload, a record that only looks like one, or
-/// undecided and said. A routed copy's payload is set on its row.
+/// One payload-shaped key of row `id` of `name` against the row's copies:
+/// the row's payload, a look-alike record, or undecided (reported). A routed
+/// copy's payload is set on its row.
 fn decide_key(
     name: &str,
     id: u64,

@@ -1,13 +1,12 @@
-//! An index's replay as facts per id: what each layer and each log record
-//! says of one id, in the order the replay applies them, folded into that
-//! id's outcome - where its live vector is, its version, its tombstone, what
-//! the log said of its payload. No vector is held; the facts of every id
-//! come out of an external sort keyed by id and order, so a shard of any
-//! size replays in the sort's memory.
+//! An index's replay as facts per id: what each layer and log record says of
+//! one id, in replay order, folded into the id's outcome (where its live
+//! vector is, version, tombstone, payload reference). No vector is held.
+//! Facts come out of an external sort keyed by (id, order), so a shard of
+//! any size replays in the sort's memory.
 //!
 //! The folds decide exactly as [`super::source072::replay`] and
-//! [`super::source072::replay_versioned`] do, id by id: both of those decide
-//! each id from its own layers and records alone.
+//! [`super::source072::replay_versioned`]: each id from its own layers and
+//! records alone.
 
 use super::source072::PayloadRef;
 
@@ -31,9 +30,9 @@ pub(crate) enum Fact {
     Delete { version: u64 },
 }
 
-/// Where a fact falls in the replay: the base first, then the runs oldest
-/// first (`rank` 1, 2, ...), then the log; within each, its position.
-/// `None` past 2^24 ranks or 2^40 positions, never a wrapped order.
+/// A fact's place in the replay: base, then runs oldest first (`rank` 1,
+/// 2, ...), then the log; within each, its position. `None` past 2^24 ranks
+/// or 2^40 positions, never wrapped.
 #[must_use]
 pub(crate) fn order(rank: u32, position: u64) -> Option<u64> {
     (rank <= LOG_RANK && position < 1 << 40).then(|| (u64::from(rank) << 40) | position)
@@ -160,9 +159,8 @@ impl Segment {
     }
 }
 
-/// A legacy index's replay of one id, a fact at a time: the base row, then
-/// the log in order - an insert sets the row, a delete removes it. Versions
-/// play no part.
+/// Legacy replay of one id, a fact at a time: base row, then the log in
+/// order (insert sets the row, delete removes it). Versions are ignored.
 #[derive(Default)]
 pub(crate) struct LegacyFold {
     live: Option<Location>,
@@ -193,6 +191,7 @@ impl LegacyFold {
 ///
 /// # Errors
 /// A segment naming the id twice.
+#[cfg(test)]
 pub(crate) fn fold_legacy(facts: impl IntoIterator<Item = Fact>) -> Result<Option<Location>, FoldError> {
     let mut f = LegacyFold::default();
     for fact in facts {
@@ -220,10 +219,10 @@ pub(crate) enum FoldError {
     Duplicate { run: Option<u64>, row: u64 },
 }
 
-/// A current index's replay of one id, a fact at a time: segments in order,
-/// each newer copy at least as new as the one before; then the log in
-/// order, a record below what the id already knows dropped, ties applied, a
-/// delete leaving a tombstone.
+/// Current replay of one id, a fact at a time: segments in order, each newer
+/// copy at least as new as the previous; then the log in order. A record
+/// below what the id already knows is dropped, ties apply, a delete leaves a
+/// tombstone.
 #[derive(Default)]
 pub(crate) struct VersionedFold {
     known: Option<u64>,
@@ -287,6 +286,7 @@ impl VersionedFold {
 ///
 /// # Errors
 /// As [`VersionedFold::push`].
+#[cfg(test)]
 pub(crate) fn fold_versioned(facts: impl IntoIterator<Item = Fact>) -> Result<IdState, FoldError> {
     let mut f = VersionedFold::default();
     for fact in facts {

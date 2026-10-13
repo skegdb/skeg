@@ -1,8 +1,8 @@
-//! The replay bridge's way in: histories of one current index, read from a
-//! file of cases, each written to disk as a store holds it - registry,
-//! slot, base, marked runs, a V3 log - and replayed by the product's own
-//! plan and replay; one line of what was decided per case, then the count.
-//! Run by skeg-verification's `check_streaming_replay_bridge.py`.
+//! Replay bridge entry: histories of one current index read from a file of
+//! cases, each written to disk as a store holds it (registry, slot, base,
+//! marked runs, a V3 log) and replayed by the plan and replay. Prints one
+//! line of what was decided per case, then the count, for an external
+//! checker.
 
 use serde_json::{Value, json};
 

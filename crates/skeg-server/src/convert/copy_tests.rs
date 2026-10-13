@@ -166,8 +166,8 @@ async fn a_store_with_a_known_history_is_carried_as_its_history_says() {
             kv += 1;
         }
         assert_eq!(carried.kv, kv, "{store}");
-        // Blob-shaped records were there and GET read them; the anonymous
-        // subject's whole keys now, none of them in the reserved window.
+        // Blob-shaped records were there and GET read them: carried under
+        // the anonymous owner, none in the reserved window.
         let blob_shaped = records
             .iter()
             .filter(|r| r["served_by_get"] == true && r["ambiguous"] != true)
@@ -384,7 +384,6 @@ fn the_floor_counts_each_key_on_the_shard_that_will_hold_it() {
 
 const OPEN_WATCH_CHILD: &str = "SKEG_TEST_DESTINATION_OPEN_WATCH";
 
-/// Shards opened together.
 const OPEN_SHARDS: usize = 4;
 
 /// The phases the destination's opens are watched in.
@@ -430,7 +429,7 @@ fn opening_the_destination_stays_inside_its_charge() {
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     let mut keys: Vec<Vec<u8>> = (0..200u32).map(|i| stored(0, format!("key-{i}").as_bytes())).collect();
     keys.push(stored(0, b"a-record-past-the-chunk"));
-    let mut tables = vec![crate::convert::budget::KeyTable::default(); OPEN_SHARDS];
+    let mut tables = [crate::convert::budget::KeyTable::default(); OPEN_SHARDS];
     for k in &keys {
         let t = &mut tables[crate::shard::shard_for(k, OPEN_SHARDS)];
         t.keys += 1;

@@ -1,26 +1,21 @@
-//! `skeg convert`: an offline conversion of a store this build refuses to
-//! write into a new store it can. Its contract lives with the plans; what
-//! this module guarantees so far:
+//! `skeg convert`: offline conversion of a store this build refuses to write
+//! into a new store it can. Guarantees:
 //!
-//! - **The source is held before it is read, and while it is read.** Every
-//!   shard's existing lock file is opened - never created - and locked
-//!   exclusively, all of them before any other file of the source is
-//!   opened, all released if one cannot be had. Before that the only access
-//!   is listing the source's root to find its shards and opening their lock
-//!   files. Every file read afterwards borrows the locks: it cannot outlive
-//!   them.
+//! - **Source held before and while it is read.** Every shard's existing
+//!   lock file is opened (never created) and locked exclusively, all before
+//!   any other source file is opened, all released if one fails. Before that
+//!   the only access is listing the root and opening the lock files. Every
+//!   file read afterwards borrows the locks and cannot outlive them.
 //! - **Every shard or a refusal.** An entry named like a shard that is not a
-//!   plain shard directory - a link, a file, another spelling of the number,
-//!   a gap in the numbering, a count other than the store's `LAYOUT`
-//!   declares - refuses the source. A skipped shard would be a shard nobody
-//!   locked.
-//! - **Anchored reads only.** A file of the source is opened read-only, as a
-//!   regular file, beneath the source's root, one component at a time with no
-//!   link followed anywhere on the way: by path through [`SourceLocks::open`],
-//!   or by the digest's walk through the same `skeg_platform::Dir` opens.
+//!   plain shard directory (a link, a file, another spelling of the number,
+//!   a gap, a count other than `LAYOUT` declares) refuses the source. A
+//!   skipped shard would be an unlocked shard.
+//! - **Anchored reads only.** Source files are opened read-only, as regular
+//!   files, beneath the root, one component at a time, no link followed: by
+//!   path through [`SourceLocks::open`], or by the digest's walk through the
+//!   same `skeg_platform::Dir` opens.
 //!
-//! A file read cannot outlive the locks it was opened under. Read while they
-//! are held:
+//! A file cannot outlive the locks it was opened under. This compiles:
 //!
 //! ```no_run
 //! # fn f(root: &std::path::Path) -> std::io::Result<()> {
@@ -31,7 +26,7 @@
 //! # Ok(()) }
 //! ```
 //!
-//! and not after:
+//! and this does not:
 //!
 //! ```compile_fail
 //! # fn f(root: &std::path::Path) -> std::io::Result<()> {
@@ -82,20 +77,18 @@ impl Seek for SourceFile<'_> {
 }
 
 impl SourceFile<'_> {
-    /// Fill `buf` from `offset`, without moving the file's position.
+    /// Fill `buf` from `offset` without moving the file position.
     ///
     /// # Errors
-    ///
-    /// The read's own error; a file that ends first.
+    /// The read's error, or a file that ends first.
     pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         std::os::unix::fs::FileExt::read_exact_at(&self.file, buf, offset)
     }
 
-    /// The file's metadata, from its descriptor.
+    /// Metadata from the descriptor.
     ///
     /// # Errors
-    ///
-    /// The underlying `fstat` error.
+    /// The `fstat` error.
     pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
         self.file.metadata()
     }
@@ -111,12 +104,10 @@ fn refused(root: &Path, what: impl std::fmt::Display) -> io::Error {
 /// Lock every shard of the store at `root`.
 ///
 /// # Errors
-///
-/// A root that holds no shard, an entry named like a shard that is not a
-/// plain shard directory, a gap in the numbering, a `LAYOUT` counting other
-/// shards, a shard without its lock file (a missing protection: nothing is
-/// created in its place), a shard another process holds, or any error
-/// listing the root.
+/// No shard in the root, an entry named like a shard that is not a plain
+/// shard directory, a gap in the numbering, a `LAYOUT` counting other
+/// shards, a shard without its lock file (nothing is created in its place),
+/// a shard another process holds, or an error listing the root.
 pub fn lock_source(root: &Path) -> io::Result<SourceLocks> {
     let dir = Dir::open(root)?;
     #[cfg(test)]
@@ -213,14 +204,14 @@ impl SourceLocks {
         self.shards.iter().map(|(id, _, _)| *id).collect()
     }
 
-    /// How many shards are held: [`Self::shards`]' length, counted without
-    /// making the list.
+    /// Shards held, counted without building the list.
     pub(crate) fn shard_count(&self) -> usize {
         self.shards.len()
     }
 
     /// The path of shard `id` as the source was named, and a handle on the
     /// lock held on it, for a reader that opens the shard by path.
+    #[cfg(test)]
     pub(crate) fn shard_held(&self, id: usize) -> io::Result<(PathBuf, skeg_platform::DirLock)> {
         let (_, _, lock) = self
             .shards
@@ -232,10 +223,9 @@ impl SourceLocks {
         Ok((path, shared))
     }
 
-    /// Shard `id`'s directory as it was held open to be locked - not opened
-    /// again by its name - with a handle on the lock held on it, proven to
-    /// be the lock found beneath that very directory; and its path, for
-    /// messages only.
+    /// Shard `id`'s directory as held open for locking (not reopened by
+    /// name), a handle on its lock (proven to be the one found beneath that
+    /// directory), and its path for messages.
     pub(crate) fn shard_dir(&self, id: usize) -> io::Result<(&Dir, skeg_platform::DirLock, PathBuf)> {
         let (_, dir, lock) = self
             .shards
@@ -246,13 +236,11 @@ impl SourceLocks {
         Ok((dir, shared, self.named.join(format!("shard-{id}"))))
     }
 
-    /// Open the regular file at `rel`, a plain path beneath the source's
-    /// root, for reading.
+    /// Open the regular file at `rel` (plain, beneath the root) for reading.
     ///
     /// # Errors
-    ///
-    /// A path that is not relative and plain, a link anywhere on the way,
-    /// anything but a regular file, or the open's own error.
+    /// `rel` not relative and plain, a link on the way, not a regular file,
+    /// or the open's error.
     pub fn open(&self, rel: &Path) -> io::Result<SourceFile<'_>> {
         #[cfg(test)]
         record(&self.named, SourceEvent::Opened(rel.to_path_buf()));
@@ -378,9 +366,6 @@ pub(crate) mod fold;
 pub(crate) mod spill;
 pub(crate) mod diagnostics;
 mod classify;
-// Read by the conversion's verification; nothing outside the tests calls it
-// until the copy does.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod source072;
 
 pub use copy::{Carried, Converted, CurrentCarried, PrefixedKeys, RoutedCarried, Writer};
@@ -390,9 +375,8 @@ pub use digest::{Change, SourceDigest, differences};
 pub use budget::DEFAULT_BUDGET;
 pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, NotDecided, Outcome, Phase, Report, SourceCheck, run, run_with, run_with_writer};
 
-/// A converted destination of eight shards preallocates its segments
-/// (~4 GiB): the tests that make one take turns, so a test machine's disk
-/// holds one at a time.
+/// A converted destination preallocates every shard's segments: tests that
+/// make one take turns, so the disk holds one at a time.
 #[cfg(test)]
 pub(crate) static DESTINATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

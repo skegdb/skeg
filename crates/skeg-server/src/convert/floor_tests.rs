@@ -172,7 +172,7 @@ async fn a_conversion_without_a_declaration_asks_no_floor() {
     let budget = Budget::new(1 << 30).unwrap();
     match convert(&locks, &dest, PrefixedKeys::Undeclared, &budget, Writer::Streaming).await.unwrap() {
         Converted::Incomplete(why) => assert!(why.examples.iter().any(|w| w.contains("--declare-prefixed-keys")), "{why:?}"),
-        other => panic!("{:?}", matches!(other, Converted::Verified(_))),
+        other => panic!("{other:?}"),
     }
     assert_eq!(budget.asks().seen.load(std::sync::atomic::Ordering::Acquire), reading, "an ask past the read");
 }
@@ -383,7 +383,7 @@ fn expected_error(e: &std::io::Error) -> Option<&'static str> {
 /// an overflow; the verdict refused at every ask, by caps too small and
 /// failing on I/O after the counts are made. An error of an expected type
 /// holds at most `E` past the credit - what `io::Error` adds around its
-/// payload, measured once in this build, and the largest payload's type -
+/// payload, measured once, and the largest payload's type -
 /// whatever its text; once dropped, the heap is back where the watch began.
 #[test]
 fn the_counts_live_within_their_credit_and_leave_none() {
@@ -589,11 +589,10 @@ fn the_counts_live_within_their_credit_and_leave_none() {
 
 const WHOLE_READ_CHILD: &str = "SKEG_WHOLE_READ_CHILD";
 
-/// The decided read whole, every thread of a child of its own watched:
-/// within its credit at every allocation. Red: the materialised read holds
-/// about 0.97 MB outside it, whatever the indexes, until F4b/F5.
+/// The decided read whole, every thread of its own child watched: within its
+/// credit at every allocation.
 #[test]
-#[ignore = "red until F4b/F5: the materialised whole read holds ~0.97 MB outside its credit (reports/f4a-processwatch-7e802e6)"]
+#[ignore = "the materialised whole read exceeds its credit"]
 fn the_whole_read_lives_within_its_credit() {
     if std::env::var_os(WHOLE_READ_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())

@@ -5,21 +5,10 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::convert::fold::Fact;
+use crate::convert::budget::Budget;
+use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
 use crate::convert::test_store;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
+use crate::convert::test_store::Rng;
 
 const DIM: u32 = 4;
 
@@ -135,8 +124,6 @@ fn a_duplicate_id_streams_as_two_rows_for_the_grouping_to_refuse() {
     assert_eq!(ids.iter().filter(|i| **i == id).count(), 2);
 }
 
-// ---- logs ----
-
 fn encode_log(rng: &mut Rng, format: WalFormat, n: usize) -> Vec<u8> {
     let mut b = match format {
         WalFormat::V1 => Vec::new(),
@@ -248,11 +235,6 @@ fn a_log_whose_header_is_neither_is_refused_as_the_decoder_refuses_it() {
     }
 }
 
-// ---- memory and failures ----
-
-use crate::convert::budget::Budget;
-use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
-
 const WINDOW: usize = 512;
 
 /// A reader of `bytes` that fails after `fail_at` bytes, or retries an
@@ -340,7 +322,7 @@ fn an_insert_that_does_not_fit_is_refused_before_its_buffer_exists() {
 #[test]
 fn a_window_that_does_not_fit_is_refused() {
     let b = Budget::new(WINDOW as u64 - 1).unwrap();
-    let (got, _) = log_with(&b, &WAL_V2_HEADER[..], WAL_V2_HEADER.len() as u64, DIM);
+    let (got, _) = log_with(&b, WAL_V2_HEADER, WAL_V2_HEADER.len() as u64, DIM);
     assert!(matches!(got, Err(StreamError::Refused(_))), "{got:?}");
 }
 

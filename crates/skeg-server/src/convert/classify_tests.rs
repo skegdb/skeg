@@ -1,6 +1,5 @@
 //! What reading the source decides, one branch at a time, on stores built
-//! byte by byte: each undecided case named as the run names it. Pinned
-//! before the decision is taken anywhere else.
+//! byte by byte: each undecided case named as the run names it.
 
 use std::path::Path;
 
@@ -197,9 +196,6 @@ async fn an_index_of_two_kinds_is_undecided() {
     let why = undecided(src.path()).await;
     assert!(names(&why, &[&format!("index {} has kind", name()), "on shard-1"]), "{why:?}");
 }
-
-// ── Current indexes: the mixed store's `M-ab`, eight shards, the current
-// index `fresh`, anonymous. ──────────────────────────────────────────────
 
 const MIXED: usize = 8;
 
@@ -499,8 +495,6 @@ async fn a_copy_off_its_shard_names_nothing_for_the_row_on_its_own() {
     assert!(!names(&why, &[&format!("payload of row {id} of fresh")]), "the copy off its shard spoke for the row: {why:?}");
 }
 
-// ── What reading the indexes holds, on this thread's allocator. ───────────
-
 /// The source at `root` read on this thread under `budget`: the outcome,
 /// the heap's peak over the read, and the credit's.
 fn read_measured(root: &Path, budget: &Budget) -> (io::Result<Result<SourceContent, crate::convert::diagnostics::Report>>, u64, u64) {
@@ -648,9 +642,6 @@ async fn a_current_payload_at_the_live_version_off_the_row_s_shard_is_an_orphan(
         "{why:?}"
     );
 }
-
-// ── F2b-2: what the row facts decide, pinned before they come from the
-// replay. Each reads as its reference; the memory gate is red until then. ──
 
 /// An index named `suffix` under tenant `T`.
 fn named(suffix: &str) -> String {
@@ -1037,8 +1028,8 @@ fn the_routed_verdict_holds_no_copy_whatever_the_rows() {
     }
 }
 
-/// A legacy store of rows `ids` on their shards, decided whole once every
-/// shard has its log.
+/// A legacy store of rows `ids` on their shards. The caller runs
+/// `ensure_logs`.
 fn decided_rows(root: &Path, ids: &[u64]) {
     test_store::write(root, N, &[Index { name: &name(), dim: 4, shards: on_their_shards(ids) }]);
 }
@@ -1053,7 +1044,7 @@ async fn a_source_changed_between_the_verdict_and_its_read_is_an_error() {
     decided_rows(src.path(), &ids);
     test_store::ensure_logs(src.path(), N).await;
     reads_as_its_reference(src.path()).await;
-    // The first row of shard-0's base, given an id another shard reads.
+    // First row of its shard's base, given an id another shard reads.
     let shard = shard_for(&ids[0].to_le_bytes(), N);
     let graph = src.path().join(format!("shard-{shard}")).join(format!("vindex-{}", name())).join("graph.vmn");
     let moved = (100u64..).find(|id| shard_for(&id.to_le_bytes(), N) != shard).unwrap();

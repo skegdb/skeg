@@ -233,7 +233,6 @@ async fn only_the_source_is_opened_and_never_through_a_link() {
     assert!(locks.open(&outside.path().join("secret")).is_err(), "an absolute path outside");
     assert!(locks.open(Path::new("shard-0/link")).is_err(), "a link");
     assert!(locks.open(Path::new("shard-0/../../x")).is_err(), "a path climbing out");
-    let _ = link;
 }
 
 #[tokio::test]
@@ -242,8 +241,6 @@ async fn a_root_without_shards_is_not_a_source() {
     assert!(lock_source(d.path()).is_err());
     assert!(lock_source(&d.path().join("missing")).is_err());
 }
-
-// ── What counts as a shard, and what may be read ──────────────────────────
 
 /// Anything named like a shard that is not a plain shard directory - a link,
 /// a file, a FIFO, a name spelled another way - is refused, not skipped: a

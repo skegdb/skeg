@@ -278,8 +278,8 @@ fn the_classification_holds_within_its_credit_whatever_the_history() {
     }
 }
 
-/// The line [`verify_store`](skeg_core::verify::verify_store) gave a shard
-/// not intact, as the conversion said it before the verification streamed.
+/// The line [`verify_store`](skeg_core::verify::verify_store) gives a shard
+/// not intact: the conversion's verification must say the same.
 fn oracle_line(root: &Path, shard: usize) -> String {
     let report = skeg_core::verify::verify_store(&root.join(format!("shard-{shard}"))).unwrap();
     let found: Vec<String> = report
@@ -382,10 +382,9 @@ async fn a_shard_swapped_between_the_classification_and_the_copy_is_never_read()
     assert!(got == want, "the copy read the shard swapped in");
 }
 
-/// How much the heap at its most moves between sizes with nothing growing:
-/// the sort's buffer is full to a slightly different point at each of its
-/// spills, inside its charge (8.650 bytes measured, 2.000 to 10.000 groups).
-/// A byte kept per group is 8.000.
+/// Allowance for the heap's peak moving between sizes with nothing growing:
+/// the sort's buffer fills to a slightly different point at each spill,
+/// inside its charge.
 const HEAP_JITTER: u64 = 16 << 10;
 const JOIN_WATCH_CHILD: &str = "SKEG_TEST_JOIN_WATCH_CHILD";
 const JOIN_SHARDS: usize = 8;
@@ -456,8 +455,9 @@ async fn joined_source(rows: u64) -> (tempfile::TempDir, BTreeMap<String, crate:
 /// lines it leaves undecided - within its credit at every allocation of
 /// every thread, in a child of its own; and for five times the groups, the
 /// shards' keys the same, the same credit at its most and the process's heap
-/// at its most within [`HEAP_JITTER`] - nothing of the join growing with its
-/// groups, charged or not. The heap is at its most while the sort fills;
+/// at its most within [`HEAP_JITTER`]: from 2,000 groups to 10,000, a heap
+/// kept per group of two bytes or more, charged or not, shows; one byte per
+/// group stays inside the allowance. The heap is at its most while the sort fills;
 /// once it merges, its charge shrinks to what the merge holds, so the
 /// groups' own heap past their credit is a deficit.
 #[test]

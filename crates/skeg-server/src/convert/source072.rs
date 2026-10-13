@@ -1,19 +1,20 @@
-//! A reader of a 0.7 store's vector indexes, written against the on-disk
-//! formats and sharing no decoder with the engine: what the conversion
-//! checks its copy against.
+//! Reader of a source store's vector indexes, written against the on-disk
+//! formats, sharing no decoder with the engine: what the conversion checks
+//! its copy against.
 //!
-//! Per shard: `vindexes.registry` (`SVI2`, or the older form without a
-//! magic and without a tier byte), and per index `vindex-<name>/` with
-//! `graph.vmn` (the base's ids), `vectors.bin` (the base's rows) and
-//! `delta.log` (inserts and deletes since the last fold: framed `SKWL\x02`
-//! with a crc32c per record, or the older headerless form without one).
-//! Flushed `run-*` directories are not read: 0.7 drops them on open and
-//! rebuilds them from the log.
+//! Per shard: `vindexes.registry` (`SVI3`, `SVI2`, or the older form with no
+//! magic and no tier byte). Per index `vindex-<name>/`: `graph.vmn` (base
+//! ids), `vectors.bin` (base rows), `delta.log` (inserts and deletes since
+//! the last fold: `SKWL\x03` or `SKWL\x02` framed with a crc32c per record,
+//! or the older headerless form). A 0.8 index also has `versions.bin`, a
+//! `CURRENT` slot holding its base, and marked `run-*` directories. A 0.7
+//! index's `run-*` are not read: 0.7 drops them on open and rebuilds from
+//! the log.
 //!
-//! Two outcomes, never mixed: damage or ambiguity in the source is a
-//! [`Defect`] (the conversion is INCOMPLETE and says where); an I/O error,
-//! or a file that changes while it is read, is an `io::Error` (FAILED). A
-//! read that fails is never taken for a short file.
+//! Two outcomes, never mixed: damage or ambiguity is a [`Defect`]
+//! (INCOMPLETE, with location); an I/O error or a file changing while read
+//! is an `io::Error` (FAILED). A failed read is never taken for a short
+//! file.
 //!
 //! Decoding and replay are separate: [`decode_wal`] says which records the
 //! log holds, [`replay`] what they leave.
@@ -101,9 +102,8 @@ pub enum DefectKind {
     RouterDamaged,
     /// A V3 log record whose payload reference is of no known kind.
     WalUnknownRef,
-    /// An index registered before generations (generation zero) in the
-    /// current layout - a generation slot, or a V3 log: rewritten by a 0.8
-    /// build, which no conversion takes for the legacy index it was.
+    /// A generation-zero (legacy) index in the current layout (a generation
+    /// slot or a V3 log): rewritten by a 0.8 build. Not converted as legacy.
     HybridLegacy,
     /// A current index whose layout does not read as one: `CURRENT` naming
     /// no slot, a log that is not V3, a run sequence taken twice.
@@ -229,6 +229,7 @@ pub struct VectorSource {
 impl VectorSource {
     /// Nothing damaged or ambiguous was met.
     #[must_use]
+    #[cfg(test)]
     pub fn whole(&self) -> bool {
         self.defects.is_empty()
     }
@@ -478,10 +479,10 @@ pub fn decode_wal(file: &Path, bytes: &[u8], dim: u32) -> Result<Wal, Defect> {
     Ok(wal)
 }
 
-/// The operations `catalog-intents` holds in flight, each `op name`, read
-/// whole: `SCI1`, one `create|drop name` line each, then `crc=` and the hex
-/// crc32c of those lines. Anything else - a checksum that does not match, a
-/// line that is no operation - does not read.
+/// In-flight operations in `catalog-intents`, each `op name`: `SCI1`, one
+/// `create|drop name` line each, then `crc=` and the hex crc32c of those
+/// lines. Anything else (bad checksum, a line that is no operation) is a
+/// defect.
 pub fn decode_intents(file: &Path, bytes: &[u8]) -> Result<Vec<String>, Defect> {
     let bad = |why: &str| defect(file, None, DefectKind::CatalogueIntent, format!("does not read: {why}"));
     let text = std::str::from_utf8(bytes).map_err(|_| bad("not UTF-8"))?;
@@ -517,16 +518,15 @@ pub struct Replayed {
     pub rows: BTreeMap<u64, (Vec<u32>, u64)>,
     pub tombstones: BTreeMap<u64, u64>,
     /// What the log said of the payload of each live row whose copy it
-    /// holds: cleared, or a blob at a version. Absent where it said nothing
-    /// (`Unchanged`) or the copy is a segment's.
+    /// holds: cleared, or a blob at a version. Absent when `Unchanged` or
+    /// the copy is a segment's.
     pub refs: BTreeMap<u64, PayloadRef>,
 }
 
-/// The 0.8 replay: the base, then the runs oldest first, then the log in
-/// order. A record whose version is below what its id already knows -
-/// every layer and tombstone - is dropped; a delete leaves a tombstone with
-/// its version whether or not a layer holds the id; ties apply. A newer
-/// layer must not hold a copy older than an earlier one's.
+/// The 0.8 replay: base, runs oldest first, then the log in order. A record
+/// below what its id already knows (any layer or tombstone) is dropped; ties
+/// apply. A delete leaves a versioned tombstone whether or not a layer holds
+/// the id. A newer layer must not hold a copy older than an earlier one's.
 pub fn replay_versioned(file: &Path, base: &Base, runs: &[(u64, Base)], wal: &Wal) -> Result<Replayed, Defect> {
     // id -> (vector, version) of the newest layer holding it, and the
     // highest version any layer holds.
@@ -594,10 +594,17 @@ pub struct Router {
     pub centroids: Vec<f32>,
 }
 
-/// The router sidecar `router-<name>.bin`: `SKRT`, version 1 (`k`, `dim`,
-/// epoch, centroids) or 2 (the same with a generation after the epoch), a
-/// crc32c of everything before it. It must partition exactly `shards` shards
-/// of vectors of `dim`.
+/// Router sidecar `router-<name>.bin`: `SKRT`, version 1 (`k`, `dim`, epoch,
+/// centroids) or 2 (plus a generation after the epoch), then a crc32c of all
+/// before it. Must partition exactly `shards` shards of `dim` vectors.
+/// A router's centroids, `k` of `dim` each, and the file length its header
+/// implies after a `head`-byte header: counted in `usize`, `None` past it.
+fn router_size(k: u32, dim: u32, head: usize) -> Option<(usize, usize)> {
+    let centroids = (k as usize).checked_mul(dim as usize)?;
+    let len = centroids.checked_mul(4)?.checked_add(head + CRC_LEN)?;
+    Some((centroids, len))
+}
+
 pub fn decode_router(file: &Path, bytes: &[u8], shards: usize, dim: u32) -> Result<Router, Defect> {
     let bad = |at: Option<usize>, why: String| defect(file, at, DefectKind::RouterDamaged, why);
     if bytes.len() < 24 || &bytes[..4] != b"SKRT" {
@@ -612,7 +619,8 @@ pub fn decode_router(file: &Path, bytes: &[u8], shards: usize, dim: u32) -> Resu
     if k as usize != shards || rdim != dim {
         return Err(bad(Some(8), format!("k {k} dim {rdim}, the store's {shards} shards of dim {dim}")));
     }
-    let want = (k as usize).checked_mul(rdim as usize).and_then(|n| n.checked_mul(4)).and_then(|n| n.checked_add(head + CRC_LEN));
+    let size = router_size(k, rdim, head);
+    let want = size.map(|(_, len)| len);
     if want != Some(bytes.len()) {
         return Err(bad(None, format!("{} bytes, its header implies {want:?}", bytes.len())));
     }
@@ -620,7 +628,8 @@ pub fn decode_router(file: &Path, bytes: &[u8], shards: usize, dim: u32) -> Resu
     if crc32c::crc32c(&bytes[..body]) != u32_at(bytes, body) {
         return Err(bad(Some(body), "checksum mismatch".into()));
     }
-    let centroids = (0..(k * rdim) as usize).map(|i| f32::from_bits(u32_at(bytes, head + i * 4))).collect();
+    let count = size.map_or(0, |(n, _)| n);
+    let centroids = (0..count).map(|i| f32::from_bits(u32_at(bytes, head + i * 4))).collect();
     Ok(Router { k, dim: rdim, epoch, centroids })
 }
 
@@ -634,6 +643,7 @@ pub(crate) fn read_router(locks: &SourceLocks, name: &str, dim: u32) -> io::Resu
 /// The rows live after the log is applied to the base, in order: an insert
 /// sets the row, a delete removes it wherever it was.
 #[must_use]
+#[cfg(test)]
 pub fn replay(base: &[(u64, Vec<u32>)], wal: &Wal) -> BTreeMap<u64, Vec<u32>> {
     let mut rows: BTreeMap<u64, Vec<u32>> = base.iter().cloned().collect();
     for r in &wal.records {
@@ -645,15 +655,13 @@ pub fn replay(base: &[(u64, Vec<u32>)], wal: &Wal) -> BTreeMap<u64, Vec<u32>> {
     rows
 }
 
-/// All of `r`, which must be exactly `len` bytes: an error from the read is
-/// returned as such, never taken for the end of the file, and a file that
-/// is shorter or longer than its size when opened has changed.
+/// All of `r`, exactly `len` bytes. A read error is returned as such, never
+/// taken for end of file; a file shorter or longer than `len` has changed.
 pub(crate) fn read_exactly(mut r: impl Read, len: u64, file: &Path) -> io::Result<Vec<u8>> {
     let changed = |how: &str| {
         io::Error::new(io::ErrorKind::InvalidData, format!("{} changed while it was read: {how}", file.display()))
     };
-    // The whole file in memory; stream the rows when a source's
-    // largest vectors.bin outgrows the memory a conversion may take.
+    // Whole file in memory; `stream` and `plan` are the bounded readers.
     let mut buf = Vec::with_capacity(usize::try_from(len).map_err(|_| changed("too large to read"))?);
     r.by_ref().take(len).read_to_end(&mut buf)?;
     if buf.len() as u64 != len {
@@ -684,10 +692,8 @@ fn read_file(locks: &SourceLocks, rel: &Path) -> io::Result<Option<Vec<u8>>> {
 /// Every vector index of the source held by `locks`.
 ///
 /// # Errors
-///
-/// An I/O error, or a file that changes while it is read: the conversion
-/// FAILED. Damage and ambiguity are not errors: they are in
-/// [`VectorSource::defects`].
+/// I/O, or a file changing while read: FAILED. Damage and ambiguity are not
+/// errors: see [`VectorSource::defects`].
 pub fn read_vectors(locks: &SourceLocks) -> io::Result<VectorSource> {
     let mut out = VectorSource::default();
     for shard in locks.shards() {
@@ -733,9 +739,9 @@ pub fn read_vectors(locks: &SourceLocks) -> io::Result<VectorSource> {
         }
         out.registries.push((shard, registry));
     }
-    // One index on every shard: a name registered on some and absent from
-    // another, entry and directory both, is an index whose rows there no
-    // read reaches - each shard alone has nothing to report.
+    // One index on every shard: a name registered on some shards and absent
+    // (entry and directory) from another has rows no read reaches there. No
+    // single shard can report it.
     let names: BTreeSet<&str> = out.registries.iter().flat_map(|(_, r)| r.iter().flat_map(|r| &r.entries)).map(|e| e.name.as_str()).collect();
     let n = out.registries.len();
     let mut missing = Vec::new();

@@ -87,8 +87,6 @@ fn names_that_are_not_utf8_go_all_the_way() {
     assert!(dst.join("CONVERTING").is_file());
 }
 
-// ── Declarations ──────────────────────────────────────────────────────────
-
 /// A converted store: shards and a manifest declaring nothing yet.
 fn converted(root: &Path) {
     use skeg_server::conversion_marker::{CONVERTED, Declared, Manifest, Security};

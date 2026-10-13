@@ -1,14 +1,11 @@
-//! The CC2 bridge's way in: one row of a current index on a store of the
-//! case's shards - placed on its shard or another, live, cleared or deleted
-//! at its version - at most one blob of it, under the owner or another, of
-//! the index's generation or another, holding bytes or none, and the case's
-//! records, each on the shard its key routes to or another. Each case is
-//! written to disk as a store holds it, decided by the product's verdict
-//! alone under the case's declaration - its outcome, kinds and floor counts
-//! - and read by its own `read_source`; one line per case, then the count.
-//! Run by skeg-verification's `check_cc2_bridge.py`, which judges it
-//! against the composition model's independent classifier and an oracle of
-//! the counts written from the formats.
+//! Bridge entry: one row of a current index on a store of the case's shards
+//! (on its shard or another; live, cleared or deleted at its version), at
+//! most one blob of it (owner or another, the index's generation or another,
+//! bytes or none), and the case's records, each on the shard its key routes
+//! to or another. Each case is written to disk as a store holds it, decided
+//! by the verdict alone under the case's declaration (outcome, kinds, floor
+//! counts) and read by `read_source`. Prints one line per case, then the
+//! count, for an external checker.
 
 use std::collections::BTreeMap;
 use std::path::Path;

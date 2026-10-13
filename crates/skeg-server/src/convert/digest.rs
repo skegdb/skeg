@@ -1,35 +1,32 @@
-//! The digest of a source: every entry of its tree - the root, every
-//! directory (empty ones too), file, link and anything else - with its
-//! metadata, files by the SHA-256 of their bytes, in one canonical stream.
-//! Taken at the start and at the end of a conversion, it tells whether the
-//! source changed while it was read, and the listing tells where.
+//! Digest of a source: every entry of its tree (root, directories including
+//! empty ones, files, links, anything else) with its metadata, files by the
+//! SHA-256 of their bytes, in one canonical stream. Taken at the start and
+//! end of a conversion: tells whether the source changed while read; the
+//! listing tells where.
 //!
-//! The stream, version 1, every number little-endian and of fixed width:
+//! Stream version 1, numbers little-endian, fixed width:
 //!
 //! - `SKDG`, `u32` version;
-//! - per entry, in depth-first order with each directory's names sorted as
-//!   bytes (so the order is lexicographic over the sequence of name
-//!   components, the root first, with none): `u8` tag (1 directory, 2 file,
-//!   3 link, 4 anything else); `u32` component count, then per component a
-//!   `u32` length and its bytes; `u32` mode, `u32` uid, `u32` gid, `u64`
-//!   size, `i64` + `u32` mtime, `i64` + `u32` ctime, `u64` link count; then
-//!   for a file the `u64` length read and the 32-byte SHA-256 of its bytes,
-//!   for a link a `u32` length and the bytes of its target.
+//! - per entry, depth-first, each directory's names sorted as bytes (so
+//!   lexicographic over name components, root first with none): `u8` tag
+//!   (1 directory, 2 file, 3 link, 4 other); `u32` component count, then per
+//!   component a `u32` length and its bytes; `u32` mode, `u32` uid, `u32`
+//!   gid, `u64` size, `i64` + `u32` mtime, `i64` + `u32` ctime, `u64` link
+//!   count; then for a file the `u64` length read and the 32-byte SHA-256,
+//!   for a link a `u32` length and its target's bytes.
 //!
-//! Left out, deliberately: atime (reading changes it), inode and device
-//! numbers (not properties of the content), ACLs and extended attributes
-//! (skeg neither writes nor reads them; a change to one goes unseen).
+//! Left out on purpose: atime (reading changes it), inode and device numbers
+//! (not content), ACLs and xattrs (skeg neither writes nor reads them; a
+//! change to one goes unseen).
 //!
-//! The walk is anchored to descriptors: every directory is opened relative to
-//! its parent's, no link is followed, nothing but a regular file is opened,
-//! and only with the source's locks held. It opens through `skeg_platform::Dir`
-//! directly - the same anchored opens `SourceLocks::open` makes - and checks
-//! that what it opened is what it `stat`ed: a name replaced in between is an
-//! error, not one file's metadata with another's bytes. The listing is streamed, never
-//! held; what the walk holds is the sorted name list of every directory on
-//! the path from the root to the one being read - the sum of those lists, not
-//! the size of the tree - and one read buffer. A file's holes are hashed as
-//! the zeros they read as, without being read.
+//! The walk is anchored to descriptors: each directory opened relative to
+//! its parent's, no link followed, only regular files opened, only with the
+//! source's locks held. It uses `skeg_platform::Dir` directly (the anchored
+//! opens `SourceLocks::open` makes) and checks that what it opened is what
+//! it `stat`ed: a name replaced in between is an error. The listing is
+//! streamed. The walk holds the sorted name lists of the directories from
+//! the root to the current one, plus one read buffer. Holes are hashed as
+//! zeros without being read.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -43,9 +40,9 @@ use super::SourceLocks;
 
 const VERSION: u32 = 1;
 
-/// A source's digest, and what the walk found that a store never writes and
-/// a conversion does not carry: links, FIFOs, sockets, devices. The hash
-/// alone would not say so; the command refuses on these.
+/// A source's digest, plus the entries found that a store never writes and a
+/// conversion does not carry: links, FIFOs, sockets, devices. The hash alone
+/// would not show them; the command refuses on these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceDigest {
     pub sha256: [u8; 32],
@@ -53,10 +50,9 @@ pub struct SourceDigest {
     pub special: Vec<PathBuf>,
 }
 
-/// Test probes, each armed for one file of one source (the root's identity
-/// on the filesystem and the path under it) and run once, when the walk has
-/// `stat`ed that file and before it opens it. A walk of any other source, in
-/// any other test, leaves it armed.
+/// Test probes. Each is armed for one file of one source (root identity plus
+/// path) and runs once, after the walk `stat`s that file and before it opens
+/// it. Walks of other sources leave it armed.
 #[cfg(test)]
 type StatProbe = ((u64, u64), PathBuf, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
@@ -131,12 +127,11 @@ impl Out<'_> {
 }
 
 impl SourceLocks {
-    /// The SHA-256 of the source's listing, which is also written to
-    /// `listing` when one is given.
+    /// SHA-256 of the source's listing; the listing is also written to
+    /// `listing` when given.
     ///
     /// # Errors
-    ///
-    /// Any error walking or reading the source, or writing the listing.
+    /// Walking or reading the source, or writing the listing.
     pub fn digest(&self, listing: Option<&mut dyn Write>) -> io::Result<SourceDigest> {
         let mut out = Out {
             hash: Sha256::new(),
@@ -205,7 +200,6 @@ impl SourceLocks {
                     out.put(&target)?;
                     special.push(path.iter().collect());
                 }
-                // Recorded by its metadata; never opened.
                 Kind::Other => special.push(path.iter().collect()),
             }
             path.pop();
@@ -225,11 +219,10 @@ pub enum Change {
     Modified,
 }
 
-/// The entries two listings of one source disagree on, by path, in the
-/// listings' order.
+/// Entries two listings of one source disagree on, by path, in listing
+/// order.
 ///
 /// # Errors
-///
 /// `InvalidData` if either is not a whole version-1 listing.
 pub fn differences(first: &[u8], second: &[u8]) -> io::Result<Vec<(PathBuf, Change)>> {
     use std::collections::BTreeMap;
@@ -306,12 +299,11 @@ fn records(listing: &[u8]) -> io::Result<Vec<Record<'_>>> {
     Ok(out)
 }
 
-/// The SHA-256 of a file's `size` bytes as they read, and how many that is.
+/// SHA-256 of a file's `size` bytes as read, and their count.
 ///
-/// Holes are hashed as the zeros they read as, without being read: a value
-/// log preallocates its segments, and most of a young store is hole. What
-/// the hash covers is the file's logical content either way; only the
-/// physical reads change.
+/// Holes are hashed as zeros without being read: a value log preallocates
+/// its segments, so a young store is mostly hole. The hash covers the
+/// logical content either way.
 fn hash_file(file: &std::fs::File, size: u64, path: &[OsString]) -> io::Result<([u8; 32], u64)> {
     use std::os::unix::fs::FileExt;
     static ZEROS: [u8; 1 << 16] = [0; 1 << 16];

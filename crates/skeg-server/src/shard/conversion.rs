@@ -1,7 +1,6 @@
-//! What only the converter does to a store: write a record the user's KV
-//! path refuses, and read back everything the store holds to verify it.
-//! Both are refused on a store not opened by
-//! [`ShardSet::open_for_conversion`].
+//! Converter-only store operations: write a record the user's KV path
+//! refuses, and read back everything the store holds. Both are refused on a
+//! store not opened by [`ShardSet::open_for_conversion`].
 
 use bytes::Bytes;
 use skeg_core::Durability;
@@ -12,9 +11,9 @@ use super::{
     unscope_key,
 };
 
-/// One shard as the verification reads it: every KV key (payload blobs
-/// included), and per index its generation and its live rows with their
-/// version and the payload a read of the row serves.
+/// One shard as verification reads it: every KV key (payload blobs
+/// included) and, per index, its generation and live rows with version and
+/// served payload.
 #[derive(Debug, Default)]
 pub(crate) struct ShardContents {
     pub keys: Vec<Vec<u8>>,
@@ -28,10 +27,10 @@ pub(crate) struct IndexContents {
     pub rows: Vec<(u64, u64, Option<Bytes>)>,
 }
 
-/// What any request holds in flight besides its own fields: the reply's
-/// oneshot and the worker's task, whose future is all of `process`.
-// A declared allowance - both sizes are the compiler's; the process watch
-// over converted writes held in flight fails if they outgrow it.
+/// What any request holds in flight besides its fields: the reply's oneshot
+/// and the worker's task (its future is all of `process`).
+// Allowance: both sizes are the compiler's. The process watch over converted
+// writes in flight fails if they outgrow it.
 pub(crate) const REQUEST_IN_FLIGHT: usize = 6 << 10;
 
 /// What a request with no data of its own holds in flight on a store being
@@ -40,10 +39,9 @@ pub(crate) fn request_bytes() -> u64 {
     (std::mem::size_of::<ShardReq>() + REQUEST_IN_FLIGHT) as u64
 }
 
-/// What a converted row holds while it is written, the payload's blob
-/// included: the request and the vector and payload it carries, the WAL
-/// record that encodes the vector, and the blob's key, record and
-/// write-through copy, and the request's [`REQUEST_IN_FLIGHT`]. `None` on
+/// What a converted row holds while written, payload blob included: request
+/// with its vector and payload, the vector's WAL record, the blob's key,
+/// record and write-through copy, plus [`REQUEST_IN_FLIGHT`]. `None` on
 /// overflow.
 pub(crate) fn row_write_bytes(name: &str, dim: usize, payload: Option<usize>) -> Option<u64> {
     let mut total = std::mem::size_of::<ShardReq>()
@@ -61,10 +59,9 @@ pub(crate) fn row_write_bytes(name: &str, dim: usize, payload: Option<usize>) ->
     u64::try_from(total).ok()
 }
 
-/// What a converted KV record holds while it is written: the request and
-/// its in-flight share, the key copied into it and the value it carries,
-/// the record the value log encodes and the write-through copy of the
-/// value. `None` on overflow.
+/// What a converted KV record holds while written: request and its
+/// in-flight share, key copy, value, the value log's record and the value's
+/// write-through copy. `None` on overflow.
 pub(crate) fn kv_write_bytes(key: usize, value: usize) -> Option<u64> {
     let total = std::mem::size_of::<ShardReq>()
         .checked_add(REQUEST_IN_FLIGHT)?
@@ -75,9 +72,8 @@ pub(crate) fn kv_write_bytes(key: usize, value: usize) -> Option<u64> {
     u64::try_from(total).ok()
 }
 
-/// What a converted tombstone holds while it is written: the request, its
-/// WAL record, the key and record of the blob it reclaims, and the
-/// request's [`REQUEST_IN_FLIGHT`].
+/// What a converted tombstone holds while written: request, its WAL record,
+/// the key and record of the blob it reclaims, plus [`REQUEST_IN_FLIGHT`].
 pub(crate) fn tombstone_write_bytes(name: &str) -> Option<u64> {
     let key = blob_key_len(name)?;
     let total = std::mem::size_of::<ShardReq>()
@@ -116,17 +112,14 @@ fn not_converting() -> ShardError {
 }
 
 impl ShardSet {
-    /// Write `value` at `key` as the source held it, the reserved namespace
-    /// included: a record of the source the user's KV path would refuse to
-    /// write, carried as it was. `credit` covers [`kv_write_bytes`] and is
-    /// held by the write until the shard is done with it, as a row's is;
-    /// `key` is the one the request carries, so nothing of the record stays
-    /// with the caller past the credit.
+    /// Write `value` at `key` as the source held it, reserved namespace
+    /// included. `credit` covers [`kv_write_bytes`] and is held by the write
+    /// until the shard is done with it. `key` is moved into the request, so
+    /// nothing of the record stays with the caller past the credit.
     ///
     /// # Errors
-    ///
-    /// A store not opened for its conversion, a credit short of what the
-    /// write holds or of another authority, or the write's own error.
+    /// Store not opened for conversion, credit short or of another
+    /// authority, or the write's error.
     pub(crate) async fn set_converted(
         &self,
         key: Bytes,
@@ -161,14 +154,13 @@ impl ShardSet {
         self.inner.memory.try_reserve(bytes).expect("a test's credit")
     }
 
-    /// Create a disk index of the source under the generation the source
-    /// gave it, `L` included when the source recorded one: a current index
-    /// carried, never a new incarnation. Zero is no generation.
+    /// Create a disk index under the source's generation (with `l_search`
+    /// when the source recorded one): a current index carried, not a new
+    /// incarnation. Zero is no generation.
     ///
     /// # Errors
-    ///
-    /// A store not opened for its conversion, a zero generation, or the
-    /// create's own error.
+    /// Store not opened for conversion, zero generation, or the create's
+    /// error.
     pub(crate) async fn vindex_create_converted(
         &self,
         scoped: &str,
@@ -195,16 +187,14 @@ impl ShardSet {
         .await
     }
 
-    /// Write a row of a carried current index at the version the source
-    /// held, with its payload under that version's key - or, `None`, a row
-    /// of a legacy index, at the version the shard gives it. `credit` covers
-    /// [`row_write_bytes`] and is held by the write until the shard is done
-    /// with it, whether it succeeds, fails, or its caller gives up.
+    /// Write a row of a carried current index at the source's version,
+    /// payload under that version's key; with `None`, a legacy row at the
+    /// version the shard gives. `credit` covers [`row_write_bytes`] and is
+    /// held by the write until the shard is done with it, whether it
+    /// succeeds, fails or is abandoned.
     ///
     /// # Errors
-    ///
-    /// A store not opened for its conversion, a credit short of what the
-    /// write holds, or the write's own error.
+    /// Store not opened for conversion, credit short, or the write's error.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn vset_converted(
         &self,
@@ -246,14 +236,12 @@ impl ShardSet {
         }
     }
 
-    /// Write a tombstone of a carried current index at the version the
-    /// source held - whether or not a row of the id is held. `credit` covers
-    /// [`tombstone_write_bytes`], held as [`Self::vset_converted`] holds it.
+    /// Write a tombstone of a carried current index at the source's version,
+    /// whether or not a row of the id is held. `credit` covers
+    /// [`tombstone_write_bytes`], held as in [`Self::vset_converted`].
     ///
     /// # Errors
-    ///
-    /// A store not opened for its conversion, a credit short of what the
-    /// delete holds, or the delete's own error.
+    /// Store not opened for conversion, credit short, or the delete's error.
     pub(crate) async fn vdel_converted(
         &self,
         name: &str,
@@ -290,8 +278,7 @@ impl ShardSet {
     /// Everything every shard holds, by shard.
     ///
     /// # Errors
-    ///
-    /// A store not opened for its conversion, or a shard's error.
+    /// Store not opened for conversion, or a shard's error.
     pub(crate) async fn contents(&self) -> Result<Vec<ShardContents>, ShardError> {
         if !self.inner.converting {
             return Err(not_converting());
@@ -332,8 +319,7 @@ pub(super) async fn on_set_converted(cx: WorkerCx<'_>, key: Bytes, value: Bytes)
 
 pub(super) async fn on_contents(cx: WorkerCx<'_>) -> ShardResp {
     let WorkerCx { vlog, vindexes, .. } = cx;
-    // The whole shard in memory, enough for verifying a
-    // conversion; stream it when a converted store outgrows that.
+    // Whole shard in memory: enough to verify a conversion.
     let mut keys = vlog.keys();
     keys.sort_unstable();
     type Rows = Vec<(u64, u64)>;

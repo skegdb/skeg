@@ -1,5 +1,5 @@
-//! The conversion's integral memory gates. Ignored in the ordinary suite
-//! while N-A3 is open - red, and kept runnable with their budgets unchanged.
+//! The conversion's integral memory gates. Ignored in the ordinary suite;
+//! each runs alone with `--include-ignored`.
 //!
 //! The conversion's memory, measured outside the ledger: each case runs alone
 //! in a child process, where the allocator's process-wide count is the
@@ -231,10 +231,10 @@ fn one_index(root: &Path, n_shards: usize, rows: u64, dim: u32) {
     tokio::runtime::Runtime::new().unwrap().block_on(test_store::ensure_logs(root, n_shards));
 }
 
-/// CR1, oversize: a vectors file several times what the budget leaves past
+/// Oversize: a vectors file several times what the budget leaves past
 /// the floor. Read in windows it fits; read whole it cannot.
 #[test]
-#[ignore = "N-A3 integral memory gate, red until the source is no longer read whole: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+#[ignore = "integral memory gate, the whole read exceeds it: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
 fn a_vectors_file_larger_than_the_budget_leaves_is_converted_within_it() {
     const ROWS: u64 = 16_384;
     if std::env::var(CHILD).is_ok() {
@@ -246,10 +246,10 @@ fn a_vectors_file_larger_than_the_budget_leaves_is_converted_within_it() {
     assert!(m.heap_peak <= m.cap, "the run held {} B at once under a budget of {} B", m.heap_peak, m.cap);
 }
 
-/// CR1, oversize record: one value larger than all the budget leaves is
+/// Oversize record: one value larger than all the budget leaves is
 /// refused by name before it is read, never read and then found too big.
 #[test]
-#[ignore = "N-A3 integral memory gate, red until the source is no longer read whole: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+#[ignore = "integral memory gate, the whole read exceeds it: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
 fn a_record_larger_than_the_budget_leaves_is_refused_before_it_is_read() {
     if std::env::var(CHILD).is_ok() {
         measure(floor(1, &[16], &[b"big".to_vec()]) + MARGIN, |root| {
@@ -264,11 +264,11 @@ fn a_record_larger_than_the_budget_leaves_is_refused_before_it_is_read() {
     assert!(m.heap_peak <= m.cap, "the run held {} B at once under a budget of {} B", m.heap_peak, m.cap);
 }
 
-/// CR1, scale: the same small records, ten and a hundred times as many: past
+/// Scale: the same small records, ten and a hundred times as many: past
 /// the engine's floor, which holds the destination's key index and grows with
 /// it, what the run holds does not grow with the source.
 #[test]
-#[ignore = "N-A3 integral memory gate, red until the source is no longer read whole: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+#[ignore = "integral memory gate, the whole read exceeds it: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
 fn ten_and_a_hundred_times_the_source_fit_the_same_budget() {
     if let Ok(scale) = std::env::var("SKEG_TEST_CONVERSION_SCALE") {
         let scale: u64 = scale.parse().unwrap();
@@ -289,9 +289,9 @@ fn ten_and_a_hundred_times_the_source_fit_the_same_budget() {
     }
 }
 
-/// CR1/CD4, two shards together: one budget for both, not one each.
+/// Two shards together: one budget for both, not one each.
 #[test]
-#[ignore = "N-A3 integral memory gate, red until the source is no longer read whole: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+#[ignore = "integral memory gate, the whole read exceeds it: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
 fn two_shards_converted_together_stay_under_one_budget() {
     const ROWS: u64 = 16_384;
     if std::env::var(CHILD).is_ok() {

@@ -28,9 +28,9 @@ fn hash_rows() -> Vec<Vec<(u64, Vec<f32>)>> {
     shards
 }
 
-/// The store, routed index `r` and hash-placed `h`, with the payload of each
-/// copy on that copy's shard: 1 → "p1" on both, 2 → none, 3 → empty on both,
-/// 4 → "p4". Then `damage` on the files before the records go in.
+/// Store with routed index `r` and hash-placed `h`, each copy's payload on
+/// its shard: 1 → "p1" on both, 2 → none, 3 → empty on both, 4 → "p4".
+/// `router`: the sidecar written. `extra`: records put on top.
 async fn store(root: &Path, rows: Vec<Vec<(u64, Vec<f32>)>>, router: Vec<u8>, extra: &[(usize, Vec<u8>, Vec<u8>)]) {
     test_store::write(
         root,

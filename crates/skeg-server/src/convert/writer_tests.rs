@@ -513,7 +513,7 @@ fn a_source_shard_changed_after_its_locks_are_taken_is_refused_never_followed_or
             let elsewhere = shard.parent().unwrap().parent().unwrap().join("elsewhere.snapshot");
             std::fs::rename(shard.join("index.snapshot"), &elsewhere).unwrap();
             std::os::unix::fs::symlink(&elsewhere, shard.join("index.snapshot")).unwrap();
-        }, Some("")),
+        }, Some("symbolic links")),
         ("a segment replaced with a FIFO", |shard| {
             std::fs::remove_file(shard.join("0000000000.seg")).unwrap();
             mkfifo(&shard.join("0000000000.seg"));
@@ -569,8 +569,6 @@ async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
     let dest = out.path().join("converted");
     std::fs::create_dir(&dest).unwrap();
     std::fs::write(dest.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
-    // Room for the largest shard's KV open and its measure, a few rows, and
-    // not the engine's first promise: the writer is refused after it began.
     // Room for the largest shard's KV open and its measure, then, beside the
     // open shard's index, the replay's sort and windows and a few rows - not
     // the engine's first promise of a chunk: refused after rows were taken.

@@ -1,16 +1,15 @@
-//! The source's segments and logs read as facts, in windows: the same
-//! checks and the same decisions as [`decode_base`], [`with_versions`] and
-//! [`decode_wal`], without holding a file or a vector.
+//! The source's segments and logs read as facts, in windows: same checks and
+//! decisions as [`decode_base`], [`with_versions`] and [`decode_wal`],
+//! without holding a file or a vector.
 //!
-//! A segment's headers and lengths are checked before any row is read; its
-//! ids and versions are then read side by side, each row a [`Fact::Row`].
-//! Its vectors are not read here: a live row's are fetched by position. A
-//! duplicate id within a segment shows when the facts are grouped by id.
+//! Segment: headers and lengths checked before any row; ids and versions
+//! read side by side, each row a [`Fact::Row`]. Vectors are not read here: a
+//! live row's is fetched by position. A duplicate id shows when facts are
+//! grouped by id.
 //!
-//! A log is read one record at a time. Every buffer is charged to the run's
-//! budget before it exists: the read windows up front, the record buffer as
-//! it grows to the largest record actually met - a log of deletes never
-//! holds a vector's worth.
+//! Log: one record at a time. Every buffer is charged before it exists: the
+//! read windows up front, the record buffer as it grows to the largest
+//! record met. A log of deletes never holds a vector's worth.
 
 use std::io::{self, BufReader, Read};
 use std::path::Path;
@@ -63,7 +62,7 @@ pub(crate) fn read_prefix(mut f: impl Read, buf: &mut [u8]) -> io::Result<usize>
 }
 
 fn changed(file: &Path) -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, format!("{} changed while it was read", file.display()))
+    io::Error::new(io::ErrorKind::InvalidData, format!("{} changed while it was read", file.display()))
 }
 
 fn header(file: &Path, f: &mut impl Read, magic: u32) -> io::Result<Result<(usize, usize), Defect>> {
@@ -74,13 +73,13 @@ fn header(file: &Path, f: &mut impl Read, magic: u32) -> io::Result<Result<(usiz
     Ok(base_header(file, &h, magic))
 }
 
-/// The facts of one segment of an index - its base (`run: None`) or a run -
-/// in row order, each with its row. `window` bytes are read at a time from
-/// its id file and, if it has one, its version file; both charged first.
+/// Facts of one segment (base when `run` is `None`, else a run) in row
+/// order, each with its row. Reads `window` bytes at a time from the id file
+/// and the version file if present; both windows charged first.
 ///
 /// # Errors
-/// An I/O error, never taken for the end of a file; the budget refusing the
-/// windows; whatever `emit` returns.
+/// I/O (never taken for end of file), a budget refusal, or whatever `emit`
+/// returns.
 pub(crate) fn segment_facts(
     locks: &SourceLocks,
     dir: &Path,
@@ -198,9 +197,9 @@ struct RecordBuf {
 impl RecordBuf {
     fn fit(&mut self, len: usize) -> Result<&mut [u8], StreamError> {
         if self.bytes.len() < len {
-            // The old record is not needed: freed first, so a growth never
-            // holds two buffers, and the new one is exactly `len` - never
-            // the doubling a growing `Vec` would allocate past its credit.
+            // Free the old buffer first so growth never holds two, and
+            // allocate exactly `len`: a growing `Vec` would double past its
+            // credit.
             self.bytes = Vec::new();
             self.charge
                 .resize(self.window.checked_add(len as u64).ok_or_else(|| {
@@ -213,13 +212,13 @@ impl RecordBuf {
     }
 }
 
-/// A log's records as facts, in order, each with its index; a record cut
-/// short at the end is reported, not a fact; any other damage refuses the
-/// log, as [`decode_wal`] does. `total` is the log's length when opened.
+/// A log's records as facts, in order, each with its index. A record cut
+/// short at the end is reported, not a fact; other damage refuses the log,
+/// as [`decode_wal`] does. `total`: the log's length when opened.
 ///
 /// # Errors
-/// An I/O error, never taken for the end of the log; the log shorter than
-/// `total`; the budget refusing a buffer; whatever `emit` returns.
+/// I/O (never taken for end of log), a log shorter than `total`, a budget
+/// refusal, or whatever `emit` returns.
 pub(crate) fn log_facts<R: Read>(
     file: &Path,
     f: R,

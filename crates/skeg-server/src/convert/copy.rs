@@ -1,22 +1,21 @@
-//! The conversion proper: what a 0.7 source holds - its indexes' live rows,
-//! their payloads, its KV records - read apart from the engine, carried into
-//! the destination through the store's own write path, and verified after a
-//! reopen against what was read.
+//! The conversion: a 0.7 source's live rows, payloads and KV records, read
+//! without the engine, written through the store's own write path, verified
+//! after a reopen against the read.
 //!
-//! What the source holds is decided as 0.7 serves it, shard by shard:
+//! Decided as 0.7 serves it, shard by shard:
 //!
-//! - a row is live if the replay of its index leaves it, on the shard its id
-//!   routes to;
-//! - a record keyed like a payload blob of a live row, on that row's shard,
-//!   is the row's payload; a GET of the same key, if it routes there, also
-//!   read it, and that KV observation is carried too;
-//! - any other record a GET reaches (its key routes to its shard) is a KV
-//!   record, carried as it is - the reserved namespace included;
-//! - anything else is not decided: a blob-shaped record of a row that is not
-//!   live (a stale blob or a user's record, the store cannot say), a record
-//!   no read of 0.7 reaches, an index of a tenant (not qualified), a defect
-//!   of the reader. Each makes the conversion INCOMPLETE: nothing is written
-//!   and the destination stays marked.
+//! - a row is live if its index's replay leaves it on the shard its id routes
+//!   to;
+//! - a record keyed like a live row's payload blob, on that row's shard, is
+//!   the row's payload; if a GET of that key routes there too, that KV read
+//!   is carried as well;
+//! - any other record a GET reaches (key routes to its shard) is a KV record,
+//!   carried as is, reserved namespace included;
+//! - anything else is undecided: a blob-shaped record of a non-live row
+//!   (stale blob or user record, the store cannot say), a record no 0.7 read
+//!   reaches, a tenant's index (not qualified), a reader defect. Any of these
+//!   makes the conversion INCOMPLETE: nothing written, destination stays
+//!   marked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -65,11 +64,10 @@ pub(crate) struct SourceContent {
     pub routed: Vec<RoutedCarried>,
 }
 
-/// Whose the old layout's long keys are. The old layout stored an
-/// anonymous key raw and a tenant's as `T ‖ k`: a key of sixteen bytes or
-/// more whose first sixteen are not zero is either, and nothing in the store
-/// says which. The operator's declaration does, for the whole store; without
-/// one, such a key leaves the conversion incomplete.
+/// Owner of the old layout's long keys. It stored an anonymous key raw and a
+/// tenant's as `T ‖ k`, so a key of sixteen bytes or more with a non-zero
+/// first sixteen could be either. The operator declares which, store-wide;
+/// undeclared, such a key leaves the conversion incomplete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefixedKeys {
     Undeclared,
@@ -79,11 +77,10 @@ pub enum PrefixedKeys {
     Anonymous,
 }
 
-/// Whether the source key `parts` make gains the anonymous owner's zeros in
-/// the owner-prefixed key space, or `None` when only a declaration can say.
-/// A key shorter than an owner, or whose first sixteen bytes are zero, is
-/// the anonymous subject's and kept whole - the zeros are part of it, never
-/// taken for its owner.
+/// Whether the source key made of `parts` gains the anonymous owner's zeros
+/// in the owner-prefixed key space; `None` when only a declaration can say.
+/// A key shorter than an owner, or starting with sixteen zeros, is anonymous
+/// and kept whole: the zeros are part of the key, not its owner.
 pub(crate) fn gains_owner(parts: &[&[u8]], prefixed: PrefixedKeys) -> Option<bool> {
     use skeg_core::keyspace::OWNER_LEN;
     let len: usize = parts.iter().map(|p| p.len()).sum();
@@ -113,9 +110,8 @@ pub struct Carried {
     pub rows: usize,
     pub payloads: usize,
     pub kv: usize,
-    /// KV records of the reserved namespace among `kv`: carried and
-    /// readable, and, as every key of that namespace, no user KV command
-    /// writes or deletes them in this build.
+    /// Reserved-namespace KV records in `kv`: carried and readable. No user
+    /// KV command writes or deletes them.
     pub reserved_kv: usize,
     /// Indexes the source routed, now placed by hash.
     pub routed: Vec<RoutedCarried>,
@@ -163,9 +159,9 @@ pub(crate) fn index_tenant(name: &str) -> Result<u128, String> {
     let Some((hex, rest)) = name.split_once("::") else {
         return Ok(0);
     };
-    // Bytes, not string slices: a name is UTF-8, and a digit pair cut inside
-    // a character is no pair at all. Lowercase only: the engine writes the
-    // prefix lowercase and refuses to open any other spelling of it.
+    // Bytes, not str slices: a digit pair cut inside a UTF-8 character is no
+    // pair. Lowercase only: the engine writes the prefix lowercase and
+    // refuses any other spelling.
     let digits = hex.as_bytes();
     let lower_hex = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
     let bytes: Option<Vec<u8>> = (digits.len() == 32 && digits.iter().all(lower_hex) && !rest.is_empty())
@@ -231,9 +227,8 @@ pub(super) fn blob_of<'a>(key: &'a [u8], names: &BTreeSet<&str>) -> Option<(u128
     Some((tenant, name, id))
 }
 
-/// `(tenant, generation, name, id, version)` of a 0.8 payload blob key:
-/// `tenant | \0vq | generation | name | id | version`, the name being what
-/// lies between the fixed head and the fixed tail.
+/// Parts of a 0.8 payload blob key, `tenant | \0vq | generation | name | id |
+/// version`: the name is what lies between the fixed head and tail.
 pub(super) fn blob_v2_of(key: &[u8]) -> Option<(u128, u128, &str, u64, u64)> {
     let head = 16 + BLOB_MARKER_V2.len() + 16;
     if key.len() < head + 1 + 16 || &key[16..16 + BLOB_MARKER_V2.len()] != BLOB_MARKER_V2 {
@@ -245,9 +240,9 @@ pub(super) fn blob_v2_of(key: &[u8]) -> Option<(u128, u128, &str, u64, u64)> {
     Some((u128_at(0), u128_at(16 + BLOB_MARKER_V2.len()), name, u64_at(key.len() - 16), u64_at(key.len() - 8)))
 }
 
-/// One index of one shard as its replay leaves it: the rows it holds as
-/// bits, each with its version (zero for a legacy index), its tombstones,
-/// and what its log declares of the rows' payloads.
+/// One index of one shard after replay: rows as bits with their version
+/// (zero if legacy), tombstones, and what the log declares of the rows'
+/// payloads.
 #[derive(Default)]
 struct Replay {
     rows: BTreeMap<u64, (Vec<u32>, u64)>,
@@ -293,9 +288,9 @@ pub(super) enum Replayed<'a> {
     Tombstone(u64),
 }
 
-/// Index `ix` replayed through the external sort ([`replay_index`]) on
-/// `memory`, each live row's vector read where the replay says it is into
-/// one buffer charged on `budget` and handed to `each`: no row is kept here.
+/// Replay `ix` through the external sort ([`replay_index`]) on `memory`.
+/// Each live row's vector is read into one buffer charged on `budget` and
+/// handed to `each`; no row is kept.
 pub(super) fn replay_vectors(
     locks: &SourceLocks,
     ix: &source072::plan::IndexPlan,
@@ -309,9 +304,9 @@ pub(super) fn replay_vectors(
     use super::source072::plan::{Decided, VectorFiles, replay_index};
     use super::source072::stream::StreamError;
     let mut files = VectorFiles::new(locks, ix);
-    // The row's buffer, made for the first live row only - once the replay
-    // has held the segments to the registry's dim - and charged before it
-    // is: an index of no row, or one whose dim does not hold, makes none.
+    // Row buffer: made and charged at the first live row, once the replay
+    // has held the segments to the registry's dim. No live row, or a wrong
+    // dim: no buffer.
     let mut row: Option<RowBuffer> = None;
     replay_index(locks, ix, budget, scratch, memory, defects, |id, decided| {
         let (at, version, payload) = match decided {
@@ -387,9 +382,8 @@ pub(super) fn split_copy_key(k: &[u8]) -> Option<(&str, u64, usize)> {
     Some((name, u64::from_be_bytes(rest[..8].try_into().ok()?), usize::from(u16::from_be_bytes(rest[8..].try_into().ok()?))))
 }
 
-/// A copy's vector told apart by its digest: equal digests are not a proof
-/// that the bits are, which the writer checks again before it collapses
-/// the copies.
+/// A copy's vector, identified by digest. Equal digests do not prove equal
+/// bits: the writer compares them before collapsing copies.
 #[cfg_attr(not(test), allow(unused_variables))]
 fn copy_digest(name: &str, bits: &[u8]) -> [u8; 16] {
     #[cfg(test)]
@@ -448,16 +442,15 @@ fn hand_copies(
     Ok(())
 }
 
-/// The source's verdict with no row held: every index replayed, each row's
-/// fact pushed to the classifier as the replay decides it - a vector never
-/// read outside a routed index - and every key decided against those facts.
-/// What is left undecided is recorded into `diagnostics`, as the whole read
-/// records it; damage in any index is all that is said. A routed legacy
-/// index's copies are told the same or not by their vectors' digests,
-/// through a sort of their own: each vector read and none kept.
+/// The verdict with no row held: every index replayed, each row's fact
+/// pushed to the classifier, every key decided against the facts. A vector
+/// is read only for a routed index. Undecided goes to `diagnostics` as the
+/// whole read records it; damage in any index is all that is reported. A
+/// routed legacy index's copies are compared by vector digest through their
+/// own sort: each vector read, none kept.
 ///
 /// # Errors
-/// An I/O error; the budget refusing (a [`Refusal`] inside).
+/// I/O, or a budget refusal (a [`Refusal`] inside).
 async fn decide(
     locks: &SourceLocks,
     plan: &source072::plan::VectorPlan,
@@ -472,10 +465,10 @@ async fn decide(
     use super::source072::plan::{Decided, replay_index};
     use super::source072::stream::StreamError;
     let n = locks.shard_count();
-    // The routers first: whether an index is routed decides what its replay
-    // pushes. Their damage - and a router that cannot be read at all - is
-    // said after the replays, as the whole read says it: damage in the
-    // indexes decides first. Past an unreadable router no other is read.
+    // Routers first: routed or not decides what a replay pushes. Router
+    // damage, or an unreadable router, is reported after the replays, as the
+    // whole read does: index damage decides first. After an unreadable
+    // router none is read.
     let mut routers = BTreeMap::new();
     let mut router_damage = Vec::new();
     let mut router_error = None;
@@ -503,14 +496,13 @@ async fn decide(
     }
     let routed_names: BTreeSet<String> = routers.keys().cloned().collect();
     let mut classifier = Classifier::new(Meta { generations, routed: &routed_names }, n, prefixed, budget, scratch)?;
-    // Every index replayed before any is decided: damage anywhere decides
-    // the outcome. A version out of order is its index's on that shard
-    // alone: that replay is not taken.
+    // Replay every index before deciding any: damage anywhere decides the
+    // outcome. A version out of order voids that index on that shard only.
     let mut damage = plan.defects.clone();
     let mut orders = Vec::with_capacity(plan.indexes.len());
-    // Each copy of a routed row by (index, id, shard), with its vector's
-    // digest: no vector held. A shard whose replay is not taken keeps its
-    // copies out of every group.
+    // Each routed copy by (index, id, shard) with its vector's digest; no
+    // vector held. A shard whose replay is not taken keeps its copies out of
+    // every group.
     let mut copies = match routers.keys().map(String::len).max() {
         Some(longest) => Some(super::spill::Sorter::new(budget, scratch, super::classify::sort_charge(), (2 + longest + 8 + 2 + 16) as u64).map_err(super::classify::spill)?),
         None => None,
@@ -654,10 +646,9 @@ async fn decide(
 #[cfg(test)]
 pub(crate) static HAND_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Read what the source holds. `Ok(Err(..))` lists what could not be
-/// decided; `Err` is an I/O failure, or the budget refusing (a [`Refusal`]
-/// inside it). The indexes are planned and replayed through the external
-/// sort under `scratch`, on `budget`.
+/// Read the source. `Ok(Err(..))` lists the undecided; `Err` is I/O or a
+/// budget refusal (a [`Refusal`] inside). Indexes are planned and replayed
+/// through the external sort under `scratch`, on `budget`.
 #[cfg(test)]
 pub(crate) async fn read_source(
     locks: &SourceLocks,
@@ -667,10 +658,9 @@ pub(crate) async fn read_source(
     Ok(read_counted(locks, budget, scratch, PrefixedKeys::Undeclared).await?.map(|(content, _)| content))
 }
 
-/// [`read_source`], and what the destination's floor is made of as the
-/// verdict decided it, each record's destination as `prefixed` makes it.
-/// The verdict alone, nothing read again: the counts it made, if it made
-/// them, and what it left undecided.
+/// [`read_source`] plus the inputs of the destination's floor as the verdict
+/// decided them, each record's destination per `prefixed`. Verdict only,
+/// nothing read again: its counts, if made, and what it left undecided.
 #[cfg(test)]
 pub(crate) async fn verdict(
     locks: &SourceLocks,
@@ -705,12 +695,11 @@ pub(crate) async fn read_counted(
         return Ok(Err(diagnostics.into_report()));
     }
     let counts = counts.ok_or_else(|| io::Error::other("a verdict decided whole with nothing counted"))?;
-    // The source read again with every row's vector, for the readers not
-    // yet streamed: anything undecided here that the verdict did not say is
-    // the two disagreeing, an error.
-    // Every index replayed before any is decided: damage anywhere decides
-    // the outcome, and nothing past it is read. A version out of order is
-    // its index's alone, undecided as the index is.
+    // Second read, with every vector: anything undecided here that the
+    // verdict did not report means the two disagree, an error.
+    // Replay every index before deciding any: damage anywhere decides the
+    // outcome and nothing past it is read. A version out of order voids its
+    // index only.
     let mut damage = plan.defects.clone();
     let mut replays = Vec::with_capacity(plan.indexes.len());
     for ix in &plan.indexes {
@@ -814,9 +803,9 @@ pub(crate) async fn read_counted(
                     kept.insert(id);
                 }
             }
-            // What this shard's log declares of payloads, for the rows it
-            // keeps only: a copy left undecided has no version a blob is held
-            // to, and speaks for no copy on another shard.
+            // Payload declarations of this shard's log, for the rows it
+            // keeps. A copy left undecided has no version to hold a blob to
+            // and speaks for no other shard's copy.
             entry.declared.extend(replayed.refs.into_iter().filter(|(id, _)| kept.contains(id)));
             for (id, version) in replayed.tombstones {
                 if shard_for(&id.to_le_bytes(), n) != ix.shard {
@@ -876,9 +865,8 @@ pub(crate) async fn read_counted(
     if !diagnostics.is_empty() {
         return Err(disagree(diagnostics));
     }
-    // What the classification decided, read again with the values for the
-    // readers not yet streamed: a key undecided here and not there is the
-    // two disagreeing, an error.
+    // Second read, with the values: a key undecided here but not in the
+    // verdict means the two disagree, an error.
     let mut undecided: Vec<String> = Vec::new();
     let names: BTreeSet<&str> = content.indexes.keys().map(String::as_str).collect();
     let mut payloads = BTreeMap::new();
@@ -889,7 +877,7 @@ pub(crate) async fn read_counted(
         // Every shard verified intact by the classification, its lock held
         // since; read beneath the directory held, as it was verified.
         let (dir, lock, path) = locks.shard_dir(shard)?;
-        let vlog = skeg_core::vlog::VLog::open_read_only_beneath(&dir, &path, lock)
+        let vlog = skeg_core::vlog::VLog::open_read_only_beneath(dir, &path, lock)
             .await
             .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
         let mut keys = vlog.keys();
@@ -1031,9 +1019,7 @@ pub(crate) async fn read_counted(
     Ok(Ok((content, counts)))
 }
 
-
-/// The source read as the conversion read it before its reads streamed:
-/// the oracle the streamed reader is held equal to, until it replaces it.
+/// Whole read: the oracle the streamed reader must equal.
 #[cfg(test)]
 pub(crate) mod reference {
     use super::*;
@@ -1131,9 +1117,9 @@ pub(crate) mod reference {
                         kept.insert(id);
                     }
                 }
-                // What this shard's log declares of payloads, for the rows it
-                // keeps only: a copy left undecided has no version a blob is held
-                // to, and speaks for no copy on another shard.
+                // Payload declarations of this shard's log, for the rows it
+                // keeps. A copy left undecided has no version to hold a blob to
+                // and speaks for no other shard's copy.
                 entry.declared.extend(replayed.refs.into_iter().filter(|(id, _)| kept.contains(id)));
                 for (id, version) in replayed.tombstones {
                     if shard_for(&id.to_le_bytes(), n) != ix.shard {
@@ -1182,9 +1168,9 @@ pub(crate) mod reference {
         let mut kv = BTreeMap::new();
         for shard in locks.shards() {
             let (path, lock) = locks.shard_held(shard)?;
-            // Recovery takes the first unreadable record for the end of the log:
-            // what follows it would be missing from the source and from the
-            // verification alike. Every segment read to a determinate end first.
+            // Recovery takes the first unreadable record as the end of the log: what
+            // follows would be missing from source and verification alike. So every
+            // segment is read to a determinate end first.
             let scanned = path.clone();
             let report = tokio::task::spawn_blocking(move || skeg_core::verify::verify_store(&scanned))
                 .await
@@ -1429,11 +1415,11 @@ pub(crate) async fn write(
             }
             r.map_err(write_failed)?;
         } else {
-            // The records first: an index created after them certifies its blob
+            // Records first: an index created after them certifies its blob
             // namespace only if none of them is in it, so an import is never
-            // taken for the engine's.
-            // Concurrently: each write is durable, and the group committer folds
-            // the ones in flight into one sync instead of one sync per record.
+            // taken for the engine's own.
+            // Concurrent: each write is durable and the group committer folds
+            // those in flight into one sync.
             let shards = &s;
             let written: Vec<_> = stream::iter(kv)
                 .map(|(key, value)| async move {
@@ -1463,10 +1449,9 @@ pub(crate) async fn write(
             // tenant's writes: the payload blobs land under its tenant.
             let tenant = index_tenant(name).map_err(io::Error::other)?;
             if ix.generation != 0 {
-                // A current index carried as the incarnation it is: its
-                // generation, each row at its version, each tombstone at
-                // its - so that no later write goes below what the source
-                // still represented.
+                // A current index is carried as the same incarnation:
+                // generation, each row and tombstone at its version, so
+                // no later write goes below what the source held.
                 s.vindex_create_converted(name, ix.dim, ix.kind.unwrap_or(DEFAULT_KIND), ix.generation, None)
                     .await
                     .map_err(|e| storage(&format!("creating index {name}"), e))?;
@@ -1573,11 +1558,11 @@ pub(crate) async fn write(
 #[cfg(test)]
 pub(crate) static REFUSE_VERIFYING_REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The destination's `n` shards opened, what opening them holds beside the
-/// floor charged first: measured from their files, each shard's recovery
-/// while it opens - its scan's window and winners' cache when no snapshot
-/// starts it - and what the open store keeps beside its index. Once open,
-/// the charge keeps the resident part, to be dropped after the set closes.
+/// Open the destination's `n` shards. Beside the floor (charged first), the
+/// open is charged from the files: each shard's recovery while it opens
+/// (scan window and winners' cache when no snapshot starts it) and what the
+/// open store keeps beside its index. Once open the charge shrinks to the
+/// resident part, dropped after the set closes.
 async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, budget: &Budget) -> io::Result<(ShardSet, super::budget::Charge)> {
     use super::source_kv::MEASURING_FIXED;
     // Named by the open's purpose: a refusal says which one ran short.
@@ -1631,10 +1616,9 @@ async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, bud
     Ok((s, open))
 }
 
-/// Read the destination back after a reopen and compare it with what the
-/// source holds: every row by bits, every payload, every KV record, and
-/// nothing else - each key the destination holds is a carried record or the
-/// payload blob of a carried row.
+/// Read the destination back after a reopen and compare with the source:
+/// every row by bits, every payload, every KV record, and nothing else. Each
+/// destination key must be a carried record or a carried row's payload blob.
 pub(crate) async fn verify(
     dest: &Destination,
     n: usize,
@@ -1651,10 +1635,9 @@ pub(crate) async fn verify(
     Ok(wrong)
 }
 
-/// The current indexes read back from the destination's files by the
-/// independent reader, not by the engine that wrote them: each one's
-/// generation on every shard, every row at its version, every tombstone at
-/// its.
+/// Current indexes read back from the destination's files by the independent
+/// reader, not the engine: generation on every shard, every row and
+/// tombstone at its version.
 fn verify_files(dest: &Destination, content: &SourceContent) -> io::Result<Vec<String>> {
     if content.indexes.values().all(|ix| ix.generation == 0) {
         return Ok(Vec::new());
@@ -1801,13 +1784,12 @@ fn write_synced(dest: &Destination, name: &str, bytes: &[u8]) -> io::Result<()> 
     skeg_platform::sync_file(&f)
 }
 
-/// Publish a verified conversion: its report, then the manifest - written
-/// beside `CONVERTING` as a temporary, synced, renamed into place without
-/// replacing anything, the directory synced - then `CONVERTING` removed and
-/// the directory synced again. Until that last step every open refuses the
-/// store (a marker of an unfinished conversion is present); after it, the
-/// manifest declares neither authentication nor quotas, so activation waits
-/// for `skeg convert --declare-auth … --declare-quotas …`.
+/// Publish a verified conversion: report, then manifest (temporary beside
+/// `CONVERTING`, synced, renamed without replacing, directory synced), then
+/// `CONVERTING` removed and the directory synced again. Until that last step
+/// every open refuses the store. After it the manifest declares neither
+/// authentication nor quotas: activation waits for
+/// `skeg convert --declare-auth … --declare-quotas …`.
 pub(crate) fn publish(dest: &Destination, source_listing_sha256: &[u8; 32], report: &str) -> io::Result<()> {
     use crate::conversion_marker::{CONVERTED, CONVERTED_TMP, CONVERTING, Declared, Manifest, Security};
     use sha2::Digest as _;
@@ -1923,14 +1905,11 @@ pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) ->
     Ok((kv, declared))
 }
 
-/// Read, write, verify. Damage, ambiguity or a destination that does not read
-/// back as the source is INCOMPLETE; an I/O failure is an error.
-/// The engine's part outside its promises, for the destination this run
-/// writes: every shard's value cache, each shard's key index of the records
-/// and payload blobs it will hold, and a row cache per segment the flushes
-/// can make; what opening it holds is charged at each open
-/// ([`open_destination`]). `None` if a size overflows. Of the whole read:
-/// the oracle the floor the verdict counts is held to.
+/// Engine memory outside its promises for this run's destination: each
+/// shard's value cache and key index (records and payload blobs), plus a row
+/// cache per segment the flushes can make. Opening is charged at each open
+/// ([`open_destination`]). `None` on overflow. Computed from the whole read:
+/// the oracle for the floor the verdict counts.
 #[cfg(test)]
 fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) -> Option<(super::budget::Floor, Vec<super::budget::KeyTable>)> {
     use super::budget::{Floor, KeyTable};
@@ -1969,14 +1948,14 @@ fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) 
 /// How the destination's vector rows are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Writer {
-    /// From the source read whole, as everything else is.
+    /// From the whole read. A routed index is streamed regardless.
     Materialised,
-    /// Replayed from the source's files a row at a time
-    /// ([`super::writer`]), for every index placed by hash; a routed one is
-    /// still written from the whole read.
+    /// Replayed from the source's files, a row at a time ([`super::writer`]).
     Streaming,
 }
 
+/// Read, write, verify. Damage, ambiguity or a destination that does not read
+/// back as the source is INCOMPLETE; I/O failure is an error.
 pub(crate) async fn convert(
     locks: &SourceLocks,
     dest: &Destination,
@@ -2014,10 +1993,9 @@ pub(crate) async fn convert(
         Ok(d) => d,
         Err(why) => return Ok(Converted::Incomplete(super::NotDecided::listed(why))),
     };
-    // What the engine holds outside its own promises, charged before it is
-    // opened and held until the verification has closed it again.
-    // The floor from what the verdict counted; the whole read, until it
-    // goes, the oracle every conversion under test is held to.
+    // Engine floor: charged before the destination opens, held until
+    // verification closes it. Tests check the counted floor against the
+    // whole read's.
     #[cfg(test)]
     {
         let counted = counts.floor().map(|(f, t)| (f, t.to_vec()));

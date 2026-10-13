@@ -1,26 +1,26 @@
-//! The command: `skeg convert --from <source> --to <destination>`, its
-//! phases in order, each depending on the ones before it:
+//! `skeg convert --from <source> --to <destination>`. Phases, each needing
+//! the ones before:
 //!
-//! 1. **lock** every shard of the source - without it nothing is read - and
-//!    check the destination, before anything of the source is read;
-//! 2. **digest** the source - without it nothing can be verified, so nothing
+//! 1. **lock** every source shard and check the destination, before reading
+//!    anything of the source;
+//! 2. **digest** the source: without it nothing can be verified, so nothing
 //!    is written;
-//! 3. **refuse** a source holding entries a store never writes (links, FIFOs,
-//!    sockets, devices), before anything is written;
+//! 3. **refuse** a source with entries a store never writes (links, FIFOs,
+//!    sockets, devices), before writing;
 //! 4. **create** the destination, marked `CONVERTING`;
-//! 5. **convert** - read what the source holds, write it into the
-//!    destination, verify it after a reopen ([`super::copy`]); damage or
-//!    ambiguity is INCOMPLETE and writes nothing or publishes nothing;
+//! 5. **convert**: read the source, write the destination, verify after a
+//!    reopen ([`super::copy`]). Damage or ambiguity is INCOMPLETE: nothing
+//!    written or nothing published;
 //! 6. **verify** the source: digested again and compared with the first
 //!    digest, whenever there was one, whatever failed after it. A difference
-//!    is reported by the entries whose listing differs; a destination the
-//!    run made keeps both listings (`SOURCE-LISTING.first`, `.second`);
-//! 7. **publish** - only a conversion VERIFIED of a source still unchanged:
+//!    is reported by entry; a destination the run made keeps both listings
+//!    (`SOURCE-LISTING.first`, `.second`);
+//! 7. **publish**, only for a VERIFIED conversion of an unchanged source:
 //!    report and manifest written, `CONVERTING` removed. Activation then
 //!    waits for the security declarations.
 //!
-//! A run reports where it ended and why, its outcome, what became of the
-//! source, and what it left of the destination.
+//! A run reports where and why it ended, its outcome, the source's state and
+//! what it left of the destination.
 
 use std::path::{Path, PathBuf};
 
@@ -49,9 +49,8 @@ pub enum Outcome {
     Incomplete(NotDecided),
     /// Carried, verified after a reopen, published.
     Verified(Carried),
-    /// The memory budget could not hold what the conversion needed: said
-    /// with its numbers. Nothing about the source is implied, nothing
-    /// published.
+    /// The budget could not hold the conversion; carries the numbers.
+    /// Implies nothing about the source; nothing published.
     OutOfBudget(super::budget::Refusal),
 }
 
@@ -94,9 +93,8 @@ pub enum SourceCheck {
     NotTaken,
     /// The second digest equals the first.
     Unchanged,
-    /// The second digest differs: the source changed while it was held.
-    /// The entries whose listing differs, by path - what changed, not who
-    /// changed it.
+    /// Second digest differs: the source changed while held. Entries whose
+    /// listing differs, by path.
     Changed(Vec<(PathBuf, Change)>),
     /// The second digest could not be taken.
     Unverified(String),
@@ -141,11 +139,10 @@ pub fn run(from: &Path, to: &Path) -> Report {
     run_with(from, to, copy::PrefixedKeys::Undeclared, super::budget::DEFAULT_BUDGET)
 }
 
-/// As [`run`], with the operator's declaration of whose the old layout's
-/// long keys are (see [`copy::PrefixedKeys`]).
+/// [`run`] with the operator's declaration of the long keys' owner (see
+/// [`copy::PrefixedKeys`]) and a memory budget in bytes. Vector rows are
+/// streamed when `SKEG_CONVERT_WRITER` is `stream`.
 #[must_use]
-/// [`run`] with a declaration and a memory budget in bytes. The vector
-/// rows are written streamed when `SKEG_CONVERT_WRITER` is `stream`.
 pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_budget: u64) -> Report {
     let writer = match std::env::var("SKEG_CONVERT_WRITER").as_deref() {
         Ok("stream") => copy::Writer::Streaming,
@@ -188,9 +185,9 @@ pub fn run_with_writer(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, mem
     };
     digest.ok();
     drop(digest);
-    // Every phase from here on depends on the first digest, and the source
-    // is verified against it however they end. A destination of the run's
-    // own keeps both listings.
+    // Everything from here depends on the first digest; the source is
+    // verified against it however the phases end. A destination the run made
+    // keeps both listings.
     let verify = |report: Report, keep: Option<&Destination>| -> Report {
         let mut second_listing = Vec::new();
         let mut digest = super::trace::phase("digest-second", Some(&governor));
@@ -351,9 +348,8 @@ fn converted_probe(from: &Path) {
     }
 }
 
-/// Write one listing into the destination, through its directory's
-/// descriptor, durably. One that cannot be written is left out of the
-/// report's list, not reported as kept.
+/// Write one listing into the destination through its directory descriptor,
+/// durably. One that cannot be written is left out of the report's list.
 fn keep_listing(dest: &Destination, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut f = dest.dir().create_new(std::ffi::OsStr::new(name))?;

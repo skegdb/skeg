@@ -78,7 +78,6 @@ fn a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write() {
         assert!(gate(&dst).is_err(), "{cap}: a refused conversion left an activatable destination");
         assert_eq!(report.source, SourceCheck::Unchanged, "{cap}: {report:?}");
         assert_eq!(files(&src), untouched, "{cap}: the source changed");
-        // Nothing was written: no shard of the destination exists.
         assert!(!dst.join("shard-0").exists(), "{cap}: the destination was opened before it was refused");
     }
 }

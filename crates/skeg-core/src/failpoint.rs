@@ -2,94 +2,77 @@
 
 //! Typed commit-path failpoints.
 //!
-//! The committers turn a batch of appends into one write and one sync. A test
-//! that wants to prove the *failure* half of that contract - that a flush
-//! which could not write, or could not sync, says so instead of answering
-//! `Ok(())` - needs to make exactly one of those two syscalls fail on demand.
-//! Environmental injection (a read-only directory, `chmod 000`, a full disk)
-//! cannot express it: both steps use the same descriptor, and the interesting
-//! case is the one where the write lands and the sync does not.
+//! A committer turns a batch of appends into one write and one sync. To
+//! prove that a flush which could not write, or could not sync, says so, a
+//! test must fail exactly one of the two syscalls. Environment tricks
+//! (read-only directory, `chmod 000`, full disk) cannot: both steps use the
+//! same descriptor, and the interesting case is write lands, sync fails.
 //!
-//! So: a registry, shaped like `skeg-server`'s `failpoint.rs`, with the same
-//! three properties and one difference.
+//! Hence a registry like `skeg-server`'s `failpoint.rs`, with the same three
+//! properties and one difference.
 //!
-//! - **Typed, not string-keyed.** The name is an enum variant, so a renamed
-//!   site stops compiling instead of quietly never firing.
+//! - **Typed.** The name is an enum variant: a renamed site stops compiling
+//!   instead of never firing.
 //! - **Absent from a normal build.** Without `cfg(any(test, feature =
-//!   "failpoints"))` the arming state does not exist and [`hit`] is a `const
-//!   false`, so the commit path carries no branch - and the variant name is
-//!   still type-checked in every build.
+//!   "failpoints"))` there is no arming state and [`hit`] folds to `false`:
+//!   no branch on the commit path, variant name still type-checked.
 //! - **`fired` is recorded and asserted.** An armed point that never fires
-//!   makes its test pass for the wrong reason: the flush succeeds, the
-//!   assertion about the aftermath holds trivially, and nothing says the
-//!   window was entered.
+//!   lets its test pass for the wrong reason.
 //!
-//! The difference is the key. `skeg-server` keys on the vindex name, a string
-//! that nothing but convention keeps unique between two tests in one binary.
-//! Here the key is the FILE the committer is about to write: its
-//! `Arc<PlatformFile>` address, taken with [`file_key`]. Both the site and the
-//! test hold the same `Arc`, so the key is unique by construction, needs no
-//! plumbing through the committer, and cannot be accidentally shared by two
-//! tests. It is meaningless as a name and never printed as one - it exists
-//! only to answer "is this the file the test armed?".
+//! The difference is the key. `skeg-server` keys on the vindex name, unique
+//! between tests only by convention. Here the key is the FILE the committer
+//! is about to write: its `PlatformFile` id ([`file_key`]). Site and test
+//! hold the same file, so the key is unique by construction and needs no
+//! plumbing through the committer. Never printed.
 //!
-//! Keying by file is also what the sites need: a per-file committer owns one
-//! file, and the shared committer's batch touches several, so "fail the write
-//! of THIS file, but not that one" is exactly the aggregation case.
+//! Keying by file also fits the sites: a per-file committer owns one file
+//! and the shared committer's batch touches several, so "fail THIS file's
+//! write, not that one's" is the aggregation case.
 
 use skeg_platform::PlatformFile;
 
-/// A step of a batch commit that a test can make fail.
-///
-/// Always compiled, feature or not, so [`hit`] type-checks the variant name in
-/// every build.
+/// A batch-commit step a test can make fail. Always compiled, so [`hit`]
+/// type-checks the variant in every build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommitFailpoint {
-    /// The `write_vectored_at` that puts a per-file committer's whole batch on
-    /// disk. Nothing is acked yet, so this is a plain failure: every waiter in
-    /// the batch is owed an error and the write offset must not advance.
+    /// The `write_vectored_at` that puts a per-file committer's batch on
+    /// disk. Nothing is acked yet: every waiter is owed an error and the
+    /// write offset must not advance.
     PerFileBatchWrite,
-    /// The `sync_data`/`sync_durable` that makes a per-file committer's batch
-    /// durable. The bytes ARE on disk; what failed is the proof that they
-    /// survive. Waiters are owed an error all the same.
+    /// The `sync_data`/`sync_durable` that makes a per-file batch durable.
+    /// The bytes ARE on disk, unproven to survive. Waiters are still owed an
+    /// error.
     PerFileBatchSync,
     /// One file's combined `write_at` inside the shared (device-global)
-    /// committer. Only that file's waiters are affected - the other files in
-    /// the same batch still commit, which is the case the flush result has to
-    /// aggregate.
+    /// committer. Only that file's waiters are affected; the batch's other
+    /// files still commit, which the flush result must aggregate.
     SharedBatchWrite,
     /// The single device-wide sync that covers every file a shared-committer
     /// batch wrote.
     SharedBatchSync,
 }
 
-/// Points on the reclaim path, keyed by the source segment's FILE, like the
-/// commit points and for the same reason: a segment id is unique within one
-/// store and two tests in one binary both start at the low ids, so an id
-/// would let one test's arming stop the other's reclaim. A store-wide
-/// reclaim walks several segments in one call, and what a test needs is to
-/// stop one of them from finishing while the ones before it finish for
-/// real.
+/// Reclaim-path points, keyed by the source segment's FILE like the commit
+/// points: segment ids are unique only within a store, and two tests both
+/// start at the low ids. A store-wide reclaim walks several segments in one
+/// call; a test needs to stop one while the earlier ones finish for real.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReclaimFailpoint {
-    /// The unlink of one source segment, after its relocations are durable:
-    /// the step whose failure must leave the segment exactly as it was, on
-    /// disk and in the inventory, so a later pass tries it again instead of
-    /// reporting success over a file it never removed.
+    /// The unlink of one source segment, after its relocations are durable.
+    /// On failure the segment must stay as it was, on disk and in the
+    /// inventory, so a later pass retries it.
     SourceUnlink,
     /// The durability call on one destination segment, before the source is
-    /// unlinked: the step whose failure must stop the unlink, because a
-    /// source removed while its relocations are only in the page cache is a
-    /// crash away from losing them.
+    /// unlinked. On failure the unlink must not happen: relocations only in
+    /// the page cache are a crash away from lost.
     DestinationSync,
-    /// The directory fsync that publishes a new segment's name, inside the
-    /// rotation's blocking preparation: the step whose failure must leave the
-    /// active segment exactly as it was, with nothing published.
+    /// The directory fsync publishing a new segment's name, in the
+    /// rotation's blocking preparation. On failure the active segment stays
+    /// as it was, nothing published.
     RotationSync,
-    /// The directory fsync after a source segment is unlinked: the step whose
-    /// failure must leave the segment in the inventory, so a later pass makes
-    /// the removal durable instead of reporting an erasure a power loss can
-    /// undo.
+    /// The directory fsync after a source segment is unlinked. On failure
+    /// the segment stays in the inventory, so a later pass makes the removal
+    /// durable instead of reporting an erasure a power loss can undo.
     SourceRemovalSync,
 }
 
@@ -121,44 +104,32 @@ impl CommitFailpoint {
     }
 }
 
-/// The registry key for `file`: the address of the `PlatformFile` the
-/// committer is about to write.
-///
-/// Stable for as long as the `Arc` lives, which is longer than any batch that
-/// names it, and unique across live files by construction. Only ever compared,
-/// never displayed.
+/// Registry key for `file`: its `PlatformFile` id. Process-unique per
+/// opening, shared by its cloned handles. Compared, never displayed.
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn file_key(file: &PlatformFile) -> u64 {
-    // The file's own id, not the handle's address: an address is reused as
-    // soon as a handle is dropped, and a whole parallel suite then ran against
-    // one test's armed point - "already armed for this file" on a file that
-    // test had never seen.
+    // The file's id, not the handle's address: an address is reused once a
+    // handle drops.
     file.id()
 }
 
-/// Serialises the tests that assert on the process-wide flush-failure counter.
+/// Serialises tests that assert on the process-wide flush-failure counter.
 ///
-/// The counter is one atomic for the whole process, so two tests in the same
-/// binary that both make a flush fail see each other's ticks. Every test that
-/// makes a flush fail holds this first, whether or not it reads the counter -
-/// a test that only injects a failure still moves the number a concurrent
-/// test is measuring.
+/// One atomic for the process: two tests that each fail a flush see each
+/// other's ticks. Every test that fails a flush holds this, whether or not
+/// it reads the counter.
 ///
-/// Async, because a test holds it across the awaits that drive the committer;
-/// a `std::sync::Mutex` there is the deadlock `await_holding_lock` denies.
+/// Async: tests hold it across the awaits driving the committer, where a
+/// `std::sync::Mutex` is the deadlock `await_holding_lock` denies.
 #[cfg(any(test, feature = "failpoints"))]
 pub static FLUSH_FAILURE_COUNTER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The durability model is a process-wide cache, so a test that switches it
-/// changes the code path under every other test running beside it. Tests that
-/// depend on `PerFile` take this for read - they all write the same value, so
-/// they do not conflict with each other - and a test that switches the model
-/// takes it for write.
-///
-/// Without it, `a_barrier_that_could_not_sync_reports_the_failure` fails in a
-/// parallel run with "the sync failpoint never fired": its per-file commit
-/// path was never taken, because a concurrent test had moved the model.
+/// The durability model is a process-wide cache: a test that switches it
+/// changes the code path of every test beside it. Tests depending on
+/// `PerFile` take this for read; a test that switches the model takes it for
+/// write. Without it a concurrent switch moves a test off its per-file
+/// commit path and its failpoint never fires.
 #[cfg(any(test, feature = "failpoints"))]
 pub static DURABILITY_MODEL_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
@@ -176,17 +147,15 @@ mod state {
         fired: bool,
     }
 
-    /// Bits with at least one file armed anywhere in the process.
-    ///
-    /// One relaxed load on a disarmed point; the mutex below is touched only
-    /// once a test has armed that exact point.
+    /// Bits with at least one file armed in the process. A disarmed point
+    /// costs one relaxed load; the mutex is touched only once that point is
+    /// armed.
     static ANY: AtomicU64 = AtomicU64::new(0);
     static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
     fn with<R>(f: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
-        // A poisoned lock here means a test panicked mid-assertion; the state
-        // is a few booleans and recovering it is strictly better than turning
-        // every later test in the binary into a panic about the first one.
+        // Poisoned means a test panicked mid-assertion. The state is a few
+        // booleans: recover it rather than fail every later test.
         let mut g = ENTRIES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -198,15 +167,13 @@ mod state {
         ANY.store(mask, Ordering::Relaxed);
     }
 
-    /// Make `fp` fail for the file `key` names, until it is disarmed. Clears
-    /// its fired flag, so [`fired_at`] answers about this arming.
+    /// Make `fp` fail for the file `key` names until disarmed. Clears its
+    /// fired flag, so [`fired_at`] answers about this arming.
     ///
     /// # Panics
-    ///
-    /// If `fp` is ALREADY armed for `key`. Two live `Arc<PlatformFile>`s never
-    /// share an address, so this can only mean the same test armed twice
-    /// without disarming - and then "did it fire?" is a question about which
-    /// arming.
+    /// `fp` is ALREADY armed for `key`: file ids are unique, so the same
+    /// test armed twice without disarming, and "did it fire?" would be
+    /// ambiguous.
     pub fn arm_at(fp: CommitFailpoint, key: u64) {
         with(|entries| {
             match entries
@@ -272,7 +239,7 @@ mod state {
         })
     }
 
-    /// [`arm_at`] for a reclaim point, keyed by segment id.
+    /// [`arm_at`] for a reclaim point, keyed by the segment's file.
     pub fn arm_reclaim_at(fp: super::ReclaimFailpoint, key: u64) {
         with(|entries| {
             match entries
@@ -314,10 +281,8 @@ mod state {
         })
     }
 
-    /// Stop the reclaim point `fp` failing for `key`. A test disarms before
-    /// it asserts: the key is an `Arc` address, which the allocator is free
-    /// to hand to another file once this one is dropped, and an arming left
-    /// behind would then stop an unrelated reclaim.
+    /// Stop the reclaim point `fp` failing for `key`. Tests disarm before
+    /// they assert, so an arming never outlives its test.
     pub fn disarm_reclaim_at(fp: super::ReclaimFailpoint, key: u64) {
         with(|entries| {
             if let Some(e) = entries
@@ -341,10 +306,8 @@ mod state {
 }
 
 /// A gate a test can close in front of a rotation's blocking preparation.
-///
-/// Parking the preparation is the only way to ask what the store can do WHILE
-/// a segment is being made: a timing threshold answers the same question with
-/// a number that belongs to one machine.
+/// Parking it is the only way to ask what the store can do WHILE a segment
+/// is being made without a machine-specific timing threshold.
 #[cfg(any(test, feature = "failpoints"))]
 pub mod rotation_gate {
     use std::sync::Mutex;
@@ -371,10 +334,9 @@ pub mod rotation_gate {
     }
 }
 
-/// Gates a test can close in front of the file write of one store's
-/// snapshot, after its entries are captured: the only way to put a
-/// compaction between the two without a timing guess. Keyed by the store's
-/// directory and the point, so a test closing one stops no other.
+/// Gates a test can close in front of one store's snapshot file write, after
+/// its entries are captured: puts a compaction between the two with no
+/// timing guess. Keyed by store directory and point.
 #[cfg(any(test, feature = "failpoints"))]
 pub mod snapshot_gate {
     use std::collections::{HashMap, HashSet};
@@ -472,9 +434,8 @@ pub use state::{arm_at, arm_reclaim_at, disarm_at, disarm_reclaim_at, fired_at, 
 
 /// Is the reclaim point `fp` armed for the segment `key` names?
 ///
-/// A value, not a `return`, for the same reason [`hit`] is: the site has a
-/// receipt to leave consistent, so the hit becomes the error the real
-/// syscall would have produced.
+/// A value, not a `return`, as with [`hit`]: the site has a receipt to keep
+/// consistent, so the hit becomes the error the syscall would have returned.
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn reclaim_hit(fp: ReclaimFailpoint, key: u64) -> bool {
@@ -490,13 +451,11 @@ pub const fn reclaim_hit(fp: ReclaimFailpoint, key: u64) -> bool {
     false
 }
 
-/// Is `fp` armed for the file `key` names?
+/// Is `fp` armed for the file `key` names? Records the hit.
 ///
-/// A value, not a `return`: every commit site has waiters to ack and an offset
-/// to leave alone, so the hit has to be turned into the same `io::Error` the
-/// real syscall would have produced, not jumped over.
-///
-/// The enabled form. Records the hit.
+/// A value, not a `return`: a commit site has waiters to ack and an offset
+/// to leave alone, so the hit becomes the `io::Error` the syscall would have
+/// returned.
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 #[inline]
@@ -504,9 +463,8 @@ pub fn hit(fp: CommitFailpoint, key: u64) -> bool {
     state::armed_at(fp, key)
 }
 
-/// The disabled form: still names the variant, so a renamed point fails to
-/// compile instead of quietly never firing, and folds to `false` at the call
-/// site so the commit path carries no branch.
+/// Disabled form: still names the variant (a renamed point fails to compile)
+/// and folds to `false`, so the commit path carries no branch.
 #[cfg(not(any(test, feature = "failpoints")))]
 #[must_use]
 #[inline(always)]
@@ -515,10 +473,8 @@ pub fn hit(fp: CommitFailpoint, key: u64) -> bool {
     false
 }
 
-/// The key of the file a disabled build would have looked up.
-///
-/// Present so the call sites read the same either way; the value is never
-/// used, because [`hit`] ignores it.
+/// Disabled form, so call sites read the same either way. The value is
+/// unused: [`hit`] ignores it.
 #[cfg(not(any(test, feature = "failpoints")))]
 #[must_use]
 #[inline(always)]
@@ -529,20 +485,16 @@ pub fn file_key(file: &PlatformFile) -> u64 {
 
 /// The `io::Error` a fired commit failpoint stands in for.
 ///
-/// One shape for every point, and deliberately `ErrorKind::Other`: a caller
-/// that special-cases `StorageFull` to surface ENOSPC to its own user must not
-/// be reachable from an armed failpoint, or a test could pass down a branch no
-/// injected failure is allowed to take.
+/// Always `ErrorKind::Other`: a caller's `StorageFull` (ENOSPC) branch must
+/// not be reachable from an armed failpoint.
 #[must_use]
 pub(crate) fn injected(what: &'static str) -> std::io::Error {
     std::io::Error::other(format!("commit failpoint: {what}"))
 }
 
-/// Test probe: the store directories whose open reached their data - the
-/// first read of the segments. A check that must precede any data access is
-/// proven by this staying empty for its directory, which an error message
-/// alone cannot prove: an open could read, discard what it found and report
-/// the check's error anyway.
+/// Test probe: store directories whose open reached their data (first read
+/// of the segments). A check that must precede data access is proven by its
+/// directory staying absent here; an error message alone would not prove it.
 #[cfg(any(test, feature = "failpoints"))]
 static DATA_REACHED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 

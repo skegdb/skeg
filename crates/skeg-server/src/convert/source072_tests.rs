@@ -7,8 +7,6 @@ use serde_json::Value;
 use super::*;
 use crate::convert::lock_source;
 
-// ── the fixture with a known history ──────────────────────────────────────
-
 /// The stores written by 0.7.2 and by 0.7.0, with the forms of log and
 /// registry each writes.
 const STORES: [(&str, WalFormat, RegistryFormat); 2] = [
@@ -61,8 +59,8 @@ fn route(store: &str, id: u64) -> usize {
     h["routes"][key].as_u64().unwrap() as usize
 }
 
-/// Gate 1: every record of every log - order, offset, length, kind, id,
-/// vector bits - as the expected content has them (confirmed by 0.7.2).
+/// Every record of every log - order, offset, length, kind, id,
+/// vector bits - as the expected content has them.
 #[test]
 fn the_logs_decode_to_the_expected_records() {
     for (store, wal_format, registry_format) in STORES {
@@ -110,7 +108,7 @@ fn the_logs_decode_to_the_expected_records() {
     }
 }
 
-/// Gate 1: the base rows, by bits, each on the shard of its id.
+/// The base rows, by bits, each on the shard of its id.
 #[test]
 fn the_base_files_decode_to_the_expected_base() {
     for (store, ..) in STORES {
@@ -141,7 +139,7 @@ fn the_base_files_decode_to_the_expected_base() {
     }
 }
 
-/// Gate 2, apart from decoding: the rows the logs leave over the base are
+/// Apart from decoding: the rows the logs leave over the base are
 /// the logical content - live rows by bits, deleted and never-written ones
 /// absent - and the logs alone leave the delta view.
 #[test]
@@ -217,8 +215,6 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, (u64, u32)> {
     }
     out
 }
-
-// ── built by hand ──────────────────────────────────────────────────────────
 
 /// crc32c written here, bit by bit, so the decoder's checksums are not
 /// checked against the crate it uses.
@@ -344,7 +340,7 @@ fn a_damaged_log_is_refused_where_it_is_damaged() {
             delete(1, true),
         ]
     };
-    // A framed log of a version this reader does not know (V3 is 0.8's).
+    // A framed log of a version this reader does not know.
     for head in [&b"SKWL\x04"[..], b"SKWL", b"SKWX\x02", b"\x02rest"] {
         let mut b = head.to_vec();
         b.extend_from_slice(&insert(1, &[1.0, 2.0], false));
@@ -694,8 +690,6 @@ fn a_damaged_registry_keeps_what_it_decoded_and_says_where() {
     assert!(reg(&registry(true, &[(&long[..NAME_MAX], 1)])).1.is_empty());
 }
 
-// ── reading: errors are errors, never short files ──────────────────────────
-
 struct Failing {
     data: Vec<u8>,
     at: usize,
@@ -767,8 +761,6 @@ fn a_read_error_is_returned_as_one_not_as_a_short_file() {
     .unwrap();
     assert_eq!(ok, (0..100).collect::<Vec<u8>>());
 }
-
-// ── the files ──────────────────────────────────────────────────────────────
 
 fn kinds(src: &VectorSource) -> Vec<(PathBuf, DefectKind)> {
     src.defects
@@ -977,8 +969,6 @@ fn a_router_decodes_in_both_versions_and_refuses_damage() {
     }
 }
 
-// ── 0.8: the delta log V3, a current index's layers and their replay ─────
-
 fn v3_insert(id: u64, version: u64, payload_ref: &[u8], vector: &[f32]) -> Vec<u8> {
     let mut b = vec![0u8];
     b.extend_from_slice(&id.to_le_bytes());
@@ -987,7 +977,7 @@ fn v3_insert(id: u64, version: u64, payload_ref: &[u8], vector: &[f32]) -> Vec<u
     for x in vector {
         b.extend_from_slice(&x.to_le_bytes());
     }
-    let crc = crc32c::crc32c(&b);
+    let crc = crc(&b);
     b.extend_from_slice(&crc.to_le_bytes());
     b
 }
@@ -996,7 +986,7 @@ fn v3_delete(id: u64, version: u64) -> Vec<u8> {
     let mut b = vec![1u8];
     b.extend_from_slice(&id.to_le_bytes());
     b.extend_from_slice(&version.to_le_bytes());
-    let crc = crc32c::crc32c(&b);
+    let crc = crc(&b);
     b.extend_from_slice(&crc.to_le_bytes());
     b
 }
@@ -1106,7 +1096,7 @@ fn the_replay_keeps_each_live_rows_last_payload_reference() {
 }
 
 fn intents(body: &str) -> Vec<u8> {
-    format!("SCI1\n{body}crc={:08x}\n", crc32c::crc32c(body.as_bytes())).into_bytes()
+    format!("SCI1\n{body}crc={:08x}\n", crc(body.as_bytes())).into_bytes()
 }
 
 /// `catalog-intents`: `SCI1`, one `op name` line per operation in flight,
@@ -1127,7 +1117,7 @@ fn the_catalogue_intents_decode_only_when_whole() {
         },
         // Well-formed lines under the checksum of other lines: only the
         // checksum tells.
-        format!("SCI1\ncreate docs\ncrc={:08x}\n", crc32c::crc32c(b"create doct\n")).into_bytes(),
+        format!("SCI1\ncreate docs\ncrc={:08x}\n", crc(b"create doct\n")).into_bytes(),
         intents("rename docs\n"),
         intents("create ../x\n"),
         intents("create\n"),
@@ -1136,4 +1126,14 @@ fn the_catalogue_intents_decode_only_when_whole() {
         let e = decode_intents(p, &bad).unwrap_err();
         assert_eq!(e.kind, DefectKind::CatalogueIntent, "{:?}", String::from_utf8_lossy(&bad));
     }
+}
+
+/// A router's size is counted where it cannot wrap: 65,536 centroids of
+/// 65,536 dims are 2^32 of them, past what a `u32` holds.
+#[test]
+fn a_router_s_size_is_counted_past_u32() {
+    use super::router_size;
+    assert_eq!(router_size(2, 3, 24), Some((6, 24 + 6 * 4 + 4)));
+    assert_eq!(router_size(1 << 16, 1 << 16, 40).map(|(n, _)| n), Some(1 << 32));
+    assert_eq!(router_size(u32::MAX, u32::MAX, 40), None, "its length in bytes overflows");
 }

@@ -1,42 +1,37 @@
-//! The destination's vector rows written as the source is replayed, a row at
-//! a time, with the memory each one holds charged before it is allocated and
-//! carried with it to the shard that applies it.
-//!
-//! # Shape
+//! Destination vector rows written as the source is replayed, one row at a
+//! time. Each row's memory is charged before it is allocated and travels
+//! with it to the shard that applies it.
 //!
 //! Per source shard, in order, one at a time:
 //!
-//! 1. its value log is opened for payloads ([`SourceKv`]): the open's whole
-//!    cost charged first, refused before allocating when it does not fit;
-//! 2. each of its indexes is replayed ([`replay_index`]) on a thread of its
-//!    own, the **producer**: for each id the replay decides, a row's charge
-//!    is taken, its vector allocated and read through [`VectorFiles`] - a
-//!    bounded set of open files, however many runs - and handed on through a
-//!    channel of [`IN_FLIGHT`] places; a tombstone is handed on as it is;
-//! 3. the **consumer**, the conversion's own task, takes each in turn: reads
-//!    the row's payload from the source shard (charged before the read),
-//!    adds the payload's share of the write's credit, and sends the write -
-//!    its credit with it - to the destination, at most [`IN_FLIGHT`] at once.
+//! 1. open its value log for payloads ([`SourceKv`]): whole cost charged
+//!    first, refused before allocating if it does not fit;
+//! 2. replay each of its indexes ([`replay_index`]) on its own thread, the
+//!    **producer**: per id the replay decides, take the row's charge,
+//!    allocate and read its vector through [`VectorFiles`] (a bounded set of
+//!    open files), and send it through a channel of [`IN_FLIGHT`] places; a
+//!    tombstone is sent as is;
+//! 3. the **consumer**, the conversion's task, takes each in turn: reads the
+//!    row's payload from the source shard (charged before the read), adds
+//!    the payload's share of the write's credit, and sends the write with
+//!    its credit to the destination, at most [`IN_FLIGHT`] at once.
 //!
-//! What a row holds is charged from before its vector exists until the shard
-//! that applies it is done with it ([`ShardSet::vset_converted`] takes the
-//! credit with the request). A refusal of the budget anywhere is the run's
-//! RESOURCES: [`WriteError::Refused`], never an I/O error.
+//! A row is charged from before its vector exists until the applying shard
+//! is done with it ([`ShardSet::vset_converted`] takes the credit with the
+//! request). A budget refusal anywhere is [`WriteError::Refused`], never an
+//! I/O error.
 //!
-//! # Scope of this first piece
+//! # Scope
 //!
-//! - Indexes whose rows are placed by hash: legacy (written at the version
-//!   the shard gives) and current (at the source's version, tombstones
-//!   included).
-//! - A routed index ([`write_routed`]): its copies joined across shards
-//!   through an external sort, each id's compared byte for byte before its
-//!   one row is written - whichever writer the run uses.
-//! - The caller has already read the source whole and decided it; the
-//!   writer transcribes, and a defect it meets is an error, not a decision.
-//!   The verification that follows still compares the destination with the
-//!   whole read.
-//! - The memory of the whole run is therefore not this path's yet: the
-//!   writer's own share is what it bounds.
+//! - Hash-placed indexes: legacy (written at the version the shard gives)
+//!   and current (at the source's version, tombstones included).
+//! - Routed indexes ([`write_routed`]): copies joined across shards through
+//!   an external sort, each id's compared byte for byte before its one row
+//!   is written, whichever writer the run uses.
+//! - The caller has read the source whole and decided it. The writer
+//!   transcribes: a defect it meets is an error, not a decision. The
+//!   verification that follows compares the destination with the whole read.
+//! - The writer bounds its own memory, not the whole run's.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -112,10 +107,10 @@ pub(crate) struct WriterStats {
     pub payloads: AtomicU64,
     pub payload_bytes: AtomicU64,
     pub vector_bytes: AtomicU64,
-    /// Credit the writer itself owns - rows, payloads and tombstones in
-    /// the producer, the channel or the consumer - now and at most. Kept by
-    /// the charges' own lifetimes ([`Tracked`]): an error or a cancellation
-    /// that drops a charge takes it off here too.
+    /// Credit the writer owns now and at most: rows, payloads and tombstones
+    /// in the producer, channel or consumer. Tracked by the charges'
+    /// lifetimes ([`Tracked`]): a charge dropped by an error or cancellation
+    /// leaves here too.
     pub writer_credit: AtomicU64,
     pub writer_credit_peak: AtomicU64,
     /// Credit handed to the shards with their writes, in total: from then
@@ -157,10 +152,6 @@ impl<'s> Tracked<'s> {
         self.charge.as_mut().expect("held until handed over").absorb(other);
     }
 
-    fn bytes(&self) -> u64 {
-        self.charge.as_ref().map_or(0, Charge::bytes)
-    }
-
     /// The credit, for the shard that takes the write with it.
     fn hand_over(mut self) -> crate::memory::MemoryReservation {
         let charge = self.charge.take().expect("held until handed over");
@@ -193,13 +184,12 @@ enum Payload {
     Held(Vec<u8>),
 }
 
-/// Write the vectors of every index of `plan` whose name is not in `routed`
-/// into `s`, where they have been created. `scratch` is where the replay's
-/// sort spills.
+/// Write into `s` the vectors of every index of `plan` not in `routed`
+/// (already created there). The replay's sort spills under `scratch`.
 ///
 /// # Errors
-/// [`WriteError::Refused`] when the budget or the engine refuses memory;
-/// [`WriteError::Io`] otherwise, the replay's defects included.
+/// [`WriteError::Refused`]: budget or engine refuses memory.
+/// [`WriteError::Io`]: anything else, replay defects included.
 pub(crate) async fn write_vectors(
     s: &ShardSet,
     locks: &SourceLocks,
@@ -345,9 +335,9 @@ async fn consume(
                         Payload::Held(value) => Some(bytes::Bytes::from(value)),
                     };
                     if let Some(value) = &blob {
-                        // The rest of the write's share for a payload: its
-                        // key, record and write-through copy; the value
-                        // itself is the read's charge, carried along.
+                        // Rest of the write's share for a payload: key,
+                        // record and write-through copy. The value is the
+                        // read's charge, carried along.
                         let with = row_write_bytes(name, dim, Some(value.len()));
                         let without = row_write_bytes(name, dim, None);
                         let more = with.zip(without).and_then(|(w, o)| w.checked_sub(o)?.checked_sub(value.len() as u64));
@@ -377,17 +367,17 @@ async fn consume(
     Ok(())
 }
 
-/// The rows of routed index `name`, one per id. Every copy is read on its
-/// own shard, one shard open at a time - its vector's bits and its payload,
-/// absent told from empty - into an external sort by (id, shard); each id's
-/// copies are compared byte for byte with its first before that one is
-/// written. Copies that differ are an error: the verdict told them the same
-/// by their digests, which is no proof.
+/// Rows of routed index `name`, one per id. Each copy is read on its own
+/// shard, one shard open at a time (vector bits and payload, absent distinct
+/// from empty), into an external sort by (id, shard). Each id's copies are
+/// compared byte for byte with the first before it is written. Differing
+/// copies are an error: the verdict matched them by digest, which is no
+/// proof.
 ///
 /// # Errors
-/// [`WriteError::Refused`] when the budget or the engine refuses memory, a
-/// record past what the sort admits among them; [`WriteError::Io`]
-/// otherwise, copies that differ included.
+/// [`WriteError::Refused`]: budget or engine refuses memory, or a record
+/// larger than the sort admits. [`WriteError::Io`]: anything else, differing
+/// copies included.
 pub(crate) async fn write_routed(
     s: &ShardSet,
     locks: &SourceLocks,
@@ -430,9 +420,9 @@ pub(crate) async fn write_routed(
         tokio::task::block_in_place(|| {
             replay_vectors(locks, ix, budget, scratch, super::classify::replay_memory(), &mut defects, |id, replayed| {
                 let Replayed::Live { bits, .. } = replayed else { return Ok(()) };
-                // The record was made for the index's width, read off its
-                // first shard: a shard of another is refused before a copy
-                // could grow it.
+                // The record is sized for the index's width, read off its
+                // first shard: a shard of another width is refused before a
+                // copy could grow it.
                 if !bounds.fits(bits.len(), None) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -497,9 +487,9 @@ pub(crate) async fn write_routed(
     written
 }
 
-/// The bounds of a routed index's copy records: a row's width in bytes, a
-/// record's most - the bits, the payload's mark, the largest payload - and
-/// what the sort admits with the copy's key.
+/// Bounds of a routed index's copy records: row width in bytes, largest
+/// record (bits, payload mark, largest payload), and what the sort admits
+/// with the copy's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RoutedBounds {
     pub width: usize,
@@ -507,9 +497,9 @@ pub(crate) struct RoutedBounds {
     pub sorted: u64,
 }
 
-/// The bounds for an index named in `name_len` bytes, of rows of `dim` and
-/// whose largest payload record is `largest` bytes: `None` when one of them
-/// does not fit, or the name does not fit a copy's key.
+/// Bounds for an index with a `name_len`-byte name, rows of `dim`, largest
+/// payload record `largest` bytes. `None` if any does not fit, or the name
+/// does not fit a copy's key.
 pub(crate) fn routed_bounds(name_len: usize, dim: usize, largest: u64) -> Option<RoutedBounds> {
     u16::try_from(name_len).ok()?;
     let width = dim.checked_mul(4)?;
@@ -523,7 +513,7 @@ impl RoutedBounds {
     /// Whether a copy of `bits` bytes, and its payload of `payload` bytes if
     /// it has one, fits the record: asked before either is copied in.
     pub(crate) fn fits(&self, bits: usize, payload: Option<usize>) -> bool {
-        bits == self.width && payload.is_none_or(|p| p <= self.record - self.width - 1)
+        bits == self.width && payload.is_none_or(|p| p < self.record - self.width)
     }
 }
 

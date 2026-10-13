@@ -1,10 +1,9 @@
-//! What leaves a conversion undecided, held within a fixed charge whatever
-//! the source holds: every occurrence counted by its kind, the first
-//! [`EXAMPLES`] rendered in the order the reading finds them - indexes in
-//! plan order, shards in id order, keys in key order - each at most
-//! [`EXAMPLE_BYTES`]; the rest counted and never formatted.
+//! What leaves a conversion undecided, within a fixed charge: every
+//! occurrence counted by kind, the first [`EXAMPLES`] rendered in reading
+//! order (indexes in plan order, shards by id, keys by key), each at most
+//! [`EXAMPLE_BYTES`]. The rest is counted, never formatted.
 //!
-//! INCOMPLETE follows from any occurrence, never from the examples kept.
+//! INCOMPLETE follows from any occurrence, not from the examples kept.
 
 use std::fmt;
 
@@ -27,10 +26,9 @@ pub(crate) const SUMMARY_LINES: usize = Undecided::ALL.len() + 2;
 /// The most one summary line holds: a kind's name and a count.
 pub(crate) const SUMMARY_LINE_BYTES: usize = 128;
 
-/// What the diagnostics are charged, taken before anything is made and
-/// handed to the report they become: the list's slots for the examples and
-/// the summary, every example's buffer and every summary line's at its
-/// limit.
+/// The diagnostics' charge, taken before anything is made and handed to the
+/// report: list slots for examples and summary, every example buffer and
+/// summary line at its limit.
 pub(crate) const DIAGNOSTICS_BYTES: u64 = ((EXAMPLES + SUMMARY_LINES) * std::mem::size_of::<String>()
     + EXAMPLES * EXAMPLE_BYTES
     + SUMMARY_LINES * SUMMARY_LINE_BYTES) as u64;
@@ -175,6 +173,7 @@ impl fmt::Write for Bounded<'_> {
 
 /// `bytes` into `w`, printable ASCII as itself and every other byte as
 /// `\xNN`: any key or path, whatever it holds.
+#[cfg(test)]
 pub(crate) fn escaped(w: &mut dyn fmt::Write, bytes: &[u8]) -> fmt::Result {
     for b in bytes {
         if b.is_ascii_graphic() || *b == b' ' {
@@ -196,10 +195,10 @@ pub(crate) struct Diagnostics {
 }
 
 impl Diagnostics {
-    /// Charged [`DIAGNOSTICS_BYTES`] on `budget` before anything is made.
+    /// Charges [`DIAGNOSTICS_BYTES`] on `budget` first.
     ///
     /// # Errors
-    /// The budget refusing the charge.
+    /// Budget refusal.
     pub(crate) fn new(budget: &Budget) -> Result<Self, Refusal> {
         let charge = budget.charge("the conversion's diagnostics", DIAGNOSTICS_BYTES)?;
         Ok(Self {
@@ -210,11 +209,11 @@ impl Diagnostics {
         })
     }
 
-    /// One occurrence of `kind`: counted, and rendered by `render` only while
+    /// One occurrence of `kind`: counted; rendered by `render` only while
     /// examples are still kept.
     ///
     /// # Errors
-    /// A count that would pass `u64::MAX`; nothing is changed then.
+    /// The count would pass `u64::MAX`; nothing changes.
     pub(crate) fn record(&mut self, kind: Undecided, render: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result) -> Result<(), Refusal> {
         let overflow = || Refusal::Overflow { what: "a count of undecided records".into() };
         let count = self.counts[kind as usize].checked_add(1).ok_or_else(overflow)?;
@@ -231,14 +230,17 @@ impl Diagnostics {
         self.total == 0
     }
 
+    #[cfg(test)]
     pub(crate) fn total(&self) -> u64 {
         self.total
     }
 
+    #[cfg(test)]
     pub(crate) fn count(&self, kind: Undecided) -> u64 {
         self.counts[kind as usize]
     }
 
+    #[cfg(test)]
     pub(crate) fn examples(&self) -> &[String] {
         &self.examples
     }
@@ -278,9 +280,8 @@ impl Diagnostics {
     }
 }
 
-/// What a run left undecided, reported: the examples, how many more there
-/// are, each kind's count and the total - within the charge the
-/// diagnostics took, freed before it.
+/// What a run left undecided: examples, how many more, per-kind counts and
+/// total. Lives within the diagnostics' charge, freed before it.
 #[derive(Debug)]
 pub(crate) struct Report {
     lines: Vec<String>,
@@ -292,6 +293,7 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    #[cfg(test)]
     pub(crate) fn lines(&self) -> &[String] {
         &self.lines
     }
@@ -300,9 +302,8 @@ impl Report {
         &self.lines[..self.shown]
     }
 
-    /// The examples, each kind's count and the total, out of the report and
-    /// its charge: the outcome a run hands back as it ends, never kept
-    /// inside one.
+    /// Examples, per-kind counts and total, moved out of the report and its
+    /// charge: what a run hands back as it ends.
     pub(crate) fn into_not_decided(self) -> NotDecided {
         let Self { mut lines, shown, counts, total, _charge } = self;
         drop(_charge);
@@ -311,10 +312,12 @@ impl Report {
         NotDecided { examples: lines, kinds, total }
     }
 
+    #[cfg(test)]
     pub(crate) fn total(&self) -> u64 {
         self.total
     }
 
+    #[cfg(test)]
     pub(crate) fn count(&self, kind: Undecided) -> u64 {
         self.counts[kind as usize]
     }

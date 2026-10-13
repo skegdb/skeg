@@ -1,11 +1,10 @@
-//! The lock of one resident index, with the numbers the shard must know
-//! about the index without taking that lock, and the way the shard's
-//! runtime takes that lock without ever blocking on it.
+//! One resident index's lock, the numbers the shard needs about the index
+//! without taking it, and a way for the shard's runtime to take it without
+//! blocking.
 //!
-//! Its own module so that `inner` is reachable from nowhere else: the
-//! mirror is rewritten by the write guard's `Drop`, and the claim that a
-//! mutation site cannot bypass it holds only if no sibling module can
-//! reach the `RwLock` directly .
+//! A module of its own so `inner` is reachable from nowhere else: the write
+//! guard's `Drop` rewrites the mirror, which no mutation site can bypass
+//! only while no sibling module reaches the `RwLock`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -15,38 +14,31 @@ use tokio::sync::Notify;
 
 use super::{VectorBackend, Vindex, now_ms};
 
-/// A backstop on an asynchronous acquisition's wait, not its mechanism.
-/// Every release of this lock notifies, and a waiter registers for the
-/// notification BEFORE it tries, so no release can fall between the two and
-/// leave it asleep. The timeout only bounds the impossible: long enough
-/// that a contended index does not turn into a stream of timers, short
-/// enough that a missed wakeup would cost a second rather than a hang.
+/// Backstop on an async acquisition's wait, not its mechanism. Every release
+/// notifies and a waiter registers BEFORE it tries, so no release is missed.
+/// Long enough that contention is not a stream of timers, short enough that
+/// a missed wakeup costs a second, not a hang.
 const ACQUIRE_BACKSTOP: Duration = Duration::from_secs(1);
 
-/// The lock of one resident index, and what the shard must know about the
-/// index WITHOUT taking it: its resident RAM and live rows (a mirror of the
-/// backend's own numbers), its last access, and whether it can be evicted.
+/// One resident index's lock, and what the shard reads about the index
+/// WITHOUT taking it: a mirror of the backend's memory and row numbers, last
+/// access, and whether it can be evicted.
 ///
-/// The mirror is written by the write guard's `Drop`, before the lock is
-/// released. The backend is reachable only through this lock and every
-/// mutation of it - an insert, a delete, a search's prepare, a flush, a
-/// consolidate, the swap at the end of a maintenance job - holds a write
-/// guard, so the mirror follows every mutation by construction: a new
-/// mutation site cannot forget it. Its granularity is one hold of the
-/// guard: while a guard is held (a search walk, for its whole duration)
-/// the mirror is the value at the previous release: bounded by one
-/// operation, never older, and never absent.
+/// The write guard's `Drop` writes the mirror before releasing. The backend
+/// is reachable only through this lock and every mutation (insert, delete,
+/// search prepare, flush, consolidate, the swap ending a maintenance job)
+/// holds a write guard, so a new mutation site cannot forget the mirror.
+/// Granularity is one guard hold: while a guard is held (a whole search
+/// walk) the mirror is the value at the previous release.
 ///
-/// The two numbers are published together, under a sequence counter, and
-/// read together: a reader never sees the bytes of one release with the
-/// rows of another (two independent stores).
+/// The mirror's values are published together under a sequence counter and
+/// read together: never one release's bytes with another's rows.
 ///
-/// On the shard's runtime the lock is taken with [`read_async`] and
-/// [`write_async`], which try and then wait to be told of a release; the
-/// blocking `read` and `write` are for threads that are nobody's runtime
-/// (the search pool, a blocking task). A search walk holds the write lock
-/// for its whole duration on a pool thread; a blocking acquisition on the
-/// runtime behind it would park every request on the shard.
+/// On the shard's runtime use [`read_async`] and [`write_async`] (try, then
+/// wait for a release). Blocking `read` and `write` are for threads that are
+/// no runtime's (search pool, blocking task). A search walk holds the write
+/// lock for its whole duration on a pool thread: a blocking acquisition on
+/// the runtime behind it would park every request on the shard.
 ///
 /// [`read_async`]: IndexLock::read_async
 /// [`write_async`]: IndexLock::write_async
@@ -55,18 +47,16 @@ pub(super) struct IndexLock {
     /// The scoped index name: the key of the failpoint in the publish, and
     /// what a log line names.
     name: String,
-    /// The mirror, published into a ring of cells: `published` counts the
-    /// publishes and names the live cell (`published % CELLS`), and each
-    /// cell carries the count it was filled for. A reader takes the live
-    /// cell and checks that count before and after: equal means the pair
-    /// is one release's, and the cell was not refilled underneath it.
+    /// The mirror, published into a ring of cells. `published` counts
+    /// publishes and names the live cell (`published % CELLS`); each cell
+    /// carries the count it was filled for. A reader takes the live cell and
+    /// checks that count before and after: equal means one release's values,
+    /// not refilled underneath.
     ///
-    /// A reader therefore never waits for a publisher and never spins for
-    /// one: the live cell is always complete, whatever a publisher in
-    /// flight is doing, and this runs on the shard's runtime where waiting
-    /// for another thread is not allowed. It reads twice only if CELLS
-    /// whole mutations of this index landed while it read four words,
-    /// which is progress of the system and not a stall.
+    /// A reader never waits or spins for a publisher: the live cell is
+    /// always complete, and waiting for another thread is not allowed on the
+    /// shard's runtime. It reads twice only if CELLS whole mutations landed
+    /// while it read one cell.
     mirror: [ResidentCell; CELLS],
     published: AtomicU64,
     /// `now_ms()` of the last access (lookup via `get_or_reopen`). Drives
@@ -75,28 +65,25 @@ pub(super) struct IndexLock {
     /// Posted by every release of this lock, for the asynchronous
     /// acquisitions waiting on it.
     released: Notify,
-    /// How many times an asynchronous acquisition has gone round its loop
-    /// without getting the lock. A waiter woken by the release it was
-    /// waiting for goes round once; a waiter that polls goes round as many
-    /// times as the wait is long. Read by a test, which is what keeps the
-    /// wait from quietly becoming a poll.
+    /// Loop rounds of async acquisitions that did not get the lock. A waiter
+    /// woken by its release goes round once; a poller goes round as long as
+    /// it waits. A test reads it to keep the wait from becoming a poll.
     contended_rounds: AtomicU64,
     /// Disk-backed, so it can be evicted and reopened; a flat index lives
     /// in RAM only. Fixed for the life of the entry.
     pub(super) evictable: bool,
 }
 
-/// Cells in the mirror's ring. A cell is refilled only after this many
-/// further publishes, so a reader of a cell notices a refill long before
-/// the count could come back round to what it read.
+/// Cells in the mirror's ring. A cell is refilled only after this many more
+/// publishes, so a reader sees a refill long before the count could wrap to
+/// what it read.
 const CELLS: usize = 4;
 
-/// One cell of the mirror: a pair, and the publish it was filled for.
+/// One mirror cell: a snapshot and the publish it was filled for.
 #[derive(Default)]
 struct ResidentCell {
-    /// The publish count this cell holds, or `u64::MAX` while it is being
-    /// filled: a reader that sees that value knows the cell is mid-write
-    /// and looks no further at it.
+    /// Publish count this cell holds, or `u64::MAX` while being filled: a
+    /// reader seeing that skips the cell.
     stamp: AtomicU64,
     resident_bytes: AtomicU64,
     bytes_ram: AtomicU64,
@@ -128,8 +115,8 @@ impl ResidentCell {
         self.stamp.store(stamp, Ordering::Release);
     }
 
-    /// The pair this cell holds if it holds the one published as `want`
-    /// and was not refilled while being read; `None` otherwise.
+    /// The snapshot, if this cell holds the one published as `want` and was
+    /// not refilled while read.
     #[allow(clippy::cast_possible_truncation)] // byte and row counts on a 64-bit host
     fn load(&self, want: u64, name: &str) -> Option<ResidentSnapshot> {
         if self.stamp.load(Ordering::Acquire) != want {
@@ -161,7 +148,7 @@ impl ResidentCell {
     }
 }
 
-/// The mirror's two numbers, from one release of the write lock.
+/// The mirror's values, from one release of the write lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ResidentSnapshot {
     pub(super) resident_bytes: usize,
@@ -176,8 +163,8 @@ impl IndexLock {
     pub(super) fn new(name: &str, mut vindex: Vindex) -> Self {
         vindex.settle_memory();
         let evictable = matches!(vindex.backend, VectorBackend::Disk(_));
-        // Read before the move: nobody else can see the lock yet.
         let mirror: [ResidentCell; CELLS] = Default::default();
+        // Filled before `vindex` moves into the lock, while nobody else sees it.
         mirror[0].store(0, vindex.memory_snapshot());
         Self {
             name: name.to_owned(),
@@ -191,15 +178,15 @@ impl IndexLock {
         }
     }
 
-    /// Publish the mirror from the backend's own numbers: fill the next
-    /// cell of the ring, then name it by raising the publish count. Only
-    /// ever called by the write guard's `Drop`, so publishes are serial.
+    /// Publish the mirror from the backend's numbers: fill the next cell,
+    /// then name it by raising the publish count. Called only by the write
+    /// guard's `Drop`, so publishes are serial.
     fn publish(&self, vindex: &Vindex) {
         let stamp = self.published.load(Ordering::Relaxed) + 1;
         self.mirror[stamp as usize % CELLS].store(stamp, vindex.memory_snapshot());
-        // A test parks the publish here, between filling the cell and
-        // naming it, to prove a reader takes the previous complete pair
-        // rather than a half-written one, and takes it without waiting.
+        // A test parks the publish here, between filling and naming the
+        // cell, to prove a reader takes the previous complete snapshot,
+        // without waiting.
         crate::search_gate_blocking_at!(
             crate::failpoint::SearchFailpoint::PublishHoldsHalfTheMirror,
             &self.name
@@ -207,11 +194,10 @@ impl IndexLock {
         self.published.store(stamp, Ordering::Release);
     }
 
-    /// The mirror as of the last completed publish: both numbers from the
-    /// same release, never a mix, and never a wait. A reader that finds
-    /// the cell it chose refilled under it takes the newer one instead:
-    /// that costs another four words read, and needs `CELLS` whole
-    /// mutations of this index to have landed meanwhile.
+    /// The mirror as of the last completed publish: all values from one
+    /// release, never a wait. A reader whose cell was refilled under it
+    /// takes the newer one: one more cell read, and only after `CELLS` whole
+    /// mutations landed meanwhile.
     pub(super) fn snapshot(&self) -> ResidentSnapshot {
         loop {
             let stamp = self.published.load(Ordering::Acquire);
@@ -229,9 +215,8 @@ impl IndexLock {
         }
     }
 
-    /// The write guard, blocking: for a thread that is nobody's runtime.
-    /// Its release publishes the mirror and wakes the asynchronous
-    /// acquisitions.
+    /// Blocking write guard, for a thread that is no runtime's. Its release
+    /// publishes the mirror and wakes async acquisitions.
     pub(super) fn write(&self) -> IndexWriteGuard<'_> {
         IndexWriteGuard {
             guard: Some(self.inner.write()),
@@ -239,12 +224,12 @@ impl IndexLock {
         }
     }
 
-    /// Take the read lock without blocking the calling task's thread, run
-    /// `f` under it, and release it: the guard never outlives the closure,
-    /// so it cannot be held across an `.await` at all. The preferred form;
-    /// [`read_async`](Self::read_async) is for a caller that must hold the
-    /// guard across several statements, and the compiler cannot see into a
-    /// wrapper to tell it apart from a bare `parking_lot` guard.
+    /// Take the read lock without blocking the task's thread, run `f` under
+    /// it, release. The guard never outlives the closure, so it cannot be
+    /// held across an `.await`. Preferred form:
+    /// [`read_async`](Self::read_async) is for callers that must hold the
+    /// guard across statements, and the compiler cannot tell that wrapper
+    /// from a bare `parking_lot` guard.
     pub(super) async fn with_read<R>(&self, f: impl FnOnce(&Vindex) -> R) -> R {
         let guard = self.read_async().await;
         f(&guard)
@@ -257,12 +242,10 @@ impl IndexLock {
         f(&mut guard)
     }
 
-    /// The read guard, without ever blocking the calling task's thread:
-    /// tried, and on failure waited for with the runtime free to run
-    /// everything else on the shard meanwhile. The guard must still not be
-    /// held across an `.await` (`clippy::await_holding_lock`, denied; it
-    /// does not see through this wrapper, which is why
-    /// [`with_read`](Self::with_read) exists).
+    /// The read guard without blocking the task's thread: tried, then waited
+    /// for with the runtime free. Must still not be held across an `.await`:
+    /// `clippy::await_holding_lock` (denied) does not see through this
+    /// wrapper, which is why [`with_read`](Self::with_read) exists.
     pub(super) async fn read_async(&self) -> IndexReadGuard<'_> {
         let guard = self.acquire(|| self.inner.try_read()).await;
         IndexReadGuard {
@@ -280,10 +263,7 @@ impl IndexLock {
         }
     }
 
-    /// Try `attempt` until it succeeds, waiting to be told of a release in
-    /// between. The waiter is REGISTERED before each attempt, so a release
-    /// landing between the attempt and the wait wakes it instead of being
-    /// missed; the backstop covers nothing that is meant to happen.
+    /// Retry `attempt` until it succeeds, waiting for a release in between.
     async fn acquire<T>(&self, attempt: impl Fn() -> Option<T>) -> T {
         loop {
             let waiting = self.released.notified();
@@ -299,9 +279,9 @@ impl IndexLock {
         }
     }
 
-    /// Whether any operation holds the lock. A reader also keeps the entry in
-    /// use and makes an eviction refuse it, even though it cannot change the
-    /// mirrored values.
+    /// Whether any operation holds the lock. A reader counts too: it keeps
+    /// the entry in use and blocks eviction, though it cannot change the
+    /// mirror.
     pub(super) fn is_busy(&self) -> bool {
         self.inner.is_locked()
     }
@@ -324,9 +304,8 @@ impl IndexLock {
     }
 }
 
-/// A write guard on an [`IndexLock`]: the index, mutably, and on release
-/// the mirror published from what the mutation left, then the waiters
-/// woken.
+/// Write guard on an [`IndexLock`]: the index, mutably. On release: publish
+/// the mirror, then wake the waiters.
 pub(super) struct IndexWriteGuard<'a> {
     /// `Some` until `Drop`, which releases it by hand so the waiters can
     /// be woken after the release, not before.
@@ -347,9 +326,9 @@ impl std::ops::DerefMut for IndexWriteGuard<'_> {
     }
 }
 
-/// A read guard on an [`IndexLock`]: the index, and on release the waiters
-/// woken. Every release of the lock notifies, whichever guard it was, or a
-/// task waiting for the lock would sleep through the release it wanted.
+/// Read guard on an [`IndexLock`]. On release the waiters are woken: every
+/// release notifies, whichever guard, or a waiting task would sleep through
+/// it.
 pub(super) struct IndexReadGuard<'a> {
     guard: Option<parking_lot::RwLockReadGuard<'a, Vindex>>,
     lock: &'a IndexLock,
@@ -371,10 +350,10 @@ impl Drop for IndexReadGuard<'_> {
 
 impl Drop for IndexWriteGuard<'_> {
     fn drop(&mut self) {
-        // Settle the memory promise and publish while the lock is still
-        // held, release, then wake: a waiter woken before the release would
-        // try, fail, and wait once more. `notify_waiters`, not `notify_one`: every waiter gets its
-        // own try, and a reader waking does not preclude a writer.
+        // Settle the memory promise and publish while still locked, release,
+        // then wake: a waiter woken before the release would try, fail and
+        // wait again. `notify_waiters`, not `notify_one`: every waiter gets a
+        // try, and a reader waking does not preclude a writer.
         if let Some(mut guard) = self.guard.take() {
             guard.settle_memory();
             self.lock.publish(&guard);

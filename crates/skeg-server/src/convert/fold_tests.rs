@@ -8,20 +8,7 @@ use std::path::Path;
 
 use super::*;
 use crate::convert::source072::{Base, Wal, WalFormat, WalOp, WalRecord, replay, replay_versioned};
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
+use crate::convert::test_store::Rng;
 
 struct History {
     base: Base,
@@ -100,7 +87,7 @@ fn facts(h: &History) -> BTreeMap<u64, Vec<Fact>> {
     }
     // As the sort hands them out: by key bytes; and through the sort's
     // encoding.
-    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    ordered.sort_by_key(|a| a.0);
     let mut by_id: BTreeMap<u64, Vec<Fact>> = BTreeMap::new();
     for (k, f) in ordered {
         let back = decode(&encode(&f)).expect("a fact reads back");
@@ -151,7 +138,6 @@ fn the_versioned_fold_decides_every_id_as_the_replay_does() {
         }
         agreed += 1;
     }
-    // Both kinds of history were exercised.
     assert!(agreed > 500 && refused > 100, "agreed {agreed}, refused {refused}");
 }
 
@@ -171,14 +157,14 @@ fn the_legacy_fold_keeps_what_the_replay_keeps() {
 
 #[test]
 fn a_sort_key_orders_as_id_then_replay_order() {
-    let mut keys = vec![
+    let mut keys = [
         (key(2, order(0, 9).unwrap()), (2, 0, 9)),
         (key(1, order(LOG_RANK, 0).unwrap()), (1, LOG_RANK, 0)),
         (key(1, order(0, 300).unwrap()), (1, 0, 300)),
         (key(1, order(2, 0).unwrap()), (1, 2, 0)),
         (key(u64::MAX, order(1, 1).unwrap()), (u64::MAX, 1, 1)),
     ];
-    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    keys.sort_by_key(|a| a.0);
     let got: Vec<_> = keys.iter().map(|k| k.1).collect();
     assert_eq!(got, vec![(1, 0, 300), (1, 2, 0), (1, LOG_RANK, 0), (2, 0, 9), (u64::MAX, 1, 1)]);
 }

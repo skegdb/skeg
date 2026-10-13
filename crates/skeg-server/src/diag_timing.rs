@@ -1,24 +1,22 @@
-//! Where a search's time goes, per request and per shard: the coordinator's
-//! send and collection, the shard task, the walk's wait for the index lock
-//! and the walk itself, the merge.
+//! Where a search's time goes, per request and per shard: coordinator send
+//! and collection, shard task, the walk's wait for the index lock, the walk,
+//! the merge.
 //!
-//! Built only with the `diag-timing` feature. Without it every type here is
-//! empty, every function does nothing, `now` is 0, and the requests carry no
-//! tag. With it, each request leaves one merge record, and one coordinator,
-//! task and walk record per shard it asked - never one per candidate - in a
-//! bounded buffer: once full, records are dropped and counted, not grown
-//! into. Nothing is formatted or written on the query path: the buffer is
-//! written out once, at shutdown, when `SKEG_DIAG_TIMINGS_OUT` names a file.
-//! A crash or a SIGKILL writes nothing.
+//! Built only with the `diag-timing` feature. Without it every type is
+//! empty, every function a no-op, `now` is 0 and requests carry no tag. With
+//! it each request leaves one merge record plus one coordinator, task and
+//! walk record per shard asked (never one per candidate) in a bounded
+//! buffer: once full, records are dropped and counted. Nothing is formatted
+//! or written on the query path: the buffer is written once, at shutdown,
+//! when `SKEG_DIAG_TIMINGS_OUT` names a file. A crash or SIGKILL writes
+//! nothing.
 //!
-//! Every search and every shard task ends with an outcome, including an
-//! error, a deadline, a closed channel and a future dropped before it
-//! finished; a trace still open when the buffer is written out is counted as
-//! such, not read as a search in progress.
+//! Every search and shard task ends with an outcome, including error,
+//! deadline, closed channel and dropped future. A trace still open at
+//! write-out is counted as open.
 //!
-//! Timestamps are nanoseconds since the first stamp of the process, on one
-//! monotonic clock, so stamps of different threads compare. 0 is "not
-//! reached".
+//! Timestamps: nanoseconds since the process's first stamp, one monotonic
+//! clock, comparable across threads. 0 means "not reached".
 
 /// `(request, shard)`: which search, on which shard.
 pub type Tag = (u64, u32);
@@ -95,9 +93,8 @@ pub struct Counts {
     pub capacity: usize,
 }
 
-/// The buffer's capacity from `SKEG_DIAG_TIMINGS_RECORDS`.
-/// The buffer is allocated at that size on its first record, so a long run
-/// does not reallocate it under its lock.
+/// Buffer capacity from `SKEG_DIAG_TIMINGS_RECORDS`. Allocated at that size
+/// on the first record, so a long run never reallocates under the lock.
 pub fn capacity_from(var: Option<&str>) -> usize {
     var.and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(CAPACITY)
 }
@@ -154,9 +151,8 @@ mod on {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     static OPEN: AtomicU64 = AtomicU64::new(0);
     static CONTENDED: AtomicU64 = AtomicU64::new(0);
-    // One mutex for the process, a few pushes per request and
-    // shard, contention counted; per-thread buffers if the overhead run
-    // shows it.
+    // One process-wide mutex, a few pushes per request and shard, contention
+    // counted.
     static BUF: Mutex<(Vec<Record>, u64)> = Mutex::new((Vec::new(), 0));
     static LIMIT: OnceLock<usize> = OnceLock::new();
 
@@ -536,10 +532,10 @@ pub fn job_kind(label: &str) -> &'static str {
     }
 }
 
-/// Write what was recorded to the file `SKEG_DIAG_TIMINGS_OUT` names, if
-/// it names one; a build without the feature writes nothing. Called once
-/// the connections and the shards have stopped, so every trace has ended
-/// and `open` above zero names a task that outlived its shard.
+/// Write the records to the file `SKEG_DIAG_TIMINGS_OUT` names, if any; a
+/// build without the feature writes nothing. Called after connections and
+/// shards have stopped, so every trace has ended: `open` above zero names a
+/// task that outlived its shard.
 pub fn dump_from_env() -> std::io::Result<()> {
     if !cfg!(feature = "diag-timing") {
         return Ok(());

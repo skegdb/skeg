@@ -100,13 +100,12 @@ fn the_legacy_index_0_8_rewrote_is_named_hybrid() {
     );
 }
 
-/// The decisive gate on M-ab: the current index carried as the incarnation it
-/// is - its generation, each row at its version, the tombstones the source
-/// still held at theirs - read back by the independent reader; then, once
-/// active, a write to a live id and to a deleted one lands strictly above
-/// what the source represented. An id whose tombstone the source engine had
-/// already dropped (5, deleted before a fold) starts again at 1: the source
-/// no longer held that version, and nothing can carry it.
+/// M-ab's current index carried as the same incarnation (generation, each
+/// row at its version, the source's tombstones at theirs), read back by the
+/// independent reader. Once active, a write to a live id and to a deleted
+/// one lands strictly above what the source held. An id whose tombstone the
+/// source had already dropped (5, deleted before a fold) restarts at 1: the
+/// source no longer held that version.
 #[test]
 fn a_current_index_is_carried_with_its_generation_versions_and_tombstones() {
     let _one_destination = crate::convert::DESTINATIONS.blocking_lock();

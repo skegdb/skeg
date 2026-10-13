@@ -1,6 +1,5 @@
-//! A conversion's phases, measured at their edges and nowhere else: when
-//! `SKEG_CONVERT_TRACE` is set, each phase leaves one line on stderr as it
-//! ends,
+//! Conversion phases, measured at their edges only. With
+//! `SKEG_CONVERT_TRACE` set, each phase writes one stderr line as it ends:
 //!
 //! ```text
 //! convert-phase name=<phase> start_ms=<unix ms> end_ms=<unix ms> ms=<took>
@@ -8,16 +7,15 @@
 //!     outcome=<ok|error|refused> [<counter>=<value> ...]
 //! ```
 //!
-//! and a refusal of the budget leaves one `convert-refused` line with its
-//! numbers. Wall-clock milliseconds, so a sampler outside the process (RSS,
-//! footprint, a cgroup's memory) can put its samples in the phase they fell
-//! in instead of guessing phases from the samples. Counters are totals a
-//! phase adds up as it goes - rows, bytes, jobs - never a record per row.
+//! A budget refusal writes one `convert-refused` line with its numbers.
+//! Times are wall-clock milliseconds, so an outside sampler (RSS, footprint,
+//! cgroup memory) can place its samples in a phase. Counters are per-phase
+//! totals (rows, bytes, jobs), never a record per row.
 //!
-//! Phases nest: the peak of an inner phase is its own window, and the outer
-//! one reports the most held across all of it. Under `cargo test` a line also
-//! carries `heap_peak=`, the most the process's heap grew past what was live
-//! when the phase began, in the same nested windows.
+//! Phases nest: an inner phase's peak is its own window; the outer reports
+//! the most held across all of it. Under `cargo test` a line also carries
+//! `heap_peak=`: how far the process heap grew past what was live at phase
+//! start, in the same nested windows.
 
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -63,10 +61,8 @@ fn traced(name: &str) -> bool {
 /// Open a phase, with the run's authority when it has one.
 pub(crate) fn phase<'a>(name: &'static str, governor: Option<&'a MemoryGovernor>) -> Phase<'a> {
     let outer_peak = governor.map_or(0, MemoryGovernor::peak_reserved_bytes);
-    if on() {
-        if let Some(g) = governor {
-            g.reset_peak();
-        }
+    if on() && let Some(g) = governor {
+        g.reset_peak();
     }
     #[cfg(test)]
     let heap = {

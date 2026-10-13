@@ -7,12 +7,10 @@ const KIB: u64 = 1 << 10;
 const MAX: u64 = 256;
 
 fn records(n: usize, seed: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut x = seed;
+    let mut rng = crate::convert::test_store::Rng(seed);
     (0..n)
         .map(|i| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
+            let x = rng.next();
             let key = (x % 5_000).to_be_bytes().to_vec();
             let value = vec![(i % 251) as u8; (x % 200) as usize];
             (key, value)
@@ -70,7 +68,7 @@ fn sorts_by_key_and_keeps_push_order_among_equal_keys() {
 
 #[test]
 fn what_it_holds_stays_within_its_charge_whatever_the_corpus() {
-    // S2: one charge, ten and a hundred times the records - and with them
+    // One charge, ten and a hundred times the records - and with them
     // the runs: nothing it holds may grow with them.
     for n in [1_000usize, 10_000, 100_000] {
         let b = Budget::new(1 << 30).unwrap();
@@ -128,7 +126,7 @@ fn its_charge_comes_from_the_run_budget() {
 
 #[test]
 fn two_sorters_in_one_directory_never_touch_each_others_runs() {
-    // S1: interleaved, both spilling; one dropped half way.
+    // Interleaved, both spilling; one dropped half way.
     let b = Budget::new(1 << 30).unwrap();
     let dir = tempfile::TempDir::new().unwrap();
     let mut first = Sorter::new(&b, dir.path(), 8 * KIB, MAX).unwrap();
@@ -222,7 +220,7 @@ fn a_damaged_run_is_an_error_not_a_shorter_stream() {
 
 #[test]
 fn a_run_naming_lengths_past_what_the_sorter_admits_is_refused_before_allocating() {
-    // S3: lengths up to u32 from a file must not size an allocation.
+    // Lengths up to u32 from a file must not size an allocation.
     for (klen, vlen) in [(0u32, (MAX + 1) as u32), (MAX as u32, 1), (u32::MAX, u32::MAX), (0, u32::MAX)] {
         let b = Budget::new(1 << 30).unwrap();
         let dir = tempfile::TempDir::new().unwrap();
@@ -269,7 +267,7 @@ fn a_run_naming_lengths_past_what_the_sorter_admits_is_refused_before_allocating
 
 #[test]
 fn a_lent_record_is_inside_the_charge_until_the_next_one() {
-    // S4: what the merge hands out is its own output slot, in its charge;
+    // What the merge hands out is its own output slot, in its charge;
     // the borrow ends before the merge can, so nothing outlives the credit.
     let b = Budget::new(1 << 30).unwrap();
     let dir = tempfile::TempDir::new().unwrap();
@@ -400,7 +398,7 @@ fn compile_with_spill(body: &str) -> (bool, String) {
 
 #[test]
 fn a_lent_record_cannot_outlive_its_merge() {
-    // S4, kept by the type: a record used after its merge (and the charge
+    // Kept by the type: a record used after its merge (and the charge
     // it is in) is gone does not compile; used before, it does.
     let head = "let mut s = spill::Sorter::new(budget, dir, 1 << 20, 64).unwrap();\n\
                 s.push(b\"k\", b\"v\").unwrap();\n\
@@ -413,7 +411,7 @@ fn a_lent_record_cannot_outlive_its_merge() {
     assert!(twin, "the record used within its merge did not compile:\n{said}");
 }
 
-/// S1: the directory a sorter would take already there - another's, with
+/// The directory a sorter would take already there - another's, with
 /// something in it: the sorter takes another, and what was there is left
 /// as it was once the sorter is gone.
 #[test]
@@ -443,7 +441,7 @@ fn a_scratch_directory_already_there_is_never_taken() {
     assert_eq!(files_under(dir.path()), theirs.len(), "scratch left behind, or another's taken away");
 }
 
-/// S2: a charge that holds the merge of one run and not two is refused when
+/// A charge that holds the merge of one run and not two is refused when
 /// the sorter is made - at the exact boundary, and nothing charged.
 #[test]
 fn a_charge_for_a_single_run_is_refused_at_its_boundary() {
@@ -458,7 +456,7 @@ fn a_charge_for_a_single_run_is_refused_at_its_boundary() {
     assert!(Sorter::new(&b, dir.path(), two, max).is_ok());
 }
 
-/// MI1: corpora from none to many - in memory, one run, many runs and
+/// Corpora from none to many - in memory, one run, many runs and
 /// compactions - merged exactly: sorted by key, equal keys in push order,
 /// nothing lost, nothing twice.
 #[test]
@@ -480,7 +478,7 @@ fn every_corpus_merges_exactly_whatever_its_size() {
     }
 }
 
-/// MI1: a run cut short at every byte - between records, inside one, inside
+/// A run cut short at every byte - between records, inside one, inside
 /// its lengths, before its end tag: the merge fails at some point, never
 /// completes as if the data ended there.
 #[test]
@@ -527,7 +525,7 @@ fn a_run_cut_at_any_byte_is_never_a_complete_merge() {
     }
 }
 
-/// S2/S4 where the fixed part of the charge cannot hide them: records of
+/// Where the fixed part of the charge cannot hide them: records of
 /// 4 KiB and tens of runs read at once - every reader's slots and the lent
 /// record each past what the fixed part leaves over. At every record lent,
 /// what the merge holds is inside what it is charged.

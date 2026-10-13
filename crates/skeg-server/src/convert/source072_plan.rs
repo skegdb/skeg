@@ -1,11 +1,11 @@
-//! The source's vector indexes as [`read_vectors`] finds them, without
-//! reading a segment or a log: registries, directories, slots, runs and the
-//! catalogue - the plan. Each index is then replayed on its own through the
-//! external sort ([`replay_index`]), and a live row's vector read by its
-//! position ([`read_vector`]).
+//! The plan: the source's vector indexes as [`read_vectors`] finds them
+//! (registries, directories, slots, runs, catalogue) without reading a
+//! segment or a log. Each index is then replayed through the external sort
+//! ([`replay_index`]) and a live row's vector read by position
+//! ([`VectorFiles`]).
 //!
-//! Every check [`read_vectors`] and [`read_index`] make is made, in their
-//! order; those on a segment's or a log's content as each is streamed.
+//! Makes every check [`read_vectors`] and [`read_index`] make, in their
+//! order; content checks happen as each segment or log is streamed.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -52,9 +52,9 @@ impl Held {
         self.0.resize(want).expect("a shrink is never refused");
     }
 
-    /// A defect kept: what its strings hold - their capacity, which a
-    /// `format!` may make larger than their text - and its slot, the vector
-    /// it is in growing to twice its length at most.
+    /// Keep a defect, charged: its strings' capacity (a `format!` may
+    /// allocate past the text) and its slot (the vector grows to at most
+    /// twice its length).
     fn defect(&mut self, defects: &mut Vec<Defect>, d: Defect) -> Result<(), StreamError> {
         self.grow(2 * std::mem::size_of::<Defect>() + d.file.capacity() + d.detail.capacity())?;
         defects.push(d);
@@ -69,9 +69,9 @@ const LISTED: usize = 2 * std::mem::size_of::<(u64, OsString)>() + 64;
 /// What a decoded registry keeps per entry, besides its name, the vector it
 /// is in growing to twice its length at most.
 const ENTRY_KEPT: usize = 2 * std::mem::size_of::<RegistryEntry>();
-/// An upper bound of what decoding a registry of `n` bytes allocates: every
-/// entry takes at least seven of them, and keeps its entry, its name and the
-/// decoder's set of names.
+/// Upper bound on what decoding a registry of `n` bytes allocates: an entry
+/// takes at least seven bytes and keeps itself, its name and the decoder's
+/// name set.
 fn decode_cost(n: usize) -> usize {
     (n / 7 + 1) * (ENTRY_KEPT + 2 * std::mem::size_of::<String>() + 64) + 2 * n
 }
@@ -114,9 +114,9 @@ pub(crate) struct IndexPlan {
 }
 
 impl IndexPlan {
-    /// What it keeps besides its runs, which are charged as they are made:
-    /// itself twice (the vector of plans grows to twice its length at
-    /// most), and what its name and paths hold.
+    /// What it keeps besides its runs (charged as made): itself twice (the
+    /// plan vector grows to at most twice its length), plus its name and
+    /// paths.
     fn kept(&self) -> usize {
         2 * std::mem::size_of::<Self>() + self.name.capacity() + self.dir.capacity() + self.base.capacity()
     }
@@ -131,11 +131,11 @@ pub(crate) struct VectorPlan {
     held: Option<Charge>,
 }
 
-/// The plan of every vector index of the source held by `locks`, held on
-/// `budget` as long as it lives.
+/// Plan every vector index of the source held by `locks`, charged on
+/// `budget` while it lives.
 ///
 /// # Errors
-/// An I/O error; a control file past its limit, or the plan past the budget.
+/// I/O, a control file past its limit, or the plan past the budget.
 pub(crate) fn plan_vectors(locks: &SourceLocks, budget: &Budget) -> Result<VectorPlan, StreamError> {
     let mut held = Held(budget.charge("the source's plan", PLAN_WORK).map_err(StreamError::Refused)?);
     let mut out = VectorPlan::default();
@@ -415,14 +415,13 @@ pub(crate) struct ReplayMemory {
 /// The largest fact the sort holds: its key and its longest encoding.
 const FACT_MAX: u64 = 16 + 26;
 
-/// One index replayed: its segments and log streamed into the external sort
-/// under `scratch`, each id's facts folded, every id with something to say
-/// handed to `decided` in id order. Defects of the content are pushed as
-/// [`read_index`] and the replays would report them; an index with any is
-/// not handed out past the first.
+/// Replay one index: segments and log streamed into the external sort under
+/// `scratch`, each id's facts folded, every id with an outcome handed to
+/// `decided` in id order. Content defects are pushed as [`read_index`] and
+/// the replays report them; after the first, nothing more is handed out.
 ///
 /// # Errors
-/// An I/O error; the budget refusing a buffer; whatever `decided` returns.
+/// I/O, a budget refusal, or whatever `decided` returns.
 pub(crate) fn replay_index(
     locks: &SourceLocks,
     plan: &IndexPlan,
@@ -553,13 +552,13 @@ pub(crate) fn replay_index(
     Ok(())
 }
 
-/// The vector at `at`, as stored, into `out` - a row's bytes, `dim * 4`: a
-/// segment row from its `vectors.bin`, a log insert from its record. Opens
-/// what it reads and closes it again; a writer reading row after row keeps
-/// a [`VectorFiles`] instead.
+/// Read the stored vector at `at` into `out` (`dim * 4` bytes): a segment
+/// row from `vectors.bin`, a log insert from its record. Opens and closes
+/// what it reads; for row after row use [`VectorFiles`].
 ///
 /// # Errors
-/// An I/O error; a file shorter than the position the replay found.
+/// I/O, or a file shorter than the position the replay found.
+#[cfg(test)]
 pub(crate) fn read_vector(locks: &SourceLocks, plan: &IndexPlan, at: Location, out: &mut [u8]) -> io::Result<()> {
     VectorFiles::new(locks, plan).read(at, out)
 }
@@ -574,10 +573,9 @@ enum Source {
 /// Most files a [`VectorFiles`] keeps open, whatever the runs.
 pub(crate) const OPEN_FILES: usize = 8;
 
-/// The files one index's vectors are read from, kept open between reads: at
-/// most [`OPEN_FILES`], the one used longest ago closed to open another. An
-/// index of thousands of runs holds as many descriptors as one of none.
-/// The files close with it, on any exit.
+/// Files one index's vectors are read from, kept open between reads: at
+/// most [`OPEN_FILES`], least recently used closed first. Descriptor count
+/// does not grow with runs. All close on drop.
 pub(crate) struct VectorFiles<'a> {
     locks: &'a SourceLocks,
     plan: &'a IndexPlan,
@@ -590,7 +588,6 @@ impl<'a> VectorFiles<'a> {
         Self { locks, plan, open: Vec::with_capacity(OPEN_FILES) }
     }
 
-    /// Descriptors held now.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.open.len()
@@ -621,10 +618,10 @@ impl<'a> VectorFiles<'a> {
         Ok(&self.open.last().expect("just placed").1)
     }
 
-    /// As [`read_vector`].
+    /// Read the stored vector at `at` into `out` (`dim * 4` bytes).
     ///
     /// # Errors
-    /// As [`read_vector`].
+    /// I/O, or a file shorter than the position the replay found.
     pub(crate) fn read(&mut self, at: Location, out: &mut [u8]) -> io::Result<()> {
         // The row of the format, never the buffer's: a buffer of another
         // length would read across rows.

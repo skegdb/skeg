@@ -1,19 +1,17 @@
-//! Where a conversion writes: a new directory that is never, at any moment,
-//! something a server would take for a store.
+//! Where a conversion writes: a new directory that a server never takes for
+//! a store.
 //!
-//! It is born under a hidden name beside its final place, on the same
-//! filesystem, and holds `CONVERTING` - written and made durable, file and
-//! directory - before anything else. Only then is it renamed to its final
-//! name, by a rename that replaces nothing (a destination that appeared
-//! meanwhile makes it fail), and the parent is made durable. So the final
-//! path holds either nothing or a directory marked `CONVERTING`, which every
-//! open refuses (`conversion_marker::gate`): never an empty directory a
-//! server would start a new store in.
+//! Created under a hidden name beside its final place (same filesystem),
+//! with `CONVERTING` written and made durable (file and directory) before
+//! anything else. Then renamed to its final name without replacing anything
+//! (a destination that appeared meanwhile fails the rename), and the parent
+//! synced. The final path therefore holds nothing, or a directory marked
+//! `CONVERTING` that every open refuses (`conversion_marker::gate`); never
+//! an empty directory a server would start a store in.
 //!
-//! Its bounds are checked on the filesystem, not on the spelling of paths:
-//! the destination's parent and every directory above it, reached through
-//! `..` from descriptors, must not be the source's root - so it is not
-//! inside the source however either is named.
+//! Bounds are checked on the filesystem, not on path spelling: the
+//! destination's parent and every directory above it, reached through `..`
+//! from descriptors, must not be the source's root.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -32,9 +30,8 @@ pub struct Destination {
 }
 
 impl Destination {
-    /// The destination as it was named: for messages only. What is written
-    /// goes through [`Destination::dir`]; the name, reopened, could by then
-    /// lead somewhere else.
+    /// The destination as named: for messages only. Writes go through
+    /// [`Destination::dir`]; the name could lead elsewhere if reopened.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.named
@@ -94,9 +91,8 @@ fn event(dst: &Path, e: DestEvent) {
 #[cfg(test)]
 pub(crate) static FAIL_SYNC: parking_lot::Mutex<Vec<(PathBuf, DestEvent)>> = parking_lot::Mutex::new(Vec::new());
 
-/// Make `step` durable with `sync`. In tests the step can be made to fail,
-/// to show that a failed sync fails the creation; that the sync is made, on
-/// the resource it names, the tests read from `skeg_platform::sync_log`.
+/// Make `step` durable with `sync`. Tests can fail a step, and read which
+/// resource each sync hit from `skeg_platform::sync_log`.
 fn durable(dst: &Path, step: DestStep, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     #[cfg(test)]
     {
@@ -141,9 +137,9 @@ pub enum Reached {
     /// Nothing of it is left: no hidden directory, nothing at the final path.
     Nothing,
     /// Nothing at the final path, but the hidden directory could not be
-    /// removed and is left behind here - `marked` only when this run knows
-    /// it left `CONVERTING` in it: a server would take an unmarked empty
-    /// directory for a new store.
+    /// removed and stays. `marked` only when this run knows it left
+    /// `CONVERTING` in it: a server would take an unmarked empty directory
+    /// for a new store.
     HiddenLeft { path: PathBuf, marked: bool },
     /// Its own rename put it at the final path, marked `CONVERTING`, and the
     /// publication was not made durable: it is there, and no open takes it.
@@ -204,23 +200,20 @@ fn refused(dst: &Path, why: impl std::fmt::Display) -> io::Error {
 /// Create the destination `dst` for converting `source`.
 ///
 /// # Errors
-///
-/// A path without a plain final name or a parent, a parent that cannot be
-/// opened, a destination inside the source, one that exists (now, or by the
-/// time it is published), or any error creating, writing or syncing - each
-/// with how far the creation got.
+/// No plain final name or parent, parent cannot be opened, inside the
+/// source, already exists (now or at publish), or an error creating, writing
+/// or syncing. Each says how far the creation got.
 pub fn create_destination(source: &SourceLocks, dst: &Path) -> Result<Destination, DestinationError> {
     let (parent, parent_path, name, temp) = prepare(source, dst).map_err(nothing)?;
     publish(dst, &parent, parent_path, name, &temp)
 }
 
-/// Whether `dst` can be the destination for converting `source`: a plain final
-/// name, a parent that opens, not inside the source, not already there.
-/// Makes nothing - so the command can ask before it reads the source.
+/// Whether `dst` can be the destination for `source`: plain final name,
+/// parent opens, not inside the source, not already there. Creates nothing,
+/// so the command can ask before reading the source.
 ///
 /// # Errors
-///
-/// Why `dst` cannot be the destination.
+/// Why it cannot.
 pub fn check_destination(source: &SourceLocks, dst: &Path) -> io::Result<()> {
     checked(source, dst).map(|_| ())
 }
@@ -299,10 +292,10 @@ fn publish(
     let dir = match made {
         Ok(dir) => dir,
         Err(e) => {
-            // Nothing was published: the hidden directory goes, and whatever
-            // is at the final name - if something appeared - is not touched.
-            // A hidden directory that will not go is reported, not left
-            // silently, with whether it is marked as far as this run knows.
+            // Nothing published: remove the hidden directory; whatever
+            // appeared at the final name is not touched. A hidden directory
+            // that will not go is reported, with whether this run knows it
+            // is marked.
             let left = match parent.subdir(temp) {
                 Ok(d) => match d.remove_file(OsStr::new(CONVERTING)) {
                     Err(m) if m.kind() != io::ErrorKind::NotFound => Some((m, wrote_marker)),
