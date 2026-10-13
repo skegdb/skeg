@@ -109,10 +109,7 @@ impl ShardSet {
             let req = self.admit(make_req())?;
             let (tx, rx) = oneshot::channel();
             sender
-                .send(ShardMsg {
-                    req,
-                    reply: tx,
-                })
+                .send(ShardMsg::new(req, tx))
                 .await
                 .map_err(|_| ShardError::Unavailable)?;
             pending.push(rx);

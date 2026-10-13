@@ -510,6 +510,14 @@ pub fn charge_for(buffer_capacity: usize) -> u64 {
     }
 }
 
+/// The most a connection allowed `allowance` bytes can actually be charged:
+/// [`charge_for`] rounds up to whole chunks, so the part of the allowance past
+/// the last whole chunk can never be granted. The floor, at the least.
+#[must_use]
+pub fn chargeable(allowance: u64) -> u64 {
+    (allowance / CHUNK_BYTES * CHUNK_BYTES).max(FLOOR_BYTES.min(allowance))
+}
+
 impl ConnectionBudget {
     /// Bytes this connection currently holds.
     #[must_use]
@@ -667,6 +675,56 @@ pub async fn grow_or_stall(
     Err(last)
 }
 
+/// A connection's budget, kept until the work it admitted has ended: a
+/// pipelined command, which runs in a task of its own, and the shard calls of
+/// a KV read. A cancelled connection stops neither - the shard may still be
+/// building the reply - so the credit that reply was admitted against goes
+/// with the work, not with the connection.
+///
+/// At drop the budget moves into a slot every token shares, and is released
+/// with the last token: no task waits for it, so neither the connection's
+/// runtime ending nor a drop outside any runtime releases it early.
+pub(crate) struct HeldForWork {
+    budget: Option<ConnectionBudget>,
+    slot: Arc<WorkSlot>,
+}
+
+/// Where a dropped connection's budget waits for its last token.
+struct WorkSlot(std::sync::OnceLock<ConnectionBudget>);
+
+impl HeldForWork {
+    pub(crate) fn new(budget: ConnectionBudget) -> Self {
+        Self { budget: Some(budget), slot: Arc::new(WorkSlot(std::sync::OnceLock::new())) }
+    }
+
+    /// Held by work the connection admitted until it ends.
+    pub(crate) fn token(&self) -> crate::shard::WorkHold {
+        self.slot.clone()
+    }
+}
+
+impl std::ops::Deref for HeldForWork {
+    type Target = ConnectionBudget;
+    fn deref(&self) -> &ConnectionBudget {
+        self.budget.as_ref().expect("held until drop")
+    }
+}
+
+impl std::ops::DerefMut for HeldForWork {
+    fn deref_mut(&mut self) -> &mut ConnectionBudget {
+        self.budget.as_mut().expect("held until drop")
+    }
+}
+
+impl Drop for HeldForWork {
+    fn drop(&mut self) {
+        if let Some(budget) = self.budget.take() {
+            // Set once, here: the slot is new and only this drop fills it.
+            let _ = self.slot.0.set(budget);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,7 +743,29 @@ mod tests {
         Arc::new(MemoryGovernor::new(Arc::new(Fixed(h)), None, Some(0)).expect("a governor"))
     }
 
-    /// SA1. A charge on the class share parked before the governor is asked,
+    /// A connection gone, its last hold in a [`crate::shard::Held`]: the
+    /// value is dropped while the connection's credit is still held, and the
+    /// credit goes with the hold.
+    #[test]
+    fn a_held_value_drops_before_its_hold_releases_the_connection() {
+        struct Probe(Arc<IngressBudget>, Arc<AtomicU64>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.1.store(self.0.held_bytes(), Ordering::SeqCst);
+            }
+        }
+        let class = Arc::new(IngressBudget::new(governor(Headroom::Known(1 << 30)), None, Some(64 * CHUNK_BYTES), None, u64::from(u32::MAX)));
+        let connection = HeldForWork::new(class.try_accept().expect("a floor"));
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        let held = crate::shard::Held { value: Probe(Arc::clone(&class), Arc::clone(&seen)), hold: connection.token() };
+        drop(connection);
+        assert_eq!(class.held_bytes(), FLOOR_BYTES, "the hold keeps the connection's credit");
+        drop(held);
+        assert_eq!(seen.load(Ordering::SeqCst), FLOOR_BYTES, "the value was dropped after its credit went");
+        assert_eq!(class.held_bytes(), 0, "the last hold did not release the connection");
+    }
+
+    /// A charge on the class share parked before the governor is asked,
     /// a peer charging and growing meanwhile, then the governor refusing the
     /// parked one: its rollback takes back its own share and nothing of the
     /// peer's, which then grows, shrinks and drops back to nothing, and the
@@ -1032,7 +1112,7 @@ mod tests {
         assert_eq!(conn.held_bytes(), FLOOR_BYTES, "the floor stays");
     }
 
-    // ── P0.5: the class reports its own gauges ──────────────────────────────
+    // ── the class reports its own gauges ────────────────────────────────────
 
     fn gauges_of(b: &Arc<IngressBudget>) -> Vec<skeg_telemetry::GaugeSample> {
         let mut out = Vec::new();

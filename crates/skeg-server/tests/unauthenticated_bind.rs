@@ -1,4 +1,4 @@
-//! Integration coverage for the P0.6 fix: without `--tenant-auth
+//! Without `--tenant-auth
 //! --tenant-strict` the server has no authentication on either wire, so a
 //! non-loopback `--addr` must be refused unless
 //! `--allow-unauthenticated-network` is passed. This spawns the real binary

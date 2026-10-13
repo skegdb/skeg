@@ -243,10 +243,7 @@ impl ShardSet {
             let req = self.admit(ShardReq::MgetBatch(bucket, tenant))?;
             let (tx, rx) = oneshot::channel();
             self.sender(shard)?
-                .send(ShardMsg {
-                    req,
-                    reply: tx,
-                })
+                .send(ShardMsg::new(req, tx))
                 .await
                 .map_err(|_| ShardError::Unavailable)?;
             pending.push(rx);
@@ -305,10 +302,7 @@ impl ShardSet {
             let req = self.admit(ShardReq::ValueSizes(bucket, tenant))?;
             let (tx, rx) = oneshot::channel();
             self.sender(shard)?
-                .send(ShardMsg {
-                    req,
-                    reply: tx,
-                })
+                .send(ShardMsg::new(req, tx))
                 .await
                 .map_err(|_| ShardError::Unavailable)?;
             pending.push(rx);
@@ -369,10 +363,7 @@ impl ShardSet {
             let req = self.admit(ShardReq::MgetBounded(bucket, tenant))?;
             let (tx, rx) = oneshot::channel();
             self.sender(shard)?
-                .send(ShardMsg {
-                    req,
-                    reply: tx,
-                })
+                .send(ShardMsg::new(req, tx))
                 .await
                 .map_err(|_| ShardError::Unavailable)?;
             pending.push(rx);

@@ -1,4 +1,4 @@
-//! P0.5: `/metrics` and `SKEG.STATS` report the same gauges.
+//! `/metrics` and `SKEG.STATS` report the same gauges.
 //!
 //! They did not. `SKEG.STATS` assembled the memory and ingress gauges by hand
 //! in its own handler, so an operator scraping Prometheus could not see the

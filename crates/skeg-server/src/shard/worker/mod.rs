@@ -573,6 +573,8 @@ pub(super) fn run_shard(
                         }
                         #[cfg(any(test, feature = "failpoints"))]
                         let applied_key = credit.is_some().then(|| held_index(&req).to_owned());
+                        #[cfg(any(test, feature = "failpoints"))]
+                        let answered = answered_key(&req);
                         let resp = process(
                             crate::shard::worker::WorkerCx {
                                 vlog: &vlog,
@@ -612,6 +614,10 @@ pub(super) fn run_shard(
                         {
                             skeg_telemetry::record_op(op, shard_id_u16, t0.elapsed());
                         }
+                        #[cfg(any(test, feature = "failpoints"))]
+                        if let Some(key) = answered {
+                            crate::search_gate_at!(crate::failpoint::SearchFailpoint::ShardAnswered, &key);
+                        }
                         let _ = msg.reply.send(resp);
                         #[cfg(any(test, feature = "failpoints"))]
                         if let Some(key) = &applied_key {
@@ -620,6 +626,9 @@ pub(super) fn run_shard(
                                 key
                             );
                         }
+                        // After the reply: handed to the caller, which holds
+                        // its own, or already dropped with the send's error.
+                        drop(msg.hold);
                         drop(permit); // release on completion
                         // Handed to the worker, which lets it go once it has
                         // reaped this task: the answer, the task and what it
@@ -1034,5 +1043,19 @@ async fn process(
             crate::shard::worker::kv::on_mget_batch(cx, items, tenant).await
         }
         ShardReq::Stats => crate::shard::worker::tenant::on_stats(cx).await,
+    }
+}
+
+/// The key a test parks a request's answer under: a bounded KV read's first
+/// key as its owner wrote it, a `VGET`'s index name.
+#[cfg(any(test, feature = "failpoints"))]
+fn answered_key(req: &ShardReq) -> Option<String> {
+    match req {
+        ShardReq::MgetBounded(items, _) => items
+            .first()
+            .and_then(|(_, key, _)| skeg_core::keyspace::split(key))
+            .map(|(_, key)| String::from_utf8_lossy(key).into_owned()),
+        ShardReq::Vget { name, .. } => Some(name.clone()),
+        _ => None,
     }
 }

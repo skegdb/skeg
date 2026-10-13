@@ -14,7 +14,7 @@
 //! deliberately absent - those advance per vindex, many times a minute, and
 //! already have their own atomic per-vindex files. Putting them here would
 //! turn one rarely-written file into a contended one and reintroduce the
-//! two-places-one-rule shape that produced every P0 this engine has had.
+//! shape of one rule kept in two places.
 //!
 //! Every ambiguity is an error. A checksum that does not match, a version this
 //! build does not know, a flag it cannot honour, a shard count that disagrees
@@ -93,9 +93,8 @@ fn old_key_space(what: &str) -> io::Error {
 /// A newtype rather than a `NonZeroUsize`, because the bound is the part that
 /// gets forgotten. This module briefly shipped with the check applied on the
 /// legacy scan and NOT on the manifest decode - one construction site out of
-/// two, exactly the rule-in-two-places shape behind every P0 in this engine.
-/// The value cannot be built except through [`ShardCount::checked`], so
-/// forgetting it is a compile error rather than something review has to catch.
+/// two. The value cannot be built except through [`ShardCount::checked`], so
+/// forgetting the bound is a compile error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShardCount(NonZeroUsize);
 

@@ -772,9 +772,9 @@ pub fn empty_open_bound() -> OpenBound {
 
 /// [`OpenBound`] of the store in `dir`.
 ///
-/// Reads what recovery will read - the snapshot's file, then the segments
-/// past it, or every segment when recovery will not start from the snapshot
-/// - one window at a time, counting records and their keys without keeping
+/// Reads what recovery will read (the snapshot's file, then the segments
+/// past it, or every segment when recovery will not start from the snapshot)
+/// one window at a time, counting records and their keys without keeping
 /// any. Holds [`crate::segment::SCAN_WINDOW`] while it reads; a record
 /// larger than the scan's chunk widens it, which
 /// [`open_bound_within`] asks its caller before.

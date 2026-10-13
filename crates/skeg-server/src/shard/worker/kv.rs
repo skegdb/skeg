@@ -141,6 +141,11 @@ pub(in crate::shard) async fn on_mget_bounded(
 ) -> ShardResp {
     let WorkerCx { vlog, .. } = cx;
 
+    #[cfg(any(test, feature = "failpoints"))]
+    let gate = items
+        .first()
+        .and_then(|(_, key, _)| skeg_core::keyspace::split(key))
+        .map(|(_, key)| String::from_utf8_lossy(key).into_owned());
     let view = vlog.tenant(tenant);
     let mut out = Vec::with_capacity(items.len());
     for (idx, key, max_record_bytes) in items {
@@ -162,6 +167,10 @@ pub(in crate::shard) async fn on_mget_bounded(
             Err(e) => return ShardResp::Err(e.to_string()),
         }
     }
+    #[cfg(any(test, feature = "failpoints"))]
+    if let Some(gate) = gate {
+        crate::search_gate_at!(crate::failpoint::SearchFailpoint::ShardHoldsTheRead, &gate);
+    }
     ShardResp::MgetBounded(out)
 }
 
@@ -172,12 +181,21 @@ pub(in crate::shard) async fn on_value_sizes(
 ) -> ShardResp {
     let WorkerCx { vlog, .. } = cx;
 
+    #[cfg(any(test, feature = "failpoints"))]
+    let gate = items
+        .first()
+        .and_then(|(_, key)| skeg_core::keyspace::split(key))
+        .map(|(_, key)| String::from_utf8_lossy(key).into_owned());
     let view = vlog.tenant(tenant);
     let mut out = Vec::with_capacity(items.len());
     for (idx, key) in items {
         if let Some(size) = view.record_size(&key) {
             out.push((idx, size));
         }
+    }
+    #[cfg(any(test, feature = "failpoints"))]
+    if let Some(gate) = gate {
+        crate::search_gate_at!(crate::failpoint::SearchFailpoint::ShardHoldsTheSizes, &gate);
     }
     ShardResp::ValueSizes(out)
 }

@@ -35,25 +35,39 @@ const DEFAULT_DURABILITY: Durability = Durability::Kernel;
 pub async fn handle_connection(
     mut stream: TcpStream,
     shards: ShardSet,
-    mut budget: ConnectionBudget,
+    budget: ConnectionBudget,
     fp_key: Arc<str>,
 ) {
+    let mut budget = crate::ingress::HeldForWork::new(budget);
     let peer = stream.peer_addr().ok();
     debug!(?peer, "connection accepted");
 
     // The parser refuses a declared payload_len larger than this connection
     // will ever be allowed to hold, ON THE HEADER. Without it the 24 bytes
     // that declare a length are free and the buffering that follows is not.
-    let allowance =
-        u32::try_from(budget.allowance() / crate::ingress::PARSE_FACTOR).unwrap_or(u32::MAX);
-    let mut parser = FrameParser::with_limit(allowance);
+    let mut parser = FrameParser::with_limit(native_frame_limit(budget.allowance()));
     // The floor, not an eager 64 KiB. A connection that says nothing must not
     // pin real memory for existing; the buffer grows below, under the budget,
     // once there is something to read.
     let mut buf = BytesMut::with_capacity(4096);
 
     loop {
-        match parser.feed(&mut buf) {
+        #[cfg(any(test, feature = "failpoints"))]
+        let fed_from = (buf.capacity(), parser.buffered_capacity());
+        let fed = parser.feed(&mut buf);
+        #[cfg(any(test, feature = "failpoints"))]
+        {
+            // The payload buffer as the feed left it; a frame it completed
+            // took its buffer, grown at most to the declared length.
+            let after = match &fed {
+                Ok(Some(frame)) => fed_from.1.max(frame.payload.len()),
+                _ => parser.buffered_capacity(),
+            };
+            if after > 0 {
+                crate::failpoint::native_feed(&fp_key, fed_from.0, fed_from.1, after, budget.held_bytes());
+            }
+        }
+        match fed {
             Ok(Some(frame)) => {
                 // RESERVE BEFORE COMMIT for a mutation: `dispatch` builds
                 // its reply and, for these ops, commits the write in the
@@ -82,12 +96,14 @@ pub async fn handle_connection(
                     // reply has to be granted BEFORE the values are fetched.
                     // Same figure the reply charge below uses, so a read that
                     // was admitted here is not charged twice.
-                    let held = buf.capacity();
+                    let held = buf.capacity().max(frame.payload.len());
+                    let work = budget.token();
                     dispatch(
                         &frame,
                         &shards,
                         &mut crate::resp3_handler::ReadAdmission::new(&mut budget, held)
-                            .with_reply_cap(NATIVE_REPLY_CAP),
+                            .with_reply_cap(NATIVE_REPLY_CAP)
+                            .with_work(work),
                     )
                     .await
                 };
@@ -101,7 +117,7 @@ pub async fn handle_connection(
                     // socket's memory, and a `VSEARCH` with payloads or a wide
                     // `MGET` is not small. Counted rather than refused: the
                     // work behind the answer has already committed.
-                    let held = buf.capacity();
+                    let held = buf.capacity().max(frame.payload.len());
                     if budget.grow_to(held.saturating_add(response.len())).is_err() {
                         skeg_telemetry::tick_counter(
                             skeg_telemetry::Counter::IngressReplyOverBudget,
@@ -120,10 +136,15 @@ pub async fn handle_connection(
                 // what a drained buffer released, work out the capacity
                 // `reserve` is about to leave behind, charge for THAT, and only
                 // then let the buffer get there.
+                // A payload in flight is held by the parser, not by `buf`:
+                // charged for its declared length, doubling included, for as
+                // long as the frame is incomplete.
                 crate::resp3_handler::trim_idle(&mut buf);
-                budget.shrink_to(buf.capacity());
-                let reserve = crate::resp3_handler::read_reserve(buf.len());
-                let want = buf.capacity().max(buf.len().saturating_add(reserve));
+                let in_flight = parser.payload_bound();
+                budget.shrink_to(native_held_for(buf.capacity(), in_flight));
+                let ceiling = native_read_ceiling(budget.allowance(), in_flight);
+                let to = crate::resp3_handler::read_capacity(buf.len(), buf.capacity(), ceiling);
+                let want = native_held_for(to, in_flight);
                 if let Err(e) = crate::ingress::grow_or_stall(&mut budget, want, &fp_key).await {
                     drop(std::mem::take(&mut buf));
                     budget.shrink_to(4096);
@@ -139,11 +160,11 @@ pub async fn handle_connection(
                     let _ = stream.write_all(&body).await;
                     break;
                 }
-                buf.reserve(reserve);
+                crate::resp3_handler::grow_for_read(&mut buf, to);
                 match stream.read_buf(&mut buf).await {
                     Ok(0) => break,
                     Ok(_) => {
-                        if let Err(e) = budget.grow_to(buf.capacity()) {
+                        if let Err(e) = budget.grow_to(native_held_for(buf.capacity(), in_flight)) {
                             drop(std::mem::take(&mut buf));
                             budget.shrink_to(4096);
                             skeg_telemetry::tick_counter(
@@ -647,7 +668,14 @@ async fn dispatch(
                 Ok(n) => n,
                 Err(frame) => return Some(frame),
             };
-            match shards.vget(name, id).await {
+            // Its reply was reserved before dispatch: the shard request
+            // carries the connection's hold, as a KV read's do.
+            let vget = shards.vget(name, id);
+            let got = match read_admission.work() {
+                Some(hold) => crate::shard::holding(hold, vget).await,
+                None => vget.await,
+            };
+            match got {
                 Ok(Some(v)) => Some(encode_ok_value(req_id, &f32_vec_to_bytes(&v))),
                 Ok(None) => Some(encode_err(req_id, ErrCode::NotFound, "vector not found")),
                 Err(e) => Some(shard_err_to_response(req_id, &e)),
@@ -736,8 +764,73 @@ async fn dispatch(
     }
 }
 
+/// The largest payload a native frame may declare on a connection allowed
+/// `allowance` bytes: the payload's two copies while it doubles, plus the
+/// smallest read buffer, fit the allowance.
+fn native_frame_limit(allowance: u64) -> u32 {
+    let room = crate::resp3_handler::read_reserve(0) as u64;
+    let usable = crate::ingress::chargeable(allowance);
+    u32::try_from((usable / crate::ingress::PARSE_FACTOR).saturating_sub(room)).unwrap_or(u32::MAX)
+}
+
+/// The most the read buffer may grow to with `in_flight` payload bytes
+/// declared, on a connection allowed `allowance` bytes.
+fn native_read_ceiling(allowance: u64, in_flight: usize) -> usize {
+    let usable = usize::try_from(crate::ingress::chargeable(allowance)).unwrap_or(usize::MAX);
+    if in_flight == 0 {
+        usable / crate::ingress::PARSE_FACTOR as usize
+    } else {
+        usable.saturating_sub(2 * in_flight)
+    }
+}
+
+/// What the native loop charges for, as `grow_to` takes it, a read buffer of
+/// `input` bytes and a payload of `in_flight` declared bytes in the parser.
+///
+/// `grow_to(x)` charges `2x`: a buffer and what is parsed out of it. With a
+/// payload in flight the parser's buffer may be doubling, its old and new
+/// allocation together under `2 * in_flight`, beside the read buffer whose
+/// bytes are being copied into it, counted once.
+fn native_held_for(input: usize, in_flight: usize) -> usize {
+    if in_flight == 0 {
+        input
+    } else {
+        input.max(in_flight + input.div_ceil(2))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// While the parser's payload buffer doubles, the old and the new one
+    /// live side by side with the read buffer whose bytes are being copied:
+    /// the charge covers all three, before the copy.
+    #[test]
+    fn a_native_payload_s_regrowth_is_charged_before_it_happens() {
+        use crate::ingress::charge_for;
+        // Declared 4095, arriving 2048 then 2047: 2048 held, 4095 allocated
+        // beside them, the second block still in a 4096-byte read buffer.
+        assert!(charge_for(native_held_for(4096, 4095)) >= (4096 + 2048 + 4095) as u64);
+        for bound in [1usize, 4095, 4096, 100_000, 1 << 20] {
+            for input in [0usize, 4096, 8192, 300_000] {
+                let peak = input + 2 * bound - 1;
+                assert!(charge_for(native_held_for(input, bound)) >= peak as u64, "input {input}, bound {bound}");
+            }
+        }
+    }
+
+    /// The largest frame a connection admits still leaves the read buffer room
+    /// to read into, within the allowance.
+    #[test]
+    fn the_largest_native_frame_fits_its_allowance_with_room_to_read() {
+        for allowance in [1u64 << 20, 2 << 20, 5_636_096, 130 << 20] {
+            let limit = native_frame_limit(allowance) as usize;
+            let ceiling = native_read_ceiling(allowance, limit);
+            assert!(ceiling >= crate::resp3_handler::read_reserve(0), "allowance {allowance}: no room to read");
+            let held = crate::ingress::charge_for(native_held_for(ceiling, limit));
+            assert!(held <= allowance, "allowance {allowance}: {held} charged at the largest frame");
+        }
+    }
+
     use super::*;
     use skeg_proto::{VERSION_V1, VERSION_V2};
 

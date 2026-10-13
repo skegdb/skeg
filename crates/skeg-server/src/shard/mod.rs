@@ -2663,9 +2663,8 @@ pub struct VindexRow {
     /// enormous segment behind, and only this number shows it.
     pub max_run_rows: u64,
     /// Run rows over live rows, computed ONCE by the engine that owns the
-    /// definition. Every P0 found today had the same shape - one rule
-    /// implemented in two places, one of them wrong - so this number is not
-    /// recomputed by its readers.
+    /// definition, so readers never keep a second copy of the rule that could
+    /// drift from it.
     ///
     /// AMPLIFICATION, not garbage: a run holding exactly the live set scores
     /// 1.0, and so does one of the same size holding nothing but corpses.
@@ -2917,6 +2916,37 @@ enum ShardResp {
 struct ShardMsg {
     req: ShardReq,
     reply: oneshot::Sender<ShardResp>,
+    /// The caller's [`WorkHold`] when the request was sent inside
+    /// [`holding`]: kept by the request while it is queued and run, and
+    /// dropped by the shard after its reply is handed over or dropped.
+    hold: Option<WorkHold>,
+}
+
+impl ShardMsg {
+    fn new(req: ShardReq, reply: oneshot::Sender<ShardResp>) -> Self {
+        Self { req, reply, hold: HOLD.try_with(Arc::clone).ok() }
+    }
+}
+
+/// What a caller lends the work it starts so that the work keeps it alive:
+/// the credit the work was admitted against. Freed with its last clone,
+/// wherever that is - the caller, a shard request, a result.
+pub(crate) type WorkHold = Arc<dyn std::any::Any + Send + Sync>;
+
+tokio::task_local! {
+    static HOLD: WorkHold;
+}
+
+/// `work`, every shard request it sends carrying `hold`.
+pub(crate) async fn holding<F: std::future::Future>(hold: WorkHold, work: F) -> F::Output {
+    HOLD.scope(hold, work).await
+}
+
+/// A value and the hold of the credit it was admitted against. Fields drop
+/// in order: the value first, then the hold.
+pub(crate) struct Held<T> {
+    pub(crate) value: T,
+    pub(crate) hold: WorkHold,
 }
 
 type VsearchResult = Result<(Vec<(u64, f32)>, ShardSearchStats), String>;
@@ -5865,7 +5895,7 @@ impl ShardSet {
         let (tx, rx) = oneshot::channel();
         // A bounded `send` awaits if the shard inbox is full: backpressure.
         self.sender(shard)?
-            .send(ShardMsg { req, reply: tx })
+            .send(ShardMsg::new(req, tx))
             .await
             .map_err(|_| ShardError::Unavailable)?;
         rx.await.map_err(|_| ShardError::Unavailable)

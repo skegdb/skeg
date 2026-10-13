@@ -218,10 +218,10 @@ impl ShardSet {
         let root = self.inner.root.clone();
 
         // An existing name is refused HERE, before the fan-out, under the
-        // catalogue lock. It used to be refused by the shards, and the undo
-        // of the "partly created" index that followed dropped the existing
-        // one on every shard: a refused CREATE destroyed the index it
-        // refused to overwrite. Measured on the A2 branch.
+        // catalogue lock. Refused by the shards instead, the undo of the
+        // "partly created" index that followed would drop the existing one on
+        // every shard: a refused CREATE would destroy the index it refused to
+        // overwrite.
         for shard in 0..self.inner.n {
             let req = ShardReq::VindexExists { name: name.clone() };
             match self.call(shard, req).await? {

@@ -35,7 +35,7 @@ use skeg_resp3::{
 use skeg_vector::QuantKind;
 
 use crate::failpoint::IngressFailpoint;
-use crate::ingress::ConnectionBudget;
+use crate::ingress::{ConnectionBudget, HeldForWork};
 use crate::payload::parse_filter;
 use crate::shard::Persistence;
 use crate::shard::ShardSet;
@@ -223,6 +223,50 @@ pub(crate) fn read_reserve(buffered: usize) -> usize {
     if buffered == 0 { 4096 } else { 256 * 1024 }
 }
 
+/// The capacity the next read runs in, `buf` holding `len` bytes in
+/// `capacity`, the connection allowed `ceiling`: what the read loop charges
+/// for before the buffer gets there.
+///
+/// The room already there is read into first: a few KiB of it, or whatever
+/// is left once the buffer is at its ceiling. Otherwise the buffer at least
+/// doubles, so a frame arriving in small reads is copied an amortised constant
+/// number of times, and never past the ceiling unless one more byte would be:
+/// a frame that does not fit the allowance is the only one refused for it.
+pub(crate) fn read_capacity(len: usize, capacity: usize, ceiling: usize) -> usize {
+    let spare = capacity - len;
+    if spare >= read_reserve(0) || (spare > 0 && capacity >= ceiling) {
+        return capacity;
+    }
+    len.saturating_add(read_reserve(len))
+        .max(capacity.saturating_mul(2))
+        .min(ceiling)
+        .max(len + 1)
+        .max(capacity)
+}
+
+/// The most a connection allowed `allowance` bytes may grow its read buffer
+/// to, `queued` bytes of replies in flight beside it: what its charge, rounded
+/// to whole chunks, still fits.
+pub(crate) fn read_ceiling(allowance: u64, queued: usize) -> usize {
+    usize::try_from(crate::ingress::chargeable(allowance) / crate::ingress::PARSE_FACTOR)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(queued)
+}
+
+/// Grow `buf` to exactly `to`, keeping its bytes; nothing if it is there already.
+///
+/// `BytesMut::reserve` grows through `Vec::reserve`, which may double the
+/// allocation past what [`read_capacity`] charged for: a frame would then be
+/// refused by the check after the read for a size it was within.
+pub(crate) fn grow_for_read(buf: &mut BytesMut, to: usize) {
+    if buf.capacity() >= to {
+        return;
+    }
+    let mut grown = BytesMut::with_capacity(to);
+    grown.extend_from_slice(buf);
+    *buf = grown;
+}
+
 /// Give back the large chunk once the buffer is fully drained. `BytesMut`
 /// keeps its allocation across `split_to`, so without this a connection that
 /// bursted once - or sent a single byte and went quiet - would hold 256 KiB
@@ -370,63 +414,6 @@ async fn flush_reply(
     ok
 }
 
-/// The connection's budget, kept until the pipelined commands it admitted
-/// have ended. Each such command runs in its own task, which a cancelled
-/// connection does not stop: the shard may still be building the reply, so
-/// the credit that reply was admitted against goes with the work, not with
-/// the connection.
-struct HeldForWork {
-    budget: Option<ConnectionBudget>,
-    work: Option<tokio::sync::mpsc::Sender<()>>,
-    done: Option<tokio::sync::mpsc::Receiver<()>>,
-}
-
-impl HeldForWork {
-    fn new(budget: ConnectionBudget) -> Self {
-        let (work, done) = tokio::sync::mpsc::channel(1);
-        Self { budget: Some(budget), work: Some(work), done: Some(done) }
-    }
-
-    /// Held by a spawned command until it ends. Nothing is ever sent on it.
-    fn token(&self) -> tokio::sync::mpsc::Sender<()> {
-        self.work.clone().expect("held until drop")
-    }
-}
-
-impl std::ops::Deref for HeldForWork {
-    type Target = ConnectionBudget;
-    fn deref(&self) -> &ConnectionBudget {
-        self.budget.as_ref().expect("held until drop")
-    }
-}
-
-impl std::ops::DerefMut for HeldForWork {
-    fn deref_mut(&mut self) -> &mut ConnectionBudget {
-        self.budget.as_mut().expect("held until drop")
-    }
-}
-
-impl Drop for HeldForWork {
-    fn drop(&mut self) {
-        drop(self.work.take());
-        let (Some(budget), Some(mut done)) = (self.budget.take(), self.done.take()) else {
-            return;
-        };
-        // Every token gone: no command outlives the connection.
-        if matches!(done.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)) {
-            return;
-        }
-        // Outside a runtime nothing can run the wait, and the commands'
-        // tasks cannot run either; the budget goes with them.
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _ = done.recv().await;
-                drop(budget);
-            });
-        }
-    }
-}
-
 /// Per-connection driver. Loops until EOF / write error / fatal parse error.
 ///
 /// `budget` is this connection's share of the ingress class, taken at accept
@@ -468,9 +455,10 @@ pub async fn handle_connection_resp3(
     // the sum here, reserving before each of several pipelined `SKEG.VMSET`s
     // would only ever charge for the LARGEST of them, and the other 127
     // slots in the window would be free to fan out unreserved fan-out
-    // replies - the exact multiplication P0-A is about, just moved one level
-    // down, from connections to one connection's pipeline.
-    let mut inflight: VecDeque<(tokio::task::JoinHandle<Frame>, u64)> = VecDeque::new();
+    // replies - the multiplication the per-connection ceiling exists to stop,
+    // moved one level down, from connections to one connection's pipeline.
+    let mut inflight: VecDeque<(tokio::task::JoinHandle<crate::shard::Held<Frame>>, u64)> =
+        VecDeque::new();
     let mut reply_reserved: u64 = 0;
     // Await the oldest in-flight command, release its share of
     // `reply_reserved`, and write its response in order. Returns false on
@@ -480,9 +468,11 @@ pub async fn handle_connection_resp3(
             let mut ok = true;
             if let Some((h, reserved)) = inflight.pop_front() {
                 reply_reserved = reply_reserved.saturating_sub(reserved);
-                let resp = h
-                    .await
-                    .unwrap_or_else(|_| Frame::Error("ERR internal task failure".into()));
+                // The hold bound first, so it is dropped after the reply.
+                let (_hold, resp) = match h.await {
+                    Ok(done) => (Some(done.hold), done.value),
+                    Err(_) => (None, Frame::Error("ERR internal task failure".into())),
+                };
                 let held = decoder.capacity().saturating_add(reply_reserved as usize);
                 ok = flush_reply(
                     &mut stream,
@@ -529,10 +519,13 @@ pub async fn handle_connection_resp3(
                     let handle = match refused {
                         None => {
                             let (sh, be, t) = (shards.clone(), tenant_backend.clone(), tenant);
-                            let token = budget.token();
+                            let hold = budget.token();
+                            // The reply leaves the task with the hold: a
+                            // cancelled connection's task drops both, the
+                            // reply first.
                             let work = async move {
-                                let _token = token;
-                                exec_pipelined(cmd, t, sh, be).await
+                                let value = crate::shard::holding(hold.clone(), exec_pipelined(cmd, t, sh, be)).await;
+                                crate::shard::Held { value, hold }
                             };
                             (tokio::spawn(work), this_bound)
                         }
@@ -541,7 +534,8 @@ pub async fn handle_connection_resp3(
                                 skeg_telemetry::Counter::IngressRefusedGrowth,
                             );
                             let msg = crate::admission::AdmissionError::from(e).wire_message();
-                            (tokio::spawn(async move { Frame::Error(msg) }), 0)
+                            let hold = budget.token();
+                            (tokio::spawn(async move { crate::shard::Held { value: Frame::Error(msg), hold } }), 0)
                         }
                     };
                     inflight.push_back(handle);
@@ -599,6 +593,7 @@ pub async fn handle_connection_resp3(
                                     // there, from the lengths the index holds,
                                     // before the first value is read.
                                     let held = decoder.capacity();
+                                    let work = budget.token();
                                     dispatch_command(
                                         cmd,
                                         &mut state,
@@ -607,7 +602,7 @@ pub async fn handle_connection_resp3(
                                         &shards,
                                         tenant_backend.as_ref(),
                                         peer.map(|p| p.ip()),
-                                        Some(&mut ReadAdmission::new(&mut budget, held)),
+                                        Some(&mut ReadAdmission::new(&mut budget, held).with_work(work)),
                                     )
                                     .await
                                 }
@@ -667,15 +662,12 @@ pub async fn handle_connection_resp3(
                 // reservation given back under a reply that still needs it.
                 let queued = reply_reserved as usize;
                 budget.shrink_to(decoder.buf_mut().capacity().saturating_add(queued));
-                let reserve = read_reserve(decoder.buffered());
-                // What `BytesMut::reserve` will leave the capacity at. It never
-                // shrinks and it grows to at least len + additional, so this is
-                // the charge to hold BEFORE the buffer is allowed to get there.
-                let want = decoder
-                    .buf_mut()
-                    .capacity()
-                    .max(decoder.buffered().saturating_add(reserve))
-                    .saturating_add(queued);
+                // The capacity the read will run in, charged BEFORE the buffer
+                // is allowed to get there; the replies in flight hold the rest
+                // of the allowance.
+                let ceiling = read_ceiling(budget.allowance(), queued);
+                let to = read_capacity(decoder.buffered(), decoder.buf_mut().capacity(), ceiling);
+                let want = to.saturating_add(queued);
                 if let Err(e) = crate::ingress::grow_or_stall(&mut budget, want, &fp_key).await {
                     // Back to the floor before the refusal goes out: the bytes
                     // of this frame that did arrive are not worth keeping for a
@@ -697,7 +689,7 @@ pub async fn handle_connection_resp3(
                     .await;
                     break 'conn;
                 }
-                decoder.buf_mut().reserve(reserve);
+                grow_for_read(decoder.buf_mut(), to);
                 match stream.read_buf(decoder.buf_mut()).await {
                     Ok(0) => break,
                     Ok(_) => {
@@ -995,10 +987,8 @@ fn vmset_reply_upper_bound(args: &[Bytes]) -> usize {
 /// router that only exists once an index has been trained
 /// (`ShardSet::router`) - neither is a per-request-shape bound, and adding a
 /// synchronous dim registry touches vindex create/drop/reopen in `shard.rs`,
-/// which is out of THIS mandate's reach (see the R1 handoff: other branches
-/// are mid-flight on that file). So this is the documented-constant fallback
-/// the mandate allows when a tighter bound needs a change bigger than the
-/// bound itself: 1 MiB is `262_144` `f32`s, an order of magnitude past any
+/// a change bigger than the bound itself. So this is a documented constant:
+/// 1 MiB is `262_144` `f32`s, an order of magnitude past any
 /// embedding dimension in production use, and the same shape of ceiling
 /// `MAX_VGET_VECTOR_BYTES` names so nobody has to rediscover the number.
 pub(crate) const MAX_VGET_VECTOR_BYTES: usize = 1024 * 1024;
@@ -1046,8 +1036,7 @@ fn vsearch_reply_upper_bound(args: &[Bytes]) -> usize {
 ///
 /// Mirrors `skeg_vector::vamana::MAX_R` (currently 64), which is private to
 /// that crate and not re-exported - reaching it would mean widening
-/// `skeg-vector`'s public API for one constant, a change to a crate other
-/// branches are mid-flight on (see the R1/A1 handoffs) and bigger than the
+/// `skeg-vector`'s public API for one constant, a change bigger than the
 /// bound it would tighten. Documented here instead, the same
 /// documented-constant fallback `MAX_VGET_VECTOR_BYTES` already uses: if
 /// `MAX_R` ever changes, this drifts silently rather than failing to
@@ -1069,7 +1058,7 @@ const VGRAPH_LINE_BYTES: usize = 48;
 /// burst of them from sitting in `inflight` fully built and uncharged: a
 /// typical degree (~64) at `count=2048` is on the order of several MiB per
 /// reply, and `PIPELINE_WINDOW` (128) of those uncharged is the same
-/// hundreds-of-MiB shape P0-A names for `SKEG.VMSET`.
+/// hundreds-of-MiB shape a pipeline of `SKEG.VMSET` replies has.
 ///
 /// An unparseable `count` (or none at all - `skeg_vgraph` defaults it to
 /// 120) still gets a finite, conservative answer: the clamp's own
@@ -1093,7 +1082,7 @@ fn vgraph_reply_upper_bound(args: &[Bytes]) -> usize {
 
 /// The upper bound of `cmd`'s reply, computable from the REQUEST alone -
 /// before the command has run, before `shards.*` is ever called. Reserving
-/// this BEFORE dispatch is what P0-A actually asks for: the allocation must
+/// this BEFORE dispatch is the rule: the allocation must
 /// not precede the budget, for a read every bit as much as a mutation. A
 /// mutation's own reservation additionally has to precede its COMMIT
 /// (refusing after the write already happened would tell a client to retry
@@ -1145,9 +1134,9 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
 
         // ---- reads whose worst-case reply IS computable from the request
         // AND that are pipelineable - which together is what makes a
-        // pre-dispatch reservation both possible and necessary. P0-A is
-        // about the allocation preceding the budget, not about a commit
-        // needing protection: a `SKEG.VSEARCH k=4096 WITHPAYLOAD` materialises
+        // pre-dispatch reservation both possible and necessary. The rule is
+        // that no allocation precedes the budget, not that a commit needs
+        // protection: a `SKEG.VSEARCH k=4096 WITHPAYLOAD` materialises
         // its hits and their payloads (id, score, up to a megabyte of blob
         // each) into a `Frame` BEFORE `frame_upper_bound` ever runs on it, so
         // measuring the frame after the fact catches the SECOND allocation
@@ -1158,7 +1147,7 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
         // completed,
         // payload-bearing reads sitting in `inflight` uncharged (measured at
         // 20,809,984 bytes under a 4 MiB class, 100 pipelined
-        // `SKEG.VSEARCH k=50 WITHPAYLOAD`), and its A2 twin for `SKEG.VGRAPH`
+        // `SKEG.VSEARCH k=50 WITHPAYLOAD`), and its twin for `SKEG.VGRAPH`
         // (count clamped to 2048, a typical Vamana out-degree of ~64 makes
         // one reply on the order of several MiB - the same hundreds-of-MiB
         // shape under `PIPELINE_WINDOW`, with no structural reason
@@ -1185,7 +1174,7 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
         // against a ~270 MiB connection allowance). A bound this far from
         // the common case is not a safety margin, it is a different feature.
         // `frame_upper_bound` already reserves their real, fetched size
-        // before `encode_frame` runs - the literal P0-A fix - and no
+        // before `encode_frame` runs, and no
         // accumulation multiplies a single barrier-path GET's cost.
         //
         // `Exists`'s reply is a bare integer regardless of key count.
@@ -3617,6 +3606,9 @@ pub(crate) struct ReadAdmission<'a> {
     /// and then unparseable by every conforming client. Checked against the
     /// measured sum before anything is fetched.
     reply_cap: Option<usize>,
+    /// The connection's work token when its budget is a [`HeldForWork`]: the
+    /// read's shard requests carry it until the shard is done with them.
+    work: Option<crate::shard::WorkHold>,
 }
 
 impl<'a> ReadAdmission<'a> {
@@ -3625,7 +3617,20 @@ impl<'a> ReadAdmission<'a> {
             budget,
             held,
             reply_cap: None,
+            work: None,
         }
+    }
+
+    /// The same admission, its shard calls holding `token` until they end.
+    pub(crate) fn with_work(mut self, token: crate::shard::WorkHold) -> Self {
+        self.work = Some(token);
+        self
+    }
+
+    /// The connection's work token, for a read dispatched outside
+    /// [`fetch_within_budget`].
+    pub(crate) fn work(&self) -> Option<crate::shard::WorkHold> {
+        self.work.clone()
     }
 
     /// The same admission, with a per-frame ceiling on the reply.
@@ -3728,7 +3733,43 @@ fn reply_bound_for(sizes: &[u32]) -> Option<usize> {
     Some(want)
 }
 
-/// Measure, reserve, fetch - in that order, which is the whole of B1.
+/// `value_sizes`, its shard requests carrying `work` when there is one: a
+/// cancelled caller drops its side, the shard keeps the credit until it is
+/// done with the request.
+async fn sizes_holding(
+    work: Option<crate::shard::WorkHold>,
+    shards: &ShardSet,
+    owner: u128,
+    bytes: Vec<Bytes>,
+) -> (Vec<Bytes>, Result<Vec<u32>, crate::shard::ShardError>) {
+    let tenant = shards.tenant(owner);
+    let sizes = tenant.value_sizes(&bytes);
+    let r = match work {
+        Some(hold) => crate::shard::holding(hold, sizes).await,
+        None => sizes.await,
+    };
+    (bytes, r)
+}
+
+/// `mget_bounded`, carrying `work` as [`sizes_holding`] does.
+async fn read_holding(
+    work: Option<crate::shard::WorkHold>,
+    shards: &ShardSet,
+    owner: u128,
+    bytes: Vec<Bytes>,
+    sizes: Vec<u32>,
+) -> ((Vec<Bytes>, Vec<u32>), Result<Vec<BoundedGet>, crate::shard::ShardError>) {
+    let tenant = shards.tenant(owner);
+    let read = tenant.mget_bounded(&bytes, &sizes);
+    let r = match work {
+        Some(hold) => crate::shard::holding(hold, read).await,
+        None => read.await,
+    };
+    ((bytes, sizes), r)
+}
+
+/// Measure, reserve, fetch - in that order: no value is fetched before its
+/// size is charged.
 ///
 /// Every value's length comes from the index (`value_sizes`: one hashmap
 /// lookup per key, no segment touched, nothing allocated for a value); the
@@ -3779,12 +3820,16 @@ pub(crate) async fn fetch_within_budget(
         return Err(read_sum_overflow(keys.len()));
     };
     reserve_read(&mut admission, preflight)?;
+    // Before the keys and the values: locals drop in reverse order, so a
+    // cancelled read frees them before its hold on their credit.
+    let work = admission.as_ref().and_then(|a| a.work.clone());
 
     let scoped: Vec<ScopedKey> = keys.iter().map(|k| scope_key(tenant, k)).collect();
     let bytes: Vec<Bytes> = scoped.iter().map(|k| k.as_bytes().clone()).collect();
-    let view = shards.tenant(tenant_u128(tenant));
+    let owner = tenant_u128(tenant);
 
-    let mut sizes = match view.value_sizes(&bytes).await {
+    let (mut bytes, sizes) = sizes_holding(work.clone(), shards, owner, bytes).await;
+    let mut sizes = match sizes {
         Ok(sizes) => sizes,
         Err(e) => return Err(ReadRefusal::Shard(e)),
     };
@@ -3813,7 +3858,9 @@ pub(crate) async fn fetch_within_budget(
         };
         reserve_read(&mut admission, want)?;
 
-        let got = match view.mget_bounded(&bytes, &sizes).await {
+        let (back, got) = read_holding(work.clone(), shards, owner, bytes, sizes).await;
+        (bytes, sizes) = back;
+        let got = match got {
             Ok(got) => got,
             Err(e) => return Err(ReadRefusal::Shard(e)),
         };
@@ -3858,7 +3905,9 @@ pub(crate) async fn fetch_within_budget(
             // Re-measure everything, not just the key that moved: the second
             // probe costs one lookup per key and no IO, and a second stale
             // entry elsewhere in the batch would only send us round again.
-            sizes = match view.value_sizes(&bytes).await {
+            let (back, again) = sizes_holding(work.clone(), shards, owner, bytes).await;
+            bytes = back;
+            sizes = match again {
                 Ok(sizes) => sizes,
                 Err(e) => return Err(ReadRefusal::Shard(e)),
             };
@@ -3980,7 +4029,7 @@ async fn kv_exists(
     }
     // Counted from the index, not from the values. `EXISTS k1 ... kn` used
     // to fetch every value in full and then throw them away - the same
-    // unbudgeted materialisation B1 is about, for an answer that is a single
+    // unbudgeted materialisation the read path refuses, for an answer that is a single
     // integer. A record size is `padded_record_size`, which is never zero for
     // a live key (it covers the record header before it covers a byte of
     // value), so a zero here means absent and nothing else.
@@ -4169,6 +4218,69 @@ mod tests {
     #[test]
     fn read_reserve_mid_frame_is_large() {
         assert_eq!(super::read_reserve(1), 256 * 1024);
+    }
+
+    /// A read lands on the capacity charged for it, the buffered bytes kept.
+    #[test]
+    fn a_read_lands_on_the_capacity_charged_for_it() {
+        let mut buf = BytesMut::with_capacity(4096);
+        buf.extend_from_slice(&vec![b'x'; 4096]);
+        let _ = buf.split_to(10);
+        let kept = buf.to_vec();
+        let to = super::read_capacity(buf.len(), buf.capacity(), 1 << 30);
+        super::grow_for_read(&mut buf, to);
+        assert_eq!(buf.capacity(), to, "the buffer grew past what was charged");
+        assert_eq!(&buf[..], &kept[..], "the buffered bytes were not kept");
+
+        // Short of doubling, at the ceiling: where `Vec::reserve` would double.
+        let k = 1024;
+        let mut buf = BytesMut::with_capacity(300 * k);
+        buf.extend_from_slice(&vec![b'y'; 298 * k]);
+        let to = super::read_capacity(buf.len(), buf.capacity(), 400 * k);
+        assert_eq!(to, 400 * k);
+        super::grow_for_read(&mut buf, to);
+        assert_eq!(buf.capacity(), to, "the buffer grew past the ceiling it was charged for");
+    }
+
+    /// Room enough for a read is used before asking for more: near its
+    /// ceiling a connection is not refused for a frame its buffer still holds.
+    #[test]
+    fn a_read_uses_the_room_it_has_before_asking_for_more() {
+        let k = 1024;
+        assert_eq!(super::read_capacity(300 * k, 400 * k, 512 * k), 400 * k);
+        assert_eq!(super::read_capacity(0, 4096, 512 * k), 4096, "an idle connection stays small");
+        assert_eq!(super::read_capacity(300 * k, 300 * k, 400 * k), 400 * k, "growth stops at the ceiling");
+        assert!(super::read_capacity(400 * k, 400 * k, 400 * k) > 400 * k, "full at the ceiling: the frame does not fit");
+        let near = super::read_capacity(400 * k - 100, 400 * k, 400 * k);
+        assert_eq!(near, 400 * k, "the last bytes under the ceiling are read in place");
+    }
+
+    /// A buffer grown to its ceiling is charged within the allowance, the
+    /// charge's rounding to whole chunks included.
+    #[test]
+    fn a_buffer_at_its_ceiling_is_charged_within_the_allowance() {
+        for allowance in [1u64 << 20, 2 << 20, 5_636_096, 130 << 20] {
+            let ceiling = super::read_ceiling(allowance, 0);
+            let charged = crate::ingress::charge_for(ceiling);
+            assert!(charged <= allowance, "allowance {allowance}: {charged} charged at the ceiling");
+        }
+    }
+
+    /// A frame arriving in small reads is copied an amortised constant number
+    /// of times, not once per read.
+    #[test]
+    fn a_frame_in_small_reads_is_copied_a_bounded_number_of_times() {
+        let total = 1 << 20;
+        let (mut len, mut capacity, mut copied) = (0usize, 4096usize, 0usize);
+        while len < total {
+            let to = super::read_capacity(len, capacity, 4 << 20);
+            if to > capacity {
+                copied += len;
+                capacity = to;
+            }
+            len += 1024.min(capacity - len);
+        }
+        assert!(copied <= 2 * total, "{copied} bytes copied for a {total}-byte frame");
     }
 
     /// The per-connection ceiling tracks the two caps it is built from, not
@@ -4368,7 +4480,7 @@ mod tests {
 
         // The worst reply this server can build: one line per item, each the
         // longest error the item cap allows. `frame_upper_bound` sizes this
-        // reservation from the `Frame` BEFORE `encode_frame` runs (R1), so it
+        // reservation from the `Frame` BEFORE `encode_frame` runs, so it
         // is taken from the frame's own content - not from `out`'s allocated
         // capacity, which `BytesMut`'s growth doubles past what it needs and
         // so routinely overshoots. That reservation comfortably fits this
@@ -4407,9 +4519,9 @@ mod tests {
         // whole `CHUNK_BYTES`-rounded reservation, never a fraction of one),
         // so a connection that genuinely needed one large chunk does not
         // shrink back to the literal floor the moment its buffer empties -
-        // that granularity is `ConnectionBudget`'s, not R1's to change here.
-        // What R1 owns is that the charge is bounded to what was reserved
-        // for THIS reply and does not silently grow further.
+        // that granularity is `ConnectionBudget`'s. What this checks is that
+        // the charge is bounded to what was reserved for THIS reply and does
+        // not silently grow further.
         assert!(
             conn.held_bytes() >= crate::ingress::FLOOR_BYTES,
             "held less than the floor a connection always keeps: {}",
@@ -5928,11 +6040,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_create_of_an_existing_name_leaves_the_index_and_its_rows_alone() {
-        // Found writing the IFNOTEXISTS test on the A2 branch: a CREATE of an
-        // existing name fanned out, every shard answered "already exists",
-        // and the coordinator's undo of a "partly created" index dropped the
-        // existing one on every shard. The caller heard "already exists" and
-        // the data was gone.
+        // A CREATE of an existing name refused by every shard would look
+        // "partly created" to the coordinator, whose undo drops the existing
+        // index on every shard: the caller hears "already exists" and the
+        // data is gone.
         let (_dir, shards) = fresh_shards().await;
         let tenant = TenantId::ZERO;
         docs_with_rows(&shards, 5, "disk").await;
@@ -6954,7 +7065,7 @@ mod tests {
 
     #[tokio::test]
     async fn tenant_zero_cannot_squat_the_name_another_tenant_would_use() {
-        // Name squatting, the second half of the P1: even without the erase,
+        // Name squatting on its own: even without the erase,
         // creating `<hex of B>::x` on tenant 0 took the map key B's own `x`
         // would occupy, and B's create then failed with "already exists". The
         // refusal has to leave B's create working.

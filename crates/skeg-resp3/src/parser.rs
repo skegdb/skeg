@@ -393,6 +393,18 @@ mod tests {
     /// Reserve for the bytes that ARRIVED. Nothing declared can arrive in
     /// fewer than three bytes per element, so the input still buffered is
     /// itself the bound.
+    /// A line ends at the first CR LF pair, not at a lone CR or a lone LF: the
+    /// bytes before it are the line, the pair is consumed with it.
+    #[test]
+    fn a_line_ends_at_the_first_cr_lf_pair() {
+        let simple = |w: &[u8]| parse_frame(w).unwrap().unwrap();
+        assert_eq!(simple(b"+a\nb\r\n"), (Frame::Simple("a\nb".into()), 6));
+        assert_eq!(simple(b"+a\rb\r\n"), (Frame::Simple("a\rb".into()), 6));
+        assert_eq!(simple(b"+a\r\nb\r\n"), (Frame::Simple("a".into()), 4));
+        assert_eq!(parse_frame(b"+a\nb").unwrap(), None, "no pair yet");
+        assert!(parse_frame(b":1\n2\r\n").is_err(), "the integer's line holds a lone LF");
+    }
+
     #[test]
     fn a_resp3_aggregate_preallocates_only_for_bytes_that_arrived() {
         // A million elements claimed, nothing behind the header.

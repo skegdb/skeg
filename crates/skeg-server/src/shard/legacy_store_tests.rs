@@ -1,4 +1,4 @@
-//! N-A3: a vindex the 0.8 server cannot vouch for takes no write. Two shapes
+//! A vindex the 0.8 server cannot vouch for takes no write. Two shapes
 //! of it: registered before index generations (a store created by 0.7), and
 //! a delta log older than V3 - or none - which records no row versions.
 //!

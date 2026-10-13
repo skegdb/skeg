@@ -17,7 +17,7 @@
 //!
 //! The door is closed at CREATE: a raw, client-supplied name containing the
 //! scope separator is refused on every entry path. These tests pin the
-//! refusal and the two consequences that made it a P1.
+//! refusal and the two consequences it closes.
 
 use skeg_server::shard::ShardSet;
 
@@ -73,7 +73,7 @@ async fn a_raw_vindex_name_carrying_the_scope_separator_is_refused() {
 
 #[tokio::test]
 async fn a_tenant_erase_cannot_be_aimed_by_a_squatted_name() {
-    // The P1 in full. Tenant 0 owns a legitimate index; it then tries to
+    // Both consequences at once. Tenant 0 owns a legitimate index; it then tries to
     // create the map key tenant B's own index would use. Before the create
     // door closed, `ERASE TENANT B` walked the registry, saw a key whose
     // `unscope_key` said "B", destroyed tenant 0's index - and reported

@@ -880,7 +880,10 @@ pub(in crate::shard) async fn on_vget(cx: WorkerCx<'_>, name: String, id: u64) -
         Err(e) => ShardResp::Refused(e),
         Ok(arc) => {
             let idx = arc.read_async().await;
-            match idx.backend.get(id) {
+            let got = idx.backend.get(id);
+            drop(idx);
+            crate::search_gate_at!(crate::failpoint::SearchFailpoint::ShardHoldsTheRead, &name);
+            match got {
                 Ok(v) => ShardResp::Vector(v),
                 Err(e) => ShardResp::Err(format!("vget failed: {e}")),
             }

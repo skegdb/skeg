@@ -102,6 +102,16 @@ impl FrameParser {
         }
     }
 
+    /// The most the frame in flight can make the parser hold: its declared
+    /// payload length once the header is in, nothing before.
+    #[must_use]
+    pub fn payload_bound(&self) -> usize {
+        match &self.state {
+            ParseState::Header { .. } => 0,
+            ParseState::Payload { header, .. } => header.payload_len as usize,
+        }
+    }
+
     /// Feed bytes from the network into the parser.
     ///
     /// Returns `Ok(Some(frame))` when a full frame is ready.
@@ -145,6 +155,17 @@ impl FrameParser {
                 ParseState::Payload { header, buf } => {
                     let need = header.payload_len as usize - buf.len();
                     let take = input.len().min(need);
+                    // Doubling, as `extend_from_slice` would, but never past
+                    // the declared length: what the parser holds stays within
+                    // `payload_bound`, which is what the caller charges.
+                    if buf.capacity() - buf.len() < take {
+                        let to = (buf.capacity() * 2)
+                            .max(buf.len() + take)
+                            .min(header.payload_len as usize);
+                        let mut grown = BytesMut::with_capacity(to);
+                        grown.extend_from_slice(buf);
+                        *buf = grown;
+                    }
                     buf.extend_from_slice(&input[..take]);
                     input.advance(take);
 
@@ -425,6 +446,35 @@ mod tests {
             held < declared as usize / 16,
             "still allocating for what was declared, not for what arrived: {held}"
         );
+    }
+
+    /// However the payload arrives, the parser never holds more than the frame
+    /// declared, and says so before it holds it: `payload_bound` is what a
+    /// caller charges for while the payload is in flight.
+    #[test]
+    fn a_payload_in_flight_is_held_within_its_declared_length() {
+        for declared in [1usize, 4095, 4096, 100_000, 1 << 20] {
+            for chunk in [1usize, 7, 4096, 65_536] {
+                let raw = make_raw_header(MAGIC, VERSION, Op::Ok as u8, declared as u32);
+                let mut parser = FrameParser::new();
+                let mut buf = BytesMut::from(&raw[..]);
+                assert!(parser.feed(&mut buf).unwrap().is_none());
+                assert_eq!(parser.payload_bound(), declared, "the bound is the declared length");
+                let mut sent = 0;
+                while sent < declared - 1 {
+                    let n = chunk.min(declared - 1 - sent);
+                    let mut part = BytesMut::from(&vec![3u8; n][..]);
+                    assert!(parser.feed(&mut part).unwrap().is_none());
+                    sent += n;
+                    let held = parser.buffered_capacity();
+                    assert!(held <= declared, "declared {declared}, chunk {chunk}: {held} held past the frame");
+                }
+                let mut last = BytesMut::from(&[3u8][..]);
+                let frame = parser.feed(&mut last).unwrap().expect("complete");
+                assert_eq!(frame.payload.len(), declared);
+                assert_eq!(parser.payload_bound(), 0, "nothing in flight once the frame is out");
+            }
+        }
     }
 
     /// A connection given a smaller allowance than the protocol ceiling

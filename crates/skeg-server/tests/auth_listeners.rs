@@ -8,13 +8,13 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use skeg_server::memory::MemoryGovernor;
 use skeg_server::{AnonymousPolicy, Server, TenantBackend, TenantId};
 
-static SERIAL: Mutex<()> = Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The password slots the process grants. The listener must not grant more.
 const SLOTS: usize = 2;
@@ -134,7 +134,7 @@ fn wait(what: &str, until: impl Fn() -> bool) {
 /// when the parked verifications end, and a login goes through then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn password_slots_are_the_process_s_and_outlast_their_callers() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let backend = parked();
     let _release = Release(Arc::clone(&backend));
     let (a, b) = (listener(Arc::clone(&backend)).await, listener(Arc::clone(&backend)).await);
@@ -203,7 +203,7 @@ async fn password_slots_are_the_process_s_and_outlast_their_callers() {
 /// or after it succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_login_whose_caller_left_authenticates_no_other_session() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let backend = parked();
     let _release = Release(Arc::clone(&backend));
     let server = listener(Arc::clone(&backend)).await;

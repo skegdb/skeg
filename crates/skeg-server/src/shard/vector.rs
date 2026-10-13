@@ -753,7 +753,7 @@ impl ShardSet {
             trace.sending(shard);
             let req = self.admit(req)?;
             let (tx, rx) = oneshot::channel();
-            match tokio::time::timeout_at(deadline, sender.send(ShardMsg { req, reply: tx })).await
+            match tokio::time::timeout_at(deadline, sender.send(ShardMsg::new(req, tx))).await
             {
                 Ok(Ok(())) => trace.accepted(shard),
                 Ok(Err(_)) => {
@@ -854,7 +854,7 @@ impl ShardSet {
                     name: name.to_owned(),
                 })?;
                 let (tx, rx) = oneshot::channel();
-                match tokio::time::timeout_at(deadline, sender.send(ShardMsg { req, reply: tx }))
+                match tokio::time::timeout_at(deadline, sender.send(ShardMsg::new(req, tx)))
                     .await
                 {
                     Ok(sent) => sent.map_err(|_| ShardError::Unavailable)?,

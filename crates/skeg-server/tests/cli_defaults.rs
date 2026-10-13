@@ -82,7 +82,7 @@ fn the_server_serves_tq2_when_no_tier_is_passed() {
 #[test]
 fn tenant_auth_on_the_native_wire_is_refused_before_any_bind() {
     // The native wire has no authentication step and no key scoping, so the
-    // combination cannot be honoured; the library refuses it too (Task A1),
+    // combination cannot be honoured; the library refuses it too,
     // but a published crate's consumer is not the operator typing flags.
     // The listen address is a port this test already holds: a server that
     // reached the bind would fail with "address in use", so the error that

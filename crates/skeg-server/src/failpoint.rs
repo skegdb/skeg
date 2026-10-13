@@ -477,8 +477,8 @@ pub use ingress_at_state::{arm_ingress_at, armed_ingress_at, disarm_ingress_at, 
 /// refusal needs a governor with no headroom while a write is in flight; a
 /// quota refusal needs a tenant already at its ceiling, and the native
 /// listener - which is always tenant `0` - has no limits to be at. Arming the
-/// point is how the SAME condition is put on both wires, which is the whole
-/// question P0.5 asks.
+/// point is how the SAME condition is put on both wires, so the two answers
+/// can be compared.
 ///
 /// KEYED on the vindex name, like [`WriteFailpoint`]: the site runs inside a
 /// shard worker, never on the thread that armed it.
@@ -557,7 +557,7 @@ pub use admission_at_state::{
 /// the bits must not collide.
 ///
 /// A gate, not a failure. The other families answer "make this step fail";
-/// the question B0 asks is "what does a concurrent VSET/VDEL observe WHILE the
+/// the question here is "what does a concurrent VSET/VDEL observe WHILE the
 /// placement of an index is being replaced", and a failure cannot express it -
 /// there is nothing wrong with the publish, the whole point is that it takes
 /// time and something else runs during it. So the site parks until the test
@@ -655,6 +655,18 @@ pub enum SearchFailpoint {
     /// background task set. A test holds an actual periodic snapshot here
     /// to prove that shutdown drains it rather than aborting it.
     ShutdownBeforeBackgroundDrain,
+    /// The shard worker, after a read has read what it answers with and
+    /// before it answers: the shard holds the reply the caller's credit was
+    /// admitted for. A bounded KV read (`GET`/`MGET`) is keyed by the first
+    /// key of the batch, as its owner wrote it; a `VGET` by its index's name.
+    ShardHoldsTheRead,
+    /// The shard worker, after a KV read's sizes are measured and before it
+    /// answers: the shard holds the keys the caller sent it. Keyed as
+    /// [`SearchFailpoint::ShardHoldsTheRead`].
+    ShardHoldsTheSizes,
+    /// The shard worker, its reply built and not yet sent: the reply exists
+    /// and only the worker has it. Keyed as [`SearchFailpoint::ShardHoldsTheRead`].
+    ShardAnswered,
 }
 
 impl SearchFailpoint {
@@ -675,6 +687,9 @@ impl SearchFailpoint {
             SearchFailpoint::PayloadFoldBeforeSwap => 1 << 10,
             SearchFailpoint::PayloadRebuildBeforePublish => 1 << 11,
             SearchFailpoint::ShutdownBeforeBackgroundDrain => 1 << 12,
+            SearchFailpoint::ShardHoldsTheRead => 1 << 13,
+            SearchFailpoint::ShardHoldsTheSizes => 1 << 14,
+            SearchFailpoint::ShardAnswered => 1 << 15,
         }
     }
 }
@@ -1085,6 +1100,34 @@ pub use placement_gate_state::{
 #[cfg(any(test, feature = "failpoints"))]
 pub(crate) static REFUSAL_ANSWERS_ALIVE: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The native loop's feeds that held payload, by listener key: how many, how
+/// many grew the parser's buffer, and how many held more than the connection
+/// was charged at that moment.
+#[cfg(any(test, feature = "failpoints"))]
+static NATIVE_PEAKS: std::sync::Mutex<std::collections::BTreeMap<String, (u64, u64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// One feed on the listener `key`: the read buffer's capacity and the
+/// parser's payload buffer before it and after it, against what the
+/// connection held. A grown buffer was allocated beside the old one.
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) fn native_feed(key: &str, input: usize, before: usize, after: usize, held: u64) {
+    let grew = after > before;
+    let peak = (input + after + if grew { before } else { 0 }) as u64;
+    let mut peaks = NATIVE_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = peaks.entry(key.to_owned()).or_default();
+    entry.0 += 1;
+    entry.1 += u64::from(grew);
+    entry.2 += u64::from(peak > held);
+}
+
+/// The native listener `key`'s feeds: (with payload, that grew it, held past the charge).
+#[cfg(any(test, feature = "failpoints"))]
+#[must_use]
+pub fn native_feeds(key: &str) -> (u64, u64, u64) {
+    NATIVE_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).copied().unwrap_or_default()
+}
 
 /// Refused connections' answers alive on the listener `key`.
 #[cfg(any(test, feature = "failpoints"))]

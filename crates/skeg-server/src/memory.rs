@@ -1058,7 +1058,7 @@ mod tests {
         );
     }
 
-    // ── P0.5: the governor reports its own gauges ───────────────────────────
+    // ── the governor reports its own gauges ─────────────────────────────────
 
     /// The samples one governor reports, isolated from every other source in
     /// the process by filtering on the names this object owns.

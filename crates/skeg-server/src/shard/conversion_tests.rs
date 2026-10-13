@@ -474,7 +474,7 @@ fn watched_writes(rows: u64, at_once: usize, payload: usize, parked: bool) -> cr
 fn an_inbox_holds_no_more_than_its_bytes_for_the_requests_queued() {
     for queued in [1usize, 31, 32, 33, 100, 600, SHARD_INBOX_CAPACITY] {
         let mut msgs: Vec<ShardMsg> = (0..queued)
-            .map(|_| ShardMsg { req: ShardReq::Stats, reply: tokio::sync::oneshot::channel().0 })
+            .map(|_| ShardMsg::new(ShardReq::Stats, tokio::sync::oneshot::channel().0))
             .collect();
         let g = crate::memory::MemoryGovernor::unlimited_for_tests();
         let credit = g.try_reserve(crate::shard::inbox_bytes(queued).unwrap()).unwrap();

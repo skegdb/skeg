@@ -407,8 +407,7 @@ fn an_absurd_shard_count_is_refused() {
 fn a_legacy_scan_cannot_be_talked_into_an_absurd_count() {
     // The migration path reaches the same loop. A directory named for a huge
     // index is refused by the contiguity rule, but the bound is asserted here
-    // too so the two paths cannot drift apart - which is how every P0 in this
-    // engine happened.
+    // too so the two paths cannot drift apart.
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::create_dir_all(dir.path().join("shard-0")).unwrap();
     std::fs::create_dir_all(dir.path().join("shard-4294967294")).unwrap();

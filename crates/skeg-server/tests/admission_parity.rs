@@ -1,4 +1,4 @@
-//! P0.5: the same refusal, said the same way, on both wires.
+//! The same refusal, said the same way, on both wires.
 //!
 //! A refusal taken before the work has exactly one thing a client needs from
 //! it: whether sending the same request again is worth doing. The RESP3 wire
