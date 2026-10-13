@@ -27,7 +27,7 @@ use futures_util::stream::{self, StreamExt};
 use super::budget::{Budget, Refusal, floor_bytes};
 use super::source072::{self, Defect};
 use super::{Destination, SourceLocks};
-use crate::shard::{ShardError, ShardSet, row_write_bytes, shard_for, tombstone_write_bytes, vmset_in_flight_bytes};
+use crate::shard::{ShardError, ShardSet, row_write_bytes, shard_for, tombstone_write_bytes};
 
 /// The 0.7 payload blob key: tenant, marker, name, id.
 const BLOB_MARKER: &[u8] = b"\0vp";
@@ -1358,6 +1358,35 @@ const _: () = assert!(super::kv_stream::IN_FLIGHT <= WRITES_IN_FLIGHT && super::
 
 /// A writer's error as the run's: a refusal of memory stays one, so the
 /// run ends RESOURCES and not FAILED.
+/// An index's rows, each on a credit of its own taken before its vector and
+/// payload are copied out of the source, `WRITES_IN_FLIGHT` at once. The
+/// credit goes to the shard with the row and comes back when the shard is done
+/// with it, whatever became of this call meanwhile.
+pub(crate) async fn write_rows(
+    s: &ShardSet,
+    budget: &Budget,
+    name: &str,
+    rows: &BTreeMap<u64, Vec<u32>>,
+    payloads: &BTreeMap<(String, u64), Vec<u8>>,
+    tenant: u128,
+) -> io::Result<()> {
+    use futures_util::TryStreamExt;
+    stream::iter(rows)
+        .map(|(id, v)| async move {
+            let source = payloads.get(&(name.to_owned(), *id)).map(Vec::as_slice);
+            let credit = budget
+                .charge_size("a converted row in flight", row_write_bytes(name, v.len(), source.map(<[u8]>::len)))
+                .map_err(io::Error::other)?;
+            let blob = source.map(Bytes::copy_from_slice);
+            s.vset_converted(name, *id, bits_to_f32(v), tenant, None, blob, credit.into_reservation())
+                .await
+                .map_err(|e| write_failed(super::writer::shard_error(&format!("writing rows of {name}"), e, budget.cap())))
+        })
+        .buffer_unordered(WRITES_IN_FLIGHT)
+        .try_for_each(|()| std::future::ready(Ok(())))
+        .await
+}
+
 fn write_failed(e: super::writer::WriteError) -> io::Error {
     match e {
         super::writer::WriteError::Refused(r) => io::Error::other(r),
@@ -1484,19 +1513,7 @@ pub(crate) async fn write(
             if streamed(name) {
                 continue;
             }
-            let rows: Vec<(u64, Vec<f32>, Option<Bytes>)> = ix
-                .rows
-                .iter()
-                .map(|(id, v)| (*id, bits_to_f32(v), content.payloads.get(&(name.clone(), *id)).map(|p| Bytes::copy_from_slice(p))))
-                .collect();
-            for chunk in rows.chunks(1024) {
-                let _flight = budget
-                    .charge_size("a converted batch in flight", vmset_in_flight_bytes(chunk.len()))
-                    .map_err(io::Error::other)?;
-                for r in s.vmset(name, chunk.to_vec(), tenant, None).await {
-                    r.map_err(|e| write_failed(super::writer::shard_error(&format!("writing rows of {name}"), e, cap)))?;
-                }
-            }
+            write_rows(&s, budget, name, &ix.rows, &content.payloads, tenant).await?;
         }
         indexes.ok();
         drop(indexes);
@@ -2084,6 +2101,10 @@ mod tests;
 #[cfg(test)]
 #[path = "routed_tests.rs"]
 mod routed_tests;
+
+#[cfg(test)]
+#[path = "batch_tests.rs"]
+mod batch_tests;
 
 #[cfg(test)]
 #[path = "tenant_tests.rs"]

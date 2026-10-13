@@ -534,14 +534,57 @@ async fn a_routed_write_held_by_the_shards_keeps_its_credit_and_does_not_return_
 }
 
 const WRITE_WATCH_CHILD: &str = "SKEG_TEST_ROUTED_WRITE_WATCH_CHILD";
-/// How much the write's heap at its most moves between sizes with nothing
-/// growing: the sorts' buffers full to slightly different points at their
-/// spills.
-const WRITE_JITTER: i64 = 16 << 10;
+/// How far the emission's growth and the destination's alone part with
+/// nothing held: two measurements, each moving run to run by some 30-40 KB
+/// at its peak (the index's build and the writes in flight interleave
+/// differently), their difference by some 50 KB. Above three times that;
+/// a copy of the rows held, a row's worth at ten thousand rows, adds some
+/// 500 KB.
+const WRITE_JITTER: i64 = 160 << 10;
 /// The runs of the routed write's watch: the sorts small, so that both
 /// sizes spill, at ten times the rows; and the sorts as a conversion has
 /// them, measured.
 const WRITE_RUNS: [(&str, u64); 3] = [("small", 1_000), ("small", 10_000), ("production", 10_000)];
+
+/// What the destination holds for `rows` routed rows, written to it alone
+/// as the conversion writes them: three shards, the source's records `kv`
+/// first, then the index, then every row with its payload, as many in
+/// flight as the writer keeps. The rows' writes are a phase of their own,
+/// `destination-alone`, measured as the emission's is: its line carries the
+/// heap they add at their most.
+fn destination_alone(rt: &tokio::runtime::Runtime, kv: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>, rows: u64) {
+    use futures_util::StreamExt;
+    let out = tempfile::TempDir::new().unwrap();
+    let dest = out.path().join("converted");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+    let budget = Budget::new(1 << 30).unwrap();
+    let s = ShardSet::open_for_conversion(&dest, 3, false, budget.governor()).unwrap();
+    rt.block_on(async {
+        futures_util::stream::iter(kv)
+            .for_each_concurrent(WRITES_IN_FLIGHT, |(k, v)| {
+                let credit = budget.charge("a record", 1 << 16).unwrap().into_reservation();
+                let s = &s;
+                async move { s.set_converted(bytes::Bytes::copy_from_slice(k), bytes::Bytes::copy_from_slice(v), credit).await.unwrap() }
+            })
+            .await;
+        s.vindex_create_scoped("r", 4, DEFAULT_KIND, DISK_BACKEND).await.unwrap();
+    });
+    let governor = budget.governor();
+    let mut alone = crate::convert::trace::phase("destination-alone", Some(&governor));
+    alone.add("rows", rows);
+    rt.block_on(
+        futures_util::stream::iter(1..=rows).for_each_concurrent(crate::convert::writer::IN_FLIGHT, |id| {
+            let credit = budget.charge("a row", 1 << 16).unwrap().into_reservation();
+            let payload = bytes::Bytes::from(id.to_le_bytes().to_vec());
+            let s = &s;
+            async move { s.vset_converted("r", id, vec![id as f32, 1.0, 0.0, 0.5], 0, None, Some(payload), credit).await.unwrap() }
+        }),
+    );
+    alone.ok();
+    drop(alone);
+    rt.block_on(s.shutdown()).unwrap();
+}
 
 /// The routed write of a source decided whole, each writer, in a child of
 /// its own, phase by phase: the verdict and its read, measured - the whole
@@ -568,17 +611,20 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
         // heap of the run it follows, added to the line.
         let mut lines = Vec::new();
         let mut vectors = Vec::new();
+        let mut emitted = Vec::new();
         let mut alone = std::collections::BTreeMap::new();
         for l in stderr.lines() {
-            if let Some(at) = l.find("DESTINATION-ALONE ") {
+            if let Some(at) = l.find("convert-phase name=destination-alone ") {
                 let f = |k: &str| -> i64 { l[at..].split(' ').find_map(|w| w.strip_prefix(k)).unwrap_or_else(|| panic!("{l}")).parse().unwrap() };
-                alone.insert(f("rows="), f("heap="));
+                alone.insert(f("rows="), f("heap_peak="));
             }
-            if let Some(at) = l.find("convert-phase name=write-vectors-streamed ") {
+            if let Some(at) = l.find("convert-phase name=write-routed-emit ") {
+                emitted.push(l[at..].split(' ').find_map(|f| f.strip_prefix("heap_peak=")).unwrap_or_else(|| panic!("{l}")).to_owned());
+            } else if let Some(at) = l.find("convert-phase name=write-vectors-streamed ") {
                 vectors.push(l[at..].split(' ').find_map(|f| f.strip_prefix("heap_peak=")).unwrap_or_else(|| panic!("{l}")).to_owned());
             } else if let Some(at) = l.find("ROUTED-WRITE-WATCH ") {
-                assert_eq!(vectors.len(), 1, "the vectors' phase of: {l}");
-                lines.push(format!("{} vectors_heap={}", &l[at..], vectors.pop().unwrap()));
+                assert_eq!((vectors.len(), emitted.len()), (1, 1), "the vectors' and the emission's phase of: {l}");
+                lines.push(format!("{} vectors_heap={} emit_heap={}", &l[at..], vectors.pop().unwrap(), emitted.pop().unwrap()));
             }
         }
         // Every line, before any is judged: the run's numbers kept whatever fails.
@@ -593,38 +639,22 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
             assert_eq!(field(l, "deficit"), 0, "{l}");
             assert_eq!(field(l, "reserved"), 0, "{l}");
         }
+        // Both writers judged before either fails: the verdict names every one over.
+        let mut over = Vec::new();
         for writer in ["Materialised", "Streaming"] {
-            let small: Vec<i64> = lines.iter().filter(|l| l.contains(&format!("writer={writer} ")) && l.contains("sorts=small ")).map(|l| field(l, "vectors_heap")).collect();
+            let small: Vec<i64> = lines.iter().filter(|l| l.contains(&format!("writer={writer} ")) && l.contains("sorts=small ")).map(|l| field(l, "emit_heap")).collect();
             assert_eq!(small.len(), 2, "{writer}: {lines:?}");
-            assert!(small[1] - small[0] <= grown + WRITE_JITTER, "{writer}: the vectors' heap grew past the destination's: {grown} {lines:?}");
+            let excess = small[1] - small[0] - grown - WRITE_JITTER;
+            println!("ROUTED-WRITE-GROWTH writer={writer} grew={} bound={} excess={excess}", small[1] - small[0], grown + WRITE_JITTER);
+            if excess > 0 {
+                over.push(format!("{writer} by {excess}"));
+            }
         }
+        assert!(over.is_empty(), "the routed emission's heap grew past the destination's: {} {lines:?}", over.join(", "));
         return;
     }
     use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    // What a destination holds for the rows alone: each written to it once,
-    // with its payload, as the fixture has them.
-    for rows in [WRITE_RUNS[0].1, WRITE_RUNS[1].1] {
-        let out = tempfile::TempDir::new().unwrap();
-        let dest = out.path().join("converted");
-        std::fs::create_dir(&dest).unwrap();
-        std::fs::write(dest.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
-        let budget = Budget::new(1 << 30).unwrap();
-        let s = ShardSet::open_for_conversion(&dest, 3, false, budget.governor()).unwrap();
-        rt.block_on(s.vindex_create_scoped("r", 4, DEFAULT_KIND, DISK_BACKEND)).unwrap();
-        let before = process_live_bytes();
-        process_reset_peak();
-        rt.block_on(async {
-            for id in 1..=rows {
-                let credit = budget.charge("a row", 1 << 16).unwrap().into_reservation();
-                let payload = bytes::Bytes::from(id.to_le_bytes().to_vec());
-                s.vset_converted("r", id, vec![id as f32, 1.0, 0.0, 0.5], 0, None, Some(payload), credit).await.unwrap();
-            }
-        });
-        let heap = process_peak_bytes() - before;
-        rt.block_on(s.shutdown()).unwrap();
-        eprintln!("DESTINATION-ALONE rows={rows} heap={heap}");
-    }
     for (sorts, rows) in WRITE_RUNS {
         crate::convert::classify::SMALL_SORTS.store(sorts == "small", std::sync::atomic::Ordering::Release);
         for writer in [Writer::Materialised, Writer::Streaming] {
@@ -652,6 +682,9 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
                 other => panic!("{sorts} {rows} {writer:?}: not decided whole: {:?}", other.map(|r| r.map(|_| ()).map_err(|r| r.lines().to_vec()))),
             };
             let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+            if sorts == "small" && writer == Writer::Materialised {
+                destination_alone(&rt, &kv, rows);
+            }
             let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
             // What the run charges before it writes, as `convert` does.
             let floor = budget.charge_size("the engine's floor", floor_of(&content, &kv, n).and_then(|(f, t)| floor_bytes(&f, &t))).unwrap();

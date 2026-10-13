@@ -104,16 +104,30 @@ async fn the_engine_opened_for_a_conversion_caches_no_value() {
     assert_eq!((stats.cache_budget, stats.cache_bytes), (one_byte_each, 0), "{stats:?}");
 }
 
-/// A row or a tombstone at the last version there is: the next write to the
-/// id has no version above it. It fails, said - never an overflow, a wrap
-/// to zero, or an OK on a write the engine then drops or ties.
+/// A row or a tombstone converted at the last version there is: once the
+/// store is served, the next write to the id has no version above it. It
+/// fails, said - never an overflow, a wrap to zero, or an OK on a write the
+/// engine then drops or ties.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_past_the_last_version_is_refused_and_changes_nothing() {
+    use crate::conversion_marker::{CONVERTED, CONVERTING, Declared, Manifest, Security};
     let d = converting_store();
     let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
     s.vindex_create_converted("docs", 2, 1, G, None).await.unwrap();
     s.vset_converted("docs", 1, vec![1.0, 0.0], 0, Some(u64::MAX), None, credit(&s)).await.unwrap();
     s.vdel_converted("docs", 2, 0, u64::MAX, credit(&s)).await.unwrap();
+    s.shutdown().await.unwrap();
+    drop(s);
+    // Published as a conversion leaves it: the ordinary writes are the served store's.
+    let manifest = Manifest {
+        converter: "0.8.0".into(),
+        source: "ab".repeat(32),
+        report: "cd".repeat(32),
+        security: Security { auth: Declared::None, quotas: Declared::None },
+    };
+    std::fs::write(d.path().join(CONVERTED), manifest.encode().unwrap()).unwrap();
+    std::fs::remove_file(d.path().join(CONVERTING)).unwrap();
+    let s = ShardSet::open(d.path(), N).unwrap();
     for (what, r) in [
         ("a write to the live row", s.vset("docs", 1, vec![0.0, 1.0], 0, None, None).await.err()),
         ("a write to the deleted id", s.vset("docs", 2, vec![0.0, 1.0], 0, None, None).await.err()),
@@ -352,21 +366,6 @@ fn the_write_sizes_refuse_what_does_not_fit_and_allocate_nothing() {
         std::hint::black_box((row_write_bytes("docs", 128, Some(64)), tombstone_write_bytes("docs")));
     });
     assert_eq!(excess, 0, "sizing a write allocated {excess} bytes outside any credit");
-}
-
-/// A batch pays an answer slot for every row and a request for every row in
-/// flight, the flight stopping at [`crate::shard::VMSET_INFLIGHT`]; `None`
-/// past what counts.
-#[test]
-fn a_batch_pays_an_answer_per_row_and_a_request_per_row_in_flight() {
-    use crate::shard::{VMSET_INFLIGHT, vmset_in_flight_bytes as b};
-    let answer = std::mem::size_of::<Option<Result<(), ShardError>>>() as u64;
-    let request = (std::mem::size_of::<ShardReq>() + crate::shard::conversion::REQUEST_IN_FLIGHT) as u64;
-    assert_eq!(b(0), Some(0));
-    assert_eq!(b(1).unwrap(), answer + request);
-    assert_eq!(b(VMSET_INFLIGHT).unwrap(), VMSET_INFLIGHT as u64 * (answer + request));
-    assert_eq!(b(VMSET_INFLIGHT + 1).unwrap() - b(VMSET_INFLIGHT).unwrap(), answer);
-    assert_eq!(b(usize::MAX), None);
 }
 
 const WATCH_CHILD: &str = "SKEG_TEST_CONVERTED_WRITE_WATCH";
@@ -945,6 +944,12 @@ async fn an_index_s_making_is_refused_before_it_is_built_when_the_budget_is_shor
     for shard in 0..3 {
         assert!(!d.path().join(format!("shard-{shard}")).join("vindex-r").exists(), "shard {shard} built the index it was refused");
     }
+    // Each shard's request gives its credit back when the shard reaps it,
+    // just after it answered.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while budget.reserved() != before && std::time::Instant::now() < end {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(budget.reserved(), before, "the refused making kept credit");
     s.shutdown().await.unwrap();
 }
@@ -1176,6 +1181,7 @@ fn the_credit_a_destination_holds_against_its_heap() {
         // Room for one record's credit and a half, no more.
         let filler = budget.charge("filler", budget.cap() - budget.reserved() - bytes - bytes / 2).unwrap();
         let before = budget.reserved();
+        let _kv_gate = crate::failpoint::CONVERTED_KV_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         arm_gate_at(ConvertedWriteHeld, "");
         let (refused, given) = rt.block_on(async {
             let held = tokio::spawn(record(Arc::clone(&s), Arc::clone(&budget), a.clone()));
@@ -1278,6 +1284,7 @@ fn watched_records(records: u64, at_once: usize, value: usize, parked: bool) -> 
     let keys = budget.charge("the destination's key index", index).unwrap();
     let driver = budget.charge("driver", (at_once * (std::mem::size_of_val(&writes[0]) + 128)) as u64).unwrap();
     let all = futures_util::stream::iter(writes).buffer_unordered(at_once).collect::<Vec<()>>();
+    let _kv_gate = parked.then(|| crate::failpoint::CONVERTED_KV_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if parked {
         crate::failpoint::arm_gate_at(HELD, "");
     }

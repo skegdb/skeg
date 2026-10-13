@@ -188,7 +188,7 @@ async fn the_verification_catches_a_destination_that_is_not_the_source() {
     let tampers: [(&str, Tamper); 7] = [
         ("a key too many", |s| Box::pin(async move { s.set_converted(Bytes::from(stored(0, b"extra")), Bytes::from_static(b"x"), s.test_credit(1 << 20)).await.unwrap() })),
         ("a row too many, without a payload", |s| {
-            Box::pin(async move { s.vset("docs", 9_999, vec![1.0, 0.0, 0.0, 0.0], 0, None, None).await.unwrap() })
+            Box::pin(async move { s.vset_converted("docs", 9_999, vec![1.0, 0.0, 0.0, 0.0], 0, None, None, s.test_credit(1 << 20)).await.unwrap() })
         }),
         ("a KV value changed", |s| {
             Box::pin(async move { s.set_converted(Bytes::from(stored(0, b"plain-key")), Bytes::from_static(b"other"), s.test_credit(1 << 20)).await.unwrap() })
@@ -198,7 +198,7 @@ async fn the_verification_catches_a_destination_that_is_not_the_source() {
                 let (v, p) = history_072(100).unwrap();
                 let mut f: Vec<f32> = v.iter().map(|b| f32::from_bits(*b)).collect();
                 f[1] = f32::from_bits(f[1].to_bits() + 1);
-                s.vset("docs", 100, f, 0, None, Some(Bytes::from(p))).await.unwrap();
+                s.vset_converted("docs", 100, f, 0, None, Some(Bytes::from(p)), s.test_credit(1 << 20)).await.unwrap();
             })
         }),
         ("+0.0 for -0.0", |s| {
@@ -206,15 +206,15 @@ async fn the_verification_catches_a_destination_that_is_not_the_source() {
                 let (v, p) = history_072(101).unwrap();
                 let mut f: Vec<f32> = v.iter().map(|b| f32::from_bits(*b)).collect();
                 f[3] = 0.0;
-                s.vset("docs", 101, f, 0, None, Some(Bytes::from(p))).await.unwrap();
+                s.vset_converted("docs", 101, f, 0, None, Some(Bytes::from(p)), s.test_credit(1 << 20)).await.unwrap();
             })
         }),
-        ("a row deleted", |s| Box::pin(async move { assert!(s.vdel("docs", 102, 0).await.unwrap()) })),
+        ("a row deleted", |s| Box::pin(async move { s.vdel_converted("docs", 102, 0, u64::MAX, s.test_credit(1 << 20)).await.unwrap() })),
         ("a payload changed", |s| {
             Box::pin(async move {
                 let (v, _) = history_072(103).unwrap();
                 let f: Vec<f32> = v.iter().map(|b| f32::from_bits(*b)).collect();
-                s.vset("docs", 103, f, 0, None, Some(Bytes::from_static(b"tag=z"))).await.unwrap();
+                s.vset_converted("docs", 103, f, 0, None, Some(Bytes::from_static(b"tag=z")), s.test_credit(1 << 20)).await.unwrap();
             })
         }),
     ];

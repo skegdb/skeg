@@ -797,8 +797,9 @@ pub(crate) mod counting_allocator {
     pub struct Counting;
 
     /// Bytes in front of every block: the [`ProcessWatch`] it was allocated
-    /// under, zero for none. A free or a growth is then counted against a
-    /// watch only for a block that watch counted when it was made.
+    /// under, zero for none, then its [`site_trace`] tag, zero for none. A
+    /// free or a growth is then counted against a watch, or a site, only for
+    /// a block it counted when it was made.
     const TAG: usize = 16;
 
     /// The block `System` holds for `layout`, tag in front.
@@ -823,6 +824,7 @@ pub(crate) mod counting_allocator {
             }
             let watch = WATCH.load(Ordering::Acquire);
             unsafe { base.cast::<u64>().write(watch) };
+            unsafe { base.cast::<u64>().add(1).write(site_trace::made(layout.size())) };
             if watch != 0 {
                 margin_moved(-(layout.size() as i64), deficit_trace::ALLOC);
             }
@@ -838,6 +840,7 @@ pub(crate) mod counting_allocator {
             if watch != 0 && watch == WATCH.load(Ordering::Acquire) {
                 margin_moved(layout.size() as i64, deficit_trace::ALLOC);
             }
+            site_trace::freed(unsafe { base.cast::<u64>().add(1).read() }, layout.size());
             add(-(layout.size() as isize));
             unsafe { System.dealloc(base, full) };
         }
@@ -850,10 +853,14 @@ pub(crate) mod counting_allocator {
             };
             let base = unsafe { pointer.sub(head) };
             let was = unsafe { base.cast::<u64>().read() };
+            let site = unsafe { base.cast::<u64>().add(1).read() };
             let moved = unsafe { System.realloc(base, full, grown) };
             if moved.is_null() {
                 return moved;
             }
+            // The block's bytes move to the site that grew it.
+            site_trace::freed(site, layout.size());
+            unsafe { moved.cast::<u64>().add(1).write(site_trace::made(new_size)) };
             let watch = WATCH.load(Ordering::Acquire);
             unsafe { moved.cast::<u64>().write(watch) };
             if watch != 0 {
@@ -908,6 +915,9 @@ pub(crate) mod counting_allocator {
     fn add(delta: isize) {
         let now = PROCESS_LIVE.fetch_add(delta, Ordering::AcqRel) + delta;
         PROCESS_PEAK.fetch_max(now, Ordering::AcqRel);
+        if delta > 0 {
+            site_trace::high(now);
+        }
         if delta > 0 {
             let _ = WATCHED.try_with(|w| {
                 if let Some((governor, base)) = w.get() {
@@ -974,13 +984,141 @@ pub(crate) mod counting_allocator {
         }
     }
 
+    /// The entry and close of a diagnostic trace written from inside the
+    /// allocator by any thread. A writer counts itself in BEFORE it looks at
+    /// `armed`, and the closer clears `armed` BEFORE it looks at the count,
+    /// both sequentially consistent: either the writer sees the trace closed
+    /// and writes nothing, or the closer sees the writer and waits for it to
+    /// leave. A writer leaves only once everything it writes is written, with
+    /// a release the closer's wait acquires, so what the closer reads after
+    /// the wait is complete. Opening again waits for the same count to be
+    /// zero, so no reset runs under a write either. One controller at a
+    /// time: opening and closing are the test's, never concurrent.
+    pub struct TraceGate {
+        armed: std::sync::atomic::AtomicBool,
+        writers: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TraceGate {
+        pub const fn new() -> Self {
+            Self { armed: std::sync::atomic::AtomicBool::new(false), writers: std::sync::atomic::AtomicUsize::new(0) }
+        }
+
+        /// Count in; `false`, counted out again, when the trace is closed.
+        fn enter(&self) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.writers.fetch_add(1, SeqCst);
+            if self.armed.load(SeqCst) {
+                return true;
+            }
+            self.writers.fetch_sub(1, SeqCst);
+            false
+        }
+
+        /// Count out, after the last write.
+        fn leave(&self) {
+            self.writers.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn wait_for_writers(&self) {
+            while self.writers.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                std::hint::spin_loop();
+            }
+        }
+
+        /// Reset with no writer inside, then admit writers.
+        fn open(&self, reset: impl FnOnce()) {
+            use std::sync::atomic::Ordering::SeqCst;
+            assert!(!self.armed.load(SeqCst), "a trace opened twice");
+            self.wait_for_writers();
+            reset();
+            self.armed.store(true, SeqCst);
+        }
+
+        /// Refuse new writers and wait for those already inside.
+        fn close(&self) {
+            self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+            self.wait_for_writers();
+        }
+    }
+
+    /// The return addresses of the calling stack, read from the frame
+    /// records into `out`, nothing allocated; the number read.
+    ///
+    /// Only on aarch64 macOS, whose ABI keeps every frame record linked
+    /// through x29 (the Rust target keeps frame pointers there as well);
+    /// elsewhere nothing is read. A link is followed only while the record
+    /// lies inside this thread's own stack, as the thread library reports
+    /// it, is 8-aligned and higher than the one before: the walk never reads
+    /// outside the stack, whatever a frame holds.
+    #[inline(always)]
+    fn stack_frames(out: &mut [usize]) -> usize {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            unsafe extern "C" {
+                fn pthread_self() -> usize;
+                fn pthread_get_stackaddr_np(thread: usize) -> *mut u8;
+                fn pthread_get_stacksize_np(thread: usize) -> usize;
+            }
+            // SAFETY: the thread library's own description of the calling
+            // thread's stack: its top and its size, plain reads.
+            let (high, size) = unsafe {
+                let t = pthread_self();
+                (pthread_get_stackaddr_np(t) as usize, pthread_get_stacksize_np(t))
+            };
+            let low = high.saturating_sub(size);
+            let mut fp: usize;
+            // SAFETY: reads x29, nothing else.
+            unsafe { std::arch::asm!("mov {}, x29", out(reg) fp) };
+            let mut n = 0;
+            while n < out.len() {
+                if fp % 8 != 0 || fp < low || fp.saturating_add(16) > high {
+                    break;
+                }
+                // SAFETY: the record's 16 bytes lie inside this thread's
+                // stack, checked just above, which is mapped while it runs.
+                let (next, lr) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
+                out[n] = lr;
+                n += 1;
+                if next <= fp {
+                    break;
+                }
+                fp = next;
+            }
+            n
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            let _ = out;
+            0
+        }
+    }
+
+    /// The load address of this executable, for symbolising printed frames.
+    fn image_base() -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn _dyld_get_image_header(index: u32) -> *const u8;
+            }
+            // SAFETY: image 0 is this executable, loaded for the process's life.
+            unsafe { _dyld_get_image_header(0) as usize }
+        }
+        #[cfg(not(target_os = "macos"))]
+        0
+    }
+
+    fn frames_text(frames: &[usize]) -> String {
+        frames.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" ")
+    }
+
     /// Where a watch's deficit grew: each time it reaches a new most, the
     /// event - an allocation or a release of credit - its deficit and bytes,
-    /// and the return addresses of the stack that made it, read from the
-    /// frame pointers into a buffer laid down before, nothing allocated.
-    /// Symbolised after the measurement (the parent runs `atos` on the
-    /// addresses printed with the image's base). Diagnosis only: a
-    /// qualification watches with this disarmed.
+    /// and the return addresses of the stack that made it. Symbolised after
+    /// the measurement (the parent runs `atos` on the addresses printed with
+    /// the image's base). Diagnosis only: a qualification watches with this
+    /// disarmed. It sees NEW deficits only; heap the credit covers leaves no
+    /// event here (see [`site_trace`]).
     pub mod deficit_trace {
         use std::cell::UnsafeCell;
         use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
@@ -990,82 +1128,358 @@ pub(crate) mod counting_allocator {
         const EVENTS: usize = 128;
         const FRAMES: usize = 48;
 
-        static ARMED: AtomicBool = AtomicBool::new(false);
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        static KIND: [AtomicU8; EVENTS] = [const { AtomicU8::new(0) }; EVENTS];
-        static DEFICIT: [AtomicI64; EVENTS] = [const { AtomicI64::new(0) }; EVENTS];
-        static BYTES: [AtomicI64; EVENTS] = [const { AtomicI64::new(0) }; EVENTS];
-        struct Frames(UnsafeCell<[[usize; FRAMES]; EVENTS]>);
-        // SAFETY: each slot is written by the one thread that took its index
-        // from `NEXT`, and read only once tracing is disarmed.
-        unsafe impl Sync for Frames {}
-        static STACKS: Frames = Frames(UnsafeCell::new([[0; FRAMES]; EVENTS]));
-
-        pub fn arm() {
-            NEXT.store(0, Ordering::Release);
-            ARMED.store(true, Ordering::Release);
+        /// The events of one trace. A slot is written only by the writer that
+        /// took its index, inside the gate, and marked ready once written.
+        pub(super) struct EventLog {
+            gate: super::TraceGate,
+            next: AtomicUsize,
+            kind: [AtomicU8; EVENTS],
+            deficit: [AtomicI64; EVENTS],
+            bytes: [AtomicI64; EVENTS],
+            ready: [AtomicBool; EVENTS],
+            stacks: UnsafeCell<[[usize; FRAMES]; EVENTS]>,
+            /// Test hook: a writer that took a slot waits here while set.
+            #[allow(dead_code)]
+            pub(super) hold_after_slot: AtomicBool,
+            pub(super) held: AtomicBool,
         }
 
-        pub(super) fn record(kind: u8, deficit: i64, bytes: i64) {
-            if !ARMED.load(Ordering::Acquire) {
-                return;
-            }
-            let i = NEXT.fetch_add(1, Ordering::AcqRel);
-            if i >= EVENTS {
-                return;
-            }
-            KIND[i].store(kind, Ordering::Release);
-            DEFICIT[i].store(deficit, Ordering::Release);
-            BYTES[i].store(bytes, Ordering::Release);
-            // SAFETY: slot `i` is this thread's alone; the walk reads the
-            // frame records the arm64 ABI keeps linked through x29, stopping
-            // at a null, misaligned or non-increasing link.
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                let slot = &mut (*STACKS.0.get())[i];
-                let mut fp: usize;
-                std::arch::asm!("mov {}, x29", out(reg) fp);
-                for frame in slot.iter_mut() {
-                    if fp == 0 || fp % 8 != 0 {
-                        break;
-                    }
-                    let lr = *((fp + 8) as *const usize);
-                    let next = *(fp as *const usize);
-                    *frame = lr;
-                    if next <= fp {
-                        break;
-                    }
-                    fp = next;
+        // SAFETY: `stacks[i]` is written only by the writer holding index
+        // `i`, inside the gate; it is read only after `close` has waited every
+        // writer out, and only where `ready[i]` says the write is complete.
+        unsafe impl Sync for EventLog {}
+
+        /// One event as read after the trace closed.
+        #[derive(Debug)]
+        pub(super) struct Event {
+            pub(super) kind: u8,
+            pub(super) deficit: i64,
+            pub(super) bytes: i64,
+            pub(super) frames: [usize; FRAMES],
+        }
+
+        impl EventLog {
+            pub(super) const fn new() -> Self {
+                Self {
+                    gate: super::TraceGate::new(),
+                    next: AtomicUsize::new(0),
+                    kind: [const { AtomicU8::new(0) }; EVENTS],
+                    deficit: [const { AtomicI64::new(0) }; EVENTS],
+                    bytes: [const { AtomicI64::new(0) }; EVENTS],
+                    ready: [const { AtomicBool::new(false) }; EVENTS],
+                    stacks: UnsafeCell::new([[0; FRAMES]; EVENTS]),
+                    hold_after_slot: AtomicBool::new(false),
+                    held: AtomicBool::new(false),
                 }
             }
+
+            pub(super) fn arm(&self) {
+                self.gate.open(|| {
+                    self.next.store(0, Ordering::Relaxed);
+                    for r in &self.ready {
+                        r.store(false, Ordering::Relaxed);
+                    }
+                });
+            }
+
+            pub(super) fn record(&self, kind: u8, deficit: i64, bytes: i64) {
+                if !self.gate.enter() {
+                    return;
+                }
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i < EVENTS {
+                    while self.hold_after_slot.load(Ordering::Acquire) {
+                        self.held.store(true, Ordering::Release);
+                        std::hint::spin_loop();
+                    }
+                    self.kind[i].store(kind, Ordering::Relaxed);
+                    self.deficit[i].store(deficit, Ordering::Relaxed);
+                    self.bytes[i].store(bytes, Ordering::Relaxed);
+                    // SAFETY: slot `i` is this writer's alone (see `Sync`).
+                    let slot = unsafe { &mut (*self.stacks.get())[i] };
+                    *slot = [0; FRAMES];
+                    super::stack_frames(slot);
+                    self.ready[i].store(true, Ordering::Release);
+                }
+                self.gate.leave();
+            }
+
+            /// Close, wait for writers inside, and read the complete events;
+            /// with the number of events past the log's room.
+            pub(super) fn close(&self) -> (Vec<Event>, usize) {
+                self.gate.close();
+                let taken = self.next.load(Ordering::Relaxed);
+                let events = (0..taken.min(EVENTS))
+                    .filter(|&i| self.ready[i].load(Ordering::Acquire))
+                    .map(|i| Event {
+                        kind: self.kind[i].load(Ordering::Relaxed),
+                        deficit: self.deficit[i].load(Ordering::Relaxed),
+                        bytes: self.bytes[i].load(Ordering::Relaxed),
+                        // SAFETY: closed and waited out; slot `i` is ready.
+                        frames: unsafe { (*self.stacks.get())[i] },
+                    })
+                    .collect();
+                (events, taken.saturating_sub(EVENTS))
+            }
         }
 
-        /// Disarm and print each event: `DEFICIT-EVENT kind deficit bytes
-        /// base addr...`, `base` the image's load address.
+        static LOG: EventLog = EventLog::new();
+
+        pub fn arm() {
+            LOG.arm();
+        }
+
+        pub(in super::super) fn record(kind: u8, deficit: i64, bytes: i64) {
+            LOG.record(kind, deficit, bytes);
+        }
+
+        /// Close and print each event: `DEFICIT-EVENT kind deficit bytes base
+        /// addr...`, `base` the image's load address, then the number lost.
         pub fn print() {
-            ARMED.store(false, Ordering::Release);
-            let n = NEXT.load(Ordering::Acquire).min(EVENTS);
-            let base = image_base();
-            for i in 0..n {
-                // SAFETY: tracing is disarmed: no slot is written any more.
-                let frames = unsafe { (*STACKS.0.get())[i] };
-                let addrs: Vec<String> = frames.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
+            let (events, lost) = LOG.close();
+            let base = super::image_base();
+            for e in &events {
                 println!(
                     "DEFICIT-EVENT kind={} deficit={} bytes={} base={base:#x} {}",
-                    if KIND[i].load(Ordering::Acquire) == CREDIT { "credit" } else { "alloc" },
-                    DEFICIT[i].load(Ordering::Acquire),
-                    BYTES[i].load(Ordering::Acquire),
-                    addrs.join(" ")
+                    if e.kind == CREDIT { "credit" } else { "alloc" },
+                    e.deficit,
+                    e.bytes,
+                    super::frames_text(&e.frames)
                 );
             }
+            println!("DEFICIT-EVENTS recorded={} lost={lost}", events.len());
+        }
+    }
+
+    /// Heap held per allocation site while a trace is open: each block made
+    /// inside it is tagged with its site - the return addresses of the stack
+    /// that made it - and its bytes are added to that site's live count, and
+    /// taken off when it is freed or moved. At every new high of the
+    /// process's live heap, at least [`site_trace::STEP`] above the last one
+    /// taken, every site's live count is copied: the copy taken last is the
+    /// sites' share at the window's peak, within `STEP`. Atomic counts, read
+    /// one by one while other threads move them: a copy is a diagnosis, not a
+    /// consistent cut. Diagnosis only, armed by a phase named in
+    /// `SKEG_SITE_TRACE`; a qualification runs with it closed.
+    pub mod site_trace {
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+        const SITES: usize = 4096;
+        const FRAMES: usize = 24;
+        /// The frames a site is keyed on: past the allocator's own.
+        const KEY_FRAMES: usize = 16;
+        pub const STEP: isize = 4 << 10;
+
+        struct Sites {
+            gate: super::TraceGate,
+            /// The trace's number, in a tag's high half: a block from another
+            /// trace is not taken for one of this.
+            generation: AtomicU32,
+            keys: [AtomicU64; SITES],
+            live: [AtomicI64; SITES],
+            most: [AtomicI64; SITES],
+            at_peak: [AtomicI64; SITES],
+            ready: [AtomicBool; SITES],
+            frames: UnsafeCell<[[usize; FRAMES]; SITES]>,
+            /// The process live heap when the copy was taken; the most seen.
+            copied_at: AtomicIsize,
+            /// The process live heap when the trace opened.
+            start: AtomicIsize,
+            copying: AtomicBool,
+            full: AtomicUsize,
         }
 
-        fn image_base() -> usize {
-            unsafe extern "C" {
-                fn _dyld_get_image_header(index: u32) -> *const u8;
+        // SAFETY: `frames[i]` is written once, by the writer whose CAS put
+        // its key in `keys[i]`, inside the gate; read only after `close` and
+        // only where `ready[i]` says it is complete.
+        unsafe impl Sync for Sites {}
+
+        static T: Sites = Sites {
+            gate: super::TraceGate::new(),
+            generation: AtomicU32::new(0),
+            keys: [const { AtomicU64::new(0) }; SITES],
+            live: [const { AtomicI64::new(0) }; SITES],
+            most: [const { AtomicI64::new(0) }; SITES],
+            at_peak: [const { AtomicI64::new(0) }; SITES],
+            ready: [const { AtomicBool::new(false) }; SITES],
+            frames: UnsafeCell::new([[0; FRAMES]; SITES]),
+            copied_at: AtomicIsize::new(0),
+            start: AtomicIsize::new(0),
+            copying: AtomicBool::new(false),
+            full: AtomicUsize::new(0),
+        };
+
+        pub fn open() {
+            T.gate.open(|| {
+                T.generation.fetch_add(1, Ordering::Relaxed);
+                for i in 0..SITES {
+                    T.keys[i].store(0, Ordering::Relaxed);
+                    T.live[i].store(0, Ordering::Relaxed);
+                    T.most[i].store(0, Ordering::Relaxed);
+                    T.at_peak[i].store(0, Ordering::Relaxed);
+                    T.ready[i].store(false, Ordering::Relaxed);
+                }
+                let live = super::process_live_bytes();
+                T.copied_at.store(live, Ordering::Relaxed);
+                T.start.store(live, Ordering::Relaxed);
+                T.full.store(0, Ordering::Relaxed);
+            });
+        }
+
+        /// The tag of a block of `bytes` made now: `generation << 32 | site
+        /// + 1`, zero when no trace is open or the table is full.
+        #[inline(never)]
+        pub(super) fn made(bytes: usize) -> u64 {
+            if !T.gate.enter() {
+                return 0;
             }
-            // SAFETY: image 0 is this executable, loaded for the process's life.
-            unsafe { _dyld_get_image_header(0) as usize }
+            let mut stack = [0usize; FRAMES];
+            let n = super::stack_frames(&mut stack);
+            // FNV over the frames: a call path, not just the caller.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for a in &stack[..n.min(KEY_FRAMES)] {
+                h = (h ^ *a as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+            let h = h.max(1);
+            let mut tag = 0;
+            let mut i = (h as usize) % SITES;
+            for _ in 0..SITES {
+                match T.keys[i].compare_exchange(0, h, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => {
+                        // SAFETY: this writer's CAS claimed site `i`.
+                        unsafe { (*T.frames.get())[i] = stack };
+                        T.ready[i].store(true, Ordering::Release);
+                    }
+                    Err(k) if k == h => {}
+                    Err(_) => {
+                        i = (i + 1) % SITES;
+                        continue;
+                    }
+                }
+                let now = T.live[i].fetch_add(bytes as i64, Ordering::Relaxed) + bytes as i64;
+                T.most[i].fetch_max(now, Ordering::Relaxed);
+                tag = (u64::from(T.generation.load(Ordering::Relaxed)) << 32) | (i as u64 + 1);
+                break;
+            }
+            if tag == 0 {
+                T.full.fetch_add(1, Ordering::Relaxed);
+            }
+            T.gate.leave();
+            tag
+        }
+
+        /// A block tagged `tag` gave back `bytes`.
+        pub(super) fn freed(tag: u64, bytes: usize) {
+            if tag == 0 || !T.gate.enter() {
+                return;
+            }
+            if (tag >> 32) as u32 == T.generation.load(Ordering::Relaxed) {
+                let i = (tag & 0xffff_ffff) as usize - 1;
+                T.live[i].fetch_sub(bytes as i64, Ordering::Relaxed);
+            }
+            T.gate.leave();
+        }
+
+        /// The process's live heap is `now`, a new high: copy every site's
+        /// count when it is `STEP` past the last copy. One copier at a time;
+        /// a high reached while another copies is skipped.
+        pub(super) fn high(now: isize) {
+            if now < T.copied_at.load(Ordering::Relaxed) + STEP || !T.gate.enter() {
+                return;
+            }
+            if T.copying.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                if now >= T.copied_at.load(Ordering::Relaxed) + STEP {
+                    for i in 0..SITES {
+                        T.at_peak[i].store(T.live[i].load(Ordering::Relaxed), Ordering::Relaxed);
+                    }
+                    T.copied_at.store(now, Ordering::Relaxed);
+                }
+                T.copying.store(false, Ordering::Release);
+            }
+            T.gate.leave();
+        }
+
+        /// Close the trace and print it under `label`: one `SITE-TRACE`
+        /// line, then each site with heap at the copy or at its own most,
+        /// largest at the copy first.
+        pub fn close(label: &str) {
+            T.gate.close();
+            let base = super::image_base();
+            let mut sites: Vec<(i64, i64, i64, [usize; FRAMES])> = (0..SITES)
+                .filter(|&i| T.ready[i].load(Ordering::Acquire))
+                .map(|i| {
+                    // SAFETY: closed and waited out; site `i` is ready.
+                    let frames = unsafe { (*T.frames.get())[i] };
+                    (T.at_peak[i].load(Ordering::Relaxed), T.most[i].load(Ordering::Relaxed), T.live[i].load(Ordering::Relaxed), frames)
+                })
+                .filter(|s| s.0 != 0 || s.1 != 0)
+                .collect();
+            sites.sort_by_key(|s| std::cmp::Reverse(s.0));
+            eprintln!(
+                "SITE-TRACE {label} start={} copied_at={} sites={} full={} step={STEP} base={base:#x}",
+                T.start.load(Ordering::Relaxed),
+                T.copied_at.load(Ordering::Relaxed),
+                sites.len(),
+                T.full.load(Ordering::Relaxed)
+            );
+            for (at_peak, most, end, frames) in &sites {
+                eprintln!("SITE {label} at_peak={at_peak} most={most} end={end} {}", super::frames_text(frames));
+            }
+        }
+    }
+
+    mod trace_tests {
+        use super::deficit_trace::{ALLOC, CREDIT, EventLog};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        fn log() -> &'static EventLog {
+            Box::leak(Box::new(EventLog::new()))
+        }
+
+        /// A writer that took its slot and has not written it yet, the trace
+        /// closed meanwhile from another thread: the close waits for it, and
+        /// reads the slot as written, not before.
+        #[test]
+        fn a_trace_closed_under_a_writer_waits_for_it_and_reads_its_slot_whole() {
+            let log = log();
+            log.arm();
+            log.hold_after_slot.store(true, Ordering::Release);
+            let writer = std::thread::spawn(move || log.record(CREDIT, 7, 9));
+            while !log.held.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let closer = std::thread::spawn(move || {
+                let read = log.close();
+                tx.send(()).unwrap();
+                read
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the trace closed with a writer inside its slot");
+            log.hold_after_slot.store(false, Ordering::Release);
+            writer.join().unwrap();
+            let (events, lost) = closer.join().unwrap();
+            assert_eq!(lost, 0);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!((events[0].kind, events[0].deficit, events[0].bytes), (CREDIT, 7, 9));
+            // Closed: a later writer writes nothing.
+            log.record(ALLOC, 1, 1);
+            log.arm();
+            assert!(log.close().0.is_empty(), "a write after the close, or the reopen kept the last trace's events");
+        }
+
+        /// Past the log's room events are counted as lost, not overwritten.
+        #[test]
+        fn events_past_the_log_s_room_are_counted_lost() {
+            let log = log();
+            log.arm();
+            for d in 0..130 {
+                log.record(ALLOC, d, 1);
+            }
+            let (events, lost) = log.close();
+            assert_eq!((events.len(), lost), (128, 2));
+            assert_eq!(events.last().map(|e| e.deficit), Some(127));
         }
     }
 

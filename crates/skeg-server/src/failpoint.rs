@@ -1622,3 +1622,8 @@ mod tests {
         assert!(fired_ingress_at(IngressFailpoint::GrowRefusedMidFrame, key));
     }
 }
+
+/// A converted KV record's write is held under the empty key (it names no
+/// index): a test that arms it takes this first, so two never arm it at once.
+#[cfg(test)]
+pub(crate) static CONVERTED_KV_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());

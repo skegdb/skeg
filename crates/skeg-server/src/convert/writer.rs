@@ -471,10 +471,15 @@ pub(crate) async fn write_routed(
         }
     }
     drop((record, _record_charge));
+    // From the merge to the last row's write acknowledged, a phase of its
+    // own: the part of the routed write whose memory the rows may grow,
+    // apart from the source's reads before it.
+    let governor = budget.governor();
+    let mut emitting = super::trace::phase("write-routed-emit", Some(&governor));
     let merge = sorter.finish().map_err(spilled)?;
     let (tx, rx) = tokio::sync::mpsc::channel::<Item<'_>>(IN_FLIGHT);
     let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| {
+    let written = tokio::task::block_in_place(|| {
         std::thread::scope(|scope| {
             let producer = scope.spawn(|| {
                 let produced = emit_routed(merge, name, dim, bounds, budget, stats, tx);
@@ -485,7 +490,11 @@ pub(crate) async fn write_routed(
             let produced = producer.join().map_err(|_| WriteError::Io(io::Error::other("the routed merge's thread panicked")))?;
             consumed.and(produced)
         })
-    })
+    });
+    if written.is_ok() {
+        emitting.ok();
+    }
+    written
 }
 
 /// The bounds of a routed index's copy records: a row's width in bytes, a

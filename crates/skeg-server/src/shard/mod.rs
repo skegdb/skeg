@@ -76,7 +76,7 @@ pub(crate) mod provenance;
 mod provenance_tests;
 #[cfg(test)]
 mod conversion_tests;
-pub(crate) use conversion::{ShardContents, blob_key_bytes, kv_write_bytes, row_write_bytes, tombstone_write_bytes, vmset_in_flight_bytes};
+pub(crate) use conversion::{ShardContents, blob_key_bytes, kv_write_bytes, row_write_bytes, tombstone_write_bytes};
 use std::collections::BTreeMap;
 
 use blobs::{
@@ -5829,10 +5829,25 @@ impl ShardSet {
     /// What every message to a shard is sent as. A store being converted
     /// runs on one budget: a request without credit of its own carries one
     /// for its task and its reply, taken here - before the reply's channel
-    /// is made - and given back when the shard reaps the task.
+    /// is made - and given back when the shard reaps the task. A write of
+    /// data comes only as a converted write, with its credit.
     fn admit(&self, req: ShardReq) -> Result<ShardReq, ShardError> {
         match req {
             ShardReq::Held { .. } => Ok(req),
+            // A write's data is charged by the converted write that carries it;
+            // an ordinary one would hold its data on no credit at all.
+            ShardReq::Set(..)
+            | ShardReq::SetMany(..)
+            | ShardReq::Append(..)
+            | ShardReq::Del(..)
+            | ShardReq::Vset { .. }
+            | ShardReq::Vdel { .. }
+                if self.inner.converting =>
+            {
+                Err(ShardError::InvalidRequest(
+                    "a store being converted takes only converted writes, each on its data's credit".to_owned(),
+                ))
+            }
             req if self.inner.converting => {
                 let credit = self
                     .inner

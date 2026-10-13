@@ -48,6 +48,16 @@ pub(crate) struct Phase<'a> {
     /// peak then.
     #[cfg(test)]
     heap: (isize, isize),
+    /// Whether this phase opened the per-site heap trace.
+    #[cfg(test)]
+    sites: bool,
+}
+
+/// The phase whose heap is traced by site, named in `SKEG_SITE_TRACE`:
+/// diagnosis only.
+#[cfg(test)]
+fn traced(name: &str) -> bool {
+    on() && std::env::var("SKEG_SITE_TRACE").is_ok_and(|v| v == name)
 }
 
 /// Open a phase, with the run's authority when it has one.
@@ -67,6 +77,12 @@ pub(crate) fn phase<'a>(name: &'static str, governor: Option<&'a MemoryGovernor>
         }
         (process_live_bytes(), outer)
     };
+    #[cfg(test)]
+    let sites = traced(name);
+    #[cfg(test)]
+    if sites {
+        crate::counting_allocator::site_trace::open();
+    }
     Phase {
         name,
         governor,
@@ -77,6 +93,8 @@ pub(crate) fn phase<'a>(name: &'static str, governor: Option<&'a MemoryGovernor>
         outcome: "error",
         #[cfg(test)]
         heap,
+        #[cfg(test)]
+        sites,
     }
 }
 
@@ -125,6 +143,12 @@ impl Drop for Phase<'_> {
             let peak = process_peak_bytes();
             line.push_str(&format!(" heap_peak={}", peak - self.heap.0));
             process_raise_peak(self.heap.1.max(peak));
+        }
+        // After the phase's peak is read: printing the sites allocates, which
+        // an enclosing window still sees - a traced run is a diagnosis.
+        #[cfg(test)]
+        if self.sites {
+            crate::counting_allocator::site_trace::close(self.name);
         }
         eprintln!("{line}");
         if let Some(g) = self.governor {
