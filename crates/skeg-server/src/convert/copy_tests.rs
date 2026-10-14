@@ -10,7 +10,7 @@ fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}"))
 }
 
-fn unpack(tgz: &str) -> tempfile::TempDir {
+pub(super) fn unpack(tgz: &str) -> tempfile::TempDir {
     let d = tempfile::TempDir::new().unwrap();
     let st = std::process::Command::new("tar").arg("-xzf").arg(fixture(tgz)).arg("-C").arg(d.path()).status().unwrap();
     assert!(st.success());
@@ -243,6 +243,62 @@ async fn the_verification_catches_a_destination_that_is_not_the_source() {
         let wrong = verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap();
         assert!(!wrong.is_empty(), "{what}: not caught");
     }
+}
+
+/// A carried KV record with a second copy on a shard its key does not route
+/// to: GET reads the right one, but the destination holds a key the source
+/// does not account for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_verification_catches_a_record_also_on_a_shard_its_key_does_not_route_to() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let src = unpack("store-0.7.2.tgz");
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("converted");
+    let locks = lock_source(&src.path().join("data")).unwrap();
+    let dest = create_destination(&locks, &to).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let content = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap().unwrap();
+    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+    write(&locks, &dest, 8, &content, &kv, &crate::convert::budget::test_budget(), Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    assert!(verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "the untampered write");
+    let (key, value) = kv.iter().next().expect("a KV record to copy");
+    let wrong = (shard_for(key, 8) + 1) % 8;
+    {
+        let vlog = skeg_core::vlog::VLog::open(&to.join(format!("shard-{wrong}"))).await.unwrap();
+        vlog.set(key, value, skeg_core::Durability::Kernel).await.unwrap();
+        vlog.flush().await.unwrap();
+    }
+    let wrong_found = verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap();
+    assert!(!wrong_found.is_empty(), "a second copy on shard-{wrong} not caught");
+}
+
+/// An index whose declaration one shard lost, on a shard none of its rows
+/// route to: every row still reads back, but that shard has no such index.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_verification_catches_an_index_one_shard_does_not_declare() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let src = tempfile::TempDir::new().unwrap();
+    let mut shards = vec![Vec::new(); 8];
+    shards[shard_for(&7u64.to_le_bytes(), 8)].push((7u64, vec![0.5f32, 0.25, 0.125, 1.0]));
+    test_store::write(src.path(), 8, &[test_store::Index { name: "docs", dim: 4, shards }]);
+    test_store::ensure_logs(src.path(), 8).await;
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("converted");
+    let locks = lock_source(src.path()).unwrap();
+    let dest = create_destination(&locks, &to).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let content = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap().unwrap();
+    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+    write(&locks, &dest, 8, &content, &kv, &crate::convert::budget::test_budget(), Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    assert!(verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "the untampered write");
+    let (name, ix) = content.indexes.iter().next().expect("an index");
+    let used: BTreeSet<usize> = ix.rows.keys().map(|id| shard_for(&id.to_le_bytes(), 8)).collect();
+    let empty = (0..8).find(|s| !used.contains(s)).expect("a shard none of the rows route to");
+    let s = ShardSet::open_for_conversion(&to, 8, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+    s.drop_index_on(empty, name).await.unwrap();
+    s.shutdown().await.unwrap();
+    let wrong = verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap();
+    assert!(!wrong.is_empty(), "{name} missing on shard-{empty} not caught");
 }
 
 /// A record on a shard its key does not route to: no read of 0.7 reaches it,

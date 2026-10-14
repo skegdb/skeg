@@ -1332,8 +1332,10 @@ fn bits_to_f32(v: &[u32]) -> Vec<f32> {
     v.iter().map(|b| f32::from_bits(*b)).collect()
 }
 
-fn storage(what: &str, e: ShardError) -> io::Error {
-    io::Error::other(format!("{what}: {e}"))
+/// A shard's error reading the destination back: the engine's refusal of
+/// memory stays the run's refusal, typed.
+fn storage(what: &str, e: ShardError, cap: u64) -> io::Error {
+    write_failed(super::writer::shard_error(what, e, cap))
 }
 
 /// Writes the destination is sent at once; each shard's inbox is charged
@@ -1454,7 +1456,7 @@ pub(crate) async fn write(
                 // no later write goes below what the source held.
                 s.vindex_create_converted(name, ix.dim, ix.kind.unwrap_or(DEFAULT_KIND), ix.generation, None)
                     .await
-                    .map_err(|e| storage(&format!("creating index {name}"), e))?;
+                    .map_err(|e| storage(&format!("creating index {name}"), e, budget.cap()))?;
                 if streamed(name) {
                     continue;
                 }
@@ -1494,7 +1496,7 @@ pub(crate) async fn write(
             }
             s.vindex_create_scoped(name, ix.dim, ix.kind.unwrap_or(DEFAULT_KIND), DISK_BACKEND)
                 .await
-                .map_err(|e| storage(&format!("creating index {name}"), e))?;
+                .map_err(|e| storage(&format!("creating index {name}"), e, budget.cap()))?;
             if streamed(name) {
                 continue;
             }
@@ -1627,7 +1629,7 @@ pub(crate) async fn verify(
     budget: &Budget,
 ) -> io::Result<Vec<String>> {
     let (s, open) = open_destination(dest.path(), n, true, budget).await?;
-    let result = verify_open(&s, content, kv).await;
+    let result = verify_open(&s, content, kv, budget.cap()).await;
     s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
     drop(open);
     let mut wrong = result?;
@@ -1684,23 +1686,27 @@ fn verify_files(dest: &Destination, content: &SourceContent) -> io::Result<Vec<S
     Ok(wrong)
 }
 
-async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>) -> io::Result<Vec<String>> {
+async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, cap: u64) -> io::Result<Vec<String>> {
     let mut wrong = Vec::new();
     for (name, ix) in &content.indexes {
         for (id, v) in &ix.rows {
-            let back = s.vget(name, *id).await.map_err(|e| storage("reading a row back", e))?;
+            let back = s.vget(name, *id).await.map_err(|e| storage("reading a row back", e, cap))?;
             if back.map(|b| b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).as_ref() != Some(v) {
                 wrong.push(format!("row {id} of {name} reads back different"));
             }
         }
     }
-    let shards = s.contents().await.map_err(|e| storage("listing the destination", e))?;
-    let mut expected_keys: BTreeSet<Vec<u8>> = kv.keys().cloned().collect();
+    let shards = s.contents().await.map_err(|e| storage("listing the destination", e, cap))?;
+    let n = shards.len();
+    // Each key with the shard that holds it: a record on its key's shard, a
+    // payload blob on its row's. A copy anywhere else is a key too many.
+    let mut expected_keys: BTreeSet<(usize, Vec<u8>)> = kv.keys().map(|k| (shard_for(k, n), k.clone())).collect();
     let mut held_rows: BTreeMap<String, BTreeMap<u64, Option<Bytes>>> = BTreeMap::new();
     let mut held_keys = BTreeSet::new();
-    let n = shards.len();
+    // Every shard declares every index, whether or not a row routes to it.
+    let mut declared: BTreeMap<&str, usize> = BTreeMap::new();
     for (at, shard) in shards.iter().enumerate() {
-        held_keys.extend(shard.keys.iter().cloned());
+        held_keys.extend(shard.keys.iter().map(|k| (at, k.clone())));
         for ix in &shard.indexes {
             if let Some(source) = content.indexes.get(&ix.name).filter(|s| s.generation != 0) {
                 if ix.generation != source.generation {
@@ -1712,6 +1718,7 @@ async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8
                     }
                 }
             }
+            *declared.entry(ix.name.as_str()).or_insert(0usize) += 1;
             let rows = held_rows.entry(ix.name.clone()).or_default();
             for (id, version, payload) in &ix.rows {
                 // Placed by hash, a routed source's rows included.
@@ -1735,7 +1742,7 @@ async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8
                             ix.name
                         ));
                     }
-                    expected_keys.insert(key);
+                    expected_keys.insert((at, key));
                 }
             }
         }
@@ -1746,6 +1753,10 @@ async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8
         wrong.push(format!("indexes {held_names:?}, the source's {source_names:?}"));
     }
     for (name, ix) in &content.indexes {
+        let on = declared.get(name.as_str()).copied().unwrap_or(0);
+        if on != n {
+            wrong.push(format!("index {name} is declared on {on} of {n} shards"));
+        }
         let held = held_rows.get(name).cloned().unwrap_or_default();
         let ids: BTreeSet<&u64> = held.keys().collect();
         let want: BTreeSet<&u64> = ix.rows.keys().collect();
@@ -1759,10 +1770,11 @@ async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8
         }
     }
     for key in held_keys.symmetric_difference(&expected_keys) {
-        wrong.push(format!("a key {} the source does not account for", if held_keys.contains(key) { "held" } else { "missing" }));
+        let (at, what) = (key.0, if held_keys.contains(key) { "held" } else { "missing" });
+        wrong.push(format!("a key {what} on shard-{at} the source does not account for"));
     }
     for (key, value) in kv {
-        let back = s.get(key).await.map_err(|e| storage("reading a KV record back", e))?;
+        let back = s.get(key).await.map_err(|e| storage("reading a KV record back", e, cap))?;
         if back.as_deref() != Some(value.as_slice()) {
             wrong.push("a KV record reads back different".to_owned());
         }
@@ -2119,3 +2131,11 @@ mod cc2_bridge_tests;
 #[cfg(test)]
 #[path = "cc2_routed_bridge_tests.rs"]
 mod cc2_routed_bridge_tests;
+
+#[cfg(test)]
+#[path = "verifier_bridge_tests.rs"]
+mod verifier_bridge_tests;
+
+#[cfg(test)]
+#[path = "verify_fault_tests.rs"]
+mod verify_fault_tests;

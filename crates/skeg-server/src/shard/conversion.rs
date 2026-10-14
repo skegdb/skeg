@@ -107,6 +107,17 @@ fn foreign_credit() -> ShardError {
     ShardError::InvalidRequest("a converted write's credit is not the destination's authority's".to_owned())
 }
 
+/// A shard's answer to a request that answers `Done`, and only that.
+#[cfg(test)]
+fn done(resp: ShardResp) -> Result<(), ShardError> {
+    match resp {
+        ShardResp::Done => Ok(()),
+        ShardResp::Err(e) => Err(ShardError::Storage(e)),
+        ShardResp::Refused(e) => Err(e),
+        _ => Err(ShardError::Unavailable),
+    }
+}
+
 fn not_converting() -> ShardError {
     ShardError::InvalidRequest("only a store opened for its conversion takes this".to_owned())
 }
@@ -152,6 +163,70 @@ impl ShardSet {
     #[cfg(test)]
     pub(crate) fn test_credit(&self, bytes: u64) -> crate::memory::MemoryReservation {
         self.inner.memory.try_reserve(bytes).expect("a test's credit")
+    }
+
+    /// Drop `name` on one shard only, as a partial failure would: a
+    /// destination for a test of its verification.
+    #[cfg(test)]
+    pub(crate) async fn drop_index_on(&self, shard: usize, name: &str) -> Result<(), ShardError> {
+        let req = ShardReq::VindexDrop {
+            name: name.to_owned(),
+            tenant: 0,
+            credit: super::DropCredit::Fragment,
+            require_present: true,
+        };
+        done(self.call(shard, req).await?)
+    }
+
+    /// Write a row on `shard`, wherever its id routes: a destination that
+    /// placed it wrong, for a test of its verification.
+    #[cfg(test)]
+    pub(crate) async fn vset_converted_on(
+        &self,
+        shard: usize,
+        name: &str,
+        id: u64,
+        vector: Vec<f32>,
+        version: Option<u64>,
+        payload: Option<Bytes>,
+    ) -> Result<(), ShardError> {
+        let req = ShardReq::Vset {
+            name: name.to_owned(),
+            id,
+            vector,
+            tenant: 0,
+            limit: None,
+            disk_limit: None,
+            effect: crate::quota::QuotaEffect::Insert,
+            version,
+            payload,
+        };
+        let req = ShardReq::Held { req: Box::new(req), credit: self.test_credit(1 << 20) };
+        done(self.call(shard, req).await?)
+    }
+
+    /// Write a record on `shard`, wherever its key routes.
+    #[cfg(test)]
+    pub(crate) async fn set_converted_on(&self, shard: usize, key: Bytes, value: Bytes) -> Result<(), ShardError> {
+        let req = ShardReq::Held { req: Box::new(ShardReq::SetConverted(key, value)), credit: self.test_credit(1 << 20) };
+        done(self.call(shard, req).await?)
+    }
+
+    /// Create a durable disk index on one shard only, under `generation`: a
+    /// destination whose shards disagree, for a test of its verification.
+    #[cfg(test)]
+    pub(crate) async fn create_index_on(&self, shard: usize, name: &str, dim: usize, kind: u8, generation: u128) -> Result<(), ShardError> {
+        let kind = skeg_vector::QuantKind::from_wire(kind).ok_or_else(|| ShardError::InvalidRequest(format!("unknown kind {kind}")))?;
+        let req = ShardReq::VindexCreate {
+            name: name.to_owned(),
+            dim,
+            kind,
+            disk: true,
+            persistence: Persistence::Durable,
+            l_search: super::VAMANA_L_SEARCH,
+            generation: IndexGeneration::new(generation),
+        };
+        done(self.call(shard, req).await?)
     }
 
     /// Create a disk index under the source's generation (with `l_search`
@@ -317,11 +392,38 @@ pub(super) async fn on_set_converted(cx: WorkerCx<'_>, key: Bytes, value: Bytes)
     }
 }
 
+/// The answer a test puts in place of the rest of a shard's enumeration,
+/// after `k` of its records: keys first, then rows.
+#[cfg(any(test, feature = "failpoints"))]
+fn enumeration_fault(dir: &std::path::Path, k: usize) -> Option<ShardResp> {
+    use crate::failpoint::WriteFailpoint::{VerifyEnumerationError, VerifyEnumerationInterrupted, VerifyEnumerationRefused};
+    let key = format!("{}:{k}", dir.display());
+    crate::fp_at!(VerifyEnumerationError, &key, Some(ShardResp::Err("failpoint: the enumeration's read failed".to_owned())));
+    crate::fp_at!(
+        VerifyEnumerationRefused,
+        &key,
+        Some(ShardResp::Refused(ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(
+            crate::memory::MemoryRejected::NoHeadroom { reserved: 0, requested: 1, usable: 0 }
+        ))))
+    );
+    crate::fp_at!(VerifyEnumerationInterrupted, &key, Some(ShardResp::Refused(ShardError::Unavailable)));
+    None
+}
+
+#[cfg(not(any(test, feature = "failpoints")))]
+fn enumeration_fault(_: &std::path::Path, _: usize) -> Option<ShardResp> {
+    None
+}
+
 pub(super) async fn on_contents(cx: WorkerCx<'_>) -> ShardResp {
-    let WorkerCx { vlog, vindexes, .. } = cx;
+    let WorkerCx { vlog, vindexes, dir, .. } = cx;
     // Whole shard in memory: enough to verify a conversion.
     let mut keys = vlog.keys();
     keys.sort_unstable();
+    if let Some(r) = (0..keys.len()).find_map(|k| enumeration_fault(dir, k)) {
+        return r;
+    }
+    let mut at = keys.len();
     type Rows = Vec<(u64, u64)>;
     let indexes: Vec<(String, u128, crate::shard::IndexGeneration, Rows)> = {
         let vs = vindexes.read();
@@ -340,12 +442,19 @@ pub(super) async fn on_contents(cx: WorkerCx<'_>) -> ShardResp {
         let scope = BlobScope { tenant: unscope_key(&name).0, generation, name: &name };
         let mut read = Vec::with_capacity(rows.len());
         for (id, version) in rows {
+            if let Some(r) = enumeration_fault(dir, at) {
+                return r;
+            }
+            at += 1;
             match read_payload_blob(vlog, scope, id, version).await {
                 Ok(p) => read.push((id, version, p)),
                 Err(e) => return ShardResp::Err(e.to_string()),
             }
         }
         out.indexes.push(IndexContents { name: name.clone(), generation: generation_bits, rows: read });
+    }
+    if let Some(r) = enumeration_fault(dir, at) {
+        return r;
     }
     out.indexes.sort_by(|a, b| a.name.cmp(&b.name));
     ShardResp::Contents(Box::new(out))

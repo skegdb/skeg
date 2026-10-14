@@ -297,12 +297,14 @@ pub(crate) const CONVERT_WORKERS: usize = 2;
 pub(crate) const CONVERT_BLOCKING: usize = 2;
 /// The shared committer's thread and the blocking threads it was seen to
 /// keep: process-wide and shared with serving, so declared, not capped here.
+#[cfg(test)]
 const COMMITTER_THREADS: usize = 3;
 
 /// The threads a conversion of `n_shards` shards runs beside its caller:
 /// the thread its runtime runs on, the runtime's workers and blocking
 /// threads, a writer's replay thread, and per shard its thread and its
 /// blocking threads, with the shared committer's. `None` on overflow.
+#[cfg(test)]
 pub(crate) fn conversion_threads(n_shards: usize) -> Option<usize> {
     let per_shard = 1usize.checked_add(crate::shard::SHARD_IO_CONVERTING)?;
     (1 + CONVERT_WORKERS + CONVERT_BLOCKING + 1 + COMMITTER_THREADS).checked_add(n_shards.checked_mul(per_shard)?)

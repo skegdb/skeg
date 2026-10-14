@@ -267,8 +267,8 @@ struct Vindex {
     /// do. Upgrade path, if the halving ever costs: subtract what is
     /// outstanding from the observed headroom inside the source.
     memory: Option<crate::memory::MemoryReservation>,
-    /// What the shard keeps for this index beside its engine
-    /// ([`catalog_entry_bytes`]), and for a disk index its engine's fixed
+    /// What the shard keeps for this index beside its engine (its resident
+    /// and catalogue entries), and for a disk index its engine's fixed
     /// heap, held for as long as the index is.
     catalog_memory: Option<crate::memory::MemoryReservation>,
     /// What this index has promised the process-wide governor for
@@ -771,6 +771,7 @@ pub(super) fn catalogue_entry_bytes(name: &str) -> u64 {
 }
 
 /// Both of what one shard keeps for an index beside its engine.
+#[cfg(test)]
 pub(super) fn catalog_entry_bytes(name: &str) -> u64 {
     resident_entry_bytes(name) + catalogue_entry_bytes(name)
 }

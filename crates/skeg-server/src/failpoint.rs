@@ -89,6 +89,15 @@ pub enum WriteFailpoint {
     /// none: what a shard whose payloads grew between the measure and the
     /// replay would show. Keyed by the index.
     RoutedLargestUnderstated,
+    /// The destination's enumeration for its verification, failing to read
+    /// after `k` of a shard's records. Keyed by `<shard dir>:<k>`; `k` at the
+    /// shard's count is after its last record, before the answer that ends it.
+    VerifyEnumerationError,
+    /// The same, the engine refusing the memory the next record needs.
+    VerifyEnumerationRefused,
+    /// The same, the shard no longer answering: an enumeration cut short,
+    /// not a cancelled future.
+    VerifyEnumerationInterrupted,
 }
 
 impl WriteFailpoint {
@@ -114,6 +123,9 @@ impl WriteFailpoint {
             WriteFailpoint::ProvenanceDirSync => 1 << 14,
             WriteFailpoint::ConvertedRecordWrite => 1 << 15,
             WriteFailpoint::RoutedLargestUnderstated => 1 << 16,
+            WriteFailpoint::VerifyEnumerationError => 1 << 17,
+            WriteFailpoint::VerifyEnumerationRefused => 1 << 18,
+            WriteFailpoint::VerifyEnumerationInterrupted => 1 << 19,
         }
     }
 }
@@ -1462,6 +1474,11 @@ macro_rules! fp_check {
     }};
 }
 
+/// A converted KV record's write is held under the empty key (it names no
+/// index): a test that arms it takes this first, so two never arm it at once.
+#[cfg(test)]
+pub(crate) static CONVERTED_KV_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::{WriteFailpoint, arm, armed, disarm, disarm_all};
@@ -1665,8 +1682,3 @@ mod tests {
         assert!(fired_ingress_at(IngressFailpoint::GrowRefusedMidFrame, key));
     }
 }
-
-/// A converted KV record's write is held under the empty key (it names no
-/// index): a test that arms it takes this first, so two never arm it at once.
-#[cfg(test)]
-pub(crate) static CONVERTED_KV_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -592,7 +592,7 @@ const WHOLE_READ_CHILD: &str = "SKEG_WHOLE_READ_CHILD";
 /// The decided read whole, every thread of its own child watched: within its
 /// credit at every allocation.
 #[test]
-#[ignore = "the materialised whole read exceeds its credit"]
+#[ignore = "N-A3 integral memory gate currently red: materialised read holds uncharged memory; pending F5/F6"]
 fn the_whole_read_lives_within_its_credit() {
     if std::env::var_os(WHOLE_READ_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -691,10 +691,10 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
     for (source, rows) in [("legacy", 2_000u64), ("legacy", 20_000), ("routed", 2_000), ("routed", 20_000)] {
         for writer in [Writer::Materialised, Writer::Streaming] {
             // `SKEG_WRITE_CASE=legacy:2000:Streaming` runs that case alone, for an attribution.
-            if let Some(only) = std::env::var_os("SKEG_WRITE_CASE") {
-                if only.to_string_lossy() != format!("{source}:{rows}:{writer:?}") {
-                    continue;
-                }
+            if let Some(only) = std::env::var_os("SKEG_WRITE_CASE")
+                && only.to_string_lossy() != format!("{source}:{rows}:{writer:?}")
+            {
+                continue;
             }
             let src = tempfile::TempDir::new().unwrap();
             if source == "legacy" {
@@ -756,7 +756,7 @@ pub(crate) fn process_threads() -> Option<usize> {
         let got = unsafe {
             libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, (&raw mut info).cast(), size)
         };
-        (got == size).then(|| info.pti_threadnum as usize)
+        (got == size).then_some(info.pti_threadnum as usize)
     }
     #[cfg(target_os = "linux")]
     {

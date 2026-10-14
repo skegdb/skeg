@@ -653,7 +653,7 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
         assert!(over.is_empty(), "the routed emission's heap grew past the destination's: {} {lines:?}", over.join(", "));
         return;
     }
-    use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
+    use crate::counting_allocator::{ProcessWatch, process_peak_bytes, process_reset_peak};
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     for (sorts, rows) in WRITE_RUNS {
         crate::convert::classify::SMALL_SORTS.store(sorts == "small", std::sync::atomic::Ordering::Release);

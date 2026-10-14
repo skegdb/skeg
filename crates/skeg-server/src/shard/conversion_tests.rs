@@ -1047,9 +1047,10 @@ async fn flushed(s: &ShardSet) {
 ///   inside the index's first reservation step and one past it: the deficit
 ///   is what no held credit covers;
 /// - writes parked after their credit is released and before they answer
-///   (E19), on two shards: what that window holds past the credit;
+///   on two shards: what that window holds past the credit;
 /// - one authority for both shards: a write held on one leaves the other's
 ///   credit refused, given once the first has drained.
+///
 /// A measurement: one line per case, read by the F4b report.
 #[test]
 #[ignore = "F4b measurement: --include-ignored, in a process of its own"]
