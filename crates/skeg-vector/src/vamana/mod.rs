@@ -56,6 +56,8 @@ mod fsx;
 mod lsm;
 mod sized_table;
 mod walk;
+mod open_bound;
+pub use open_bound::open_heap_bound;
 #[cfg(test)]
 mod base_protocol_trace;
 mod precedence;
