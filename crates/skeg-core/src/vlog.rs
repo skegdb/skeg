@@ -732,6 +732,19 @@ impl Root<'_> {
     }
 }
 
+/// Where a [`VLog::key_window`] stopped in the index's walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyWindow {
+    /// The index's revision the window was read at.
+    pub revision: u64,
+    /// Live keys in the walk.
+    pub len: usize,
+    /// The position after the window's last key.
+    pub next: usize,
+}
+
+pub use crate::window::window_take;
+
 /// What opening the store in a directory can hold, known before it is
 /// opened: a caller that has to reserve memory for the open reserves this.
 ///
@@ -2924,6 +2937,32 @@ impl VLog {
         for (k, _) in self.inner.index.borrow().iter() {
             f(k);
         }
+    }
+
+    /// One window of the live keys: from position `from` of the index's
+    /// walk, each key handed to `f` while the window holds fewer than
+    /// `max_keys` and its bytes stay within `max_bytes`. The walk's order
+    /// holds while the index is unchanged, which the window's `revision`
+    /// names: a window read at another revision does not continue this one.
+    /// `next == len` is the walk's end; a window that takes nothing short of
+    /// the end has met a key larger than `max_bytes`.
+    ///
+    /// ponytail: positions are reached by skipping, O(from) per window, so a
+    /// whole walk costs O(keys² / window); a resumable raw iterator if that
+    /// shows on a large destination.
+    pub fn key_window(&self, from: usize, max_keys: usize, max_bytes: usize, mut f: impl FnMut(&[u8])) -> KeyWindow {
+        let index = self.inner.index.borrow();
+        let (revision, len) = (index.revision(), index.len());
+        let (mut taken, mut bytes) = (0usize, 0usize);
+        for (k, _) in index.iter().skip(from) {
+            match window_take(taken, bytes, k.len(), max_keys, max_bytes) {
+                Some(b) => bytes = b,
+                None => break,
+            }
+            taken += 1;
+            f(k);
+        }
+        KeyWindow { revision, len, next: crate::window::window_next(from, taken, len) }
     }
 
     /// The segments a reclaim would consider, in the order it would reach
@@ -7344,6 +7383,55 @@ mod tests {
         let v = VLog::open(dir.path()).await.unwrap();
         let got: std::collections::BTreeSet<Vec<u8>> = v.keys().into_iter().collect();
         assert_eq!(got, after_reopen, "keys recovered on reopen");
+    }
+
+    /// Windows resumed at their `next` visit every live key once, whatever
+    /// the window's records and bytes, and end exactly at `len`.
+    #[tokio::test]
+    async fn key_windows_walk_the_live_set_once() {
+        use std::collections::BTreeSet;
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open(dir.path()).await.unwrap();
+        assert_eq!(v.key_window(0, 4, 1 << 10, |_| panic!("no keys")), KeyWindow { revision: v.inner.index.borrow().revision(), len: 0, next: 0 });
+        for i in 0u32..37 {
+            v.set(format!("key-{i:03}").as_bytes(), b"v", Durability::Kernel).await.unwrap();
+        }
+        v.del(b"key-000", Durability::Kernel).await.unwrap();
+        let live: BTreeSet<Vec<u8>> = v.keys().into_iter().collect();
+        for (records, bytes) in [(1, 1 << 10), (4, 1 << 10), (36, 1 << 10), (100, 1 << 10), (100, 7), (100, 16), (3, 15)] {
+            let (mut at, mut seen, mut revision) = (0usize, Vec::new(), None);
+            loop {
+                let w = v.key_window(at, records, bytes, |k| seen.push(k.to_vec()));
+                assert!(revision.is_none_or(|r| r == w.revision), "one revision for one walk");
+                revision = Some(w.revision);
+                assert_eq!(w.len, live.len());
+                assert!(w.next >= at && w.next - at <= records, "({records}, {bytes}): from {at} to {}", w.next);
+                if w.next == w.len {
+                    break;
+                }
+                assert!(w.next > at, "({records}, {bytes}): no progress short of the end");
+                at = w.next;
+            }
+            assert_eq!(seen.len(), live.len(), "({records}, {bytes}): each key once");
+            assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), live, "({records}, {bytes})");
+        }
+        // A key larger than the window's bytes: nothing taken, short of the end.
+        let w = v.key_window(0, 10, 3, |_| panic!("a key over the window's bytes"));
+        assert_eq!(w.next, 0);
+        assert!(w.len > 0);
+        // A write moves the revision: the walk it began is not continued.
+        let before = v.key_window(0, 1, 1 << 10, |_| {}).revision;
+        v.set(b"another", b"v", Durability::Kernel).await.unwrap();
+        assert_ne!(v.key_window(0, 1, 1 << 10, |_| {}).revision, before);
+    }
+
+    #[test]
+    fn a_window_takes_within_its_records_and_bytes() {
+        assert_eq!(window_take(0, 0, 5, 1, 5), Some(5));
+        assert_eq!(window_take(1, 5, 1, 1, 100), None, "records full");
+        assert_eq!(window_take(0, 0, 6, 1, 5), None, "bytes over");
+        assert_eq!(window_take(2, 10, 0, 3, 10), Some(10), "an empty key at the edge");
+        assert_eq!(window_take(0, usize::MAX, 1, 3, usize::MAX), None, "overflow");
     }
 
     #[tokio::test]

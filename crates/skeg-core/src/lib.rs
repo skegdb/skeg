@@ -198,6 +198,7 @@ pub(crate) mod shared_committer;
 pub mod snapshot;
 pub mod verify;
 pub mod vlog;
+pub mod window;
 
 pub use cache::S3Fifo;
 pub use group_commit::Durability;
