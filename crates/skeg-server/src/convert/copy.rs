@@ -1551,6 +1551,8 @@ pub(crate) async fn write(
     }
     .await;
     s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
+    // The set's own heap goes before the credit that covers it.
+    drop(s);
     drop(open);
     result
 }
@@ -1564,17 +1566,20 @@ pub(crate) static REFUSE_VERIFYING_REOPEN: std::sync::atomic::AtomicBool = std::
 /// open is charged from the files: each shard's recovery while it opens
 /// (scan window and winners' cache when no snapshot starts it) and what the
 /// open store keeps beside its index. Once open the charge shrinks to the
-/// resident part, dropped after the set closes.
+/// resident part, dropped after the set closes. Each shard's disk indexes
+/// are admitted the same way, from their files, before they load: the
+/// shards hold those promises as their indexes' own.
 async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, budget: &Budget) -> io::Result<(ShardSet, super::budget::Charge)> {
     use super::source_kv::MEASURING_FIXED;
     // Named by the open's purpose: a refusal says which one ran short.
-    let (measured_for, opened_for) = if read_only {
-        ("measuring the destination to verify it", "reopening the destination to verify it (recovery, resident)")
+    let (measured_for, opened_for, indexes_for) = if read_only {
+        ("measuring the destination to verify it", "reopening the destination to verify it (recovery, resident)", "reopening the destination's indexes to verify it")
     } else {
-        ("measuring the destination to write it", "opening the destination to write it (recovery, resident)")
+        ("measuring the destination to write it", "opening the destination to write it (recovery, resident)", "opening the destination's indexes to write it")
     };
     let mut measuring = budget.charge(measured_for, MEASURING_FIXED).map_err(io::Error::other)?;
     let (mut scratch, mut resident) = (0u64, 0u64);
+    let mut indexes = Vec::with_capacity(n);
     for shard in 0..n {
         let dir = dest.join(format!("shard-{shard}"));
         // A shard the open is to make opens as an empty store; one there is
@@ -1583,6 +1588,7 @@ async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, bud
             let bound = skeg_core::vlog::empty_open_bound();
             scratch = scratch.saturating_add(bound.scratch);
             resident = resident.saturating_add(bound.resident);
+            indexes.push(0);
             continue;
         }
         let mut refused = None;
@@ -1602,6 +1608,14 @@ async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, bud
         };
         scratch = scratch.saturating_add(bound.scratch);
         resident = resident.saturating_add(bound.resident);
+        // Reopened to verify, the key index is the files', whatever the
+        // source said it would be: a destination holding more keys is
+        // admitted for them, or refused.
+        if read_only {
+            let keys = super::budget::key_index_bytes(bound.keys, bound.key_bytes).unwrap_or(u64::MAX);
+            resident = resident.saturating_add(keys);
+        }
+        indexes.push(indexes_bound(&dir)?);
     }
     #[cfg(test)]
     if read_only && REFUSE_VERIFYING_REOPEN.load(std::sync::atomic::Ordering::Acquire) {
@@ -1613,9 +1627,34 @@ async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, bud
         .charge_size(opened_for, scratch.checked_add(resident))
         .map_err(io::Error::other)?;
     drop(measuring);
-    let s = ShardSet::open_for_conversion(dest, n, read_only, budget.governor())?;
+    let total = indexes.iter().try_fold(0u64, |a, &b| a.checked_add(b));
+    let mut admitted = budget
+        .charge_size(indexes_for, total)
+        .map_err(io::Error::other)?
+        .into_reservation();
+    let admitted = indexes
+        .iter()
+        .map(|&b| admitted.split(b).ok_or_else(|| io::Error::other("the indexes' promise splits short of their sum")))
+        .collect::<io::Result<Vec<_>>>()?;
+    let s = ShardSet::open_for_conversion_admitted(dest, n, read_only, budget.governor(), admitted)?;
     open.resize(resident).map_err(io::Error::other)?;
     Ok((s, open))
+}
+
+/// What a shard's disk indexes are admitted for before they load: each
+/// index directory under it at its files' bound.
+fn indexes_bound(shard: &std::path::Path) -> io::Result<u64> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(shard)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(index) = name.to_str().and_then(|n| n.strip_prefix("vindex-")) else { continue };
+        if entry.file_type()?.is_dir() {
+            let bound = crate::shard::admitted_index_bytes(index, &entry.path()).map_err(|e| io::Error::other(format!("{}: {e}", entry.path().display())))?;
+            total = total.saturating_add(bound);
+        }
+    }
+    Ok(total)
 }
 
 /// Records in one answer of the destination's enumeration when the run
@@ -1649,6 +1688,8 @@ pub(crate) async fn verify(
     let (s, open) = open_destination(dest.path(), n, true, budget).await?;
     let result = verify_open(&s, n, content, kv, budget).await;
     s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
+    // The set's own heap goes before the credit that covers it.
+    drop(s);
     drop(open);
     let mut wrong = result?;
     wrong.extend(verify_files(dest, content)?);
@@ -1720,9 +1761,9 @@ fn verify_files(dest: &Destination, content: &SourceContent) -> io::Result<Vec<S
 /// Records and held bytes of one window of the destination's enumeration.
 const WINDOW_RECORDS_DEFAULT: usize = 256;
 const WINDOW_BYTES: usize = 256 << 10;
-/// What one entry of a count by name holds beside its name: the map's node
-/// share and the counter.
-const COUNT_ENTRY: usize = 64;
+/// One node of a count by name, its edges included: a map allocates whole
+/// nodes, holding at least five entries each but the root.
+const COUNT_NODE: usize = 640;
 
 fn window_records() -> usize {
     #[cfg(test)]
@@ -1761,9 +1802,9 @@ fn keys_by_shard(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: us
 
 async fn verify_open(s: &ShardSet, n: usize, content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, budget: &Budget) -> io::Result<Vec<String>> {
     let cap = budget.cap();
-    // One credit for the whole read back, taken first: a window of the
-    // enumeration, wide enough for the largest record read back alone, and
-    // the per-index and per-shard counts beside it.
+    // The per-index and per-shard counts, taken first and held to the end;
+    // each window's own credit goes with its request, wide enough for the
+    // largest record read back alone.
     let records = window_records();
     let largest = kv
         .iter()
@@ -1772,17 +1813,20 @@ async fn verify_open(s: &ShardSet, n: usize, content: &SourceContent, kv: &BTree
         .max()
         .unwrap_or(0);
     let mut bytes = WINDOW_BYTES.max(largest.saturating_mul(2));
-    let counts = content
-        .indexes
-        .keys()
-        .map(|name| name.len() + COUNT_ENTRY + n * std::mem::size_of::<usize>())
-        .sum::<usize>()
+    // Four maps by name (declarations, the source's rows per shard, a
+    // shard's generations and rows), each in whole nodes; the names two of
+    // them own, the source's rows per shard, the keys per shard.
+    let names = content.indexes.len();
+    let counts = (names.div_ceil(5) + 1)
+        .saturating_mul(COUNT_NODE)
         .saturating_mul(4)
+        .saturating_add(content.indexes.keys().map(|name| 2 * name.len() + n * std::mem::size_of::<usize>()).sum::<usize>())
         .saturating_add(n * std::mem::size_of::<usize>());
-    let what = "a window of the destination's enumeration";
-    let mut credit = budget
-        .charge_size(what, crate::shard::window_bytes(records, bytes).and_then(|w| w.checked_add(counts as u64)))
-        .map_err(io::Error::other)?;
+    let credit = budget.charge("the destination's counts", counts as u64).map_err(io::Error::other)?;
+    // One record read back at a time: its request in flight, the record as
+    // read and its copy compared.
+    let read_back = (largest as u64).checked_mul(2).and_then(|b| b.checked_add(crate::shard::request_bytes()));
+    let reading = budget.charge_size("a record read back", read_back).map_err(io::Error::other)?;
     let mut wrong = Vec::new();
     for (name, ix) in &content.indexes {
         for (id, v) in &ix.rows {
@@ -1798,6 +1842,7 @@ async fn verify_open(s: &ShardSet, n: usize, content: &SourceContent, kv: &BTree
             wrong.push("a KV record reads back different".to_owned());
         }
     }
+    drop(reading);
     // What the source puts on each shard, counted: what a shard holds is
     // each checked against the source as it is read, nothing of it kept, and
     // a shard that holds only what the source accounts for, as many of it
@@ -1812,14 +1857,17 @@ async fn verify_open(s: &ShardSet, n: usize, content: &SourceContent, kv: &BTree
         let mut keys = 0usize;
         let mut cursor = crate::shard::Cursor::start();
         loop {
-            let in_flight = budget.charge("a window's request in flight", crate::shard::request_bytes()).map_err(io::Error::other)?;
-            let window = s
-                .contents_window(at, cursor.clone(), records, bytes, in_flight.into_reservation())
+            let asked = crate::shard::window_bytes(records, bytes).and_then(|w| w.checked_add(crate::shard::request_bytes()));
+            let held = budget.charge_size("a window of the destination's enumeration", asked).map_err(io::Error::other)?;
+            let mut window = s
+                .contents_window(at, cursor.clone(), records, bytes, held.into_reservation())
                 .await
                 .map_err(|e| storage("listing the destination", e, cap))?;
             #[cfg(test)]
             answered(window.records.len());
-            for record in window.records {
+            // Each record let go once checked; the window's credit with the
+            // window, after its records.
+            for record in std::mem::take(&mut window.records) {
                 match record {
                     crate::shard::Record::Index { name, generation } => {
                         match content.indexes.get_key_value(&name) {
@@ -1884,12 +1932,10 @@ async fn verify_open(s: &ShardSet, n: usize, content: &SourceContent, kv: &BTree
             match window.next {
                 crate::shard::Next::More(next) => cursor = next,
                 crate::shard::Next::End => break,
-                // One record larger than the window: a window that holds it,
-                // if the budget does.
+                // One record larger than the window: the next window holds
+                // it, if the budget does.
                 crate::shard::Next::Oversize(need) => {
                     bytes = usize::try_from(need).map_err(|_| io::Error::other("a record of the destination larger than memory"))?;
-                    let wider = crate::shard::window_bytes(records, bytes).and_then(|w| w.checked_add(counts as u64));
-                    credit.resize(wider.ok_or_else(|| io::Error::other("a window's size overflows"))?).map_err(io::Error::other)?;
                 }
             }
         }
@@ -2174,6 +2220,12 @@ pub(crate) async fn convert(
     }
     written.ok();
     drop(written);
+    // The verification admits the destination's key index from its files:
+    // the floor keeps what is not that.
+    let mut floor = floor;
+    if let Some(rest) = counts.floor().and_then(|(f, _)| floor_bytes(&f, &[])) {
+        let _shrink_cannot_refuse = floor.resize(rest.min(floor.bytes()));
+    }
     let mut verified = super::trace::phase("verify", Some(&governor));
     let wrong = match verify(dest, n, &content, &kv, budget).await {
         Ok(wrong) => wrong,

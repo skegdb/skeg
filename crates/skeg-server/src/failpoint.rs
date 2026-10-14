@@ -606,6 +606,10 @@ pub enum PlacementFailpoint {
     /// An ingress charge on the class share, before the governor is asked.
     /// SYNCHRONOUS: the thread parks. Keyed by the class's address.
     IngressClassCharged,
+    /// The shard worker, a window of the destination's enumeration built,
+    /// before it answers: the caller free to give up meanwhile. Keyed by the
+    /// shard's directory.
+    WindowBuilt,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -720,6 +724,7 @@ impl PlacementFailpoint {
             PlacementFailpoint::ConvertedWriteAnswered => 1 << 5,
             PlacementFailpoint::RefusalAnswering => 1 << 6,
             PlacementFailpoint::IngressClassCharged => 1 << 7,
+            PlacementFailpoint::WindowBuilt => 1 << 8,
         }
     }
 }
@@ -737,6 +742,7 @@ const _: () = {
         RoutedMergeStopped,
         RefusalAnswering,
         IngressClassCharged,
+        WindowBuilt,
     ];
     let mut seen = 0u64;
     let mut i = 0;

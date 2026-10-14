@@ -91,11 +91,13 @@ pub(crate) enum Next {
 }
 
 /// One answer of a shard's enumeration: at most the asked records, their
-/// held bytes within the asked bytes.
+/// held bytes within the asked bytes, and the credit asked for them. Fields
+/// drop in order: the records first, then the credit.
 #[derive(Debug)]
 pub(crate) struct Window {
     pub records: Vec<Record>,
     pub next: Next,
+    pub _credit: crate::memory::MemoryReservation,
 }
 
 /// A current payload blob key's parts: tenant, generation, index, id and
@@ -445,21 +447,27 @@ impl ShardSet {
     ///
     /// # Errors
     /// Store not opened for conversion, or the shard's error.
-    /// `in_flight` covers [`request_bytes`] and goes with the request: the
-    /// worker lets it go once it has reaped the request's task, never the
-    /// caller's future that may be gone first.
+    ///
+    /// `credit` covers the request ([`request_bytes`]) and the window's
+    /// records ([`window_bytes`]), and goes with the request, never with a
+    /// caller's future that may be gone first. The request's part stays with
+    /// the worker until it has reaped the request's task; the records' part
+    /// goes into the answer, so the window and its credit go together, when
+    /// the caller drops the window or the shard one nobody waits for.
     pub(crate) async fn contents_window(
         &self,
         shard: usize,
         cursor: Cursor,
         records: usize,
         bytes: usize,
-        in_flight: crate::memory::MemoryReservation,
+        credit: crate::memory::MemoryReservation,
     ) -> Result<Window, ShardError> {
         if !self.inner.converting {
             return Err(not_converting());
         }
-        let req = ShardReq::Held { req: Box::new(ShardReq::ContentsWindow { cursor, records, bytes }), credit: in_flight };
+        let mut credit = credit;
+        let task = credit.split(request_bytes()).ok_or_else(|| ShardError::Storage("a window's credit short of its request".to_owned()))?;
+        let req = ShardReq::Held { req: Box::new(ShardReq::ContentsWindow { cursor, records, bytes, credit }), credit: task };
         match self.call(shard, req).await? {
             ShardResp::Window(w) => Ok(*w),
             ShardResp::Err(e) => Err(ShardError::Storage(e)),
@@ -553,12 +561,14 @@ fn changed(what: &str) -> ShardResp {
 /// size of a record no window of these bytes can hold. Nothing is held
 /// beyond the window: declarations are found by name, rows and keys by
 /// their walks' positions.
-pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records: usize, bytes: usize) -> ShardResp {
+pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records: usize, bytes: usize, credit: crate::memory::MemoryReservation) -> ShardResp {
     let dir = cx.dir;
+    // Declared before what it covers, so an early return drops the records
+    // first and the credit after them.
+    let answer = move |records: Vec<Record>, next: Next| ShardResp::Window(Box::new(Window { records, next, _credit: credit }));
     let mut out: Vec<Record> = Vec::with_capacity(records);
     let mut held = 0usize;
     let Cursor { mut phase, mut emitted } = cursor;
-    let answer = |records: Vec<Record>, next: Next| ShardResp::Window(Box::new(Window { records, next }));
     loop {
         if out.len() >= records {
             return answer(out, Next::More(Cursor { phase, emitted }));

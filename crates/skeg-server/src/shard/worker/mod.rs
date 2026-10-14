@@ -165,6 +165,9 @@ pub(super) fn run_shard(
     // The shard's store lock, when the opener took it before deciding to
     // open - it is handed over, never released and taken again.
     lock: Option<skeg_platform::ExclusiveDirLock>,
+    // What the opener promised for this shard's disk indexes before they
+    // load; what is left goes back once the shard is ready.
+    mut admitted: Option<crate::memory::MemoryReservation>,
     // Reports the shard's startup outcome to `ShardSet::open`: `Ok` once recovery
     // is done and the request loop is about to run, `Err` if the store cannot be
     // opened (e.g. already locked by another process). `open` blocks on this and
@@ -238,7 +241,7 @@ pub(super) fn run_shard(
         // The read/write locks are uncontended in inline mode (~10ns acquire
         // on M1), so there is no measurable cost for the default path.
         let (vindexes, resolved) = match recover_vindexes(
-            shard_id, &dir, tier, mmap_tier, mmap_graph, read_only, &in_flight, &memory,
+            shard_id, &dir, tier, mmap_tier, mmap_graph, read_only, &in_flight, &memory, &mut admitted,
         ) {
             Ok((vindexes, resolved)) => (Arc::new(RwLock::new(vindexes)), resolved),
             Err(e) => {
@@ -255,9 +258,18 @@ pub(super) fn run_shard(
             vindexes
                 .read()
                 .iter()
-                .map(|(name, entry)| (name.clone(), crate::shard::Cataloged::recovered(name, entry.read().identity(), &memory)))
+                .map(|(name, entry)| {
+                    let identity = entry.read().identity();
+                    let held = admitted.as_mut().and_then(|pool| pool.split(crate::shard::catalogue_entry_bytes(name)));
+                    let cataloged = match held {
+                        Some(held) => crate::shard::Cataloged::new(identity, held),
+                        None => crate::shard::Cataloged::recovered(name, identity, &memory),
+                    };
+                    (name.clone(), cataloged)
+                })
                 .collect(),
         ));
+        drop(admitted);
         // The registry entry and the directory went during recovery, which is
         // what stops the index being served. Its payload blobs are KV keys and
         // need the VLog, so they go here - otherwise finishing a drop would
@@ -979,7 +991,14 @@ async fn process(
         ShardReq::Held { .. } => ShardResp::Err("a held request reached the handlers wrapped".to_owned()),
         #[cfg(test)]
         ShardReq::Contents => crate::shard::conversion::on_contents(cx).await,
-        ShardReq::ContentsWindow { cursor, records, bytes } => crate::shard::conversion::on_contents_window(cx, cursor, records, bytes).await,
+        ShardReq::ContentsWindow { cursor, records, bytes, credit } => {
+            #[cfg(any(test, feature = "failpoints"))]
+            let dir = cx.dir.display().to_string();
+            let window = crate::shard::conversion::on_contents_window(cx, cursor, records, bytes, credit).await;
+            #[cfg(any(test, feature = "failpoints"))]
+            crate::gate_at!(crate::failpoint::PlacementFailpoint::WindowBuilt, &dir);
+            window
+        }
         ShardReq::PayloadBlobs { tenant, name } => {
             crate::shard::worker::tenant::on_payload_blobs(cx, tenant, name).await
         }

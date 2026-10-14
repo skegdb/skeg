@@ -35,6 +35,23 @@ impl Drop for Armed {
     }
 }
 
+/// A placement gate armed for one key until dropped: released, a failing
+/// assertion included, so the parked site never waits out its own timeout.
+struct Gate(crate::failpoint::PlacementFailpoint, String);
+
+impl Gate {
+    fn arm(fp: crate::failpoint::PlacementFailpoint, key: String) -> Self {
+        crate::failpoint::arm_gate_at(fp, &key);
+        Self(fp, key)
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        crate::failpoint::release_gate_at(self.0, &self.1);
+    }
+}
+
 /// The destination's enumeration in windows of `records` until dropped.
 pub(super) struct Windows;
 
@@ -189,11 +206,9 @@ async fn a_record_larger_than_the_window_widens_it_within_the_budget() {
         async move {
             let b = crate::convert::budget::Budget::new(cap).unwrap();
             let r = verify(dest, 8, content, kv, &b).await;
-            // The destination's resident indexes are accounted past the cap
-            // when it reopens (accounting, not admission): measured, not asserted.
-            if b.peak() > cap {
-                eprintln!("cap {cap}: the governor's peak {} over it", b.peak());
-            }
+            // The reopen admits the destination's indexes before it loads
+            // them: nothing is ever held past the cap, refused or verified.
+            assert!(b.peak() <= cap, "cap {cap}: the governor's peak {} over it", b.peak());
             match r {
                 Ok(wrong) => {
                     assert!(wrong.is_empty(), "cap {cap}: a verdict of {wrong:?} under a budget");
@@ -220,12 +235,15 @@ async fn a_record_larger_than_the_window_widens_it_within_the_budget() {
     }
     let mut seen_verified = false;
     let mut cap = refused;
-    while cap <= verified {
+    loop {
         match at_cap(cap).await {
             Ok(()) => seen_verified = true,
             Err(_) => assert!(!seen_verified, "cap {cap}: refused above a cap that verified"),
         }
-        cap += 8 << 10;
+        if cap == verified {
+            break;
+        }
+        cap = (cap + (8 << 10)).min(verified);
     }
     assert!(seen_verified, "no cap up to {verified} verified");
     // Every ask for credit the verification makes, refused in turn: each
@@ -235,17 +253,23 @@ async fn a_record_larger_than_the_window_widens_it_within_the_budget() {
     let counted = crate::convert::budget::Budget::new(peak).unwrap();
     assert!(verify(&dest, 8, &content, &kv, &counted).await.unwrap().is_empty());
     let asks = counted.asks().seen.load(Acquire);
-    let mut windows = 0usize;
+    // The sizes of the windows refused: the default, and the one widened
+    // for the large record.
+    let mut windows = BTreeSet::new();
     for ask in 0..asks {
         let b = crate::convert::budget::Budget::new(peak).unwrap();
         b.asks().refuse.store(ask, std::sync::atomic::Ordering::Release);
         let e = verify(&dest, 8, &content, &kv, &b).await.expect_err(&format!("ask {ask} of {asks} refused: a verdict"));
-        let r = refusal(&e).unwrap_or_else(|| panic!("ask {ask}: an error, not the run's refusal: {e}")).to_string();
+        let r = refusal(&e).unwrap_or_else(|| panic!("ask {ask}: an error, not the run's refusal: {e}"));
         eprintln!("ask {ask}: refused: {r}");
-        windows += usize::from(r.contains("a window of the destination's enumeration"));
+        if let Refusal::Exceeds { what, requested, .. } = r
+            && what.to_string().contains("a window of the destination's enumeration")
+        {
+            windows.insert(*requested);
+        }
     }
-    let refused_at_window = windows >= 2;
-    assert!(refused_at_window, "the window and its widening not both refused: {windows} window asks");
+    let first = crate::shard::window_bytes(window_records(), WINDOW_BYTES).unwrap() + crate::shard::request_bytes();
+    assert!(windows.contains(&first) && windows.iter().any(|&w| w > first), "the window and its widening not both refused: {windows:?}");
 }
 
 const MEMORY_CHILD: &str = "SKEG_TEST_VERIFY_MEMORY";
@@ -293,6 +317,31 @@ fn measure_verification(scale: u64) {
     rt.block_on(async {
         let root = tempfile::TempDir::new().unwrap();
         let (_dest, to, content, kv) = scaled(scale, root.path()).await;
+        // The reopen itself, on a budget of its own: what it allocates
+        // against what it was admitted for, to its close.
+        let reopen = {
+            // A first open outside the measure: whatever a first use sets up.
+            let warm = crate::convert::budget::Budget::new(1 << 30).unwrap();
+            let (s, open) = open_destination(&to, 8, true, &warm).await.unwrap();
+            s.shutdown().await.unwrap();
+            drop((s, open, warm));
+            let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+            let before = process_live_bytes();
+            process_reset_peak();
+            let traced = std::env::var_os("SKEG_TEST_DEFICIT_TRACE_REOPEN").is_some();
+            if traced {
+                crate::counting_allocator::deficit_trace::arm();
+            }
+            let watch = ProcessWatch::arm(&budget.governor());
+            let (s, open) = open_destination(&to, 8, true, &budget).await.unwrap();
+            s.shutdown().await.unwrap();
+            drop((s, open));
+            let seen = watch.finish();
+            if traced {
+                crate::counting_allocator::deficit_trace::print();
+            }
+            (seen.deficit, budget.peak(), process_peak_bytes() - before, process_live_bytes() - before)
+        };
         let s = ShardSet::open_for_conversion(&to, 8, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
         // A first pass outside the measure: whatever a first use sets up.
         let warm = crate::convert::budget::Budget::new(1 << 30).unwrap();
@@ -345,7 +394,7 @@ fn measure_verification(scale: u64) {
         drop(whole);
         s.shutdown().await.unwrap();
         println!(
-            "VERIFY-MEMORY scale={scale} deficit={} credit_peak={} heap_peak={peak} heap_after={after} contents_peak={contents_peak} error_deficit={} error_after={} error_held={} refused_deficit={} refused_after={} refused_held={}",
+            "VERIFY-MEMORY scale={scale} deficit={} credit_peak={} heap_peak={peak} heap_after={after} contents_peak={contents_peak} error_deficit={} error_after={} error_held={} refused_deficit={} refused_after={} refused_held={} reopen_deficit={} reopen_credit={} reopen_heap={} reopen_after={}",
             seen.deficit,
             budget.peak(),
             cut[0].0,
@@ -353,7 +402,11 @@ fn measure_verification(scale: u64) {
             cut[0].2,
             cut[1].0,
             cut[1].1,
-            cut[1].2
+            cut[1].2,
+            reopen.0,
+            reopen.1,
+            reopen.2,
+            reopen.3
         );
     });
 }
@@ -376,7 +429,9 @@ fn measured(scale: u64) -> BTreeMap<String, i64> {
 /// times the destination, the process holds no more than the window's
 /// credit at any allocation (the watch's deficit), the heap it adds peaks at
 /// a size that does not grow with the destination, and is given back at the
-/// drain. The old whole read grows with it.
+/// drain. The old whole read grows with it. The reopen before it, on a
+/// budget of its own, allocates nothing past what it was admitted for, its
+/// indexes and key index included, to its close.
 #[test]
 #[ignore = "integral memory gate of the verification, measured in a child process; run serially: cargo test -p skeg-server --features failpoints --lib convert::copy::verify_fault_tests::the_verifications_memory_is_its_window_at_any_scale -- --exact --include-ignored --nocapture --test-threads=1"]
 fn the_verifications_memory_is_its_window_at_any_scale() {
@@ -387,6 +442,8 @@ fn the_verifications_memory_is_its_window_at_any_scale() {
     let (one, ten) = (measured(1), measured(10));
     for m in [&one, &ten] {
         assert_eq!(m["deficit"], 0, "an allocation past the window's credit: {m:?}");
+        assert_eq!(m["reopen_deficit"], 0, "the reopen allocates past what it was admitted for: {m:?}");
+        assert!(m["reopen_after"] <= 64 << 10, "held after the reopen closed: {m:?}");
         assert!(m["heap_after"] <= 64 << 10, "held after the drain: {m:?}");
         for cut in ["error", "refused"] {
             assert!(m[&format!("{cut}_deficit")] <= m[&format!("{cut}_held")], "{cut} after a prefix: past the credit beyond the error returned: {m:?}");
@@ -395,4 +452,99 @@ fn the_verifications_memory_is_its_window_at_any_scale() {
     }
     assert!(ten["heap_peak"] - one["heap_peak"] <= 64 << 10, "the enumeration's heap grows with the destination: {one:?} {ten:?}");
     assert!(ten["contents_peak"] > 5 * one["contents_peak"], "the whole read, for contrast, should grow: {one:?} {ten:?}");
+}
+
+/// Until `budget` holds `bytes`, or panic after a few seconds: a credit the
+/// shard gives back once its task is reaped, after the answer.
+async fn settles(budget: &crate::convert::budget::Budget, bytes: u64) {
+    for _ in 0..500 {
+        if budget.reserved() == bytes {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the budget holds {}, not {bytes}", budget.reserved());
+}
+
+const PAYLOAD: usize = 128 << 10;
+
+/// A destination whose shard-0 holds one row with a [`PAYLOAD`]-byte
+/// payload: its first window carries it.
+async fn payload_on_shard_0(root: &std::path::Path) -> (std::path::PathBuf, SourceContent, BTreeMap<Vec<u8>, Vec<u8>>) {
+    let src = root.join("src");
+    let id = (0u64..).find(|id| shard_for(&id.to_le_bytes(), 8) == 0).unwrap();
+    let mut shards = vec![Vec::new(); 8];
+    shards[0].push((id, vec![0.5f32, 0.25, 0.125, 1.0]));
+    crate::convert::test_store::write(&src, 8, &[crate::convert::test_store::Index { name: "docs", dim: 4, shards }]);
+    crate::convert::test_store::ensure_logs(&src, 8).await;
+    crate::convert::test_store::put(&src, 0, &[(crate::convert::test_store::payload_key("docs", id), vec![0x5a; PAYLOAD])]).await;
+    let to = root.join("converted");
+    let locks = lock_source(&src).unwrap();
+    let dest = create_destination(&locks, &to).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let budget = crate::convert::budget::test_budget();
+    let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
+    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    (to, content, kv)
+}
+
+/// A window's data are the window's, not its caller's: a verification
+/// given up while a shard holds a window it built leaves that window's
+/// credit reserved until the shard lets the window go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_windows_credit_outlives_a_caller_that_gave_up() {
+    use crate::failpoint::PlacementFailpoint::WindowBuilt;
+    use crate::failpoint::{fired_gate_at, wait_reached};
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (to, content, kv) = payload_on_shard_0(root.path()).await;
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let (s, open) = open_destination(&to, 8, true, &budget).await.unwrap();
+    let before = budget.reserved();
+    let key = to.join("shard-0").display().to_string();
+    let gate = Gate::arm(WindowBuilt, key.clone());
+    let caller = tokio::spawn({
+        let (s, budget, content, kv) = (s.clone(), budget.clone(), std::sync::Arc::new(content), std::sync::Arc::new(kv));
+        async move { verify_open(&s, 8, &content, &kv, &budget).await }
+    });
+    wait_reached(WindowBuilt, &key).await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(fired_gate_at(WindowBuilt, &key));
+    assert!(
+        budget.reserved() >= before + PAYLOAD as u64,
+        "the window's credit left with its caller while the shard held the window: {} held, {before} before",
+        budget.reserved()
+    );
+    drop(gate);
+    settles(&budget, before).await;
+    s.shutdown().await.unwrap();
+    drop((s, open));
+}
+
+/// The answer carries the window's credit: the shard's task reaped (and the
+/// request's part of the credit with it), the window its caller holds is
+/// still covered; dropped, the credit goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_window_holds_its_credit_until_it_is_dropped() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (to, _content, _kv) = payload_on_shard_0(root.path()).await;
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let (s, open) = open_destination(&to, 8, true, &budget).await.unwrap();
+    let before = budget.reserved();
+    let asked = crate::shard::window_bytes(window_records(), WINDOW_BYTES).unwrap() + crate::shard::request_bytes();
+    let credit = budget.charge("a window", asked).unwrap().into_reservation();
+    let window = s.contents_window(0, crate::shard::Cursor::start(), window_records(), WINDOW_BYTES, credit).await.unwrap();
+    assert!(window.records.iter().any(|r| r.heap_bytes() >= PAYLOAD), "the payload in the first window");
+    // The shard's task reaped, its request's part with it: what is held is
+    // the window's.
+    settles(&budget, before + asked - crate::shard::request_bytes()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(budget.reserved(), before + asked - crate::shard::request_bytes(), "the window's credit went while its caller held it");
+    drop(window);
+    assert_eq!(budget.reserved(), before, "the window dropped, its credit kept");
+    s.shutdown().await.unwrap();
+    drop((s, open));
 }

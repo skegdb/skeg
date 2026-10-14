@@ -643,6 +643,29 @@ impl Vindex {
         .with_catalog_memory(held)
     }
 
+    /// [`Self::recovered`], from a promise taken before the backend was
+    /// opened: the engine's bound ([`reopened_engine_bytes`]). Settled to
+    /// its resident bytes once the lock takes it.
+    fn recovered_within(
+        name: &str,
+        backend: VectorBackend,
+        kind: u8,
+        generation: IndexGeneration,
+        governor: Arc<crate::memory::MemoryGovernor>,
+        mut admitted: crate::memory::MemoryReservation,
+    ) -> std::io::Result<Self> {
+        let entry = resident_entry_bytes(name) + skeg_vector::index_fixed_heap_bytes() as u64;
+        let held = admitted
+            .split(entry)
+            .ok_or_else(|| std::io::Error::other(format!("index '{name}': admitted for less than its entry")))?;
+        Ok(Self {
+            payload_loaded: false,
+            ..Self::new_at(backend, kind, generation, governor)
+        }
+        .with_memory(admitted)
+        .with_catalog_memory(held))
+    }
+
     /// The identity of this copy: fixed for the life of the entry, so a
     /// reader that holds the guard for anything else reads it for free.
     #[allow(clippy::cast_possible_truncation)] // dim and L are u32 on disk
@@ -770,6 +793,22 @@ pub(super) fn resident_entry_bytes(name: &str) -> u64 {
 pub(super) fn catalogue_entry_bytes(name: &str) -> u64 {
     let fixed = TABLE_SLOTS * (size_of::<(String, Cataloged)>() + 1) + TABLE_SLOTS * size_of::<provenance::Entry>();
     (fixed + 2 * named(name)) as u64
+}
+
+/// What the read-only reopen of the disk index `name` at `vdir` holds at
+/// most: its engine at its files' bound, and the entry the shard keeps for
+/// the engine. Promised before the open, so the open is admitted rather
+/// than accounted for once loaded.
+pub(super) fn reopened_engine_bytes(name: &str, vdir: &Path) -> std::io::Result<u64> {
+    Ok(skeg_vector::open_heap_bound(vdir)?
+        .saturating_add(skeg_vector::index_fixed_heap_bytes() as u64)
+        .saturating_add(resident_entry_bytes(name)))
+}
+
+/// [`reopened_engine_bytes`] and the index's catalogue entry: what a reopen
+/// of the shard is admitted for, per disk index found under it.
+pub(crate) fn admitted_index_bytes(name: &str, vdir: &Path) -> std::io::Result<u64> {
+    Ok(reopened_engine_bytes(name, vdir)?.saturating_add(catalogue_entry_bytes(name)))
 }
 
 /// Both of what one shard keeps for an index beside its engine.
@@ -2171,11 +2210,14 @@ enum ShardReq {
     #[cfg(test)]
     Contents,
     /// One window of the shard's enumeration for the converter's
-    /// verification: at most `records` records holding at most `bytes`.
+    /// verification: at most `records` records holding at most `bytes`, and
+    /// the credit for them. The credit goes with the request into its
+    /// answer, so whoever holds the window last lets both go.
     ContentsWindow {
         cursor: conversion::Cursor,
         records: usize,
         bytes: usize,
+        credit: crate::memory::MemoryReservation,
     },
     /// Observe readiness without loading anything or using process-global telemetry.
     /// Run one maintenance tick for the index with a flush threshold of one
@@ -5439,7 +5481,7 @@ impl ShardSet {
         memory: Arc<crate::memory::MemoryGovernor>,
     ) -> std::io::Result<Self> {
         Self::open_with(
-            base_dir, n_shards, read_only, tier, workers, mmap_tier, mmap_graph, memory, Activation::Gate,
+            base_dir, n_shards, read_only, tier, workers, mmap_tier, mmap_graph, memory, Activation::Gate, Vec::new(),
         )
     }
 
@@ -5453,11 +5495,32 @@ impl ShardSet {
     /// # Errors
     ///
     /// Not a conversion in progress, or any error of an ordinary open.
+    #[cfg(test)]
     pub(crate) fn open_for_conversion(
         base_dir: &Path,
         n_shards: usize,
         read_only: bool,
         governor: Arc<crate::memory::MemoryGovernor>,
+    ) -> std::io::Result<Self> {
+        Self::open_for_conversion_admitted(base_dir, n_shards, read_only, governor, Vec::new())
+    }
+
+    /// [`Self::open_for_conversion`], each shard's disk indexes admitted
+    /// before they load: shard `i` opens them out of `admitted[i]`, each at
+    /// its bound ([`admitted_index_bytes`]), and gives back what is left
+    /// once it is ready. Without a promise a shard's indexes are accounted
+    /// for once loaded, as in any open.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_for_conversion`], and an index whose files need more
+    /// than its shard was given, or that holds more than its bound once open.
+    pub(crate) fn open_for_conversion_admitted(
+        base_dir: &Path,
+        n_shards: usize,
+        read_only: bool,
+        governor: Arc<crate::memory::MemoryGovernor>,
+        admitted: Vec<crate::memory::MemoryReservation>,
     ) -> std::io::Result<Self> {
         let memory = governor;
         Self::open_with(
@@ -5470,6 +5533,7 @@ impl ShardSet {
             false,
             memory,
             Activation::Converting,
+            admitted,
         )
     }
 
@@ -5484,6 +5548,7 @@ impl ShardSet {
         mmap_graph: bool,
         memory: Arc<crate::memory::MemoryGovernor>,
         activation: Activation,
+        admitted: Vec<crate::memory::MemoryReservation>,
     ) -> std::io::Result<Self> {
         // The store declares its own shape, and this is the ONE place that
         // asks. A caller's `n_shards` is a request, not an authority: if the
@@ -5632,8 +5697,10 @@ impl ShardSet {
         #[cfg(test)]
         let compaction_tick = Arc::new(LoopProbe::default());
 
+        let mut admitted = admitted.into_iter();
         for id in 0..n_shards {
             let dir = base_dir.join(format!("shard-{id}"));
+            let admitted = admitted.next();
             let in_flight = in_flight.clone();
             let (tx, rx) = tokio::sync::mpsc::channel::<ShardMsg>(SHARD_INBOX_CAPACITY);
             let quota = quota.clone();
@@ -5670,6 +5737,7 @@ impl ShardSet {
                         in_flight,
                         routed,
                         lock,
+                        admitted,
                         ready_tx,
                     )
                 })?;

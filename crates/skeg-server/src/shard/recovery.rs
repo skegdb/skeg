@@ -178,6 +178,7 @@ pub(super) fn recover_vindexes(
     read_only: bool,
     in_flight: &[String],
     memory: &Arc<crate::memory::MemoryGovernor>,
+    admitted: &mut Option<crate::memory::MemoryReservation>,
 ) -> std::io::Result<(VindexSet, Vec<String>)> {
     let mut set = VindexSet::new();
     // Whatever the previous process was holding in RAM is gone with it, and
@@ -251,6 +252,21 @@ pub(super) fn recover_vindexes(
             .kind
             .unwrap_or_else(|| open_tier.to_wire().unwrap_or(1));
         let vdir = dir.join(format!("vindex-{}", entry.name));
+        // Admitted for before it loads, when the opener took the credit: the
+        // index's bound, from its files, out of what this shard was given.
+        let engine = match admitted.as_mut() {
+            Some(pool) => {
+                let need = super::reopened_engine_bytes(&entry.name, &vdir)?;
+                let promise = pool.split(need).ok_or_else(|| {
+                    std::io::Error::other(format!(
+                        "shard {shard_id}: vindex '{}' needs {need} bytes past what its reopen was admitted for",
+                        entry.name
+                    ))
+                })?;
+                Some((need, promise))
+            }
+            None => None,
+        };
         let open_index = if read_only {
             DiskVamanaIndex::open_with_tier_full_read_only
         } else {
@@ -267,16 +283,23 @@ pub(super) fn recover_vindexes(
         })?;
         idx.set_auto_flush(false); // flushed off-thread by the maintenance loop
         let generation = entry.generation;
-        let lock = crate::shard::index_lock::IndexLock::new(
-            &entry.name,
-            Vindex::recovered(
-                &entry.name,
-                VectorBackend::Disk(Box::new(idx)),
-                kind,
-                generation,
-                Arc::clone(memory),
-            ),
-        );
+        let vindex = match engine {
+            Some((need, promise)) => {
+                // Past its bound, the index holds heap nobody admitted: the
+                // open fails rather than account for it.
+                let held = (idx.resident_bytes() + skeg_vector::index_fixed_heap_bytes()) as u64
+                    + super::resident_entry_bytes(&entry.name);
+                if held > need {
+                    return Err(std::io::Error::other(format!(
+                        "shard {shard_id}: vindex '{}' holds {held} bytes once open, past the {need} its files bound",
+                        entry.name
+                    )));
+                }
+                Vindex::recovered_within(&entry.name, VectorBackend::Disk(Box::new(idx)), kind, generation, Arc::clone(memory), promise)?
+            }
+            None => Vindex::recovered(&entry.name, VectorBackend::Disk(Box::new(idx)), kind, generation, Arc::clone(memory)),
+        };
+        let lock = crate::shard::index_lock::IndexLock::new(&entry.name, vindex);
         set.insert(entry.name, Arc::new(lock));
     }
     Ok((set, resolved))
