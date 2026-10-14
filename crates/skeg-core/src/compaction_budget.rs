@@ -76,6 +76,8 @@ pub(crate) struct Credit {
     _permit: OwnedSemaphorePermit,
     #[cfg(test)]
     charged: u64,
+    #[cfg(test)]
+    ledger: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 // What the process has borrowed.
@@ -87,10 +89,27 @@ pub(crate) struct Credit {
 #[cfg(test)]
 static OUTSTANDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// A test's own view, beside the process's: what the credits taken inside
+// [`ledgered`] still hold, wherever they are dropped. Other tests that
+// compact meanwhile move the process's count, never this one.
+#[cfg(test)]
+tokio::task_local! {
+    static LEDGER: Arc<std::sync::atomic::AtomicU64>;
+}
+
+/// `work`, every credit it takes counted on `ledger` too.
+#[cfg(test)]
+pub(crate) async fn ledgered<F: std::future::Future>(ledger: Arc<std::sync::atomic::AtomicU64>, work: F) -> F::Output {
+    LEDGER.scope(ledger, work).await
+}
+
 #[cfg(test)]
 impl Drop for Credit {
     fn drop(&mut self) {
         OUTSTANDING.fetch_sub(self.charged, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ledger) = &self.ledger {
+            ledger.fetch_sub(self.charged, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -154,10 +173,18 @@ async fn admit(
         })?;
     #[cfg(test)]
     OUTSTANDING.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let ledger = LEDGER.try_with(Arc::clone).ok();
+    #[cfg(test)]
+    if let Some(ledger) = &ledger {
+        ledger.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(Credit {
         _permit: permit,
         #[cfg(test)]
         charged: bytes,
+        #[cfg(test)]
+        ledger,
     })
 }
 
@@ -171,61 +198,87 @@ pub(crate) fn outstanding_bytes() -> u64 {
 mod tests {
     use super::*;
 
+    /// A test's credits, counted apart from every other test's: the process
+    /// count moves with any test that compacts meanwhile.
+    fn ledger() -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::new(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    fn lent(ledger: &std::sync::atomic::AtomicU64) -> u64 {
+        ledger.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[tokio::test]
     async fn a_window_is_lent_and_returned_once() {
-        let credit = take(COMPACTION_WINDOW_BYTES).await.unwrap();
-        assert_eq!(
-            outstanding_bytes(),
-            COMPACTION_WINDOW_BYTES,
-            "a window is charged for the buffer it is"
-        );
-        drop(credit);
-        assert_eq!(outstanding_bytes(), 0, "the credit came back exactly once");
+        let l = ledger();
+        ledgered(l.clone(), async {
+            let credit = take(COMPACTION_WINDOW_BYTES).await.unwrap();
+            assert_eq!(
+                lent(&l),
+                COMPACTION_WINDOW_BYTES,
+                "a window is charged for the buffer it is"
+            );
+            drop(credit);
+            assert_eq!(lent(&l), 0, "the credit came back exactly once");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_full_budget_makes_the_next_run_wait() {
-        let mut held = Vec::new();
-        let windows = COMPACTION_BUDGET_BYTES / COMPACTION_WINDOW_BYTES;
-        for _ in 0..windows {
-            held.push(take(COMPACTION_WINDOW_BYTES).await.unwrap());
-        }
-        let mut queued = Box::pin(take(COMPACTION_WINDOW_BYTES));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(
-            std::future::Future::poll(queued.as_mut(), &mut cx).is_pending(),
-            "a full budget must push back, not lend what it does not have"
-        );
-        drop(held);
-        let got = queued.await.unwrap();
-        assert_eq!(outstanding_bytes(), COMPACTION_WINDOW_BYTES);
-        drop(got);
+        let l = ledger();
+        ledgered(l.clone(), async {
+            let mut held = Vec::new();
+            let windows = COMPACTION_BUDGET_BYTES / COMPACTION_WINDOW_BYTES;
+            for _ in 0..windows {
+                held.push(take(COMPACTION_WINDOW_BYTES).await.unwrap());
+            }
+            let mut queued = Box::pin(take(COMPACTION_WINDOW_BYTES));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                std::future::Future::poll(queued.as_mut(), &mut cx).is_pending(),
+                "a full budget must push back, not lend what it does not have"
+            );
+            drop(held);
+            let got = queued.await.unwrap();
+            assert_eq!(lent(&l), COMPACTION_WINDOW_BYTES);
+            drop(got);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn one_oversized_record_moves_at_a_time() {
-        let big = take_oversized(COMPACTION_WINDOW_BYTES + 1).await.unwrap();
-        let mut second = Box::pin(take_oversized(COMPACTION_WINDOW_BYTES + 1));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(
-            std::future::Future::poll(second.as_mut(), &mut cx).is_pending(),
-            "two oversized records at once would put two of them in the ceiling"
-        );
-        // An ordinary window still runs beside it: the oversized record does
-        // not take the budget, it takes the lease. Holding the budget hostage
-        // would deadlock a caller that already has a window and then meets an
-        // oversized record inside it.
-        let window = take(COMPACTION_WINDOW_BYTES).await.unwrap();
-        drop(window);
-        drop(big);
-        second.await.unwrap();
+        let l = ledger();
+        ledgered(l.clone(), async {
+            let big = take_oversized(COMPACTION_WINDOW_BYTES + 1).await.unwrap();
+            let mut second = Box::pin(take_oversized(COMPACTION_WINDOW_BYTES + 1));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                std::future::Future::poll(second.as_mut(), &mut cx).is_pending(),
+                "two oversized records at once would put two of them in the ceiling"
+            );
+            // An ordinary window still runs beside it: the oversized record does
+            // not take the budget, it takes the lease. Holding the budget hostage
+            // would deadlock a caller that already has a window and then meets an
+            // oversized record inside it.
+            let window = take(COMPACTION_WINDOW_BYTES).await.unwrap();
+            drop(window);
+            drop(big);
+            second.await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn more_than_a_segment_is_refused_before_anything_is_allocated() {
-        let refused = take_oversized(MAX_SEGMENT_SIZE * 2 + 1).await;
-        assert!(refused.is_err(), "no record can be that large");
-        assert_eq!(outstanding_bytes(), 0, "a refusal lends nothing");
+        let l = ledger();
+        ledgered(l.clone(), async {
+            let refused = take_oversized(MAX_SEGMENT_SIZE * 2 + 1).await;
+            assert!(refused.is_err(), "no record can be that large");
+            assert_eq!(lent(&l), 0, "a refusal lends nothing");
+        })
+        .await;
     }
 
     /// A window is charged to the budget whatever its size: routing it to the
@@ -233,26 +286,34 @@ mod tests {
     /// and put ordinary relocations behind one another for no reason.
     #[tokio::test]
     async fn a_window_wider_than_one_window_is_still_budget_credit() {
-        let mut held = Vec::new();
-        let windows = COMPACTION_BUDGET_BYTES / (COMPACTION_WINDOW_BYTES * 2);
-        for _ in 0..windows {
-            held.push(take(COMPACTION_WINDOW_BYTES * 2).await.unwrap());
-        }
-        assert_eq!(outstanding_bytes(), COMPACTION_BUDGET_BYTES);
-        let mut queued = Box::pin(take(COMPACTION_WINDOW_BYTES * 2));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(
-            std::future::Future::poll(queued.as_mut(), &mut cx).is_pending(),
-            "a full budget must hold back a window, whatever the window costs"
-        );
-        drop(held);
-        queued.await.unwrap();
+        let l = ledger();
+        ledgered(l.clone(), async {
+            let mut held = Vec::new();
+            let windows = COMPACTION_BUDGET_BYTES / (COMPACTION_WINDOW_BYTES * 2);
+            for _ in 0..windows {
+                held.push(take(COMPACTION_WINDOW_BYTES * 2).await.unwrap());
+            }
+            assert_eq!(lent(&l), COMPACTION_BUDGET_BYTES);
+            let mut queued = Box::pin(take(COMPACTION_WINDOW_BYTES * 2));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                std::future::Future::poll(queued.as_mut(), &mut cx).is_pending(),
+                "a full budget must hold back a window, whatever the window costs"
+            );
+            drop(held);
+            queued.await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_step_that_cannot_fit_is_refused_rather_than_parked_for_ever() {
-        let refused = take(COMPACTION_BUDGET_BYTES + 1).await;
-        assert!(refused.is_err(), "the budget can never hold that");
-        assert_eq!(outstanding_bytes(), 0);
+        let l = ledger();
+        ledgered(l.clone(), async {
+            let refused = take(COMPACTION_BUDGET_BYTES + 1).await;
+            assert!(refused.is_err(), "the budget can never hold that");
+            assert_eq!(lent(&l), 0);
+        })
+        .await;
     }
 }
