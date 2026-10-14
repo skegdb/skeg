@@ -736,12 +736,15 @@ pub(super) fn run_shard(
 /// True for requests that change durable state. A serve-mode shard rejects
 /// these so an offline-built index is served strictly read-only.
 fn is_mutation(req: &ShardReq) -> bool {
+    // A held request is what it holds: a converted write, or a read.
+    if let ShardReq::Held { req, .. } = req {
+        return is_mutation(req);
+    }
     matches!(
         req,
         ShardReq::Set(..)
             | ShardReq::SetMany(..)
             | ShardReq::SetConverted(..)
-            | ShardReq::Held { .. }
             | ShardReq::Append(..)
             | ShardReq::Del(..)
             | ShardReq::EraseTenant { .. }
@@ -771,6 +774,8 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         ShardReq::FlushNow { .. } => None,
         #[cfg(test)]
         ShardReq::Census { .. } => None,
+        #[cfg(test)]
+        ShardReq::Contents => None,
         ShardReq::Get(..) | ShardReq::MgetBatch(..) | ShardReq::MgetBounded(..) => Some(Op::Get),
         // The size probe is not an operation a client asked for: it is the
         // first half of the `MgetBounded` that follows it, and counting both
@@ -789,7 +794,7 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::Reclaim
         | ShardReq::SetConverted(..)
         | ShardReq::Held { .. }
-        | ShardReq::Contents
+        | ShardReq::ContentsWindow { .. }
         | ShardReq::CountTenantKeys(_)
         | ShardReq::Vget { .. }
         | ShardReq::SampleVectors { .. }
@@ -972,7 +977,9 @@ async fn process(
         ShardReq::SetConverted(key, value) => crate::shard::conversion::on_set_converted(cx, key, value).await,
         // Unwrapped by the worker before it gets here.
         ShardReq::Held { .. } => ShardResp::Err("a held request reached the handlers wrapped".to_owned()),
+        #[cfg(test)]
         ShardReq::Contents => crate::shard::conversion::on_contents(cx).await,
+        ShardReq::ContentsWindow { cursor, records, bytes } => crate::shard::conversion::on_contents_window(cx, cursor, records, bytes).await,
         ShardReq::PayloadBlobs { tenant, name } => {
             crate::shard::worker::tenant::on_payload_blobs(cx, tenant, name).await
         }

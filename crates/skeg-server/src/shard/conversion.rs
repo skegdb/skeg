@@ -14,17 +14,107 @@ use super::{
 /// One shard as verification reads it: every KV key (payload blobs
 /// included) and, per index, its generation and live rows with version and
 /// served payload.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct ShardContents {
     pub keys: Vec<Vec<u8>>,
     pub indexes: Vec<IndexContents>,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct IndexContents {
     pub name: String,
     pub generation: u128,
     pub rows: Vec<(u64, u64, Option<Bytes>)>,
+}
+
+/// Where a shard's enumeration for verification stands. One walk, in this
+/// order: the index declarations by name, each index's rows by name, the
+/// keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Declarations after this name; `None` from the first.
+    Indexes { after: Option<String> },
+    /// The rows of `index` from position `at` of its walk, read over `shape`.
+    Rows { index: String, at: usize, shape: Option<u64> },
+    /// The keys from position `at` of the store's walk, read at `revision`.
+    Keys { at: usize, revision: Option<u64> },
+}
+
+/// A shard's enumeration, resumable: the phase and the records answered
+/// before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cursor {
+    pub phase: Phase,
+    pub emitted: usize,
+}
+
+impl Cursor {
+    pub(crate) fn start() -> Self {
+        Self { phase: Phase::Indexes { after: None }, emitted: 0 }
+    }
+}
+
+/// One record of a shard's enumeration.
+#[derive(Debug)]
+pub(crate) enum Record {
+    /// An index the shard declares, rows or none.
+    Index { name: String, generation: u128 },
+    /// A live row with its version and served payload: `None` for none,
+    /// distinct from an empty one.
+    Row { index: String, id: u64, version: u64, payload: Option<Bytes> },
+    /// A key the store holds, payload blobs included.
+    Key(Bytes),
+}
+
+impl Record {
+    /// What the record holds beside its own size.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Record::Index { name, .. } => name.len(),
+            Record::Row { index, payload, .. } => index.len() + payload.as_ref().map_or(0, Bytes::len),
+            Record::Key(k) => k.len(),
+        }
+    }
+}
+
+/// What follows a window.
+#[derive(Debug)]
+pub(crate) enum Next {
+    /// More records, from this cursor.
+    More(Cursor),
+    /// The walk is complete: every declaration, row and key was answered.
+    End,
+    /// The next record alone holds more than the window's bytes: this many.
+    Oversize(u64),
+}
+
+/// One answer of a shard's enumeration: at most the asked records, their
+/// held bytes within the asked bytes.
+#[derive(Debug)]
+pub(crate) struct Window {
+    pub records: Vec<Record>,
+    pub next: Next,
+}
+
+/// A current payload blob key's parts: tenant, generation, index, id and
+/// version. `None` for any other key, a pre-generation blob's included.
+pub(crate) fn payload_blob_of(key: &[u8]) -> Option<(u128, u128, &str, u64, u64)> {
+    let b = super::blobs::parse_payload_blob_key(key)?;
+    Some((b.tenant, b.generation?.get(), std::str::from_utf8(b.name).ok()?, b.id, b.version?))
+}
+
+/// What a window of `records` records and `bytes` held bytes holds in all:
+/// its records, the worker's batch of row positions, the answer. Its
+/// request in flight is [`request_bytes`], held apart. `None` on overflow.
+pub(crate) fn window_bytes(records: usize, bytes: usize) -> Option<u64> {
+    let total = records
+        .checked_mul(std::mem::size_of::<Record>())?
+        .checked_add(bytes)?
+        .checked_add(records.checked_mul(std::mem::size_of::<(usize, u64, skeg_vector::VectorVersion)>())?)?
+        .checked_add(std::mem::size_of::<Window>())?;
+    u64::try_from(total).ok()
 }
 
 /// What any request holds in flight besides its fields: the reply's oneshot
@@ -350,10 +440,39 @@ impl ShardSet {
         }
     }
 
+    /// One window of `shard`'s enumeration from `cursor`: at most `records`
+    /// records holding at most `bytes` between them.
+    ///
+    /// # Errors
+    /// Store not opened for conversion, or the shard's error.
+    /// `in_flight` covers [`request_bytes`] and goes with the request: the
+    /// worker lets it go once it has reaped the request's task, never the
+    /// caller's future that may be gone first.
+    pub(crate) async fn contents_window(
+        &self,
+        shard: usize,
+        cursor: Cursor,
+        records: usize,
+        bytes: usize,
+        in_flight: crate::memory::MemoryReservation,
+    ) -> Result<Window, ShardError> {
+        if !self.inner.converting {
+            return Err(not_converting());
+        }
+        let req = ShardReq::Held { req: Box::new(ShardReq::ContentsWindow { cursor, records, bytes }), credit: in_flight };
+        match self.call(shard, req).await? {
+            ShardResp::Window(w) => Ok(*w),
+            ShardResp::Err(e) => Err(ShardError::Storage(e)),
+            ShardResp::Refused(e) => Err(e),
+            _ => Err(ShardError::Unavailable),
+        }
+    }
+
     /// Everything every shard holds, by shard.
     ///
     /// # Errors
     /// Store not opened for conversion, or a shard's error.
+    #[cfg(test)]
     pub(crate) async fn contents(&self) -> Result<Vec<ShardContents>, ShardError> {
         if !self.inner.converting {
             return Err(not_converting());
@@ -393,7 +512,7 @@ pub(super) async fn on_set_converted(cx: WorkerCx<'_>, key: Bytes, value: Bytes)
 }
 
 /// The answer a test puts in place of the rest of a shard's enumeration,
-/// after `k` of its records: keys first, then rows.
+/// after `k` of its records.
 #[cfg(any(test, feature = "failpoints"))]
 fn enumeration_fault(dir: &std::path::Path, k: usize) -> Option<ShardResp> {
     use crate::failpoint::WriteFailpoint::{VerifyEnumerationError, VerifyEnumerationInterrupted, VerifyEnumerationRefused};
@@ -415,15 +534,143 @@ fn enumeration_fault(_: &std::path::Path, _: usize) -> Option<ShardResp> {
     None
 }
 
+/// The first index after `after` by name, with its generation.
+fn index_after(cx: &WorkerCx<'_>, after: Option<&str>) -> Option<(String, u128)> {
+    let vs = cx.vindexes.read();
+    vs.iter()
+        .filter(|(name, _)| after.is_none_or(|a| name.as_str() > a))
+        .min_by(|a, b| a.0.cmp(b.0))
+        .map(|(name, arc)| (name.clone(), arc.read().generation.get()))
+}
+
+fn changed(what: &str) -> ShardResp {
+    ShardResp::Err(format!("the destination changed during its verification: {what}"))
+}
+
+/// One window of the shard's enumeration from `cursor`: records in the
+/// walk's order while the window holds fewer than `records` and their held
+/// bytes stay within `bytes`; then where to resume, the walk's end, or the
+/// size of a record no window of these bytes can hold. Nothing is held
+/// beyond the window: declarations are found by name, rows and keys by
+/// their walks' positions.
+pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records: usize, bytes: usize) -> ShardResp {
+    let dir = cx.dir;
+    let mut out: Vec<Record> = Vec::with_capacity(records);
+    let mut held = 0usize;
+    let Cursor { mut phase, mut emitted } = cursor;
+    let answer = |records: Vec<Record>, next: Next| ShardResp::Window(Box::new(Window { records, next }));
+    loop {
+        if out.len() >= records {
+            return answer(out, Next::More(Cursor { phase, emitted }));
+        }
+        match phase.clone() {
+            Phase::Indexes { after } => {
+                let Some((name, generation)) = index_after(&cx, after.as_deref()) else {
+                    phase = match index_after(&cx, None) {
+                        Some((index, _)) => Phase::Rows { index, at: 0, shape: None },
+                        None => Phase::Keys { at: 0, revision: None },
+                    };
+                    continue;
+                };
+                let record = Record::Index { name: name.clone(), generation };
+                if held.saturating_add(record.heap_bytes()) > bytes {
+                    let next = if out.is_empty() { Next::Oversize(record.heap_bytes() as u64) } else { Next::More(Cursor { phase, emitted }) };
+                    return answer(out, next);
+                }
+                if let Some(r) = enumeration_fault(dir, emitted) {
+                    return r;
+                }
+                emitted += 1;
+                held += record.heap_bytes();
+                out.push(record);
+                phase = Phase::Indexes { after: Some(name) };
+            }
+            Phase::Rows { index, at, shape } => {
+                let Some(entry) = super::vindex_entry(cx.vindexes, &index) else { return changed("an index went away") };
+                let mut batch = Vec::with_capacity(records - out.len());
+                let (window, generation) = {
+                    let g = entry.read();
+                    (g.backend.live_window(at, records - out.len(), &mut batch), g.generation)
+                };
+                drop(entry);
+                if shape.is_some_and(|s| s != window.shape) {
+                    return changed("an index's rows");
+                }
+                let scope = BlobScope { tenant: unscope_key(&index).0, generation, name: &index };
+                for (position, id, version) in batch {
+                    let payload = match read_payload_blob(cx.vlog, scope, id, version.get()).await {
+                        Ok(p) => p,
+                        Err(e) => return ShardResp::Err(e.to_string()),
+                    };
+                    let record = Record::Row { index: index.clone(), id, version: version.get(), payload };
+                    if held.saturating_add(record.heap_bytes()) > bytes {
+                        // The row is taken again from its own position.
+                        let next = if out.is_empty() {
+                            Next::Oversize(record.heap_bytes() as u64)
+                        } else {
+                            Next::More(Cursor { phase: Phase::Rows { index: index.clone(), at: position, shape: Some(window.shape) }, emitted })
+                        };
+                        return answer(out, next);
+                    }
+                    if let Some(r) = enumeration_fault(dir, emitted) {
+                        return r;
+                    }
+                    emitted += 1;
+                    held += record.heap_bytes();
+                    out.push(record);
+                }
+                phase = if window.next < window.len {
+                    Phase::Rows { index, at: window.next, shape: Some(window.shape) }
+                } else {
+                    match index_after(&cx, Some(&index)) {
+                        Some((index, _)) => Phase::Rows { index, at: 0, shape: None },
+                        None => Phase::Keys { at: 0, revision: None },
+                    }
+                };
+            }
+            Phase::Keys { at, revision } => {
+                let start = out.len();
+                let window = cx.vlog.key_window(at, records - start, bytes - held, |k| out.push(Record::Key(Bytes::copy_from_slice(k))));
+                if revision.is_some_and(|r| r != window.revision) {
+                    return changed("its keys");
+                }
+                for k in emitted..emitted + (out.len() - start) {
+                    if let Some(r) = enumeration_fault(dir, k) {
+                        return r;
+                    }
+                }
+                emitted += out.len() - start;
+                held += out[start..].iter().map(Record::heap_bytes).sum::<usize>();
+                if window.next == window.len {
+                    // After the last record, before the answer that ends the walk.
+                    if let Some(r) = enumeration_fault(dir, emitted) {
+                        return r;
+                    }
+                    return answer(out, Next::End);
+                }
+                phase = Phase::Keys { at: window.next, revision: Some(window.revision) };
+                if window.next == at {
+                    // Not one more key fits what is left of the window.
+                    let next = if out.is_empty() {
+                        let mut need = 0usize;
+                        cx.vlog.key_window(at, 1, usize::MAX, |k| need = k.len());
+                        Next::Oversize(need as u64)
+                    } else {
+                        Next::More(Cursor { phase, emitted })
+                    };
+                    return answer(out, next);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn on_contents(cx: WorkerCx<'_>) -> ShardResp {
-    let WorkerCx { vlog, vindexes, dir, .. } = cx;
+    let WorkerCx { vlog, vindexes, .. } = cx;
     // Whole shard in memory: enough to verify a conversion.
     let mut keys = vlog.keys();
     keys.sort_unstable();
-    if let Some(r) = (0..keys.len()).find_map(|k| enumeration_fault(dir, k)) {
-        return r;
-    }
-    let mut at = keys.len();
     type Rows = Vec<(u64, u64)>;
     let indexes: Vec<(String, u128, crate::shard::IndexGeneration, Rows)> = {
         let vs = vindexes.read();
@@ -442,19 +689,12 @@ pub(super) async fn on_contents(cx: WorkerCx<'_>) -> ShardResp {
         let scope = BlobScope { tenant: unscope_key(&name).0, generation, name: &name };
         let mut read = Vec::with_capacity(rows.len());
         for (id, version) in rows {
-            if let Some(r) = enumeration_fault(dir, at) {
-                return r;
-            }
-            at += 1;
             match read_payload_blob(vlog, scope, id, version).await {
                 Ok(p) => read.push((id, version, p)),
                 Err(e) => return ShardResp::Err(e.to_string()),
             }
         }
         out.indexes.push(IndexContents { name: name.clone(), generation: generation_bits, rows: read });
-    }
-    if let Some(r) = enumeration_fault(dir, at) {
-        return r;
     }
     out.indexes.sort_by(|a, b| a.name.cmp(&b.name));
     ShardResp::Contents(Box::new(out))

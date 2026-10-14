@@ -76,7 +76,9 @@ pub(crate) mod provenance;
 mod provenance_tests;
 #[cfg(test)]
 mod conversion_tests;
-pub(crate) use conversion::{ShardContents, blob_key_bytes, kv_write_bytes, row_write_bytes, tombstone_write_bytes};
+#[cfg(test)]
+pub(crate) use conversion::ShardContents;
+pub(crate) use conversion::{Cursor, Next, Record, blob_key_bytes, payload_blob_of, kv_write_bytes, request_bytes, row_write_bytes, tombstone_write_bytes, window_bytes};
 use std::collections::BTreeMap;
 
 use blobs::{
@@ -1074,6 +1076,14 @@ impl VectorBackend {
         match self {
             VectorBackend::Flat(i) => i.live_ids_with_versions(),
             VectorBackend::Disk(i) => i.live_ids_with_versions(),
+        }
+    }
+
+    /// A window of the live rows' walk; see [`skeg_vector::DiskVamanaIndex::live_window`].
+    fn live_window(&self, from: usize, max: usize, out: &mut Vec<(usize, u64, VectorVersion)>) -> skeg_vector::LiveWindow {
+        match self {
+            VectorBackend::Flat(i) => i.live_window(from, max, out),
+            VectorBackend::Disk(i) => i.live_window(from, max, out),
         }
     }
 
@@ -2157,8 +2167,16 @@ enum ShardReq {
         req: Box<ShardReq>,
         credit: crate::memory::MemoryReservation,
     },
-    /// Everything the shard holds, for the converter's verification.
+    /// Everything the shard holds, for a test of the converter's verification.
+    #[cfg(test)]
     Contents,
+    /// One window of the shard's enumeration for the converter's
+    /// verification: at most `records` records holding at most `bytes`.
+    ContentsWindow {
+        cursor: conversion::Cursor,
+        records: usize,
+        bytes: usize,
+    },
     /// Observe readiness without loading anything or using process-global telemetry.
     /// Run one maintenance tick for the index with a flush threshold of one
     /// row: a test's deterministic flush, off the idle timer. Answers
@@ -2821,7 +2839,9 @@ fn load_routers(
 
 enum ShardResp {
     Value(Option<Bytes>),
+    #[cfg(test)]
     Contents(Box<ShardContents>),
+    Window(Box<conversion::Window>),
     Done,
     Existed(bool),
     /// What an `EraseTenant` removed on the answering shard.

@@ -20,6 +20,8 @@ use crate::convert::{create_destination, lock_source, test_store};
 
 const CASES: &str = "SKEG_F5_BRIDGE_CASES";
 const OUT: &str = "SKEG_F5_BRIDGE_OUT";
+/// Records per window of the destination's enumeration, when set.
+const WINDOW: &str = "SKEG_F5_BRIDGE_WINDOW";
 const N: usize = 3;
 
 fn unhex(h: &str) -> Vec<u8> {
@@ -239,10 +241,10 @@ async fn run_case(case: &Value, physical: &[Value], fault: Option<&Value>) -> &'
     let budget = crate::convert::budget::test_budget();
     if let Some(f) = fault {
         let (fp, key) = (failpoint(field(f, "failpoint").as_str().unwrap()), fault_key(&to, field(f, "position").as_str().unwrap(), &counts));
-        crate::failpoint::arm_at(fp, &key);
+        let armed = super::verify_fault_tests::Armed::new(fp, key.clone());
         let r = verify(&dest, N, &content, &kv, &budget).await;
-        crate::failpoint::disarm_at(fp, &key);
-        assert!(crate::failpoint::fired_at(fp, &key), "{id}: {fp:?} at {key} never reached");
+        assert!(armed.fired(), "{id}: {fp:?} at {key} never reached");
+        drop(armed);
         eprintln!("{id}: {fp:?} at {key}: {r:?}");
         return match r {
             Err(e) if e.get_ref().and_then(|inner| inner.downcast_ref::<crate::convert::budget::Refusal>()).is_some() => "refusal",
@@ -259,10 +261,11 @@ async fn run_case(case: &Value, physical: &[Value], fault: Option<&Value>) -> &'
 }
 
 #[test]
-#[ignore = "the F5 verifier bridge's entry: SKEG_F5_BRIDGE_CASES=<cases.json> SKEG_F5_BRIDGE_OUT=<out.json> cargo test -p skeg-server --features failpoints --lib convert::copy::verifier_bridge_tests::verifier_bridge_cases -- --exact --include-ignored --nocapture --test-threads=1"]
+#[ignore = "the F5 verifier bridge's entry: SKEG_F5_BRIDGE_CASES=<cases.json> SKEG_F5_BRIDGE_OUT=<out.json> [SKEG_F5_BRIDGE_WINDOW=<records>] cargo test -p skeg-server --features failpoints --lib convert::copy::verifier_bridge_tests::verifier_bridge_cases -- --exact --include-ignored --nocapture --test-threads=1"]
 fn verifier_bridge_cases() {
     let manifest: Value = serde_json::from_slice(&std::fs::read(std::env::var(CASES).expect(CASES)).unwrap()).unwrap();
     let cases = manifest["cases"].as_array().expect("a cases array");
+    let _windows = std::env::var(WINDOW).ok().map(|w| super::verify_fault_tests::Windows::of(w.parse().expect("a window of records")));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let mut results = Vec::with_capacity(cases.len());
     for case in cases {

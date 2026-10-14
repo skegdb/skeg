@@ -1618,6 +1618,24 @@ async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, bud
     Ok((s, open))
 }
 
+/// Records in one answer of the destination's enumeration when the run
+/// sets none: a test sets a few, to cross the windows' edges.
+#[cfg(test)]
+pub(crate) static WINDOW_RECORDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The most records one answer of the destination's enumeration carried,
+/// and how many answers there were, since a test last reset them.
+#[cfg(test)]
+pub(crate) static LARGEST_ANSWER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn answered(records: usize) {
+    LARGEST_ANSWER.fetch_max(records, std::sync::atomic::Ordering::AcqRel);
+    ANSWERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// Read the destination back after a reopen and compare with the source:
 /// every row by bits, every payload, every KV record, and nothing else. Each
 /// destination key must be a carried record or a carried row's payload blob.
@@ -1629,7 +1647,7 @@ pub(crate) async fn verify(
     budget: &Budget,
 ) -> io::Result<Vec<String>> {
     let (s, open) = open_destination(dest.path(), n, true, budget).await?;
-    let result = verify_open(&s, content, kv, budget.cap()).await;
+    let result = verify_open(&s, n, content, kv, budget).await;
     s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
     drop(open);
     let mut wrong = result?;
@@ -1639,54 +1657,132 @@ pub(crate) async fn verify(
 
 /// Current indexes read back from the destination's files by the independent
 /// reader, not the engine: generation on every shard, every row and
-/// tombstone at its version.
+/// tombstone at its version, each on the shard its id routes to.
+///
+/// One index of one shard at a time, compared as it is read and let go:
+/// what is held at once is that index-shard's files and replay, which grows
+/// with its rows. The bound that remains materialised here, uncharged.
 fn verify_files(dest: &Destination, content: &SourceContent) -> io::Result<Vec<String>> {
     if content.indexes.values().all(|ix| ix.generation == 0) {
         return Ok(Vec::new());
     }
     let locks = crate::convert::lock_source(dest.path())?;
-    let read = source072::read_vectors(&locks)?;
-    let mut wrong: Vec<String> = read.defects.iter().map(|d| format!("the destination reads back damaged: {}", defect_line(d))).collect();
-    // Per index: its generations, its rows' versions, its tombstones.
-    type Held = (BTreeSet<u128>, BTreeMap<u64, u64>, BTreeMap<u64, u64>);
-    let mut held: BTreeMap<&str, Held> = BTreeMap::new();
-    for ix in &read.indexes {
-        if content.indexes.get(&ix.name).is_none_or(|s| s.generation == 0) {
-            continue;
-        }
-        let entry = held.entry(ix.name.as_str()).or_default();
+    let n = locks.shards().len();
+    let mut wrong = Vec::new();
+    // Per current index: its generations, and its rows and tombstones counted.
+    let mut held: BTreeMap<&str, (BTreeSet<u128>, usize, usize)> = BTreeMap::new();
+    let read = source072::visit_vectors(&locks, |ix| {
+        let Some((name, source)) = content.indexes.get_key_value(&ix.name).filter(|(_, s)| s.generation != 0) else {
+            return Ok(());
+        };
+        let entry = held.entry(name.as_str()).or_default();
         entry.0.insert(ix.generation);
         match source072::replay_versioned(std::path::Path::new(&ix.name), &ix.base, &ix.runs, &ix.wal) {
             Ok(r) => {
-                entry.1.extend(r.rows.into_iter().map(|(id, (_, v))| (id, v)));
-                entry.2.extend(r.tombstones);
+                let elsewhere = |id: &u64| shard_for(&id.to_le_bytes(), n) != ix.shard;
+                for (id, (_, version)) in &r.rows {
+                    entry.1 += 1;
+                    if source.versions.get(id) != Some(version) || elsewhere(id) {
+                        wrong.push(format!("index {name}: row {id} reads back at version {version} on shard-{}", ix.shard));
+                    }
+                }
+                for (id, version) in &r.tombstones {
+                    entry.2 += 1;
+                    if source.tombstones.get(id) != Some(version) || elsewhere(id) {
+                        wrong.push(format!("index {name}: tombstone {id} reads back at version {version} on shard-{}", ix.shard));
+                    }
+                }
             }
             Err(d) => wrong.push(format!("the destination reads back damaged: {}", defect_line(&d))),
         }
-    }
+        Ok(())
+    })?;
+    let mut out: Vec<String> = read.defects.iter().map(|d| format!("the destination reads back damaged: {}", defect_line(d))).collect();
+    out.append(&mut wrong);
     for (name, ix) in content.indexes.iter().filter(|(_, ix)| ix.generation != 0) {
-        let Some((generations, versions, tombstones)) = held.get(name.as_str()) else {
-            wrong.push(format!("index {name} is not in the destination's files"));
+        let Some((generations, rows, tombstones)) = held.get(name.as_str()) else {
+            out.push(format!("index {name} is not in the destination's files"));
             continue;
         };
         if generations.iter().ne([ix.generation].iter()) {
-            wrong.push(format!("index {name} reads back with generations {generations:x?}, the source's {:#x}", ix.generation));
+            out.push(format!("index {name} reads back with generations {generations:x?}, the source's {:#x}", ix.generation));
         }
-        if versions != &ix.versions {
-            wrong.push(format!("index {name}: its rows read back at other versions than the source's"));
+        if *rows != ix.versions.len() {
+            out.push(format!("index {name}: its rows read back at other versions than the source's"));
         }
-        if tombstones != &ix.tombstones {
-            wrong.push(format!(
-                "index {name}: tombstones {} read back, the source held {}",
-                tombstones.len(),
-                ix.tombstones.len()
-            ));
+        if *tombstones != ix.tombstones.len() {
+            out.push(format!("index {name}: tombstones {tombstones} read back, the source held {}", ix.tombstones.len()));
         }
     }
-    Ok(wrong)
+    Ok(out)
 }
 
-async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, cap: u64) -> io::Result<Vec<String>> {
+/// Records and held bytes of one window of the destination's enumeration.
+const WINDOW_RECORDS_DEFAULT: usize = 256;
+const WINDOW_BYTES: usize = 256 << 10;
+/// What one entry of a count by name holds beside its name: the map's node
+/// share and the counter.
+const COUNT_ENTRY: usize = 64;
+
+fn window_records() -> usize {
+    #[cfg(test)]
+    if let w @ 1.. = WINDOW_RECORDS.load(std::sync::atomic::Ordering::Acquire) {
+        return w;
+    }
+    WINDOW_RECORDS_DEFAULT
+}
+
+/// Per index of the source: its rows on each shard, by the routing.
+fn rows_by_shard(content: &SourceContent, n: usize) -> BTreeMap<&str, Vec<usize>> {
+    let mut out: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (name, ix) in &content.indexes {
+        let on = out.entry(name.as_str()).or_insert_with(|| vec![0; n]);
+        for id in ix.rows.keys() {
+            on[shard_for(&id.to_le_bytes(), n)] += 1;
+        }
+    }
+    out
+}
+
+/// Per shard: the keys the source puts there, KV records and the payload
+/// blobs of its rows.
+fn keys_by_shard(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) -> Vec<usize> {
+    let mut on = vec![0usize; n];
+    for k in kv.keys() {
+        on[shard_for(k, n)] += 1;
+    }
+    for (name, id) in content.payloads.keys() {
+        if content.indexes.get(name).is_some_and(|ix| ix.rows.contains_key(id)) {
+            on[shard_for(&id.to_le_bytes(), n)] += 1;
+        }
+    }
+    on
+}
+
+async fn verify_open(s: &ShardSet, n: usize, content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, budget: &Budget) -> io::Result<Vec<String>> {
+    let cap = budget.cap();
+    // One credit for the whole read back, taken first: a window of the
+    // enumeration, wide enough for the largest record read back alone, and
+    // the per-index and per-shard counts beside it.
+    let records = window_records();
+    let largest = kv
+        .iter()
+        .map(|(k, v)| k.len() + v.len())
+        .chain(content.indexes.values().map(|ix| ix.dim as usize * std::mem::size_of::<f32>()))
+        .max()
+        .unwrap_or(0);
+    let mut bytes = WINDOW_BYTES.max(largest.saturating_mul(2));
+    let counts = content
+        .indexes
+        .keys()
+        .map(|name| name.len() + COUNT_ENTRY + n * std::mem::size_of::<usize>())
+        .sum::<usize>()
+        .saturating_mul(4)
+        .saturating_add(n * std::mem::size_of::<usize>());
+    let what = "a window of the destination's enumeration";
+    let mut credit = budget
+        .charge_size(what, crate::shard::window_bytes(records, bytes).and_then(|w| w.checked_add(counts as u64)))
+        .map_err(io::Error::other)?;
     let mut wrong = Vec::new();
     for (name, ix) in &content.indexes {
         for (id, v) in &ix.rows {
@@ -1696,89 +1792,126 @@ async fn verify_open(s: &ShardSet, content: &SourceContent, kv: &BTreeMap<Vec<u8
             }
         }
     }
-    let shards = s.contents().await.map_err(|e| storage("listing the destination", e, cap))?;
-    let n = shards.len();
-    // Each key with the shard that holds it: a record on its key's shard, a
-    // payload blob on its row's. A copy anywhere else is a key too many.
-    let mut expected_keys: BTreeSet<(usize, Vec<u8>)> = kv.keys().map(|k| (shard_for(k, n), k.clone())).collect();
-    let mut held_rows: BTreeMap<String, BTreeMap<u64, Option<Bytes>>> = BTreeMap::new();
-    let mut held_keys = BTreeSet::new();
-    // Every shard declares every index, whether or not a row routes to it.
-    let mut declared: BTreeMap<&str, usize> = BTreeMap::new();
-    for (at, shard) in shards.iter().enumerate() {
-        held_keys.extend(shard.keys.iter().map(|k| (at, k.clone())));
-        for ix in &shard.indexes {
-            if let Some(source) = content.indexes.get(&ix.name).filter(|s| s.generation != 0) {
-                if ix.generation != source.generation {
-                    wrong.push(format!("index {} has generation {:#x} on shard-{at}, the source's {:#x}", ix.name, ix.generation, source.generation));
-                }
-                for (id, version, _) in &ix.rows {
-                    if source.versions.get(id) != Some(version) {
-                        wrong.push(format!("row {id} of {} has version {version}, the source's {:?}", ix.name, source.versions.get(id)));
-                    }
-                }
-            }
-            *declared.entry(ix.name.as_str()).or_insert(0usize) += 1;
-            let rows = held_rows.entry(ix.name.clone()).or_default();
-            for (id, version, payload) in &ix.rows {
-                // Placed by hash, a routed source's rows included.
-                if shard_for(&id.to_le_bytes(), n) != at {
-                    wrong.push(format!("row {id} of {} is on shard-{at}, not on the shard its id routes to", ix.name));
-                }
-                rows.insert(*id, payload.clone());
-                if payload.is_some() {
-                    let key = crate::shard::payload_blob_key(
-                        index_tenant(&ix.name).unwrap_or(0),
-                        crate::shard::IndexGeneration::new(ix.generation),
-                        &ix.name,
-                        *id,
-                        *version,
-                    );
-                    // One key, two writes: whichever came last is what the
-                    // destination holds. Refused by name, never settled.
-                    if kv.contains_key(&key) {
-                        wrong.push(format!(
-                            "a KV record and the payload of row {id} of {} have one destination key",
-                            ix.name
-                        ));
-                    }
-                    expected_keys.insert((at, key));
-                }
-            }
-        }
-    }
-    let source_names: BTreeSet<&String> = content.indexes.keys().collect();
-    let held_names: BTreeSet<&String> = held_rows.keys().collect();
-    if source_names != held_names {
-        wrong.push(format!("indexes {held_names:?}, the source's {source_names:?}"));
-    }
-    for (name, ix) in &content.indexes {
-        let on = declared.get(name.as_str()).copied().unwrap_or(0);
-        if on != n {
-            wrong.push(format!("index {name} is declared on {on} of {n} shards"));
-        }
-        let held = held_rows.get(name).cloned().unwrap_or_default();
-        let ids: BTreeSet<&u64> = held.keys().collect();
-        let want: BTreeSet<&u64> = ix.rows.keys().collect();
-        if ids != want {
-            wrong.push(format!("{name}: {} live rows, the source {}", ids.len(), want.len()));
-        }
-        for (id, payload) in &held {
-            if payload.as_deref() != content.payloads.get(&(name.clone(), *id)).map(Vec::as_slice) {
-                wrong.push(format!("the payload of row {id} of {name} reads back different"));
-            }
-        }
-    }
-    for key in held_keys.symmetric_difference(&expected_keys) {
-        let (at, what) = (key.0, if held_keys.contains(key) { "held" } else { "missing" });
-        wrong.push(format!("a key {what} on shard-{at} the source does not account for"));
-    }
     for (key, value) in kv {
         let back = s.get(key).await.map_err(|e| storage("reading a KV record back", e, cap))?;
         if back.as_deref() != Some(value.as_slice()) {
             wrong.push("a KV record reads back different".to_owned());
         }
     }
+    // What the source puts on each shard, counted: what a shard holds is
+    // each checked against the source as it is read, nothing of it kept, and
+    // a shard that holds only what the source accounts for, as many of it
+    // as the source puts there, holds exactly that.
+    let rows_on = rows_by_shard(content, n);
+    let keys_on = keys_by_shard(content, kv, n);
+    // Every shard declares every index, whether or not a row routes to it.
+    let mut declared: BTreeMap<&str, usize> = BTreeMap::new();
+    for at in 0..n {
+        let mut generations: BTreeMap<String, u128> = BTreeMap::new();
+        let mut rows: BTreeMap<String, usize> = BTreeMap::new();
+        let mut keys = 0usize;
+        let mut cursor = crate::shard::Cursor::start();
+        loop {
+            let in_flight = budget.charge("a window's request in flight", crate::shard::request_bytes()).map_err(io::Error::other)?;
+            let window = s
+                .contents_window(at, cursor.clone(), records, bytes, in_flight.into_reservation())
+                .await
+                .map_err(|e| storage("listing the destination", e, cap))?;
+            #[cfg(test)]
+            answered(window.records.len());
+            for record in window.records {
+                match record {
+                    crate::shard::Record::Index { name, generation } => {
+                        match content.indexes.get_key_value(&name) {
+                            Some((source_name, source)) => {
+                                *declared.entry(source_name.as_str()).or_insert(0) += 1;
+                                if source.generation != 0 && generation != source.generation {
+                                    wrong.push(format!("index {name} has generation {generation:#x} on shard-{at}, the source's {:#x}", source.generation));
+                                }
+                            }
+                            None => wrong.push(format!("index {name} on shard-{at}, the source has none")),
+                        }
+                        generations.insert(name, generation);
+                    }
+                    crate::shard::Record::Row { index, id, version, payload } => {
+                        let Some(source) = content.indexes.get(&index) else { continue };
+                        // Placed by hash, a routed source's rows included.
+                        if shard_for(&id.to_le_bytes(), n) != at {
+                            wrong.push(format!("row {id} of {index} is on shard-{at}, not on the shard its id routes to"));
+                        }
+                        if !source.rows.contains_key(&id) {
+                            wrong.push(format!("row {id} of {index} on shard-{at}, the source has none"));
+                        }
+                        if source.generation != 0 && source.versions.get(&id) != Some(&version) {
+                            wrong.push(format!("row {id} of {index} has version {version}, the source's {:?}", source.versions.get(&id)));
+                        }
+                        if payload.as_deref() != content.payloads.get(&(index.clone(), id)).map(Vec::as_slice) {
+                            wrong.push(format!("the payload of row {id} of {index} reads back different"));
+                        }
+                        if payload.is_some() {
+                            let g = generations.get(&index).copied().unwrap_or(0);
+                            let key = crate::shard::payload_blob_key(index_tenant(&index).unwrap_or(0), crate::shard::IndexGeneration::new(g), &index, id, version);
+                            // One key, two writes: whichever came last is what
+                            // the destination holds. Refused by name, never settled.
+                            if kv.contains_key(&key) {
+                                wrong.push(format!("a KV record and the payload of row {id} of {index} have one destination key"));
+                            }
+                        }
+                        *rows.entry(index).or_insert(0) += 1;
+                    }
+                    crate::shard::Record::Key(key) => {
+                        // A record on its key's shard, or the payload blob of
+                        // one of this shard's rows in its index's incarnation
+                        // here. A copy anywhere else is a key too many.
+                        let record = kv.contains_key(key.as_ref()) && shard_for(&key, n) == at;
+                        let blob = !record
+                            && crate::shard::payload_blob_of(&key).is_some_and(|(tenant, generation, name, id, version)| {
+                                content.indexes.get(name).is_some_and(|ix| ix.rows.contains_key(&id))
+                                    && content.payloads.contains_key(&(name.to_owned(), id))
+                                    && index_tenant(name).unwrap_or(0) == tenant
+                                    && generations.get(name) == Some(&generation)
+                                    && shard_for(&id.to_le_bytes(), n) == at
+                                    && crate::shard::payload_blob_key(tenant, crate::shard::IndexGeneration::new(generation), name, id, version)[..] == key[..]
+                            });
+                        if record || blob {
+                            keys += 1;
+                        } else {
+                            wrong.push(format!("a key held on shard-{at} the source does not account for"));
+                        }
+                    }
+                }
+            }
+            match window.next {
+                crate::shard::Next::More(next) => cursor = next,
+                crate::shard::Next::End => break,
+                // One record larger than the window: a window that holds it,
+                // if the budget does.
+                crate::shard::Next::Oversize(need) => {
+                    bytes = usize::try_from(need).map_err(|_| io::Error::other("a record of the destination larger than memory"))?;
+                    let wider = crate::shard::window_bytes(records, bytes).and_then(|w| w.checked_add(counts as u64));
+                    credit.resize(wider.ok_or_else(|| io::Error::other("a window's size overflows"))?).map_err(io::Error::other)?;
+                }
+            }
+        }
+        for (name, on) in &rows_on {
+            let held = rows.get(*name).copied().unwrap_or(0);
+            if held != on[at] {
+                wrong.push(format!("{name}: {held} live rows on shard-{at}, the source {}", on[at]));
+            }
+        }
+        if keys != keys_on[at] {
+            wrong.push(format!("{} keys on shard-{at} the source accounts for, of its {}", keys, keys_on[at]));
+        }
+    }
+    for name in content.indexes.keys() {
+        let on = declared.get(name.as_str()).copied().unwrap_or(0);
+        if on != n {
+            wrong.push(format!("index {name} is declared on {on} of {n} shards"));
+        }
+    }
+    // The counts go before the credit that covers them.
+    drop((declared, rows_on, keys_on));
+    drop(credit);
     Ok(wrong)
 }
 

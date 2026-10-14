@@ -222,6 +222,8 @@ pub struct SourceIndex {
 #[derive(Debug, Default)]
 pub struct VectorSource {
     pub registries: Vec<(usize, Option<Registry>)>,
+    /// Filled by [`read_vectors`]; [`visit_vectors`] hands each over instead.
+    #[cfg(test)]
     pub indexes: Vec<SourceIndex>,
     pub defects: Vec<Defect>,
 }
@@ -694,7 +696,24 @@ fn read_file(locks: &SourceLocks, rel: &Path) -> io::Result<Option<Vec<u8>>> {
 /// # Errors
 /// I/O, or a file changing while read: FAILED. Damage and ambiguity are not
 /// errors: see [`VectorSource::defects`].
+#[cfg(test)]
 pub fn read_vectors(locks: &SourceLocks) -> io::Result<VectorSource> {
+    let mut indexes = Vec::new();
+    let mut out = visit_vectors(locks, |index| {
+        indexes.push(index);
+        Ok(())
+    })?;
+    out.indexes = indexes;
+    Ok(out)
+}
+
+/// [`read_vectors`], one index of one shard at a time: each is handed to `f`
+/// as it is read and let go before the next, so the most held at once is
+/// one index of one shard.
+///
+/// # Errors
+/// As [`read_vectors`], or `f`'s.
+pub fn visit_vectors(locks: &SourceLocks, mut f: impl FnMut(SourceIndex) -> io::Result<()>) -> io::Result<VectorSource> {
     let mut out = VectorSource::default();
     for shard in locks.shards() {
         let sdir = PathBuf::from(format!("shard-{shard}"));
@@ -723,7 +742,7 @@ pub fn read_vectors(locks: &SourceLocks) -> io::Result<VectorSource> {
                 )),
                 Some(skeg_platform::Kind::Dir) => {
                     if let Some(index) = read_index(locks, shard, &idir, entry, &mut out.defects)? {
-                        out.indexes.push(index);
+                        f(index)?;
                     }
                 }
                 Some(kind) => out.defects.push(defect(&idir, None, DefectKind::NotADirectory, format!("{kind:?}"))),

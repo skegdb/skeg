@@ -15,6 +15,42 @@ fn refusal(e: &io::Error) -> Option<&Refusal> {
     e.get_ref().and_then(|inner| inner.downcast_ref::<Refusal>())
 }
 
+/// A failpoint armed for one key until dropped, a panicking test included.
+pub(super) struct Armed(pub WriteFailpoint, pub String);
+
+impl Armed {
+    pub(super) fn new(fp: WriteFailpoint, key: String) -> Self {
+        arm_at(fp, &key);
+        Self(fp, key)
+    }
+
+    pub(super) fn fired(&self) -> bool {
+        fired_at(self.0, &self.1)
+    }
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        disarm_at(self.0, &self.1);
+    }
+}
+
+/// The destination's enumeration in windows of `records` until dropped.
+pub(super) struct Windows;
+
+impl Windows {
+    pub(super) fn of(records: usize) -> Self {
+        WINDOW_RECORDS.store(records, std::sync::atomic::Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for Windows {
+    fn drop(&mut self) {
+        WINDOW_RECORDS.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fault_in_the_destinations_enumeration_never_verifies() {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
@@ -29,29 +65,36 @@ async fn a_fault_in_the_destinations_enumeration_never_verifies() {
     let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
     write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
     assert!(verify(&dest, 8, &content, &kv, &budget).await.unwrap().is_empty(), "the untouched destination");
-    // Each shard's records, as its enumeration counts them: keys, then rows.
-    let counts: Vec<(usize, usize)> = {
+    // Each shard's records, in its enumeration's order: declarations, rows, keys.
+    let counts: Vec<(usize, usize, usize)> = {
         let s = ShardSet::open_for_conversion(&to, 8, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
         let held = s.contents().await.unwrap();
         s.shutdown().await.unwrap();
-        held.iter().map(|sh| (sh.keys.len(), sh.indexes.iter().map(|ix| ix.rows.len()).sum::<usize>())).collect()
+        held.iter().map(|sh| (sh.indexes.len(), sh.indexes.iter().map(|ix| ix.rows.len()).sum::<usize>(), sh.keys.len())).collect()
     };
     let last = counts.len() - 1;
-    let ((keys, rows), (lk, lr)) = (counts[0], counts[last]);
-    assert!(keys > 1 && rows > 1, "a shard with keys and rows to cut between: {counts:?}");
+    let ((decls, rows, keys), (ld, lr, lk)) = (counts[0], counts[last]);
+    assert!(decls >= 1 && rows > 1 && keys > 1, "a shard with records of each kind to cut between: {counts:?}");
     let at = |shard: usize, k: usize| format!("{}:{k}", to.join(format!("shard-{shard}")).display());
-    // First record, among the keys, first row, among the rows, after the last.
-    let positions = [(0, 0), (0, keys / 2), (0, keys), (0, keys + rows / 2), (0, keys + rows), (last, lk + lr)];
     let faults: [(WriteFailpoint, bool); 3] = [(VerifyEnumerationError, false), (VerifyEnumerationRefused, true), (VerifyEnumerationInterrupted, false)];
-    for (fp, refused) in faults {
-        for (shard, k) in positions {
-            let key = at(shard, k);
-            arm_at(fp, &key);
-            let r = verify(&dest, 8, &content, &kv, &budget).await;
-            disarm_at(fp, &key);
-            assert!(fired_at(fp, &key), "{fp:?} at {key} never reached");
-            let e = r.expect_err(&format!("{fp:?} at {key}: a verdict from a cut enumeration"));
-            assert_eq!(refusal(&e).is_some(), refused, "{fp:?} at {key}: {e}");
+    for window in [0usize, 4] {
+        let _windows = (window > 0).then(|| Windows::of(window));
+        // First record, first row, among the rows, first key, among the keys,
+        // after the last before the end; with windows, each side of the
+        // first window's edge and of a later one.
+        let total = decls + rows + keys;
+        let mut positions = vec![(0, 0), (0, decls), (0, decls + rows / 2), (0, decls + rows), (0, decls + rows + keys / 2), (0, total), (last, ld + lr + lk)];
+        if window > 0 {
+            positions.extend([(0, window - 1), (0, window), (0, window + 1), (0, 3 * window), (0, total - total % window)]);
+        }
+        for (fp, refused) in faults {
+            for &(shard, k) in &positions {
+                let armed = Armed::new(fp, at(shard, k));
+                let r = verify(&dest, 8, &content, &kv, &budget).await;
+                assert!(armed.fired(), "{fp:?} at {} (window {window}) never reached", armed.1);
+                let e = r.expect_err(&format!("{fp:?} at {} (window {window}): a verdict from a cut enumeration", armed.1));
+                assert_eq!(refusal(&e).is_some(), refused, "{fp:?} at {}: {e}", armed.1);
+            }
         }
     }
     assert!(verify(&dest, 8, &content, &kv, &budget).await.unwrap().is_empty(), "the destination after the faults");
@@ -69,13 +112,287 @@ async fn the_conversion_ends_out_of_budget_on_a_refusal_in_its_verification() {
         let locks = lock_source(&src.path().join("data")).unwrap();
         let dest = create_destination(&locks, &to).unwrap();
         let key = format!("{}:0", to.join("shard-0").display());
-        arm_at(fp, &key);
+        let armed = Armed::new(fp, key);
         let r = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget(), Writer::Materialised).await;
-        disarm_at(fp, &key);
-        assert!(fired_at(fp, &key), "{fp:?} never reached");
+        assert!(armed.fired(), "{fp:?} never reached");
+        drop(armed);
         match (r, refused) {
             (Ok(Converted::OutOfBudget(_)), true) | (Err(_), false) => {}
             (r, _) => panic!("{fp:?}: {:?}", r.map(|c| matches!(c, Converted::Verified(_)))),
         }
     }
+}
+
+/// The verification reads the destination in windows: no answer carries
+/// more records than the window, so a shard takes several, and the
+/// destination still verifies.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_verification_reads_the_destination_in_windows() {
+    use std::sync::atomic::Ordering::AcqRel;
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let src = unpack("store-0.7.2.tgz");
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("converted");
+    let locks = lock_source(&src.path().join("data")).unwrap();
+    let dest = create_destination(&locks, &to).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let budget = crate::convert::budget::test_budget();
+    let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
+    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    for window in [1usize, 4, 7] {
+        let windows = Windows::of(window);
+        LARGEST_ANSWER.swap(0, AcqRel);
+        ANSWERS.swap(0, AcqRel);
+        let wrong = verify(&dest, 8, &content, &kv, &budget).await;
+        drop(windows);
+        assert!(wrong.unwrap().is_empty(), "window {window}: the untouched destination");
+        let (largest, answers) = (LARGEST_ANSWER.load(std::sync::atomic::Ordering::Acquire), ANSWERS.load(std::sync::atomic::Ordering::Acquire));
+        assert!(largest <= window, "window {window}: an answer of {largest} records");
+        assert!(answers > 8, "window {window}: {answers} answers for 8 shards");
+    }
+}
+
+/// A payload larger than the window: the verification takes a window its
+/// size when the budget holds it, and ends out of budget when it does not -
+/// never with a verdict. Swept over caps: every outcome is the verdict or
+/// the run's refusal, a refusal never below a cap that verified, and one cap
+/// refuses at the window itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_larger_than_the_window_widens_it_within_the_budget() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let src = tempfile::TempDir::new().unwrap();
+    let mut shards = vec![Vec::new(); 8];
+    let row = shard_for(&7u64.to_le_bytes(), 8);
+    shards[row].push((7u64, vec![0.5f32, 0.25, 0.125, 1.0]));
+    crate::convert::test_store::write(src.path(), 8, &[crate::convert::test_store::Index { name: "docs", dim: 4, shards }]);
+    crate::convert::test_store::ensure_logs(src.path(), 8).await;
+    let payload = vec![0xa5u8; WINDOW_BYTES + (44 << 10)];
+    crate::convert::test_store::put(src.path(), row, &[(crate::convert::test_store::payload_key("docs", 7), payload)]).await;
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("converted");
+    let locks = lock_source(src.path()).unwrap();
+    let dest = create_destination(&locks, &to).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let budget = crate::convert::budget::test_budget();
+    let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
+    assert_eq!(content.payloads.len(), 1, "the large payload carried");
+    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    let wide = crate::convert::budget::Budget::new(budget.cap()).unwrap();
+    assert!(verify(&dest, 8, &content, &kv, &wide).await.unwrap().is_empty(), "verified through a wider window");
+    let peak = wide.peak();
+    // One cap: its outcome, the verdict (`true`) or the run's refusal, by
+    // what it refused.
+    let at_cap = |cap: u64| {
+        let (dest, content, kv) = (&dest, &content, &kv);
+        async move {
+            let b = crate::convert::budget::Budget::new(cap).unwrap();
+            let r = verify(dest, 8, content, kv, &b).await;
+            // The destination's resident indexes are accounted past the cap
+            // when it reopens (accounting, not admission): measured, not asserted.
+            if b.peak() > cap {
+                eprintln!("cap {cap}: the governor's peak {} over it", b.peak());
+            }
+            match r {
+                Ok(wrong) => {
+                    assert!(wrong.is_empty(), "cap {cap}: a verdict of {wrong:?} under a budget");
+                    Ok(())
+                }
+                Err(e) => {
+                    let r = refusal(&e).unwrap_or_else(|| panic!("cap {cap}: an error, not the run's refusal: {e}")).to_string();
+                    eprintln!("cap {cap}: refused: {r}");
+                    Err(r)
+                }
+            }
+        }
+    };
+    // Coarse to the edge between refused and verified, then every 8 KiB
+    // across it: the outcomes step once, from refusals to verdicts.
+    let (mut refused, mut verified) = (0u64, peak);
+    for step in 1..=24u64 {
+        let cap = peak * step / 24;
+        if at_cap(cap).await.is_ok() {
+            verified = cap;
+            break;
+        }
+        refused = cap;
+    }
+    let mut seen_verified = false;
+    let mut cap = refused;
+    while cap <= verified {
+        match at_cap(cap).await {
+            Ok(()) => seen_verified = true,
+            Err(_) => assert!(!seen_verified, "cap {cap}: refused above a cap that verified"),
+        }
+        cap += 8 << 10;
+    }
+    assert!(seen_verified, "no cap up to {verified} verified");
+    // Every ask for credit the verification makes, refused in turn: each
+    // ends the run refused, never with a verdict; among them the window and
+    // its widening for the large record.
+    use std::sync::atomic::Ordering::Acquire;
+    let counted = crate::convert::budget::Budget::new(peak).unwrap();
+    assert!(verify(&dest, 8, &content, &kv, &counted).await.unwrap().is_empty());
+    let asks = counted.asks().seen.load(Acquire);
+    let mut windows = 0usize;
+    for ask in 0..asks {
+        let b = crate::convert::budget::Budget::new(peak).unwrap();
+        b.asks().refuse.store(ask, std::sync::atomic::Ordering::Release);
+        let e = verify(&dest, 8, &content, &kv, &b).await.expect_err(&format!("ask {ask} of {asks} refused: a verdict"));
+        let r = refusal(&e).unwrap_or_else(|| panic!("ask {ask}: an error, not the run's refusal: {e}")).to_string();
+        eprintln!("ask {ask}: refused: {r}");
+        windows += usize::from(r.contains("a window of the destination's enumeration"));
+    }
+    let refused_at_window = windows >= 2;
+    assert!(refused_at_window, "the window and its widening not both refused: {windows} window asks");
+}
+
+const MEMORY_CHILD: &str = "SKEG_TEST_VERIFY_MEMORY";
+
+/// A source of `scale` thousand rows (half with a payload) and as many KV
+/// records, converted: the destination, what the source holds, its records.
+async fn scaled(scale: u64, root: &std::path::Path) -> (crate::convert::destination::Destination, std::path::PathBuf, SourceContent, BTreeMap<Vec<u8>, Vec<u8>>) {
+    let src = root.join("src");
+    let rows = scale * 1000;
+    let mut shards = vec![Vec::new(); 8];
+    for id in 0..rows {
+        shards[shard_for(&id.to_le_bytes(), 8)].push((id, (0..8).map(|d| (id * 8 + d) as f32 / 7.0).collect()));
+    }
+    crate::convert::test_store::write(&src, 8, &[crate::convert::test_store::Index { name: "docs", dim: 8, shards }]);
+    crate::convert::test_store::ensure_logs(&src, 8).await;
+    let mut by_shard: Vec<Vec<(Vec<u8>, Vec<u8>)>> = vec![Vec::new(); 8];
+    for id in (0..rows).step_by(2) {
+        by_shard[shard_for(&id.to_le_bytes(), 8)].push((crate::convert::test_store::payload_key("docs", id), vec![id as u8; 64]));
+    }
+    for k in 0..rows {
+        let key = format!("record-{k:08}").into_bytes();
+        by_shard[shard_for(&key, 8)].push((key, vec![k as u8; 32]));
+    }
+    for (s, records) in by_shard.iter().enumerate() {
+        crate::convert::test_store::put(&src, s, records).await;
+    }
+    let to = root.join("converted");
+    let locks = lock_source(&src).unwrap();
+    let dest = create_destination(&locks, &to).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let budget = crate::convert::budget::test_budget();
+    let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
+    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    (dest, to, content, kv)
+}
+
+/// In the child: the destination open on a governor of its own, its
+/// enumeration on a fresh budget under a process watch, from the first
+/// window to the drain. What the old whole read held, measured the same
+/// way, beside it.
+fn measure_verification(scale: u64) {
+    use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let root = tempfile::TempDir::new().unwrap();
+        let (_dest, to, content, kv) = scaled(scale, root.path()).await;
+        let s = ShardSet::open_for_conversion(&to, 8, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+        // A first pass outside the measure: whatever a first use sets up.
+        let warm = crate::convert::budget::Budget::new(1 << 30).unwrap();
+        assert!(verify_open(&s, 8, &content, &kv, &warm).await.unwrap().is_empty());
+        drop(warm);
+        let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+        let before = process_live_bytes();
+        process_reset_peak();
+        let traced = std::env::var_os("SKEG_TEST_DEFICIT_TRACE").is_some();
+        if traced {
+            crate::counting_allocator::deficit_trace::arm();
+        }
+        let watch = ProcessWatch::arm(&budget.governor());
+        let wrong = verify_open(&s, 8, &content, &kv, &budget).await.unwrap();
+        let seen = watch.finish();
+        if traced {
+            crate::counting_allocator::deficit_trace::print();
+        }
+        let (peak, after) = (process_peak_bytes() - before, process_live_bytes() - before);
+        assert!(wrong.is_empty(), "{wrong:?}");
+        // Cut after a prefix of shard-3's walk: by a read error, and by the
+        // engine's refusal. Within the credit while it ran, and nothing kept.
+        let mut cut = Vec::new();
+        for fp in [VerifyEnumerationError, VerifyEnumerationRefused] {
+            let armed = Armed::new(fp, format!("{}:{}", to.join("shard-3").display(), 40 * scale));
+            let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+            let before = process_live_bytes();
+            if traced {
+                crate::counting_allocator::deficit_trace::arm();
+            }
+            let watch = ProcessWatch::arm(&budget.governor());
+            let r = verify_open(&s, 8, &content, &kv, &budget).await;
+            let seen = watch.finish();
+            if traced {
+                crate::counting_allocator::deficit_trace::print();
+            }
+            assert!(armed.fired() && r.is_err(), "{fp:?}: {r:?}");
+            // The error the run returns is made inside and handed out past
+            // the credit: what dropping it frees is the most a cut may leave
+            // past the credit.
+            let holding = process_live_bytes();
+            drop(r);
+            let error = holding - process_live_bytes();
+            cut.push((seen.deficit, process_live_bytes() - before, error));
+        }
+        let before = process_live_bytes();
+        process_reset_peak();
+        let whole = s.contents().await.unwrap();
+        let contents_peak = process_peak_bytes() - before;
+        drop(whole);
+        s.shutdown().await.unwrap();
+        println!(
+            "VERIFY-MEMORY scale={scale} deficit={} credit_peak={} heap_peak={peak} heap_after={after} contents_peak={contents_peak} error_deficit={} error_after={} error_held={} refused_deficit={} refused_after={} refused_held={}",
+            seen.deficit,
+            budget.peak(),
+            cut[0].0,
+            cut[0].1,
+            cut[0].2,
+            cut[1].0,
+            cut[1].1,
+            cut[1].2
+        );
+    });
+}
+
+fn measured(scale: u64) -> BTreeMap<String, i64> {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["convert::copy::verify_fault_tests::the_verifications_memory_is_its_window_at_any_scale", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+        .env(MEMORY_CHILD, scale.to_string())
+        .env("SKEG_RERANK_CACHE_MB", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "scale {scale}: the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    let line = stdout.lines().find_map(|l| l.split_once("VERIFY-MEMORY ").map(|(_, m)| m.to_owned())).unwrap_or_else(|| panic!("scale {scale}: no measure\n{stdout}"));
+    eprintln!("VERIFY-MEMORY {line}");
+    line.split(' ').map(|f| f.split_once('=').unwrap()).map(|(k, v)| (k.to_owned(), v.parse().unwrap())).collect()
+}
+
+/// The enumeration's memory, measured outside the ledger: at one and ten
+/// times the destination, the process holds no more than the window's
+/// credit at any allocation (the watch's deficit), the heap it adds peaks at
+/// a size that does not grow with the destination, and is given back at the
+/// drain. The old whole read grows with it.
+#[test]
+#[ignore = "integral memory gate of the verification, measured in a child process; run serially: cargo test -p skeg-server --features failpoints --lib convert::copy::verify_fault_tests::the_verifications_memory_is_its_window_at_any_scale -- --exact --include-ignored --nocapture --test-threads=1"]
+fn the_verifications_memory_is_its_window_at_any_scale() {
+    if let Some(scale) = std::env::var_os(MEMORY_CHILD) {
+        measure_verification(scale.to_str().unwrap().parse().unwrap());
+        return;
+    }
+    let (one, ten) = (measured(1), measured(10));
+    for m in [&one, &ten] {
+        assert_eq!(m["deficit"], 0, "an allocation past the window's credit: {m:?}");
+        assert!(m["heap_after"] <= 64 << 10, "held after the drain: {m:?}");
+        for cut in ["error", "refused"] {
+            assert!(m[&format!("{cut}_deficit")] <= m[&format!("{cut}_held")], "{cut} after a prefix: past the credit beyond the error returned: {m:?}");
+            assert!(m[&format!("{cut}_after")] <= 64 << 10, "{cut} after a prefix: held after: {m:?}");
+        }
+    }
+    assert!(ten["heap_peak"] - one["heap_peak"] <= 64 << 10, "the enumeration's heap grows with the destination: {one:?} {ten:?}");
+    assert!(ten["contents_peak"] > 5 * one["contents_peak"], "the whole read, for contrast, should grow: {one:?} {ten:?}");
 }
