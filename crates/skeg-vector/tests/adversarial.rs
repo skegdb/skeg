@@ -844,6 +844,72 @@ fn live_ids_with_versions_agrees_across_the_layer_shapes() {
     assert_eq!(taken(&i).len(), 59);
 }
 
+/// Windows of the layers' walk, resumed at their `next`, take each live id
+/// once with its version, whatever the window, and end at `len`: with a row
+/// rewritten over a run and over the base, deleted rows, and folded.
+#[test]
+fn live_windows_take_each_live_id_once_across_the_layers() {
+    let d = tempfile::TempDir::new().unwrap();
+    let mut i = idx(d.path());
+    let general = |i: &DiskVamanaIndex| {
+        let mut want: Vec<(u64, VectorVersion)> = i.live_ids().into_iter().map(|id| (id, i.version_of(id))).collect();
+        want.sort_unstable();
+        want
+    };
+    let walked = |i: &DiskVamanaIndex, max: usize| {
+        let (mut at, mut got, mut shape) = (0usize, Vec::new(), None);
+        loop {
+            let mut taken = Vec::new();
+            let w = i.live_window(at, max, &mut taken);
+            assert!(taken.iter().all(|&(p, _, _)| p >= at && p < w.next), "positions inside the window");
+            for &t in &taken {
+                let mut again = Vec::new();
+                i.live_window(t.0, 1, &mut again);
+                assert_eq!(again, vec![t], "resumed at a taken id's position");
+            }
+            got.extend(taken.into_iter().map(|(_, id, v)| (id, v)));
+            assert!(shape.is_none_or(|s| s == w.shape), "one shape for one walk");
+            shape = Some(w.shape);
+            assert!(w.next > at || w.next == w.len, "progress short of the end");
+            assert!(w.next - at <= max);
+            if w.next == w.len {
+                break;
+            }
+            at = w.next;
+        }
+        let n = got.len();
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), n, "window {max}: an id taken twice");
+        got
+    };
+    let check = |i: &DiskVamanaIndex, what: &str| {
+        for max in [1, 3, 7, 1000] {
+            assert_eq!(walked(i, max), general(i), "{what}, window {max}");
+        }
+    };
+    check(&i, "empty");
+    for id in 0..40 {
+        i.insert_versioned(id, &v(id), VectorVersion::new(70 + id)).unwrap();
+    }
+    check(&i, "delta only");
+    flush(&mut i, d.path());
+    for id in (5..10).chain(40..60) {
+        i.insert_versioned(id, &v(id + 1), VectorVersion::new(200 + id)).unwrap();
+    }
+    i.delete_versioned(3, VectorVersion::new(500)).unwrap();
+    check(&i, "a run, rewrites of it in the delta, a tombstone");
+    fold(&mut i, d.path());
+    i.insert_versioned(11, &v(12), VectorVersion::new(900)).unwrap();
+    i.delete_versioned(12, VectorVersion::new(901)).unwrap();
+    check(&i, "folded, a base row rewritten and one deleted");
+    let mut first = Vec::new();
+    assert_ne!(i.live_window(0, 1, &mut first).shape, {
+        i.insert_versioned(77, &v(77), VectorVersion::new(990)).unwrap();
+        i.live_window(0, 1, &mut first).shape
+    }, "a write changes the walk's shape");
+}
+
 /// The insert record says what the write did to the row's payload blob, and
 /// the replay reads it back from the RECORD - not from the shape of a key, and
 /// not by guessing from the row's version. A reference the reopen cannot see

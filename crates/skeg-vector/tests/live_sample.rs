@@ -218,3 +218,61 @@ fn unfolded_state_is_seen_through_a_flush_in_flight_and_gone_after_a_consolidate
         "a tombstone against the base is owed work"
     );
 }
+
+/// Every window of a walk, resumed at its `next`, sorted: each id once.
+fn walked(window: impl Fn(usize, &mut Vec<(usize, u64, VectorVersion)>) -> skeg_vector::LiveWindow, max: usize) -> Vec<(u64, VectorVersion)> {
+    let (mut at, mut got) = (0usize, Vec::new());
+    loop {
+        let mut taken = Vec::new();
+        let w = window(at, &mut taken);
+        assert!(w.next - at <= max && (w.next > at || w.next == w.len));
+        assert!(taken.iter().all(|&(p, _, _)| p >= at && p < w.next), "positions inside the window");
+        got.extend(taken.into_iter().map(|(_, id, v)| (id, v)));
+        if w.next == w.len {
+            break;
+        }
+        at = w.next;
+    }
+    let n = got.len();
+    got.sort_unstable();
+    got.dedup();
+    assert_eq!(got.len(), n, "window {max}: an id taken twice");
+    got
+}
+
+#[test]
+fn a_flat_index_walks_its_live_rows_in_windows() {
+    let mut flat = skeg_vector::FlatIndex::new(DIM, QuantKind::Int8);
+    for id in 0..50u64 {
+        flat.insert_versioned(id, &corpus(1), VectorVersion::new(id + 1));
+    }
+    for id in (0..50u64).step_by(2) {
+        flat.delete(id);
+    }
+    flat.insert_versioned(7, &corpus(1), VectorVersion::new(99));
+    let mut want = flat.live_ids_with_versions();
+    want.sort_unstable();
+    for max in [1, 4, 1000] {
+        assert_eq!(walked(|at, out| flat.live_window(at, max, out), max), want, "window {max}");
+    }
+}
+
+#[test]
+fn a_flush_in_flight_is_walked_once_beside_the_delta() {
+    let (_tmp, mut disk) = folded(50);
+    disk.set_auto_flush(false);
+    for id in 50..60u64 {
+        disk.insert_versioned(id, &corpus(1), VectorVersion::new(100 + id)).unwrap();
+    }
+    let _job = disk.flush_begin().unwrap().expect("a delta to flush");
+    // Rewrites of rows now in the flushing layer and in the base.
+    for id in [52u64, 53, 4] {
+        disk.insert_versioned(id, &corpus(1), VectorVersion::new(300 + id)).unwrap();
+    }
+    disk.delete_versioned(55, VectorVersion::new(400)).unwrap();
+    let mut want: Vec<(u64, VectorVersion)> = disk.live_ids().into_iter().map(|id| (id, disk.version_of(id))).collect();
+    want.sort_unstable();
+    for max in [1, 3, 1000] {
+        assert_eq!(walked(|at, out| disk.live_window(at, max, out), max), want, "window {max}");
+    }
+}

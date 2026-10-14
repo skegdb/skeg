@@ -485,6 +485,21 @@ impl FlatIndex {
             .collect()
     }
 
+    /// Live ids with their versions from row `from`, `max` rows visited at
+    /// most, dead ones included: the disk index's window contract over one
+    /// layer, so windows resumed at their `next` take each live id once
+    /// while the index is unchanged.
+    pub fn live_window(&self, from: usize, max: usize, out: &mut Vec<(usize, u64, VectorVersion)>) -> crate::LiveWindow {
+        let len = self.ids.len();
+        let end = from.saturating_add(max).min(len);
+        for row in from.min(len)..end {
+            if self.live.contains(row) {
+                out.push((row, self.ids[row], VectorVersion::new(self.versions[row])));
+            }
+        }
+        crate::LiveWindow { len, next: end.max(from.min(len)), shape: crate::vamana::layer_shape([len, self.live.count_ones(..)]) }
+    }
+
     /// Up to `limit` live ids with their versions, after at most `limit`
     /// rows visited, dead ones included; `visited` is the receipt. The same
     /// contract as the disk index's, so a caller sampling either pays the

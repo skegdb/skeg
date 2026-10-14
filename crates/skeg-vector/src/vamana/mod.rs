@@ -55,6 +55,7 @@ mod ivf;
 mod fsx;
 mod lsm;
 mod sized_table;
+mod walk;
 #[cfg(test)]
 mod base_protocol_trace;
 mod precedence;
@@ -2775,6 +2776,23 @@ impl DeletePatchJob {
     }
 }
 
+/// Where a `live_window` (of a disk or a flat index) stopped in its walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveWindow {
+    /// Positions in the walk, dead and repeated rows included.
+    pub len: usize,
+    /// The position after the window's last visit.
+    pub next: usize,
+    /// The layers' sizes the walk was read over: a window read over others
+    /// does not continue this one.
+    pub shape: u64,
+}
+
+/// The sizes of a walk's layers, folded into one value.
+pub(crate) fn layer_shape(sizes: impl IntoIterator<Item = usize>) -> u64 {
+    sizes.into_iter().fold(0xcbf2_9ce4_8422_2325u64, |h, n| (h ^ n as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// What [`DiskVamanaIndex::sample_live_ids_with_versions`] returns: the ids
 /// found and the number of ids the walk examined to find them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4487,6 +4505,51 @@ impl DiskVamanaIndex {
             out.push((id, self.version_of(id)));
         }
         LiveSample { ids: out, visited }
+    }
+
+    /// Live ids with their versions, each with its position, from position
+    /// `from` of the walk over the layers in storage order (base, runs,
+    /// delta, flushing), `max` positions visited at most, dead and repeated
+    /// ids included. An id is taken at its first position in that walk and
+    /// only there, so windows resumed at their `next` - or at a taken id's
+    /// position, to take it again - take each live id once, with the version
+    /// [`version_of`](Self::version_of) gives, while the index is unchanged.
+    /// Holds nothing beside `out`: the base's and runs' positions are
+    /// indexes, the delta's and flushing's a skip over their tables.
+    pub fn live_window(&self, from: usize, max: usize, out: &mut Vec<(usize, u64, VectorVersion)>) -> LiveWindow {
+        let (delta_at, flushing_at) = (1 + self.runs.len(), 2 + self.runs.len());
+        let sizes = std::iter::once(self.base.ids.len())
+            .chain(self.runs.iter().map(|r| r.ids.len()))
+            .chain([self.delta.len(), self.flushing.len()]);
+        let len: usize = sizes.clone().sum();
+        let shape = layer_shape(sizes.clone().chain([self.tombstones.len()]));
+        let end = from.saturating_add(max).min(len);
+        let mut take = |layer: usize, at: usize, id: u64| {
+            // In an earlier layer: taken there.
+            let earlier = layer > 0
+                && (self.base.id_to_main_row.contains_key(&id)
+                    || self.runs.iter().take(layer - 1).any(|r| r.id_to_main_row.contains_key(&id))
+                    || (layer == flushing_at && self.delta.contains_key(&id)));
+            if !earlier && !self.tombstones.contains_key(&id) {
+                out.push((at, id, self.version_of(id)));
+            }
+        };
+        let mut start = 0usize;
+        for (layer, size) in sizes.enumerate() {
+            if let Some((a, b)) = walk::span(from, end, start, size) {
+                let lo = start + a;
+                if layer == 0 {
+                    self.base.ids[a..b].iter().enumerate().for_each(|(i, &id)| take(0, lo + i, id));
+                } else if layer < delta_at {
+                    self.runs[layer - 1].ids[a..b].iter().enumerate().for_each(|(i, &id)| take(layer, lo + i, id));
+                } else {
+                    let table = if layer == delta_at { &self.delta } else { &self.flushing };
+                    table.keys().skip(a).take(b - a).enumerate().for_each(|(i, &id)| take(layer, lo + i, id));
+                }
+            }
+            start += size;
+        }
+        LiveWindow { len, next: end.max(from.min(len)), shape }
     }
 
     /// Turn the inline auto-flush on (default) or off. With it off, the delta
