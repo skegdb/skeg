@@ -225,6 +225,8 @@ pub struct VectorSource {
     /// Filled by [`read_vectors`]; [`visit_vectors`] hands each over instead.
     #[cfg(test)]
     pub indexes: Vec<SourceIndex>,
+    /// Filled by [`read_vectors`]; [`visit_vectors`] hands each over instead.
+    #[cfg(test)]
     pub defects: Vec<Defect>,
 }
 
@@ -698,22 +700,36 @@ fn read_file(locks: &SourceLocks, rel: &Path) -> io::Result<Option<Vec<u8>>> {
 /// errors: see [`VectorSource::defects`].
 #[cfg(test)]
 pub fn read_vectors(locks: &SourceLocks) -> io::Result<VectorSource> {
-    let mut indexes = Vec::new();
-    let mut out = visit_vectors(locks, |index| {
-        indexes.push(index);
-        Ok(())
-    })?;
+    let (mut indexes, mut defects) = (Vec::new(), Vec::new());
+    let mut out = visit_vectors(
+        locks,
+        |index| {
+            indexes.push(index);
+            Ok(())
+        },
+        |_| Ok(()),
+        |d| defects.push(d),
+    )?;
     out.indexes = indexes;
+    out.defects = defects;
     Ok(out)
 }
 
 /// [`read_vectors`], one index of one shard at a time: each is handed to `f`
 /// as it is read and let go before the next, so the most held at once is
-/// one index of one shard.
+/// one index of one shard. `admit` is asked with the index's directory
+/// before any of it is read, and what it answers is held until `f` is done
+/// with the index. Each defect is handed to `found` as it is found, none
+/// kept here.
 ///
 /// # Errors
-/// As [`read_vectors`], or `f`'s.
-pub fn visit_vectors(locks: &SourceLocks, mut f: impl FnMut(SourceIndex) -> io::Result<()>) -> io::Result<VectorSource> {
+/// As [`read_vectors`], or `f`'s or `admit`'s.
+pub fn visit_vectors<A>(
+    locks: &SourceLocks,
+    mut f: impl FnMut(SourceIndex) -> io::Result<()>,
+    mut admit: impl FnMut(&Path) -> io::Result<A>,
+    mut found: impl FnMut(Defect),
+) -> io::Result<VectorSource> {
     let mut out = VectorSource::default();
     for shard in locks.shards() {
         let sdir = PathBuf::from(format!("shard-{shard}"));
@@ -727,29 +743,34 @@ pub fn visit_vectors(locks: &SourceLocks, mut f: impl FnMut(SourceIndex) -> io::
         let rel = sdir.join(REGISTRY);
         let registry = read_file(locks, &rel)?.map(|bytes| {
             let (reg, defects) = decode_registry(&rel, &bytes);
-            out.defects.extend(defects);
+            defects.into_iter().for_each(&mut found);
             reg
         });
         for entry in registry.iter().flat_map(|r| &r.entries) {
             let dir_name = OsString::from(format!("{INDEX_DIR_PREFIX}{}", entry.name));
             let idir = sdir.join(&dir_name);
             match dirs.remove(&dir_name) {
-                None => out.defects.push(defect(
+                None => found(defect(
                     &rel,
                     None,
                     DefectKind::EntryWithoutDirectory,
                     format!("{} is registered and has no directory", entry.name),
                 )),
                 Some(skeg_platform::Kind::Dir) => {
-                    if let Some(index) = read_index(locks, shard, &idir, entry, &mut out.defects)? {
+                    let held = admit(&idir)?;
+                    let mut at = Vec::new();
+                    let index = read_index(locks, shard, &idir, entry, &mut at)?;
+                    at.into_iter().for_each(&mut found);
+                    if let Some(index) = index {
                         f(index)?;
                     }
+                    drop(held);
                 }
-                Some(kind) => out.defects.push(defect(&idir, None, DefectKind::NotADirectory, format!("{kind:?}"))),
+                Some(kind) => found(defect(&idir, None, DefectKind::NotADirectory, format!("{kind:?}"))),
             }
         }
         for (name, kind) in dirs {
-            out.defects.push(defect(
+            found(defect(
                 &sdir.join(&name),
                 None,
                 if kind == skeg_platform::Kind::Dir { DefectKind::DirectoryWithoutEntry } else { DefectKind::NotADirectory },
@@ -763,7 +784,6 @@ pub fn visit_vectors(locks: &SourceLocks, mut f: impl FnMut(SourceIndex) -> io::
     // single shard can report it.
     let names: BTreeSet<&str> = out.registries.iter().flat_map(|(_, r)| r.iter().flat_map(|r| &r.entries)).map(|e| e.name.as_str()).collect();
     let n = out.registries.len();
-    let mut missing = Vec::new();
     for name in names {
         let on: Vec<usize> = out
             .registries
@@ -772,7 +792,7 @@ pub fn visit_vectors(locks: &SourceLocks, mut f: impl FnMut(SourceIndex) -> io::
             .map(|(s, _)| *s)
             .collect();
         for (shard, _) in out.registries.iter().filter(|(s, _)| !on.contains(s)) {
-            missing.push(defect(
+            found(defect(
                 &PathBuf::from(format!("shard-{shard}")).join(REGISTRY),
                 None,
                 DefectKind::NotOnEveryShard,
@@ -780,16 +800,15 @@ pub fn visit_vectors(locks: &SourceLocks, mut f: impl FnMut(SourceIndex) -> io::
             ));
         }
     }
-    out.defects.extend(missing);
     // A catalogue operation left unfinished: the engine decides it at its
     // next open, by rules of its own; a conversion does not guess.
     let intents = Path::new(CATALOG_INTENTS);
     if let Some(bytes) = read_file(locks, intents)? {
         match decode_intents(intents, &bytes) {
-            Ok(pending) => out.defects.extend(pending.iter().map(|op| {
-                defect(intents, None, DefectKind::CatalogueIntent, format!("an unfinished catalogue operation: {op}"))
-            })),
-            Err(d) => out.defects.push(d),
+            Ok(pending) => pending.iter().for_each(|op| {
+                found(defect(intents, None, DefectKind::CatalogueIntent, format!("an unfinished catalogue operation: {op}")))
+            }),
+            Err(d) => found(d),
         }
     }
     Ok(out)

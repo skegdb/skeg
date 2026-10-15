@@ -575,7 +575,7 @@ async fn the_verifying_reopen_is_refused_by_its_name_before_it_opens() {
     }
     assert_eq!(short.reserved(), 0);
     // And with room, it verifies.
-    assert_eq!(verify(&dest, 2, &content, &kv, &roomy).await.unwrap(), Vec::<String>::new());
+    assert!(verify(&dest, 2, &content, &kv, &roomy).await.unwrap().is_empty());
 }
 
 /// [`REFUSE_VERIFYING_REOPEN`] set for as long as it lives: unset again on

@@ -273,9 +273,11 @@ async fn a_record_larger_than_the_window_widens_it_within_the_budget() {
 }
 
 const MEMORY_CHILD: &str = "SKEG_TEST_VERIFY_MEMORY";
+const LARGE_RECORD: usize = 512 << 10;
 
 /// A source of `scale` thousand rows (half with a payload) and as many KV
-/// records, converted: the destination, what the source holds, its records.
+/// records and one large one, converted: the destination, what the source
+/// holds, its records.
 async fn scaled(scale: u64, root: &std::path::Path) -> (crate::convert::destination::Destination, std::path::PathBuf, SourceContent, BTreeMap<Vec<u8>, Vec<u8>>) {
     let src = root.join("src");
     let rows = scale * 1000;
@@ -293,6 +295,8 @@ async fn scaled(scale: u64, root: &std::path::Path) -> (crate::convert::destinat
         let key = format!("record-{k:08}").into_bytes();
         by_shard[shard_for(&key, 8)].push((key, vec![k as u8; 32]));
     }
+    // One record far past the rest: what reading it back holds is its own.
+    by_shard[shard_for(b"record-large", 8)].push((b"record-large".to_vec(), vec![7; LARGE_RECORD]));
     for (s, records) in by_shard.iter().enumerate() {
         crate::convert::test_store::put(&src, s, records).await;
     }
@@ -345,7 +349,10 @@ fn measure_verification(scale: u64) {
         let s = ShardSet::open_for_conversion(&to, 8, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
         // A first pass outside the measure: whatever a first use sets up.
         let warm = crate::convert::budget::Budget::new(1 << 30).unwrap();
-        assert!(verify_open(&s, 8, &content, &kv, &warm).await.unwrap().is_empty());
+        let mut wrong = crate::convert::diagnostics::Diagnostics::new(&warm).unwrap();
+        verify_open(&s, 8, &content, &kv, &warm, &mut wrong).await.unwrap();
+        assert!(wrong.is_empty());
+        drop(wrong);
         drop(warm);
         let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
         let before = process_live_bytes();
@@ -355,7 +362,8 @@ fn measure_verification(scale: u64) {
             crate::counting_allocator::deficit_trace::arm();
         }
         let watch = ProcessWatch::arm(&budget.governor());
-        let wrong = verify_open(&s, 8, &content, &kv, &budget).await.unwrap();
+        let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
+        verify_open(&s, 8, &content, &kv, &budget, &mut wrong).await.unwrap();
         let seen = watch.finish();
         if traced {
             crate::counting_allocator::deficit_trace::print();
@@ -373,7 +381,9 @@ fn measure_verification(scale: u64) {
                 crate::counting_allocator::deficit_trace::arm();
             }
             let watch = ProcessWatch::arm(&budget.governor());
-            let r = verify_open(&s, 8, &content, &kv, &budget).await;
+            let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
+            let r = verify_open(&s, 8, &content, &kv, &budget, &mut wrong).await;
+            drop(wrong);
             let seen = watch.finish();
             if traced {
                 crate::counting_allocator::deficit_trace::print();
@@ -387,6 +397,23 @@ fn measure_verification(scale: u64) {
             let error = holding - process_live_bytes();
             cut.push((seen.deficit, process_live_bytes() - before, error));
         }
+        // A destination unlike its source on every record: each KV record
+        // reads back different. Every finding counted, the first kept, all
+        // within the credit, the heap not growing with the findings.
+        let altered: BTreeMap<Vec<u8>, Vec<u8>> = kv.iter().map(|(k, v)| (k.clone(), v.iter().map(|b| !b).collect())).collect();
+        let mismatch = {
+            let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+            let before = process_live_bytes();
+            process_reset_peak();
+            let watch = ProcessWatch::arm(&budget.governor());
+            let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
+            verify_open(&s, 8, &content, &altered, &budget, &mut wrong).await.unwrap();
+            let (total, kept) = (wrong.total(), wrong.examples().len());
+            drop(wrong);
+            let seen = watch.finish();
+            (seen.deficit, process_peak_bytes() - before, total, kept)
+        };
+        drop(altered);
         let before = process_live_bytes();
         process_reset_peak();
         let whole = s.contents().await.unwrap();
@@ -394,7 +421,7 @@ fn measure_verification(scale: u64) {
         drop(whole);
         s.shutdown().await.unwrap();
         println!(
-            "VERIFY-MEMORY scale={scale} deficit={} credit_peak={} heap_peak={peak} heap_after={after} contents_peak={contents_peak} error_deficit={} error_after={} error_held={} refused_deficit={} refused_after={} refused_held={} reopen_deficit={} reopen_credit={} reopen_heap={} reopen_after={}",
+            "VERIFY-MEMORY scale={scale} deficit={} credit_peak={} heap_peak={peak} heap_after={after} contents_peak={contents_peak} error_deficit={} error_after={} error_held={} refused_deficit={} refused_after={} refused_held={} reopen_deficit={} reopen_credit={} reopen_heap={} reopen_after={} mismatch_deficit={} mismatch_heap={} mismatch_total={} mismatch_kept={} records={}",
             seen.deficit,
             budget.peak(),
             cut[0].0,
@@ -406,7 +433,12 @@ fn measure_verification(scale: u64) {
             reopen.0,
             reopen.1,
             reopen.2,
-            reopen.3
+            reopen.3,
+            mismatch.0,
+            mismatch.1,
+            mismatch.2,
+            mismatch.3,
+            kv.len()
         );
     });
 }
@@ -444,6 +476,9 @@ fn the_verifications_memory_is_its_window_at_any_scale() {
         assert_eq!(m["deficit"], 0, "an allocation past the window's credit: {m:?}");
         assert_eq!(m["reopen_deficit"], 0, "the reopen allocates past what it was admitted for: {m:?}");
         assert!(m["reopen_after"] <= 64 << 10, "held after the reopen closed: {m:?}");
+        assert_eq!(m["mismatch_deficit"], 0, "findings held past their charge: {m:?}");
+        assert_eq!(m["mismatch_total"], m["records"], "every finding counted: {m:?}");
+        assert!(m["mismatch_kept"] as usize <= crate::convert::diagnostics::EXAMPLES, "more examples kept than the charge's: {m:?}");
         assert!(m["heap_after"] <= 64 << 10, "held after the drain: {m:?}");
         for cut in ["error", "refused"] {
             assert!(m[&format!("{cut}_deficit")] <= m[&format!("{cut}_held")], "{cut} after a prefix: past the credit beyond the error returned: {m:?}");
@@ -451,6 +486,7 @@ fn the_verifications_memory_is_its_window_at_any_scale() {
         }
     }
     assert!(ten["heap_peak"] - one["heap_peak"] <= 64 << 10, "the enumeration's heap grows with the destination: {one:?} {ten:?}");
+    assert!(ten["mismatch_heap"] - one["mismatch_heap"] <= 64 << 10, "the findings' heap grows with their number: {one:?} {ten:?}");
     assert!(ten["contents_peak"] > 5 * one["contents_peak"], "the whole read, for contrast, should grow: {one:?} {ten:?}");
 }
 
@@ -468,13 +504,15 @@ async fn settles(budget: &crate::convert::budget::Budget, bytes: u64) {
 
 const PAYLOAD: usize = 128 << 10;
 
-/// A destination whose shard-0 holds one row with a [`PAYLOAD`]-byte
-/// payload: its first window carries it.
+/// A destination whose shard-0 holds two rows, the first with a
+/// [`PAYLOAD`]-byte payload: its first window carries it.
 async fn payload_on_shard_0(root: &std::path::Path) -> (std::path::PathBuf, SourceContent, BTreeMap<Vec<u8>, Vec<u8>>) {
     let src = root.join("src");
-    let id = (0u64..).find(|id| shard_for(&id.to_le_bytes(), 8) == 0).unwrap();
+    let mut on_0 = (0u64..).filter(|id| shard_for(&id.to_le_bytes(), 8) == 0);
+    let (id, second) = (on_0.next().unwrap(), on_0.next().unwrap());
     let mut shards = vec![Vec::new(); 8];
     shards[0].push((id, vec![0.5f32, 0.25, 0.125, 1.0]));
+    shards[0].push((second, vec![0.25f32, 0.5, 1.0, 0.125]));
     crate::convert::test_store::write(&src, 8, &[crate::convert::test_store::Index { name: "docs", dim: 4, shards }]);
     crate::convert::test_store::ensure_logs(&src, 8).await;
     crate::convert::test_store::put(&src, 0, &[(crate::convert::test_store::payload_key("docs", id), vec![0x5a; PAYLOAD])]).await;
@@ -506,7 +544,10 @@ async fn a_windows_credit_outlives_a_caller_that_gave_up() {
     let gate = Gate::arm(WindowBuilt, key.clone());
     let caller = tokio::spawn({
         let (s, budget, content, kv) = (s.clone(), budget.clone(), std::sync::Arc::new(content), std::sync::Arc::new(kv));
-        async move { verify_open(&s, 8, &content, &kv, &budget).await }
+        async move {
+            let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
+            verify_open(&s, 8, &content, &kv, &budget, &mut wrong).await
+        }
     });
     wait_reached(WindowBuilt, &key).await;
     caller.abort();
@@ -547,4 +588,198 @@ async fn an_answered_window_holds_its_credit_until_it_is_dropped() {
     assert_eq!(budget.reserved(), before, "the window dropped, its credit kept");
     s.shutdown().await.unwrap();
     drop((s, open));
+}
+
+const FILES_CHILD: &str = "SKEG_TEST_VERIFY_FILES";
+
+/// In the child: the current index of `store-0.8pre-mixed` converted, then
+/// grown by `scale` thousand rows the source does not hold, read back by the
+/// independent reader under a process watch: what reading and replaying each
+/// index of each shard allocates against what it was admitted for. The rows
+/// grown are findings, counted within their own charge.
+fn measure_files(scale: u64) {
+    use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let d = tempfile::TempDir::new().unwrap();
+        let tgz = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store-0.8pre-mixed.tgz");
+        assert!(std::process::Command::new("tar").arg("-xzf").arg(tgz).arg("-C").arg(d.path()).status().unwrap().success());
+        let src = d.path().join("M-ab").join("data");
+        let out = tempfile::TempDir::new().unwrap();
+        let to = out.path().join("converted");
+        let locks = lock_source(&src).unwrap();
+        let n = locks.shards().len();
+        let dest = create_destination(&locks, &to).unwrap();
+        let scratch = tempfile::TempDir::new().unwrap();
+        let budget = crate::convert::budget::test_budget();
+        let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
+        let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+        write(&locks, &dest, n, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+        let (name, ix) = content.indexes.iter().find(|(_, ix)| ix.generation != 0).expect("a current index");
+        {
+            let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+            let s = ShardSet::open_for_conversion(&to, n, false, g.clone()).unwrap();
+            for id in (1u64 << 40)..(1u64 << 40) + scale * 1000 {
+                let row = vec![0.5f32; ix.dim as usize];
+                s.vset_converted(name, id, row, index_tenant(name).unwrap_or(0), Some(1), None, g.try_reserve(1 << 20).unwrap()).await.unwrap();
+            }
+            s.shutdown().await.unwrap();
+        }
+        // A first read outside the measure: whatever a first use sets up.
+        let warm = crate::convert::budget::Budget::new(1 << 30).unwrap();
+        let mut wrong = crate::convert::diagnostics::Diagnostics::new(&warm).unwrap();
+        verify_files(&dest, &content, &warm, &mut wrong).unwrap();
+        drop((wrong, warm));
+        let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+        let before = process_live_bytes();
+        process_reset_peak();
+        let traced = std::env::var_os("SKEG_TEST_DEFICIT_TRACE").is_some();
+        if traced {
+            crate::counting_allocator::deficit_trace::arm();
+        }
+        let watch = ProcessWatch::arm(&budget.governor());
+        let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
+        crate::convert::unrecorded(|| verify_files(&dest, &content, &budget, &mut wrong)).unwrap();
+        let total = wrong.total();
+        drop(wrong);
+        let seen = watch.finish();
+        if traced {
+            crate::counting_allocator::deficit_trace::print();
+        }
+        println!(
+            "VERIFY-FILES scale={scale} deficit={} credit_peak={} heap_peak={} heap_after={} total={total} grown={}",
+            seen.deficit,
+            budget.peak(),
+            process_peak_bytes() - before,
+            process_live_bytes() - before,
+            scale * 1000
+        );
+    });
+}
+
+fn measured_files(scale: u64) -> BTreeMap<String, i64> {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["convert::copy::verify_fault_tests::the_files_replay_within_what_it_was_admitted_for", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+        .env(FILES_CHILD, scale.to_string())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "scale {scale}: the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    let line = stdout.lines().find_map(|l| l.split_once("VERIFY-FILES ").map(|(_, m)| m.to_owned())).unwrap_or_else(|| panic!("scale {scale}: no measure\n{stdout}"));
+    eprintln!("VERIFY-FILES {line}");
+    line.split(' ').map(|f| f.split_once('=').unwrap()).map(|(k, v)| (k.to_owned(), v.parse().unwrap())).collect()
+}
+
+/// The independent reader's pass over the destination's files, measured
+/// outside the ledger: at one and ten times the rows, nothing it allocates
+/// is past what each index of each shard was admitted for before it was
+/// read, and every finding is counted. Its peak still grows with the rows
+/// of one index of one shard: admitted, not bounded by a window.
+#[test]
+#[ignore = "integral memory gate of the files' replay, measured in a child process; run serially: cargo test -p skeg-server --features failpoints --lib convert::copy::verify_fault_tests::the_files_replay_within_what_it_was_admitted_for -- --exact --include-ignored --nocapture --test-threads=1"]
+fn the_files_replay_within_what_it_was_admitted_for() {
+    if let Some(scale) = std::env::var_os(FILES_CHILD) {
+        measure_files(scale.to_str().unwrap().parse().unwrap());
+        return;
+    }
+    let (one, ten) = (measured_files(1), measured_files(10));
+    for m in [&one, &ten] {
+        assert_eq!(m["deficit"], 0, "the replay allocates past what it was admitted for: {m:?}");
+        assert!(m["total"] >= m["grown"], "the rows grown not all found: {m:?}");
+        assert!(m["heap_after"] <= 64 << 10, "held after the read: {m:?}");
+    }
+}
+
+/// The walk answers windows over one state of the shard: a write between two
+/// windows, to the keys or to an index's rows, ends it with an error, never
+/// a window over two states. A verification's destination is frozen; this is
+/// what the walk does if it is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_written_between_windows_ends_the_walk() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (to, content, _kv) = payload_on_shard_0(root.path()).await;
+    let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let s = ShardSet::open_for_conversion(&to, 8, false, g.clone()).unwrap();
+    let credit = || g.try_reserve(crate::shard::window_bytes(1, WINDOW_BYTES).unwrap() + crate::shard::request_bytes()).unwrap();
+    let (name, ix) = content.indexes.iter().next().unwrap();
+    // A second key on shard-0, beside its payload blob: a keys' walk with a
+    // window between two of them.
+    s.set_converted_on(0, Bytes::from_static(b"a-second-key"), Bytes::from_static(b"x")).await.unwrap();
+    for (what, phase) in [("rows", "Rows"), ("keys", "Keys")] {
+        // One record at a time, to the first cursor inside `phase` that has
+        // read the state it walks.
+        let mut cursor = crate::shard::Cursor::start();
+        loop {
+            let w = s.contents_window(0, cursor.clone(), 1, WINDOW_BYTES, credit()).await.unwrap();
+            match w.next {
+                crate::shard::Next::More(c) => cursor = c,
+                other => panic!("{what}: the walk ended before its {phase}: {other:?}"),
+            }
+            let at = format!("{:?}", cursor.phase);
+            if at.starts_with(phase) && at.contains("Some(") {
+                break;
+            }
+        }
+        if what == "rows" {
+            s.vset_converted_on(0, name, 1 << 40, vec![0.5; ix.dim as usize], Some(1), None).await.unwrap();
+        } else {
+            s.set_converted_on(0, Bytes::from_static(b"written-between-windows"), Bytes::from_static(b"x")).await.unwrap();
+        }
+        match s.contents_window(0, cursor.clone(), 1, WINDOW_BYTES, credit()).await {
+            Err(crate::shard::ShardError::Storage(e)) => assert!(e.contains("changed during its verification"), "{what}: {e}"),
+            Err(e) => panic!("{what}: not the walk's refusal: {e:?}"),
+            Ok(w) => panic!("{what}: a window over two states: {w:?}"),
+        }
+    }
+    s.shutdown().await.unwrap();
+}
+
+/// The counts a verification holds to its end, built as it builds them for
+/// every name on one shard, hold no more than `counts_bytes` at any
+/// allocation: across node boundaries, long names and many indexes.
+#[test]
+fn the_counts_hold_no_more_than_their_credit() {
+    for (names, len) in [(1usize, 4usize), (5, 4), (6, 4), (11, 40), (64, 4), (300, 200), (2000, 12)] {
+        let index = SourceIndex { dim: 8, kind: None, rows: BTreeMap::new(), generation: 0, versions: BTreeMap::new(), tombstones: BTreeMap::new(), declared: BTreeMap::new() };
+        let content = SourceContent { indexes: (0..names).map(|i| (format!("{i:0len$}"), index.clone())).collect(), ..SourceContent::default() };
+        let kv = BTreeMap::new();
+        let n = 8;
+        let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let credit = g.try_reserve(counts_bytes(&content, n) as u64).unwrap();
+        let mut held = None;
+        let excess = crate::counting_allocator::excess_over(&g, || {
+            let rows_on = rows_by_shard(&content, n);
+            let keys_on = keys_by_shard(&content, &kv, n);
+            // One at a time, as records arrive: nodes split half full, not
+            // packed as a bulk build would.
+            let (mut declared, mut generations, mut rows) = (BTreeMap::<&str, usize>::new(), BTreeMap::<String, u128>::new(), BTreeMap::<String, usize>::new());
+            for k in content.indexes.keys() {
+                *declared.entry(k.as_str()).or_insert(0) += 1;
+                generations.insert(k.clone(), 1);
+                *rows.entry(k.clone()).or_insert(0) += 1;
+            }
+            held = Some((rows_on, keys_on, declared, generations, rows));
+        });
+        drop((held, credit));
+        assert_eq!(excess, 0, "{names} names of {len} bytes: {excess} bytes past {}", counts_bytes(&content, n));
+    }
+}
+
+/// Reopened to verify, a destination's indexes keep the promise their
+/// files bound before they loaded, not what they came to hold: the budget
+/// holds the open's own credit and every index's bound, until the close.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_index_holds_what_its_files_bound() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (to, _, _) = payload_on_shard_0(root.path()).await;
+    let bound: u64 = (0..8).map(|at| indexes_bound(&to.join(format!("shard-{at}"))).unwrap()).sum();
+    assert!(bound > 0, "an index to admit");
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let (s, open) = open_destination(&to, 8, true, &budget).await.unwrap();
+    assert_eq!(budget.reserved(), open.bytes() + bound, "the open's {} and the indexes' {bound}", open.bytes());
+    s.shutdown().await.unwrap();
+    drop((s, open));
+    assert_eq!(budget.reserved(), 0);
 }

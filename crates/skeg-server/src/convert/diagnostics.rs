@@ -65,10 +65,12 @@ pub(crate) enum Undecided {
     ClearedBlobHeld,
     DestinationKeyTwice,
     UndeclaredPrefixedKey,
+    /// The destination read back after its reopen, unlike the source.
+    DestinationDiffers,
 }
 
 impl Undecided {
-    pub(crate) const ALL: [Undecided; 27] = [
+    pub(crate) const ALL: [Undecided; 28] = [
         Self::IndexDamage,
         Self::RouterDamage,
         Self::IndexWithoutTenant,
@@ -96,6 +98,7 @@ impl Undecided {
         Self::ClearedBlobHeld,
         Self::DestinationKeyTwice,
         Self::UndeclaredPrefixedKey,
+        Self::DestinationDiffers,
     ];
 
     /// Its name in a report.
@@ -128,6 +131,7 @@ impl Undecided {
             Self::ClearedBlobHeld => "a payload the log clears and a blob holds",
             Self::DestinationKeyTwice => "two records of one destination key",
             Self::UndeclaredPrefixedKey => "a prefixed key no declaration decides",
+            Self::DestinationDiffers => "a destination that does not read back as the source",
         }
     }
 }
@@ -186,6 +190,7 @@ pub(crate) fn escaped(w: &mut dyn fmt::Write, bytes: &[u8]) -> fmt::Result {
 }
 
 /// The undecided occurrences of one run, as they are found.
+#[derive(Debug)]
 pub(crate) struct Diagnostics {
     // The examples before their charge: freed first, the fields' order.
     examples: Vec<String>,
@@ -230,7 +235,6 @@ impl Diagnostics {
         self.total == 0
     }
 
-    #[cfg(test)]
     pub(crate) fn total(&self) -> u64 {
         self.total
     }
