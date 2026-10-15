@@ -590,15 +590,52 @@ async fn an_answered_window_holds_its_credit_until_it_is_dropped() {
     drop((s, open));
 }
 
+/// A record read back is the read's, not its caller's: a caller given up
+/// while the shard holds the answer leaves the read's credit reserved until
+/// the shard lets the answer go, the request's part until its task is reaped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reads_credit_outlives_a_caller_that_gave_up() {
+    use crate::failpoint::PlacementFailpoint::ReadAnswered;
+    use crate::failpoint::{fired_gate_at, wait_reached};
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (to, content, _kv) = payload_on_shard_0(root.path()).await;
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let (s, open) = open_destination(&to, 8, true, &budget).await.unwrap();
+    let before = budget.reserved();
+    let id = *content.indexes["docs"].rows.keys().next().unwrap();
+    let asked = (64 << 10) + crate::shard::request_bytes();
+    let key = to.join("shard-0").display().to_string();
+    let gate = Gate::arm(ReadAnswered, key.clone());
+    let caller = tokio::spawn({
+        let (s, budget) = (s.clone(), budget.clone());
+        async move {
+            let credit = budget.charge("a record read back", asked).unwrap().into_reservation();
+            s.vget_answered("docs", id, credit).await.map(drop)
+        }
+    });
+    wait_reached(ReadAnswered, &key).await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(fired_gate_at(ReadAnswered, &key));
+    assert_eq!(budget.reserved(), before + asked, "the read's credit left with its caller while the shard held the answer");
+    drop(gate);
+    settles(&budget, before).await;
+    s.shutdown().await.unwrap();
+    drop((s, open));
+}
+
 const FILES_CHILD: &str = "SKEG_TEST_VERIFY_FILES";
 
 /// In the child: the current index of `store-0.8pre-mixed` converted, then
 /// grown by `scale` thousand rows the source does not hold, read back by the
-/// independent reader under a process watch: what reading and replaying each
-/// index of each shard allocates against what it was admitted for. The rows
-/// grown are findings, counted within their own charge.
+/// independent reader under a process watch, its sorts small enough to
+/// spill at any scale: what reading and replaying each index of each shard
+/// allocates against its credit. The rows grown are findings, counted within
+/// their own charge.
 fn measure_files(scale: u64) {
     use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
+    crate::convert::classify::SMALL_SORTS.store(true, std::sync::atomic::Ordering::Release);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let d = tempfile::TempDir::new().unwrap();
@@ -659,7 +696,7 @@ fn measure_files(scale: u64) {
 
 fn measured_files(scale: u64) -> BTreeMap<String, i64> {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["convert::copy::verify_fault_tests::the_files_replay_within_what_it_was_admitted_for", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+        .args(["convert::copy::verify_fault_tests::the_files_replay_holds_its_credit_at_any_scale", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
         .env(FILES_CHILD, scale.to_string())
         .output()
         .unwrap();
@@ -672,12 +709,11 @@ fn measured_files(scale: u64) -> BTreeMap<String, i64> {
 
 /// The independent reader's pass over the destination's files, measured
 /// outside the ledger: at one and ten times the rows, nothing it allocates
-/// is past what each index of each shard was admitted for before it was
-/// read, and every finding is counted. Its peak still grows with the rows
-/// of one index of one shard: admitted, not bounded by a window.
+/// is past its credit, every finding is counted, and the heap it adds peaks
+/// at a size that does not grow with the rows of an index.
 #[test]
-#[ignore = "integral memory gate of the files' replay, measured in a child process; run serially: cargo test -p skeg-server --features failpoints --lib convert::copy::verify_fault_tests::the_files_replay_within_what_it_was_admitted_for -- --exact --include-ignored --nocapture --test-threads=1"]
-fn the_files_replay_within_what_it_was_admitted_for() {
+#[ignore = "integral memory gate of the files' replay, measured in a child process; run serially: cargo test -p skeg-server --features failpoints --lib convert::copy::verify_fault_tests::the_files_replay_holds_its_credit_at_any_scale -- --exact --include-ignored --nocapture --test-threads=1"]
+fn the_files_replay_holds_its_credit_at_any_scale() {
     if let Some(scale) = std::env::var_os(FILES_CHILD) {
         measure_files(scale.to_str().unwrap().parse().unwrap());
         return;
@@ -688,6 +724,7 @@ fn the_files_replay_within_what_it_was_admitted_for() {
         assert!(m["total"] >= m["grown"], "the rows grown not all found: {m:?}");
         assert!(m["heap_after"] <= 64 << 10, "held after the read: {m:?}");
     }
+    assert!(ten["heap_peak"] - one["heap_peak"] <= 64 << 10, "the replay's heap grows with the rows: {one:?} {ten:?}");
 }
 
 /// The walk answers windows over one state of the shard: a write between two

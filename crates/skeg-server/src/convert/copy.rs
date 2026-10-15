@@ -1704,16 +1704,19 @@ pub(crate) async fn verify(
 /// reader, not the engine: generation on every shard, every row and
 /// tombstone at its version, each on the shard its id routes to.
 ///
-/// One index of one shard at a time, compared as it is read and let go:
-/// what is held at once is that index-shard's files and replay, which grows
-/// with its rows. The bound that remains materialised here, uncharged.
+/// One index of one shard at a time, streamed through the external sort
+/// under the destination's parent and folded id by id, as the source is
+/// read: what is held is the sort's charge and a read window, whatever the
+/// rows.
 fn verify_files(dest: &Destination, content: &SourceContent, budget: &Budget, wrong: &mut super::diagnostics::Diagnostics) -> io::Result<()> {
+    use super::fold::IdState;
+    use super::source072::plan::{Decided, plan_vectors, replay_index};
+    use super::source072::stream::StreamError;
     if content.indexes.values().all(|ix| ix.generation == 0) {
         return Ok(());
     }
-    // The reader's own structures for the whole pass, taken first: every
-    // shard's registry (an entry per index), the per-index counts, its
-    // listings and paths.
+    // The pass's counts per index, taken first: its generations on every
+    // shard, its rows and tombstones.
     let structures = content
         .indexes
         .keys()
@@ -1724,55 +1727,51 @@ fn verify_files(dest: &Destination, content: &SourceContent, budget: &Budget, wr
     let _structures = budget.charge("the destination's files listed", structures).map_err(io::Error::other)?;
     let locks = crate::convert::lock_source(dest.path())?;
     let n = locks.shards().len();
+    let scratch = dest.path().parent().unwrap_or(dest.path());
+    let damaged = |wrong: &mut super::diagnostics::Diagnostics, d: &Defect| {
+        wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "the destination reads back damaged: {}", DefectLine(d))).map_err(io::Error::other)
+    };
+    let plan = plan_vectors(&locks, budget).map_err(stream_error)?;
+    for d in &plan.defects {
+        damaged(wrong, d)?;
+    }
     // Per current index: its generations, and its rows and tombstones counted.
     let mut held: BTreeMap<&str, (BTreeSet<u128>, usize, usize)> = BTreeMap::new();
-    // The rows' findings and the files' damage, in the order they are met.
-    let found = std::cell::RefCell::new(&mut *wrong);
-    let overflow = std::cell::Cell::new(None);
-    source072::visit_vectors(
-        &locks,
-        |ix| {
-            let Some((name, source)) = content.indexes.get_key_value(&ix.name).filter(|(_, s)| s.generation != 0) else {
-                return Ok(());
-            };
-            let entry = held.entry(name.as_str()).or_default();
-            entry.0.insert(ix.generation);
-            match source072::replay_versioned(std::path::Path::new(&ix.name), &ix.base, &ix.runs, &ix.wal) {
-                Ok(r) => {
-                    let elsewhere = |id: &u64| shard_for(&id.to_le_bytes(), n) != ix.shard;
-                    for (id, (_, version)) in &r.rows {
-                        entry.1 += 1;
-                        if source.versions.get(id) != Some(version) || elsewhere(id) {
-                            found.borrow_mut().record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name}: row {id} reads back at version {version} on shard-{}", ix.shard)).map_err(io::Error::other)?;
-                        }
-                    }
-                    for (id, version) in &r.tombstones {
-                        entry.2 += 1;
-                        if source.tombstones.get(id) != Some(version) || elsewhere(id) {
-                            found.borrow_mut().record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name}: tombstone {id} reads back at version {version} on shard-{}", ix.shard)).map_err(io::Error::other)?;
-                        }
-                    }
+    let mut defects = Vec::new();
+    for ix in &plan.indexes {
+        let Some((name, source)) = content.indexes.get_key_value(&ix.name).filter(|(_, s)| s.generation != 0) else {
+            continue;
+        };
+        let entry = held.entry(name.as_str()).or_default();
+        entry.0.insert(ix.generation);
+        let elsewhere = |id: &u64| shard_for(&id.to_le_bytes(), n) != ix.shard;
+        replay_index(&locks, ix, budget, scratch, super::classify::replay_memory(), &mut defects, |id, decided| {
+            let finding = match decided {
+                Decided::Versioned(IdState { live: Some((_, version)), .. }) => {
+                    entry.1 += 1;
+                    (source.versions.get(&id) != Some(&version) || elsewhere(&id)).then_some(("row", version))
                 }
-                Err(d) => found.borrow_mut().record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "the destination reads back damaged: {}", DefectLine(&d))).map_err(io::Error::other)?,
+                Decided::Versioned(IdState { tombstone: Some(version), .. }) => {
+                    entry.2 += 1;
+                    (source.tombstones.get(&id) != Some(&version) || elsewhere(&id)).then_some(("tombstone", version))
+                }
+                // A legacy index where the source's is current: its
+                // generations say so.
+                Decided::Legacy(_) | Decided::Versioned(_) => None,
+            };
+            match finding {
+                Some((what, version)) => wrong
+                    .record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name}: {what} {id} reads back at version {version} on shard-{}", ix.shard))
+                    .map_err(StreamError::Refused),
+                None => Ok(()),
             }
-            Ok(())
-        },
-        // One index of one shard read and replayed at a time, admitted
-        // before it is read for what its files can make in memory.
-        |idir| {
-            let bytes = files_bytes(&dest.path().join(idir))?;
-            let replay = bytes.checked_mul(REPLAY_PER_FILE_BYTE).and_then(|b| b.checked_add(REPLAY_FIXED));
-            budget.charge_size("an index of the destination read and replayed", replay).map_err(io::Error::other)
-        },
-        |d| {
-            if let Err(r) = found.borrow_mut().record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "the destination reads back damaged: {}", DefectLine(&d))) {
-                overflow.set(Some(r));
-            }
-        },
-    )?;
-    if let Some(r) = overflow.take() {
-        return Err(io::Error::other(r));
+        })
+        .map_err(stream_error)?;
+        for d in defects.drain(..) {
+            damaged(wrong, &d)?;
+        }
     }
+    drop(plan);
     for (name, ix) in content.indexes.iter().filter(|(_, ix)| ix.generation != 0) {
         let Some((generations, rows, tombstones)) = held.get(name.as_str()) else {
             wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name} is not in the destination's files")).map_err(io::Error::other)?;
@@ -1791,14 +1790,7 @@ fn verify_files(dest: &Destination, content: &SourceContent, budget: &Budget, wr
     Ok(())
 }
 
-/// What reading and replaying one index of one shard holds per byte of its
-/// files: the files read whole, their rows decoded, the replay's map of the
-/// newest row per id with its own copy of each vector, the versions known.
-/// A row is at least its id, version and vector on disk, and its decoded
-/// forms are a few times that; the gate over a destination's replay holds
-/// it to account.
-const REPLAY_PER_FILE_BYTE: u64 = 8;
-/// Beside it: the reader's own buffers and lists.
+/// The reader's own buffers and lists, beside its counts.
 const REPLAY_FIXED: u64 = 64 << 10;
 /// One index in one shard's registry as the reader holds it, beside its
 /// name, and in the pass's counts.
@@ -1811,24 +1803,6 @@ fn dest_shards(dest: &Destination) -> io::Result<usize> {
         n += usize::from(entry?.file_name().to_str().is_some_and(|name| name.starts_with("shard-")));
     }
     Ok(n)
-}
-
-/// The bytes of every file under `dir`.
-fn files_bytes(dir: &std::path::Path) -> io::Result<u64> {
-    let mut total = 0u64;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(at) = stack.pop() {
-        for entry in std::fs::read_dir(&at)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                stack.push(entry.path());
-            } else if kind.is_file() {
-                total = total.saturating_add(entry.metadata()?.len());
-            }
-        }
-    }
-    Ok(total)
 }
 
 /// Records and held bytes of one window of the destination's enumeration.
@@ -1898,25 +1872,30 @@ async fn verify_open(s: &ShardSet, n: usize, content: &SourceContent, kv: &BTree
         .unwrap_or(0);
     let mut bytes = WINDOW_BYTES.max(largest.saturating_mul(2));
     let credit = budget.charge("the destination's counts", counts_bytes(content, n) as u64).map_err(io::Error::other)?;
-    // One record read back at a time: its request in flight, the record as
-    // read and its copy compared.
+    // One record read back at a time, its credit with its request: the
+    // request in flight, the record as read. The answer and its credit go
+    // together, to whoever holds the answer last.
     let read_back = (largest as u64).checked_mul(2).and_then(|b| b.checked_add(crate::shard::request_bytes()));
-    let reading = budget.charge_size("a record read back", read_back).map_err(io::Error::other)?;
     for (name, ix) in &content.indexes {
         for (id, v) in &ix.rows {
-            let back = s.vget(name, *id).await.map_err(|e| storage("reading a row back", e, cap))?;
-            if back.map(|b| b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).as_ref() != Some(v) {
+            let credit = budget.charge_size("a record read back", read_back).map_err(io::Error::other)?.into_reservation();
+            let back = s.vget_answered(name, *id, credit).await.map_err(|e| storage("reading a row back", e, cap))?;
+            let same = back.value.as_ref().is_some_and(|b| b.len() == v.len() && b.iter().zip(v).all(|(x, y)| x.to_bits() == *y));
+            drop(back);
+            if !same {
                 wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "row {id} of {name} reads back different")).map_err(io::Error::other)?;
             }
         }
     }
     for (key, value) in kv {
-        let back = s.get(key).await.map_err(|e| storage("reading a KV record back", e, cap))?;
-        if back.as_deref() != Some(value.as_slice()) {
+        let credit = budget.charge_size("a record read back", read_back).map_err(io::Error::other)?.into_reservation();
+        let back = s.get_answered(key, credit).await.map_err(|e| storage("reading a KV record back", e, cap))?;
+        let same = back.value.as_deref() == Some(value.as_slice());
+        drop(back);
+        if !same {
             wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| w.write_str("a KV record reads back different")).map_err(io::Error::other)?;
         }
     }
-    drop(reading);
     // What the source puts on each shard, counted: what a shard holds is
     // each checked against the source as it is read, nothing of it kept, and
     // a shard that holds only what the source accounts for, as many of it

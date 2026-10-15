@@ -1307,3 +1307,27 @@ fn watched_records(records: u64, at_once: usize, value: usize, parked: bool) -> 
     rt.block_on(s.shutdown()).unwrap();
     (seen, heap_peak, budget.peak(), budget.reserved())
 }
+
+/// A window, an answer or a record read back, let go by whoever holds it
+/// last, gives what it holds back before its credit: at the credit's release
+/// this thread holds nothing past what is left of it.
+#[test]
+fn an_answer_lets_what_it_holds_go_before_its_credit() {
+    let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let window = crate::counting_allocator::excess_over(&g, || {
+        let credit = g.try_reserve(1 << 20).unwrap();
+        let mut records = Vec::with_capacity(64);
+        records.extend((0..64).map(|_| crate::shard::Record::Key(Bytes::from(vec![7u8; 4096]))));
+        drop(super::conversion::Window { records, next: crate::shard::Next::End, _credit: credit });
+    });
+    let answered = crate::counting_allocator::excess_over(&g, || {
+        let credit = g.try_reserve(1 << 20).unwrap();
+        let resp = ShardResp::Vector(Some(vec![0.5f32; 64 << 10]));
+        drop(super::conversion::Answered { resp, _credit: credit });
+    });
+    let read_back = crate::counting_allocator::excess_over(&g, || {
+        let credit = g.try_reserve(1 << 20).unwrap();
+        drop(super::conversion::ReadBack { value: Some(vec![0.5f32; 64 << 10]), _credit: credit });
+    });
+    assert_eq!((window, answered, read_back), (0, 0, 0), "a credit went before what it covers: window, answer, record read back");
+}

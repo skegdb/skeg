@@ -888,9 +888,10 @@ pub(crate) mod counting_allocator {
         WATCHED.with(|w| w.get().is_some())
     }
 
-    /// Run `f` checking, at every allocation on this thread, that what it
-    /// holds since the start is inside `governor`'s credit at that moment;
-    /// the most it held past it, zero if never.
+    /// Run `f` checking, at every allocation on this thread and every
+    /// release or shrink of `governor`'s credit made from it, that what it
+    /// holds since the start is inside that credit at that moment; the most
+    /// it held past it, zero if never.
     pub fn excess_over(governor: &crate::memory::MemoryGovernor, f: impl FnOnce()) -> isize {
         /// Disarms the watch however the call ends, unwinding included: the
         /// governor it points to may not outlive it.
@@ -1534,10 +1535,23 @@ pub(crate) mod counting_allocator {
         }
     }
 
-    /// A move of `governor`'s credit by `delta` bytes, for a watch on it.
+    /// A move of `governor`'s credit by `delta` bytes, for a watch on it:
+    /// the process's, and this thread's after a release.
     pub fn credit_moved(governor: *const crate::memory::MemoryGovernor, delta: i64) {
         if std::ptr::eq(WATCHED_GOVERNOR.load(Ordering::Acquire), governor) {
             margin_moved(delta, deficit_trace::CREDIT);
+        }
+        if delta < 0 {
+            let _ = WATCHED.try_with(|w| {
+                if let Some((watched, base)) = w.get().filter(|(g, _)| std::ptr::eq(*g, governor)) {
+                    let held = LIVE.with(Cell::get) - base;
+                    // SAFETY: as in `add`; an atomic load, nothing allocated.
+                    let credit = unsafe { &*watched }.reserved_bytes() as isize;
+                    if held > credit {
+                        let _ = EXCESS.try_with(|e| e.set(e.get().max(held - credit)));
+                    }
+                }
+            });
         }
     }
 

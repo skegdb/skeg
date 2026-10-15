@@ -749,7 +749,7 @@ pub(super) fn run_shard(
 /// these so an offline-built index is served strictly read-only.
 fn is_mutation(req: &ShardReq) -> bool {
     // A held request is what it holds: a converted write, or a read.
-    if let ShardReq::Held { req, .. } = req {
+    if let ShardReq::Held { req, .. } | ShardReq::Answered { req, .. } = req {
         return is_mutation(req);
     }
     matches!(
@@ -807,6 +807,7 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::SetConverted(..)
         | ShardReq::Held { .. }
         | ShardReq::ContentsWindow { .. }
+        | ShardReq::Answered { .. }
         | ShardReq::CountTenantKeys(_)
         | ShardReq::Vget { .. }
         | ShardReq::SampleVectors { .. }
@@ -991,6 +992,15 @@ async fn process(
         ShardReq::Held { .. } => ShardResp::Err("a held request reached the handlers wrapped".to_owned()),
         #[cfg(test)]
         ShardReq::Contents => crate::shard::conversion::on_contents(cx).await,
+        ShardReq::Answered { req, credit } => {
+            #[cfg(any(test, feature = "failpoints"))]
+            let dir = cx.dir.display().to_string();
+            let resp = Box::pin(process(cx, *req, read_only, reply)).await;
+            let answered = ShardResp::Answered(Box::new(crate::shard::conversion::Answered { resp, _credit: credit }));
+            #[cfg(any(test, feature = "failpoints"))]
+            crate::gate_at!(crate::failpoint::PlacementFailpoint::ReadAnswered, &dir);
+            answered
+        }
         ShardReq::ContentsWindow { cursor, records, bytes, credit } => {
             #[cfg(any(test, feature = "failpoints"))]
             let dir = cx.dir.display().to_string();

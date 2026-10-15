@@ -610,6 +610,10 @@ pub enum PlacementFailpoint {
     /// before it answers: the caller free to give up meanwhile. Keyed by the
     /// shard's directory.
     WindowBuilt,
+    /// The shard worker, a read with its credit answered, before it sends
+    /// the answer: the caller free to give up meanwhile. Keyed by the
+    /// shard's directory.
+    ReadAnswered,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -725,6 +729,7 @@ impl PlacementFailpoint {
             PlacementFailpoint::RefusalAnswering => 1 << 6,
             PlacementFailpoint::IngressClassCharged => 1 << 7,
             PlacementFailpoint::WindowBuilt => 1 << 8,
+            PlacementFailpoint::ReadAnswered => 1 << 9,
         }
     }
 }
@@ -743,6 +748,7 @@ const _: () = {
         RefusalAnswering,
         IngressClassCharged,
         WindowBuilt,
+        ReadAnswered,
     ];
     let mut seen = 0u64;
     let mut i = 0;

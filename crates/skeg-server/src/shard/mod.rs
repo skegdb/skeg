@@ -2219,6 +2219,12 @@ enum ShardReq {
         bytes: usize,
         credit: crate::memory::MemoryReservation,
     },
+    /// A read whose answer goes with `credit`: whoever holds the answer last
+    /// lets both go, the answer first.
+    Answered {
+        req: Box<ShardReq>,
+        credit: crate::memory::MemoryReservation,
+    },
     /// Observe readiness without loading anything or using process-global telemetry.
     /// Run one maintenance tick for the index with a flush threshold of one
     /// row: a test's deterministic flush, off the idle timer. Answers
@@ -2884,6 +2890,7 @@ enum ShardResp {
     #[cfg(test)]
     Contents(Box<ShardContents>),
     Window(Box<conversion::Window>),
+    Answered(Box<conversion::Answered>),
     Done,
     Existed(bool),
     /// What an `EraseTenant` removed on the answering shard.
