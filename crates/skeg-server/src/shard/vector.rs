@@ -565,7 +565,7 @@ impl ShardSet {
     /// without overlap recalled 0,9235 on the hard set and 0,956 on the
     /// probe set, against bars of 0,955 and 0,98; adding 24% overlap gave
     /// 0,927/0,972 and probe 3 gave 0,9445/0,981. The 0,9965 figure this
-    /// comment used to quote is the M2 model CEILING, which assumed perfect
+    /// comment used to quote is the analytical model's CEILING, which assumed perfect
     /// local recall and held only with two-way overlap - not a measurement
     /// of this path. The work was parked, not finished, and reopening it
     /// needs the original corpus, queries and ground truth, not a fresh

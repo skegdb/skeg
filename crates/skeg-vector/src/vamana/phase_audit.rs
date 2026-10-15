@@ -2362,7 +2362,7 @@ fn gallop_finds_the_first_key_at_or_past_the_target() {
     assert!(gallop(|k| keys[k], keys.len(), 0, 13).1 >= 3, "reads are counted");
 }
 
-/// Identity audit (gate G-M.1): probe A against `IvfRouter::probe` on the
+/// Identity audit: probe A against `IvfRouter::probe` on the
 /// real index, every query, every budget, as a sequence of rows; and the
 /// final results as an ordered sequence of (id, score). Also reports the
 /// work counters and what the production path allocates per query.
@@ -2445,7 +2445,7 @@ fn cell_access_identity() {
     }
 }
 
-/// Gate G-M.2, one variant per process (`SKEG_CELL_VARIANT=prod|a|b`):
+/// Cost audit of steps 2-3, one variant per process (`SKEG_CELL_VARIANT=prod|a|b`):
 /// steps 2-3 (production: id -> row map, bucket, rank, probe; A/B:
 /// membership, rank, per-cell merge or bit walk) and the full routed query
 /// (steps 2-3, sort, tq2 scoring, re-rank), on the routed queries of every
@@ -2608,7 +2608,7 @@ fn read_u64s(path: &Path) -> Vec<u64> {
     std::fs::read(path).unwrap().chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect()
 }
 
-/// Gate G-M.3, one variant per process (`SKEG_CELL_VARIANT=prod|b`,
+/// Threaded cost audit, one variant per process (`SKEG_CELL_VARIANT=prod|b`,
 /// `SKEG_BENCH_THREADS`), inputs from `cell_access_export`, no corpus in
 /// memory. Both variants: same warm-up (one pass by every thread, monitor
 /// off), same baseline point (after the inputs are loaded and before any
