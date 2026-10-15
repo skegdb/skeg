@@ -732,15 +732,31 @@ impl Root<'_> {
     }
 }
 
-/// Where a [`VLog::key_window`] stopped in the index's walk.
+/// A place in the walk of the live keys by their records: a segment and an
+/// offset in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct KeyCursor {
+    pub segment: u16,
+    pub offset: u64,
+}
+
+impl KeyCursor {
+    /// The walk's start.
+    pub const START: Self = Self { segment: 0, offset: 0 };
+}
+
+/// Where a [`VLog::key_window`] stopped in the walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyWindow {
     /// The index's revision the window was read at.
     pub revision: u64,
-    /// Live keys in the walk.
-    pub len: usize,
-    /// The position after the window's last key.
-    pub next: usize,
+    /// Where the walk resumes; `None` once every segment is read.
+    pub next: Option<KeyCursor>,
+    /// Nothing taken short of the end: the bytes the next key, or the read
+    /// of its record, needs.
+    pub need: Option<usize>,
+    /// Records read to find the window, those no key points to included.
+    pub scanned: u64,
 }
 
 pub use crate::window::window_take;
@@ -2939,30 +2955,67 @@ impl VLog {
         }
     }
 
-    /// One window of the live keys: from position `from` of the index's
-    /// walk, each key handed to `f` while the window holds fewer than
-    /// `max_keys` and its bytes stay within `max_bytes`. The walk's order
-    /// holds while the index is unchanged, which the window's `revision`
-    /// names: a window read at another revision does not continue this one.
-    /// `next == len` is the walk's end; a window that takes nothing short of
-    /// the end has met a key larger than `max_bytes`.
+    /// One window of the live keys, walked by their records: from `from`,
+    /// segment by segment in id order, each record the index points to
+    /// hands its key to `f` while the window holds fewer than `max_keys` and
+    /// its bytes stay within `max_bytes`. Every live key is pointed to by
+    /// exactly one record, so a walk resumed at each window's `next` hands
+    /// each key once, as long as the index is unchanged, which the window's
+    /// `revision` names. The records are read in chunks of at most `read`
+    /// bytes; a record wider than that, or a key wider than `max_bytes`,
+    /// with nothing taken, is the window's `need`.
     ///
-    /// ponytail: positions are reached by skipping, O(from) per window, so a
-    /// whole walk costs O(keys² / window); a resumable raw iterator if that
-    /// shows on a large destination.
-    pub fn key_window(&self, from: usize, max_keys: usize, max_bytes: usize, mut f: impl FnMut(&[u8])) -> KeyWindow {
+    /// A whole walk reads every record once, those no key points to
+    /// included: its cost is the segments', not the keys squared.
+    ///
+    /// # Errors
+    /// A read of a segment failed.
+    pub fn key_window(&self, from: KeyCursor, max_keys: usize, max_bytes: usize, read: usize, mut f: impl FnMut(&[u8])) -> std::io::Result<KeyWindow> {
         let index = self.inner.index.borrow();
-        let (revision, len) = (index.revision(), index.len());
-        let (mut taken, mut bytes) = (0usize, 0usize);
-        for (k, _) in index.iter().skip(from) {
-            match window_take(taken, bytes, k.len(), max_keys, max_bytes) {
-                Some(b) => bytes = b,
-                None => break,
+        let segs = self.inner.read_segments.borrow();
+        let revision = index.revision();
+        let (mut taken, mut bytes, mut scanned) = (0usize, 0usize, 0u64);
+        for seg in segs.iter().filter(|s| s.id >= from.segment) {
+            let start = if seg.id == from.segment { from.offset } else { 0 };
+            let mut wide = None;
+            let (offset, stop) = crate::segment::for_each_record_chunked(
+                &seg.file,
+                start,
+                read,
+                |want| if want <= read { std::ops::ControlFlow::Continue(()) } else { std::ops::ControlFlow::Break(()) },
+                |off, rec| {
+                    if !index_points_at(&index, rec.key, seg.id, off) {
+                        scanned += 1;
+                        return std::ops::ControlFlow::Continue(());
+                    }
+                    match window_take(taken, bytes, rec.key.len(), max_keys, max_bytes) {
+                        Some(b) => {
+                            scanned += 1;
+                            bytes = b;
+                            taken += 1;
+                            f(rec.key);
+                            std::ops::ControlFlow::Continue(())
+                        }
+                        None => {
+                            wide = Some(rec.key.len());
+                            std::ops::ControlFlow::Break(())
+                        }
+                    }
+                },
+            )?;
+            let here = Some(KeyCursor { segment: seg.id, offset });
+            match stop {
+                crate::segment::ScanStop::Caller => {
+                    return Ok(KeyWindow { revision, next: here, need: wide.filter(|_| taken == 0), scanned });
+                }
+                crate::segment::ScanStop::WindowRefused { window } => {
+                    return Ok(KeyWindow { revision, next: here, need: (taken == 0).then_some(window), scanned });
+                }
+                // The end of what the segment holds: the next one.
+                _ => {}
             }
-            taken += 1;
-            f(k);
         }
-        KeyWindow { revision, len, next: crate::window::window_next(from, taken, len) }
+        Ok(KeyWindow { revision, next: None, need: None, scanned })
     }
 
     /// The segments a reclaim would consider, in the order it would reach
@@ -7386,70 +7439,78 @@ mod tests {
     }
 
     /// Windows resumed at their `next` visit every live key once, whatever
-    /// the window's records and bytes, and end exactly at `len`.
+    /// the window's records, bytes and reads, across segments, with dead
+    /// records and tombstones among them.
     #[tokio::test]
     async fn key_windows_walk_the_live_set_once() {
         use std::collections::BTreeSet;
         let dir = TempDir::new().unwrap();
-        let v = VLog::open(dir.path()).await.unwrap();
-        assert_eq!(v.key_window(0, 4, 1 << 10, |_| panic!("no keys")), KeyWindow { revision: v.inner.index.borrow().revision(), len: 0, next: 0 });
+        let v = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
+        let empty = v.key_window(KeyCursor::START, 4, 1 << 10, 1 << 10, |_| panic!("no keys")).unwrap();
+        assert_eq!((empty.next, empty.need), (None, None));
         for i in 0u32..37 {
             v.set(format!("key-{i:03}").as_bytes(), b"v", Durability::Kernel).await.unwrap();
         }
-        v.del(b"key-000", Durability::Kernel).await.unwrap();
+        for i in (0u32..37).step_by(5) {
+            v.set(format!("key-{i:03}").as_bytes(), b"again", Durability::Kernel).await.unwrap();
+        }
+        v.del(b"key-001", Durability::Kernel).await.unwrap();
+        assert!(v.inner.read_segments.borrow().len() > 1, "the walk crosses segments");
         let live: BTreeSet<Vec<u8>> = v.keys().into_iter().collect();
-        for (records, bytes) in [(1, 1 << 10), (4, 1 << 10), (36, 1 << 10), (100, 1 << 10), (100, 7), (100, 16), (3, 15)] {
-            let (mut at, mut seen, mut revision) = (0usize, Vec::new(), None);
+        for (records, bytes, read) in [(1, 1 << 10, 1 << 10), (4, 1 << 10, 128), (36, 1 << 10, 1 << 20), (100, 1 << 10, 4096), (100, 7, 1 << 10), (100, 16, 200), (3, 15, 128)] {
+            let (mut at, mut seen, mut revision) = (KeyCursor::START, Vec::new(), None);
             loop {
-                let w = v.key_window(at, records, bytes, |k| seen.push(k.to_vec()));
+                let w = v.key_window(at, records, bytes, read, |k| seen.push(k.to_vec())).unwrap();
                 assert!(revision.is_none_or(|r| r == w.revision), "one revision for one walk");
                 revision = Some(w.revision);
-                assert_eq!(w.len, live.len());
-                assert!(w.next >= at && w.next - at <= records, "({records}, {bytes}): from {at} to {}", w.next);
-                if w.next == w.len {
-                    break;
-                }
-                assert!(w.next > at, "({records}, {bytes}): no progress short of the end");
-                at = w.next;
+                let Some(next) = w.next else { break };
+                assert!(next >= at, "({records}, {bytes}, {read}): back from {at:?} to {next:?}");
+                assert!(w.need.is_none() && next > at, "({records}, {bytes}, {read}): no progress short of the end: {w:?}");
+                at = next;
             }
-            assert_eq!(seen.len(), live.len(), "({records}, {bytes}): each key once");
-            assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), live, "({records}, {bytes})");
+            assert_eq!(seen.len(), live.len(), "({records}, {bytes}, {read}): each key once");
+            assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), live, "({records}, {bytes}, {read})");
         }
-        // A key larger than the window's bytes: nothing taken, short of the end.
-        let w = v.key_window(0, 10, 3, |_| panic!("a key over the window's bytes"));
-        assert_eq!(w.next, 0);
-        assert!(w.len > 0);
+        // A key wider than the window's bytes, a record wider than the read:
+        // nothing taken short of the end, and what it needs. Records no key
+        // points to before it are passed.
+        let w = v.key_window(KeyCursor::START, 10, 3, 1 << 10, |_| panic!("a key over the window's bytes")).unwrap();
+        assert!(w.next.is_some() && w.need == Some(7), "{w:?}");
+        let w = v.key_window(KeyCursor::START, 10, 1 << 10, 20, |_| panic!("a record over the read")).unwrap();
+        assert!(w.next == Some(KeyCursor::START) && w.need.is_some_and(|n| n > 20), "{w:?}");
         // A write moves the revision: the walk it began is not continued.
-        let before = v.key_window(0, 1, 1 << 10, |_| {}).revision;
+        let before = v.key_window(KeyCursor::START, 1, 1 << 10, 1 << 10, |_| {}).unwrap().revision;
         v.set(b"another", b"v", Durability::Kernel).await.unwrap();
-        assert_ne!(v.key_window(0, 1, 1 << 10, |_| {}).revision, before);
+        assert_ne!(v.key_window(KeyCursor::START, 1, 1 << 10, 1 << 10, |_| {}).unwrap().revision, before);
     }
 
     /// The cost of a whole walk in windows of 256 at 1× and 10× the keys:
-    /// the keys each window passes over before its first, and the time.
-    /// A measure of the skipping, nothing asserted.
+    /// the records read, against the keys. A walk reads each record once.
     #[tokio::test]
     #[ignore = "cost measure of a walk in key windows: cargo test -p skeg-core --lib vlog::tests::key_window_walk_cost -- --exact --include-ignored --nocapture"]
     async fn key_window_walk_cost() {
+        let mut runs = Vec::new();
         for keys in [20_000u32, 200_000] {
             let dir = TempDir::new().unwrap();
             let v = VLog::open(dir.path()).await.unwrap();
             for i in 0..keys {
                 v.set(format!("key-{i:08}").as_bytes(), b"v", Durability::Kernel).await.unwrap();
             }
-            let (mut at, mut windows, mut skipped) = (0usize, 0u64, 0u64);
+            let records = v.inner.index.borrow().len() as u64;
+            let (mut at, mut windows, mut scanned, mut seen) = (KeyCursor::START, 0u64, 0u64, 0u64);
             let started = std::time::Instant::now();
             loop {
-                let w = v.key_window(at, 256, 1 << 20, |_| {});
+                let w = v.key_window(at, 256, 1 << 20, 256 << 10, |_| seen += 1).unwrap();
                 windows += 1;
-                skipped += at as u64;
-                if w.next == w.len {
-                    break;
-                }
-                at = w.next;
+                scanned += w.scanned;
+                let Some(next) = w.next else { break };
+                at = next;
             }
-            println!("KEY-WINDOW-COST keys={keys} windows={windows} skipped={skipped} visits={} elapsed_ms={}", skipped + u64::from(keys), started.elapsed().as_millis());
+            println!("KEY-WINDOW-COST keys={keys} windows={windows} visits={scanned} records={records} elapsed_ms={}", started.elapsed().as_millis());
+            assert_eq!(seen, u64::from(keys));
+            runs.push(scanned);
         }
+        assert_eq!(runs, [20_000, 200_000], "a walk reads each record once");
     }
 
     #[test]

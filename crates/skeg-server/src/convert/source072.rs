@@ -163,6 +163,7 @@ pub struct Registry {
 /// A folded segment (the base, or a 0.8 run): each row's id, the bits of its
 /// vector, and its version (zero where the segment records none).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct Base {
     pub dim: u32,
     pub rows: Vec<(u64, Vec<u32>)>,
@@ -181,12 +182,14 @@ pub enum WalFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub enum WalOp {
     Insert { id: u64, vector: Vec<u32> },
     Delete { id: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct WalRecord {
     pub offset: u64,
     pub len: u64,
@@ -198,6 +201,7 @@ pub struct WalRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct Wal {
     pub format: WalFormat,
     pub records: Vec<WalRecord>,
@@ -207,6 +211,7 @@ pub struct Wal {
 
 /// One index of one shard, as its files hold it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct SourceIndex {
     pub shard: usize,
     pub name: String,
@@ -220,20 +225,19 @@ pub struct SourceIndex {
 
 /// The vector indexes of a source: those read whole, and every defect met.
 #[derive(Debug, Default)]
+#[cfg(test)]
 pub struct VectorSource {
     pub registries: Vec<(usize, Option<Registry>)>,
     /// Filled by [`read_vectors`]; [`visit_vectors`] hands each over instead.
-    #[cfg(test)]
     pub indexes: Vec<SourceIndex>,
     /// Filled by [`read_vectors`]; [`visit_vectors`] hands each over instead.
-    #[cfg(test)]
     pub defects: Vec<Defect>,
 }
 
+#[cfg(test)]
 impl VectorSource {
     /// Nothing damaged or ambiguous was met.
     #[must_use]
-    #[cfg(test)]
     pub fn whole(&self) -> bool {
         self.defects.is_empty()
     }
@@ -360,6 +364,7 @@ fn exact_len(parts: &[(usize, usize)]) -> Option<usize> {
 /// The base from its two files: ids from the graph, rows from the vectors,
 /// row `i` belonging to id `i`. Both files must be exactly as long as their
 /// headers say, agree with each other, and name each id once.
+#[cfg(test)]
 pub fn decode_base(graph_file: &Path, graph: &[u8], vectors_file: &Path, vectors: &[u8]) -> Result<Base, Defect> {
     let (n, dim) = base_header(graph_file, graph, GRAPH_MAGIC)?;
     let (vn, vdim) = base_header(vectors_file, vectors, VECTORS_MAGIC)?;
@@ -397,6 +402,7 @@ pub fn decode_base(graph_file: &Path, graph: &[u8], vectors_file: &Path, vectors
 
 /// A segment's `versions.bin`: one version per row, in row order; absent,
 /// every row is at version zero.
+#[cfg(test)]
 pub fn with_versions(mut base: Base, file: &Path, bytes: Option<&[u8]>) -> Result<Base, Defect> {
     let Some(bytes) = bytes else { return Ok(base) };
     if Some(bytes.len()) != base.rows.len().checked_mul(8) {
@@ -413,6 +419,7 @@ pub fn with_versions(mut base: Base, file: &Path, bytes: Option<&[u8]>) -> Resul
 
 /// The log's records for an index of `dim`. A record cut short at the end
 /// is reported, not decoded; any other damage refuses the log.
+#[cfg(test)]
 pub fn decode_wal(file: &Path, bytes: &[u8], dim: u32) -> Result<Wal, Defect> {
     let (format, mut pos) = if bytes.starts_with(WAL_V3_HEADER) {
         (WalFormat::V3, WAL_V3_HEADER.len())
@@ -518,6 +525,7 @@ pub fn decode_intents(file: &Path, bytes: &[u8]) -> Result<Vec<String>, Defect> 
 /// A current index replayed: the live rows with their versions, and every
 /// tombstone with its version.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct Replayed {
     pub rows: BTreeMap<u64, (Vec<u32>, u64)>,
     pub tombstones: BTreeMap<u64, u64>,
@@ -531,6 +539,7 @@ pub struct Replayed {
 /// below what its id already knows (any layer or tombstone) is dropped; ties
 /// apply. A delete leaves a versioned tombstone whether or not a layer holds
 /// the id. A newer layer must not hold a copy older than an earlier one's.
+#[cfg(test)]
 pub fn replay_versioned(file: &Path, base: &Base, runs: &[(u64, Base)], wal: &Wal) -> Result<Replayed, Defect> {
     // id -> (vector, version) of the newest layer holding it, and the
     // highest version any layer holds.
@@ -724,6 +733,7 @@ pub fn read_vectors(locks: &SourceLocks) -> io::Result<VectorSource> {
 ///
 /// # Errors
 /// As [`read_vectors`], or `f`'s or `admit`'s.
+#[cfg(test)]
 pub fn visit_vectors<A>(
     locks: &SourceLocks,
     mut f: impl FnMut(SourceIndex) -> io::Result<()>,
@@ -815,6 +825,7 @@ pub fn visit_vectors<A>(
 }
 
 /// The entries of the directory at `rel`, beneath the locked root.
+#[cfg(test)]
 fn entries_at(locks: &SourceLocks, rel: &Path) -> io::Result<Vec<(OsString, skeg_platform::Kind)>> {
     let mut parts = rel.components();
     let first = parts.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty path"))?;
@@ -827,6 +838,7 @@ fn entries_at(locks: &SourceLocks, rel: &Path) -> io::Result<Vec<(OsString, skeg
 
 /// A segment (the base, or a run) in `dir`: its graph, vectors and, if
 /// present, versions.
+#[cfg(test)]
 fn read_segment(locks: &SourceLocks, dir: &Path, defects: &mut Vec<Defect>) -> io::Result<Option<Base>> {
     let (gp, vp, sp) = (dir.join(GRAPH), dir.join(VECTORS), dir.join(VERSIONS));
     let mut files = Vec::with_capacity(2);
@@ -850,6 +862,7 @@ fn read_segment(locks: &SourceLocks, dir: &Path, defects: &mut Vec<Defect>) -> i
     }
 }
 
+#[cfg(test)]
 fn read_index(
     locks: &SourceLocks,
     shard: usize,

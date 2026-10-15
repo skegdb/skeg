@@ -38,8 +38,9 @@ pub(crate) enum Phase {
     Indexes { after: Option<String> },
     /// The rows of `index` from position `at` of its walk, read over `shape`.
     Rows { index: String, at: usize, shape: Option<u64> },
-    /// The keys from position `at` of the store's walk, read at `revision`.
-    Keys { at: usize, revision: Option<u64> },
+    /// The keys from `at` in the walk of the store's records, read at
+    /// `revision`.
+    Keys { at: skeg_core::vlog::KeyCursor, revision: Option<u64> },
 }
 
 /// A shard's enumeration, resumable: the phase and the records answered
@@ -123,12 +124,13 @@ pub(crate) fn payload_blob_of(key: &[u8]) -> Option<(u128, u128, &str, u64, u64)
 }
 
 /// What a window of `records` records and `bytes` held bytes holds in all:
-/// its records, the worker's batch of row positions, the answer. Its
-/// request in flight is [`request_bytes`], held apart. `None` on overflow.
+/// its records, the read of the store's records in chunks of `bytes`, the
+/// worker's batch of row positions, the answer. Its request in flight is
+/// [`request_bytes`], held apart. `None` on overflow.
 pub(crate) fn window_bytes(records: usize, bytes: usize) -> Option<u64> {
     let total = records
         .checked_mul(std::mem::size_of::<Record>())?
-        .checked_add(bytes)?
+        .checked_add(bytes.checked_mul(2)?)?
         .checked_add(records.checked_mul(std::mem::size_of::<(usize, u64, skeg_vector::VectorVersion)>())?)?
         .checked_add(std::mem::size_of::<Window>())?;
     u64::try_from(total).ok()
@@ -642,7 +644,7 @@ pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records
                 let Some((name, generation)) = index_after(&cx, after.as_deref()) else {
                     phase = match index_after(&cx, None) {
                         Some((index, _)) => Phase::Rows { index, at: 0, shape: None },
-                        None => Phase::Keys { at: 0, revision: None },
+                        None => Phase::Keys { at: skeg_core::vlog::KeyCursor::START, revision: None },
                     };
                     continue;
                 };
@@ -698,13 +700,18 @@ pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records
                 } else {
                     match index_after(&cx, Some(&index)) {
                         Some((index, _)) => Phase::Rows { index, at: 0, shape: None },
-                        None => Phase::Keys { at: 0, revision: None },
+                        None => Phase::Keys { at: skeg_core::vlog::KeyCursor::START, revision: None },
                     }
                 };
             }
             Phase::Keys { at, revision } => {
                 let start = w.records.len();
-                let window = cx.vlog.key_window(at, records - start, bytes - held, |k| w.records.push(Record::Key(Bytes::copy_from_slice(k))));
+                // The keys within what is left of the window, their records
+                // read in chunks of the window's bytes.
+                let window = match cx.vlog.key_window(at, records - start, bytes - held, bytes, |k| w.records.push(Record::Key(Bytes::copy_from_slice(k)))) {
+                    Ok(window) => window,
+                    Err(e) => return ShardResp::Err(e.to_string()),
+                };
                 if revision.is_some_and(|r| r != window.revision) {
                     return changed("its keys");
                 }
@@ -715,23 +722,18 @@ pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records
                 }
                 emitted += w.records.len() - start;
                 held += w.records[start..].iter().map(Record::heap_bytes).sum::<usize>();
-                if window.next == window.len {
+                let Some(resume) = window.next else {
                     // After the last record, before the answer that ends the walk.
                     if let Some(r) = enumeration_fault(dir, emitted) {
                         return r;
                     }
                     return answer(w, Next::End);
-                }
-                phase = Phase::Keys { at: window.next, revision: Some(window.revision) };
-                if window.next == at {
-                    // Not one more key fits what is left of the window.
-                    let next = if w.records.is_empty() {
-                        let mut need = 0usize;
-                        cx.vlog.key_window(at, 1, usize::MAX, |k| need = k.len());
-                        Next::Oversize(need as u64)
-                    } else {
-                        Next::More(Cursor { phase, emitted })
-                    };
+                };
+                phase = Phase::Keys { at: resume, revision: Some(window.revision) };
+                if let Some(need) = window.need {
+                    // Not one more key, or the read of its record, fits what
+                    // is left of the window.
+                    let next = if w.records.is_empty() { Next::Oversize(need as u64) } else { Next::More(Cursor { phase, emitted }) };
                     return answer(w, next);
                 }
             }

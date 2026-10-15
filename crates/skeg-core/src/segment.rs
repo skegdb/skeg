@@ -281,9 +281,22 @@ pub(crate) fn for_each_record_until(
 pub(crate) fn for_each_record_within(
     pf: &PlatformFile,
     start: u64,
+    grow: impl FnMut(usize) -> ControlFlow<()>,
+    f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
+) -> io::Result<(u64, ScanStop)> {
+    for_each_record_chunked(pf, start, SCAN_CHUNK, grow, f)
+}
+
+/// [`for_each_record_within`], reading chunks of at most `chunk` bytes (a
+/// header's at least) rather than [`SCAN_CHUNK`].
+pub(crate) fn for_each_record_chunked(
+    pf: &PlatformFile,
+    start: u64,
+    chunk: usize,
     mut grow: impl FnMut(usize) -> ControlFlow<()>,
     mut f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
 ) -> io::Result<(u64, ScanStop)> {
+    let chunk_max = chunk.max(HEADER_SIZE);
     let mut offset = start;
     // Bytes of the file at `[window, window + buf.len())`, refilled forward.
     let mut buf: Vec<u8> = Vec::new();
@@ -317,7 +330,7 @@ pub(crate) fn for_each_record_within(
     // The chunk at `at`: no wider than what is left of the file, nothing
     // past its end.
     let chunk = |at: u64| -> io::Result<usize> {
-        Ok(usize::try_from(pf.size()?.saturating_sub(at).min(SCAN_CHUNK as u64)).expect("bounded by the chunk"))
+        Ok(usize::try_from(pf.size()?.saturating_sub(at).min(chunk_max as u64)).expect("bounded by the chunk"))
     };
 
     let stop = loop {
@@ -389,7 +402,7 @@ pub(crate) fn for_each_record_within(
 
         // A record wider than the chunk left an outsized buffer behind; the
         // scan must not carry it for the rest of the file.
-        if buf.len() > SCAN_CHUNK && held(offset, window, &buf) < HEADER_SIZE {
+        if buf.len() > chunk_max && held(offset, window, &buf) < HEADER_SIZE {
             buf = Vec::new();
             window = offset;
         }

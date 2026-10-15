@@ -1330,4 +1330,12 @@ fn an_answer_lets_what_it_holds_go_before_its_credit() {
         drop(super::conversion::ReadBack { value: Some(vec![0.5f32; 64 << 10]), _credit: credit });
     });
     assert_eq!((window, answered, read_back), (0, 0, 0), "a credit went before what it covers: window, answer, record read back");
+    // The watch sees the other order: a credit let go under what it covers.
+    let swapped = crate::counting_allocator::excess_over(&g, || {
+        let credit = g.try_reserve(1 << 20).unwrap();
+        let data = vec![7u8; 256 << 10];
+        drop(credit);
+        drop(data);
+    });
+    assert!(swapped >= 256 << 10, "a credit released under live data, unseen: {swapped}");
 }
