@@ -293,13 +293,27 @@ pub(crate) fn for_each_record_chunked(
     pf: &PlatformFile,
     start: u64,
     chunk: usize,
+    grow: impl FnMut(usize) -> ControlFlow<()>,
+    f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
+) -> io::Result<(u64, ScanStop)> {
+    for_each_record_chunked_in(&mut Vec::new(), pf, start, chunk, grow, f)
+}
+
+/// [`for_each_record_chunked`] through `buf`, left holding the window it
+/// stopped in: a caller reading on from the stop reads through it rather
+/// than taking a second one.
+pub(crate) fn for_each_record_chunked_in(
+    buf: &mut Vec<u8>,
+    pf: &PlatformFile,
+    start: u64,
+    chunk: usize,
     mut grow: impl FnMut(usize) -> ControlFlow<()>,
     mut f: impl FnMut(u64, RecordRef<'_>) -> ControlFlow<()>,
 ) -> io::Result<(u64, ScanStop)> {
     let chunk_max = chunk.max(HEADER_SIZE);
     let mut offset = start;
     // Bytes of the file at `[window, window + buf.len())`, refilled forward.
-    let mut buf: Vec<u8> = Vec::new();
+    buf.clear();
     let mut window = start;
 
     // Read `want` bytes at `at` into `buf`, keeping `window` the offset those
@@ -334,7 +348,7 @@ pub(crate) fn for_each_record_chunked(
     };
 
     let stop = loop {
-        if held(offset, window, &buf) < HEADER_SIZE {
+        if held(offset, window, buf) < HEADER_SIZE {
             let want = chunk(offset)?;
             if want == 0 {
                 break ScanStop::EndOfFile;
@@ -342,7 +356,7 @@ pub(crate) fn for_each_record_chunked(
             if want > buf.capacity() && grow(want).is_break() {
                 break ScanStop::WindowRefused { window: want };
             }
-            refill(&mut buf, &mut window, offset, want)?;
+            refill(&mut *buf, &mut window, offset, want)?;
             if buf.is_empty() {
                 break ScanStop::EndOfFile;
             }
@@ -366,7 +380,7 @@ pub(crate) fn for_each_record_chunked(
             break ScanStop::ImplausibleLength;
         }
 
-        if held(offset, window, &buf) < padded {
+        if held(offset, window, buf) < padded {
             // A record wider than the chunk gets a read of its own size, so a
             // single giant key costs one trip rather than one per chunk -
             // once the caller has allowed a window that wide.
@@ -379,7 +393,7 @@ pub(crate) fn for_each_record_chunked(
             if want > buf.capacity() && grow(want).is_break() {
                 break ScanStop::WindowRefused { window: want };
             }
-            refill(&mut buf, &mut window, offset, want)?;
+            refill(&mut *buf, &mut window, offset, want)?;
             if buf.len() < padded {
                 break ScanStop::IncompleteRecord;
             }
@@ -402,8 +416,8 @@ pub(crate) fn for_each_record_chunked(
 
         // A record wider than the chunk left an outsized buffer behind; the
         // scan must not carry it for the rest of the file.
-        if buf.len() > chunk_max && held(offset, window, &buf) < HEADER_SIZE {
-            buf = Vec::new();
+        if buf.len() > chunk_max && held(offset, window, buf) < HEADER_SIZE {
+            *buf = Vec::new();
             window = offset;
         }
     };

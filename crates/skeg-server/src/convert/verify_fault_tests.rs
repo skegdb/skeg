@@ -419,12 +419,19 @@ fn measure_verification(scale: u64) {
             let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
             let before = process_live_bytes();
             process_reset_peak();
+            let traced = std::env::var_os("SKEG_TEST_DEFICIT_TRACE_MISMATCH").is_some();
+            if traced {
+                crate::counting_allocator::deficit_trace::arm();
+            }
             let watch = ProcessWatch::arm(&budget.governor());
             let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
             verify_open(&s, 8, &content, &altered, &budget, &mut wrong).await.unwrap();
             let (total, kept) = (wrong.total(), wrong.examples().len());
             drop(wrong);
             let seen = watch.finish();
+            if traced {
+                crate::counting_allocator::deficit_trace::print();
+            }
             (seen.deficit, process_peak_bytes() - before, total, kept)
         };
         drop(altered);

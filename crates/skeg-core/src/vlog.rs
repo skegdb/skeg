@@ -732,17 +732,18 @@ impl Root<'_> {
     }
 }
 
-/// A place in the walk of the live keys by their records: a segment and an
-/// offset in it.
+/// A place in the walk of the live keys by their records: a segment, an
+/// offset in it, and the keys the walk took before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KeyCursor {
     pub segment: u16,
     pub offset: u64,
+    pub taken: u64,
 }
 
 impl KeyCursor {
     /// The walk's start.
-    pub const START: Self = Self { segment: 0, offset: 0 };
+    pub const START: Self = Self { segment: 0, offset: 0, taken: 0 };
 }
 
 /// Where a [`VLog::key_window`] stopped in the walk.
@@ -2978,7 +2979,10 @@ impl VLog {
         for seg in segs.iter().filter(|s| s.id >= from.segment) {
             let start = if seg.id == from.segment { from.offset } else { 0 };
             let mut wide = None;
-            let (offset, stop) = crate::segment::for_each_record_chunked(
+            // The scan's window, read through again by the check below.
+            let mut buf = Vec::new();
+            let (offset, stop) = crate::segment::for_each_record_chunked_in(
+                &mut buf,
                 &seg.file,
                 start,
                 read,
@@ -3003,7 +3007,7 @@ impl VLog {
                     }
                 },
             )?;
-            let here = Some(KeyCursor { segment: seg.id, offset });
+            let here = Some(KeyCursor { segment: seg.id, offset, taken: from.taken + taken as u64 });
             match stop {
                 crate::segment::ScanStop::Caller => {
                     return Ok(KeyWindow { revision, next: here, need: wide.filter(|_| taken == 0), scanned });
@@ -3011,13 +3015,16 @@ impl VLog {
                 crate::segment::ScanStop::WindowRefused { window } => {
                     return Ok(KeyWindow { revision, next: here, need: (taken == 0).then_some(window), scanned });
                 }
-                // The end of what the segment holds - its end, or zeros past
-                // its last record - goes on to the next one. Any other stop
-                // is a record the walk cannot read, never the end of the
-                // keys after it.
+                // The end of what the segment holds - its end, or a zero
+                // header past its last record, the preallocation - goes on to
+                // the next one. Any other stop is a record the walk cannot
+                // read. Only the header is read: a record zeroed whole reads
+                // as the end, and the count at the walk's end catches the
+                // live keys it hid.
                 crate::segment::ScanStop::EndOfFile => {}
                 stop => {
-                    if !crate::verify::zeros_within(&seg.file, offset, seg.file.size()?, read)? {
+                    let header = (offset + crate::record::HEADER_SIZE as u64).min(seg.file.size()?);
+                    if !crate::verify::zeros_in(&seg.file, offset, header, &mut buf, read)? {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             format!("segment {} at {offset}: a record the key walk cannot read ({stop:?})", seg.id),
@@ -3025,6 +3032,15 @@ impl VLog {
                     }
                 }
             }
+        }
+        // Every live key, once: a walk that ended short hid some behind a
+        // record it read as an end.
+        let walked = from.taken + taken as u64;
+        if walked != index.len() as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the walk of the live keys ended after {walked} of the {} the index holds", index.len()),
+            ));
         }
         Ok(KeyWindow { revision, next: None, need: None, scanned })
     }
@@ -7496,13 +7512,16 @@ mod tests {
     }
 
     /// A record the walk cannot read - a checksum, a kind, a length, a file
-    /// cut short - is an error, not the end of its segment: the live keys
-    /// after it are never silently left out. The zeros past the last record,
-    /// the segment's preallocation, end it.
+    /// cut short, a record zeroed whole - is an error, not the end of its
+    /// segment: the live keys after it are never silently left out, and one
+    /// after the last live key is not taken for the end either. The zeros
+    /// past the last record, the segment's preallocation, end it.
     #[tokio::test]
     async fn a_record_the_key_walk_cannot_read_is_an_error() {
         use std::os::unix::fs::FileExt as _;
-        async fn store(dir: &std::path::Path) -> (VLog, std::path::PathBuf, u64, u64) {
+        // `[dead, last, gone]`: a dead record before live keys, the last live
+        // key's, and a dead record after it.
+        async fn store(dir: &std::path::Path) -> (VLog, std::path::PathBuf, [u64; 3]) {
             let v = VLog::open(dir).await.unwrap();
             v.set(b"before", b"v", Durability::Kernel).await.unwrap();
             v.set(b"dead", b"first", Durability::Kernel).await.unwrap();
@@ -7512,9 +7531,12 @@ mod tests {
                 v.set(format!("after-{i}").as_bytes(), b"v", Durability::Kernel).await.unwrap();
             }
             let last = v.inner.index.borrow().get(b"after-4").map(|e| u64::from(e.offset)).unwrap();
+            v.set(b"gone", b"v", Durability::Kernel).await.unwrap();
+            let gone = v.inner.index.borrow().get(b"gone").map(|e| u64::from(e.offset)).unwrap();
+            v.del(b"gone", Durability::Kernel).await.unwrap();
             v.flush().await.unwrap();
             assert!(v.inner.read_segments.borrow().iter().all(|s| s.id == dead.0), "one segment");
-            (v, crate::segment::segment_path(dir, dead.0), dead.1, last)
+            (v, crate::segment::segment_path(dir, dead.0), [dead.1, last, gone])
         }
         fn walk(v: &VLog) -> std::io::Result<Vec<Vec<u8>>> {
             let (mut at, mut seen) = (KeyCursor::START, Vec::new());
@@ -7524,18 +7546,23 @@ mod tests {
                 at = next;
             }
         }
-        type Fault = fn(&std::fs::File, u64, u64);
-        let faults: [(&str, Fault); 4] = [
-            ("crc", |f, dead, _| f.write_all_at(b"X", dead + crate::record::HEADER_SIZE as u64 + 4).unwrap()),
-            ("kind", |f, dead, _| f.write_all_at(&[0xee], dead + 20).unwrap()),
-            ("length", |f, dead, _| f.write_all_at(&u32::MAX.to_le_bytes(), dead + 12).unwrap()),
-            ("cut", |f, _, last| f.set_len(last + crate::record::HEADER_SIZE as u64 + 2).unwrap()),
+        type Fault = fn(&std::fs::File, [u64; 3]);
+        let faults: [(&str, Fault); 6] = [
+            ("crc", |f, [dead, ..]| f.write_all_at(b"X", dead + crate::record::HEADER_SIZE as u64 + 4).unwrap()),
+            // Zeroed whole, it reads as the preallocation: the keys after it
+            // are what the walk is short of.
+            ("zeroed", |f, [dead, ..]| f.write_all_at(&[0; 128], dead).unwrap()),
+            ("kind", |f, [dead, ..]| f.write_all_at(&[0xee], dead + 20).unwrap()),
+            ("length", |f, [dead, ..]| f.write_all_at(&u32::MAX.to_le_bytes(), dead + 12).unwrap()),
+            ("cut", |f, [_, last, _]| f.set_len(last + crate::record::HEADER_SIZE as u64 + 2).unwrap()),
+            // No live key after it: nothing is short, the record is unreadable.
+            ("crc-after-the-last-key", |f, [.., gone]| f.write_all_at(b"X", gone + crate::record::HEADER_SIZE as u64 + 4).unwrap()),
         ];
         for (what, fault) in faults {
             let dir = TempDir::new().unwrap();
-            let (v, path, dead, last) = store(dir.path()).await;
+            let (v, path, at) = store(dir.path()).await;
             assert_eq!(walk(&v).unwrap().len(), 7, "{what}: the walk before the fault");
-            fault(&std::fs::OpenOptions::new().write(true).open(&path).unwrap(), dead, last);
+            fault(&std::fs::OpenOptions::new().write(true).open(&path).unwrap(), at);
             match walk(&v) {
                 Err(_) => {}
                 Ok(seen) => panic!("{what}: a walk ended clean past a record it could not read, {} keys: {seen:?}", seen.len()),
@@ -7543,7 +7570,7 @@ mod tests {
         }
         // Zeros past the last record end the walk, however many.
         let dir = TempDir::new().unwrap();
-        let (v, path, _, _) = store(dir.path()).await;
+        let (v, path, _) = store(dir.path()).await;
         let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         f.set_len(f.metadata().unwrap().len() + (3 << 20)).unwrap();
         assert_eq!(walk(&v).unwrap().len(), 7, "the zeros past the last record");

@@ -207,19 +207,25 @@ impl StoreReport {
 /// Whether `[from, to)` of the file holds only zero bytes.
 /// Read through a buffer no wider than the range, and none for an empty one.
 pub(crate) fn zeros(pf: &PlatformFile, from: u64, to: u64) -> io::Result<bool> {
-    zeros_within(pf, from, to, crate::segment::ZERO_CHECK)
+    zeros_in(pf, from, to, &mut Vec::new(), crate::segment::ZERO_CHECK)
 }
 
-/// [`zeros`], through a buffer no wider than `chunk` bytes either.
-pub(crate) fn zeros_within(pf: &PlatformFile, from: u64, to: u64, chunk: usize) -> io::Result<bool> {
+/// [`zeros`], through `buf` at its capacity: no buffer taken beside it.
+/// Only an empty `buf` takes one, no wider than the range or `chunk`.
+pub(crate) fn zeros_in(pf: &PlatformFile, from: u64, to: u64, buf: &mut Vec<u8>, chunk: usize) -> io::Result<bool> {
     if from >= to {
         return Ok(true);
     }
+    if buf.capacity() == 0 {
+        buf.reserve_exact(zero_check_bytes(from, to).min(chunk.max(1)));
+    }
+    let width = buf.capacity() as u64;
     let mut at = from;
-    let mut buf = vec![0u8; zero_check_bytes(from, to).min(chunk.max(1))];
     while at < to {
-        let want = usize::try_from((to - at).min(buf.len() as u64)).expect("bounded by the buffer");
-        let n = pf.pread_sync(at, &mut buf[..want])?;
+        let want = usize::try_from((to - at).min(width)).expect("bounded by the buffer");
+        buf.clear();
+        buf.resize(want, 0);
+        let n = pf.pread_sync(at, buf)?;
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "segment shorter than its length"));
         }
