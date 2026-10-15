@@ -7425,6 +7425,33 @@ mod tests {
         assert_ne!(v.key_window(0, 1, 1 << 10, |_| {}).revision, before);
     }
 
+    /// The cost of a whole walk in windows of 256 at 1× and 10× the keys:
+    /// the keys each window passes over before its first, and the time.
+    /// A measure of the skipping, nothing asserted.
+    #[tokio::test]
+    #[ignore = "cost measure of a walk in key windows: cargo test -p skeg-core --lib vlog::tests::key_window_walk_cost -- --exact --include-ignored --nocapture"]
+    async fn key_window_walk_cost() {
+        for keys in [20_000u32, 200_000] {
+            let dir = TempDir::new().unwrap();
+            let v = VLog::open(dir.path()).await.unwrap();
+            for i in 0..keys {
+                v.set(format!("key-{i:08}").as_bytes(), b"v", Durability::Kernel).await.unwrap();
+            }
+            let (mut at, mut windows, mut skipped) = (0usize, 0u64, 0u64);
+            let started = std::time::Instant::now();
+            loop {
+                let w = v.key_window(at, 256, 1 << 20, |_| {});
+                windows += 1;
+                skipped += at as u64;
+                if w.next == w.len {
+                    break;
+                }
+                at = w.next;
+            }
+            println!("KEY-WINDOW-COST keys={keys} windows={windows} skipped={skipped} visits={} elapsed_ms={}", skipped + u64::from(keys), started.elapsed().as_millis());
+        }
+    }
+
     #[test]
     fn a_window_takes_within_its_records_and_bytes() {
         assert_eq!(window_take(0, 0, 5, 1, 5), Some(5));
