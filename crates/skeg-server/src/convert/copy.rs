@@ -1395,7 +1395,9 @@ pub(crate) async fn write(
     prefixed: PrefixedKeys,
 ) -> io::Result<()> {
     let governor = budget.governor();
-    let (s, open) = open_destination(dest.path(), n, false, budget).await?;
+    let (set, credit) = open_destination(dest.path(), n, false, budget).await?;
+    let opened = Opened { set, _credit: credit };
+    let s = &opened.set;
     let cap = budget.cap();
     let routed: BTreeSet<String> = content.routed.iter().map(|r| r.name.clone()).collect();
     // A routed index's rows are joined across shards and streamed whatever
@@ -1552,9 +1554,7 @@ pub(crate) async fn write(
     }
     .await;
     s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
-    // The set's own heap goes before the credit that covers it.
-    drop(s);
-    drop(open);
+    drop(opened);
     result
 }
 
@@ -1562,6 +1562,14 @@ pub(crate) async fn write(
 /// last phase runs short.
 #[cfg(test)]
 pub(crate) static REFUSE_VERIFYING_REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An open destination and the credit for what it holds. Fields drop in
+/// order: the set - its shards joined - before its credit, whether its user
+/// ends or is given up.
+struct Opened {
+    set: ShardSet,
+    _credit: super::budget::Charge,
+}
 
 /// Open the destination's `n` shards. Beside the floor (charged first), the
 /// open is charged from the files: each shard's recovery while it opens
@@ -1689,12 +1697,11 @@ pub(crate) async fn verify(
     // What does not read back, within its own charge, taken first: every
     // finding counted, the first ones kept.
     let mut wrong = super::diagnostics::Diagnostics::new(budget).map_err(io::Error::other)?;
-    let (s, open) = open_destination(dest.path(), n, true, budget).await?;
-    let result = verify_open(&s, n, content, kv, budget, &mut wrong).await;
-    s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
-    // The set's own heap goes before the credit that covers it.
-    drop(s);
-    drop(open);
+    let (set, credit) = open_destination(dest.path(), n, true, budget).await?;
+    let opened = Opened { set, _credit: credit };
+    let result = verify_open(&opened.set, n, content, kv, budget, &mut wrong).await;
+    opened.set.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
+    drop(opened);
     result?;
     verify_files(dest, content, budget, &mut wrong)?;
     Ok(wrong)

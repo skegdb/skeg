@@ -3011,8 +3011,19 @@ impl VLog {
                 crate::segment::ScanStop::WindowRefused { window } => {
                     return Ok(KeyWindow { revision, next: here, need: (taken == 0).then_some(window), scanned });
                 }
-                // The end of what the segment holds: the next one.
-                _ => {}
+                // The end of what the segment holds - its end, or zeros past
+                // its last record - goes on to the next one. Any other stop
+                // is a record the walk cannot read, never the end of the
+                // keys after it.
+                crate::segment::ScanStop::EndOfFile => {}
+                stop => {
+                    if !crate::verify::zeros_within(&seg.file, offset, seg.file.size()?, read)? {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("segment {} at {offset}: a record the key walk cannot read ({stop:?})", seg.id),
+                        ));
+                    }
+                }
             }
         }
         Ok(KeyWindow { revision, next: None, need: None, scanned })
@@ -7482,6 +7493,60 @@ mod tests {
         let before = v.key_window(KeyCursor::START, 1, 1 << 10, 1 << 10, |_| {}).unwrap().revision;
         v.set(b"another", b"v", Durability::Kernel).await.unwrap();
         assert_ne!(v.key_window(KeyCursor::START, 1, 1 << 10, 1 << 10, |_| {}).unwrap().revision, before);
+    }
+
+    /// A record the walk cannot read - a checksum, a kind, a length, a file
+    /// cut short - is an error, not the end of its segment: the live keys
+    /// after it are never silently left out. The zeros past the last record,
+    /// the segment's preallocation, end it.
+    #[tokio::test]
+    async fn a_record_the_key_walk_cannot_read_is_an_error() {
+        use std::os::unix::fs::FileExt as _;
+        async fn store(dir: &std::path::Path) -> (VLog, std::path::PathBuf, u64, u64) {
+            let v = VLog::open(dir).await.unwrap();
+            v.set(b"before", b"v", Durability::Kernel).await.unwrap();
+            v.set(b"dead", b"first", Durability::Kernel).await.unwrap();
+            let dead = v.inner.index.borrow().get(b"dead").map(|e| (e.segment_id, u64::from(e.offset))).unwrap();
+            v.set(b"dead", b"second", Durability::Kernel).await.unwrap();
+            for i in 0..5 {
+                v.set(format!("after-{i}").as_bytes(), b"v", Durability::Kernel).await.unwrap();
+            }
+            let last = v.inner.index.borrow().get(b"after-4").map(|e| u64::from(e.offset)).unwrap();
+            v.flush().await.unwrap();
+            assert!(v.inner.read_segments.borrow().iter().all(|s| s.id == dead.0), "one segment");
+            (v, crate::segment::segment_path(dir, dead.0), dead.1, last)
+        }
+        fn walk(v: &VLog) -> std::io::Result<Vec<Vec<u8>>> {
+            let (mut at, mut seen) = (KeyCursor::START, Vec::new());
+            loop {
+                let w = v.key_window(at, 2, 1 << 10, 1 << 10, |k| seen.push(k.to_vec()))?;
+                let Some(next) = w.next else { return Ok(seen) };
+                at = next;
+            }
+        }
+        type Fault = fn(&std::fs::File, u64, u64);
+        let faults: [(&str, Fault); 4] = [
+            ("crc", |f, dead, _| f.write_all_at(b"X", dead + crate::record::HEADER_SIZE as u64 + 4).unwrap()),
+            ("kind", |f, dead, _| f.write_all_at(&[0xee], dead + 20).unwrap()),
+            ("length", |f, dead, _| f.write_all_at(&u32::MAX.to_le_bytes(), dead + 12).unwrap()),
+            ("cut", |f, _, last| f.set_len(last + crate::record::HEADER_SIZE as u64 + 2).unwrap()),
+        ];
+        for (what, fault) in faults {
+            let dir = TempDir::new().unwrap();
+            let (v, path, dead, last) = store(dir.path()).await;
+            assert_eq!(walk(&v).unwrap().len(), 7, "{what}: the walk before the fault");
+            fault(&std::fs::OpenOptions::new().write(true).open(&path).unwrap(), dead, last);
+            match walk(&v) {
+                Err(_) => {}
+                Ok(seen) => panic!("{what}: a walk ended clean past a record it could not read, {} keys: {seen:?}", seen.len()),
+            }
+        }
+        // Zeros past the last record end the walk, however many.
+        let dir = TempDir::new().unwrap();
+        let (v, path, _, _) = store(dir.path()).await;
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(f.metadata().unwrap().len() + (3 << 20)).unwrap();
+        assert_eq!(walk(&v).unwrap().len(), 7, "the zeros past the last record");
     }
 
     /// The cost of a whole walk in windows of 256 at 1× and 10× the keys:

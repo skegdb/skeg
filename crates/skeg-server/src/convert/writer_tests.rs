@@ -17,6 +17,7 @@ fn unpack(tgz: &str) -> tempfile::TempDir {
 }
 
 fn run(src: &Path, prefixed: PrefixedKeys, writer: Writer) -> crate::convert::run::Report {
+    let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
     let out = tempfile::TempDir::new().unwrap();
     crate::convert::run::run_with_writer(src, &out.path().join("converted"), prefixed, 1 << 30, writer)
 }
@@ -562,6 +563,9 @@ fn a_source_shard_changed_after_its_locks_are_taken_is_refused_never_followed_or
 /// run's budget is back to nothing once the destination is closed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
+    // Its failpoint is keyed by an index name every conversion of this store
+    // writes: the other conversions wait for it.
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
     let d = unpack("store-0.7.2.tgz");
     let data = d.path().join("data");
     let locks = crate::convert::lock_source(&data).unwrap();
@@ -637,10 +641,18 @@ async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
         }
     }
     let name = plan.indexes[0].name.clone();
+    // Disarmed when dropped, a failing assertion included.
+    struct Armed(String);
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::VectorCommit, &self.0);
+        }
+    }
     crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::VectorCommit, &name);
+    let armed = Armed(name);
     let stats = WriterStats::default();
     let r = write_vectors(&s, &locks, &plan, &std::collections::BTreeSet::new(), &budget, out.path(), &stats).await;
-    crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::VectorCommit, &name);
+    drop(armed);
     assert!(matches!(r, Err(WriteError::Io(_))), "the failed write did not stop the writer: {r:?}");
     assert!(stats.writer_credit_peak.load(Relaxed) > 0);
     assert_eq!(stats.writer_credit.load(Relaxed), 0, "the counter kept credit the dropped charges no longer hold");

@@ -13,6 +13,9 @@ pub fn window_take(taken: usize, bytes: usize, len: usize, max_records: usize, m
 
 /// Where the window after one from `from` that took `taken` positions of a
 /// walk of `len` starts: never before `from`, never past the end.
+///
+/// No walk resumes through it: the key walk resumes at a record
+/// ([`crate::vlog::KeyCursor`]), and what holds of this does not hold of it.
 #[must_use]
 pub fn window_next(from: usize, taken: usize, len: usize) -> usize {
     from.saturating_add(taken).min(len).max(from.min(len))

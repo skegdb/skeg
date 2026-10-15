@@ -274,10 +274,12 @@ async fn a_record_larger_than_the_window_widens_it_within_the_budget() {
 
 const MEMORY_CHILD: &str = "SKEG_TEST_VERIFY_MEMORY";
 const LARGE_RECORD: usize = 512 << 10;
+const WIDE_KEY: usize = 32 << 10;
+const WIDE_KEYS: usize = 48;
 
 /// A source of `scale` thousand rows (half with a payload) and as many KV
-/// records and one large one, converted: the destination, what the source
-/// holds, its records.
+/// records, one large one and a few wide keys, converted: the destination,
+/// what the source holds, its records.
 async fn scaled(scale: u64, root: &std::path::Path) -> (crate::convert::destination::Destination, std::path::PathBuf, SourceContent, BTreeMap<Vec<u8>, Vec<u8>>) {
     let src = root.join("src");
     let rows = scale * 1000;
@@ -297,6 +299,18 @@ async fn scaled(scale: u64, root: &std::path::Path) -> (crate::convert::destinat
     }
     // One record far past the rest: what reading it back holds is its own.
     by_shard[shard_for(b"record-large", 8)].push((b"record-large".to_vec(), vec![7; LARGE_RECORD]));
+    // Keys far wider than the rest, enough of them on shard-0 to fill a
+    // window while their records are read: the read is the window's too.
+    // Anonymous: their first sixteen bytes are zero.
+    let wide = (0u32..).map(|i| {
+        let mut k = vec![0u8; 16];
+        k.extend(format!("wide-{i:04}").bytes());
+        k.resize(WIDE_KEY, b'w');
+        k
+    });
+    for k in wide.filter(|k| shard_for(k, 8) == 0 && shard_for(&k[16..], 8) == 0).take(WIDE_KEYS) {
+        by_shard[0].push((k, vec![1; 8]));
+    }
     for (s, records) in by_shard.iter().enumerate() {
         crate::convert::test_store::put(&src, s, records).await;
     }
@@ -487,7 +501,8 @@ fn the_verifications_memory_is_its_window_at_any_scale() {
     }
     assert!(ten["heap_peak"] - one["heap_peak"] <= 64 << 10, "the enumeration's heap grows with the destination: {one:?} {ten:?}");
     assert!(ten["mismatch_heap"] - one["mismatch_heap"] <= 64 << 10, "the findings' heap grows with their number: {one:?} {ten:?}");
-    assert!(ten["contents_peak"] > 5 * one["contents_peak"], "the whole read, for contrast, should grow: {one:?} {ten:?}");
+    // For contrast, the whole read grows by many windows' worth.
+    assert!(ten["contents_peak"] - one["contents_peak"] > 16 * (64 << 10), "the whole read, for contrast, should grow: {one:?} {ten:?}");
 }
 
 /// Until `budget` holds `bytes`, or panic after a few seconds: a credit the
@@ -770,6 +785,104 @@ async fn a_destination_written_between_windows_ends_the_walk() {
         }
     }
     s.shutdown().await.unwrap();
+}
+
+/// A verification given up as a whole while a shard holds a window it built:
+/// the open destination's charge stays whole until its shards are joined -
+/// the others' own reservations go as they exit - then every byte of credit
+/// comes back, and the destination is not published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verification_given_up_keeps_its_credit_with_what_it_opened() {
+    use crate::failpoint::PlacementFailpoint::WindowBuilt;
+    use crate::failpoint::{fired_gate_at, wait_reached};
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let src = unpack("store-0.7.2.tgz");
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("converted");
+    let locks = lock_source(&src.path().join("data")).unwrap();
+    let dest = create_destination(&locks, &to).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let content = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap().unwrap();
+    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+    write(&locks, &dest, 8, &content, &kv, &crate::convert::budget::test_budget(), Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let before = budget.reserved();
+    // The charge opening the destination to verify it keeps.
+    let opened = {
+        let (s, open) = open_destination(&to, 8, true, &budget).await.unwrap();
+        let opened = open.bytes();
+        s.shutdown().await.unwrap();
+        drop((s, open));
+        opened
+    };
+    settles(&budget, before).await;
+    let key = to.join("shard-0").display().to_string();
+    let gate = Gate::arm(WindowBuilt, key.clone());
+    let caller = tokio::spawn({
+        let budget = budget.clone();
+        async move { verify(&dest, 8, &content, &kv, &budget).await.map(drop) }
+    });
+    wait_reached(WindowBuilt, &key).await;
+    caller.abort();
+    // The caller's drop waits on the shard it holds: given time to let go of
+    // what it would, not awaited.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(fired_gate_at(WindowBuilt, &key));
+    assert!(
+        budget.reserved() >= before + opened,
+        "the open destination's charge left with its caller while a shard held it: {} held, a charge of {opened}",
+        budget.reserved() - before
+    );
+    drop(gate);
+    assert!(caller.await.unwrap_err().is_cancelled());
+    settles(&budget, before).await;
+    assert!(to.join(crate::conversion_marker::CONVERTING).exists(), "a verification given up published its destination");
+}
+
+/// A destination record the verification cannot read is never the end of
+/// its shard's keys: a key the source does not hold, written after a record
+/// made unreadable, ends the verification with an error, not a verdict that
+/// never saw it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_record_never_hides_the_keys_after_it() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let src = unpack("store-0.7.2.tgz");
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("converted");
+    let locks = lock_source(&src.path().join("data")).unwrap();
+    let dest = create_destination(&locks, &to).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let budget = crate::convert::budget::test_budget();
+    let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
+    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    // A key the source does not hold, its first record dead behind its
+    // second, both covered by the snapshot the destination reopens from.
+    let s = ShardSet::open_for_conversion(&to, 8, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+    s.set_converted_on(0, Bytes::from_static(b"zz-extra"), Bytes::from_static(b"first-record")).await.unwrap();
+    s.set_converted_on(0, Bytes::from_static(b"zz-extra"), Bytes::from_static(b"second")).await.unwrap();
+    s.write_snapshot_and_payload_indexes().await;
+    s.shutdown().await.unwrap();
+    drop(s);
+    assert!(!verify(&dest, 8, &content, &kv, &budget).await.unwrap().is_empty(), "the extra key, readable, is a finding");
+    // Its dead record made unreadable.
+    let dead = b"zz-extrafirst-record";
+    let mut hit = None;
+    for e in std::fs::read_dir(to.join("shard-0")).unwrap() {
+        let path = e.unwrap().path();
+        if path.extension().is_some_and(|x| x == "seg") {
+            let bytes = std::fs::read(&path).unwrap();
+            if let Some(at) = bytes.windows(dead.len()).position(|w| w == dead) {
+                hit = Some((path, at + b"zz-extra".len()));
+            }
+        }
+    }
+    let (path, at) = hit.expect("the dead record on shard-0");
+    std::os::unix::fs::FileExt::write_all_at(&std::fs::OpenOptions::new().write(true).open(&path).unwrap(), b"X", at as u64).unwrap();
+    match verify(&dest, 8, &content, &kv, &budget).await {
+        Err(_) => {}
+        Ok(wrong) => panic!("a verdict past an unreadable record, {} findings", if wrong.is_empty() { "no" } else { "some" }),
+    }
 }
 
 /// The counts a verification holds to its end, built as it builds them for
