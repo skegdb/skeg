@@ -114,8 +114,9 @@ async fn concurrent_overwrites_of_one_key_are_charged_once() {
     assert_live_bytes(&v, &[b"k", b"other"]);
 }
 
-/// A delete and an overwrite of one key in flight at once: whichever copy the
-/// delete finds current when it lands is the one it releases.
+/// A delete and an overwrite of one key issued together: the key's stripe
+/// makes them serial, and whichever copy the delete finds current when it
+/// lands is the one it releases.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_overtaken_by_an_overwrite_releases_the_copy_it_removes() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -127,8 +128,9 @@ async fn a_delete_overtaken_by_an_overwrite_releases_the_copy_it_removes() {
         let mut set = std::pin::pin!(v.set(b"k", &[3u8; 100], Durability::Kernel));
         park(del.as_mut()).await;
         park(set.as_mut()).await;
-        set.await.unwrap();
-        assert!(del.await.unwrap());
+        let (deleted, set) = tokio::join!(del, set);
+        set.unwrap();
+        assert!(deleted.unwrap());
     }
     let live: u64 = [&b"k"[..], b"other"].iter().filter_map(|k| v.record_size(k)).map(u64::from).sum();
     assert_eq!(v.tenant_disk_bytes(0), live, "the counter against what the tenant holds");

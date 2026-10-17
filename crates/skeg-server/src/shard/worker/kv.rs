@@ -104,6 +104,33 @@ pub(in crate::shard) async fn on_append(
     }
 }
 
+pub(in crate::shard) async fn on_incr_by(
+    cx: WorkerCx<'_>,
+    key: Bytes,
+    delta: i64,
+    dur: Durability,
+    tenant: u128,
+    disk_limit: Option<u64>,
+) -> ShardResp {
+    let WorkerCx { vlog, .. } = cx;
+
+    if is_reserved_key(&key) {
+        return ShardResp::Refused(reserved_key_refused());
+    }
+    match vlog
+        .tenant(tenant)
+        .with_disk_limit(disk_limit)
+        .incr_by(&key, delta, dur)
+        .await
+    {
+        Ok(counted) => ShardResp::Counted(counted),
+        // The longest decimal i64 (`-9223372036854775808`): what the new
+        // value may ask for, not what it nets of the old one.
+        Err(skeg_core::Error::DiskQuota) => disk_quota_refused(tenant, disk_limit, 20),
+        Err(e) => ShardResp::Err(e.to_string()),
+    }
+}
+
 pub(in crate::shard) async fn on_del(cx: WorkerCx<'_>, key: Bytes, dur: Durability) -> ShardResp {
     let WorkerCx { vlog, .. } = cx;
 

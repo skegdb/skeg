@@ -325,12 +325,20 @@ struct VLogInner {
     /// it: tokio's `RwLock` prefers writers, so a second read acquired in a
     /// task that already holds one waits for ever behind a pending snapshot.
     publication: tokio::sync::RwLock<()>,
-    /// Serialises `append`'s read-modify-write. Requests run concurrently on the
-    /// shard, so two appends to the same key would otherwise both read the old
-    /// value and both write old+delta, silently dropping one delta. Held across
-    /// the whole read+write, so appends on this store are serial; ordinary
-    /// set/get/del are untouched.
-    append_lock: tokio::sync::Mutex<()>,
+    /// The authority over a key's value: every writer of a key holds its
+    /// key's stripe from before it reads or reserves until it has published.
+    /// A writer that reads the key first - APPEND, a counter update, DEL -
+    /// holds it alone; a blind writer - SET, each member of a batch - shares
+    /// it with other blind writers, so concurrent writes of one key still
+    /// commit together. Requests run concurrently on the shard: without it a
+    /// read-modify-write reads a value another writer then replaces, and
+    /// writes over that write. Taken before `publication`, a batch's distinct
+    /// stripes in ascending order ([`batch_stripes`]); never twice by one task.
+    key_stripes: Box<[tokio::sync::RwLock<()>]>,
+    /// How many times a writer found its key's stripe held and waited: what
+    /// tells a test a request is waiting on the authority, not on IO.
+    #[cfg(test)]
+    stripe_waits: Cell<u64>,
     clock: Cell<u64>,
     /// The `(hwm, hwm_offset)` of the snapshot this store recovered from, and
     /// the keys the replay of the log tail touched after it. Together they say
@@ -1515,6 +1523,25 @@ pub struct VLog {
 /// matches the id used at write time. Keys shorter than 16 bytes (and unscoped
 /// tenant-0 keys) fall back to `0`; tenant 0 is unlimited, so the approximation
 /// is invisible to enforcement.
+/// How many stripes a store's key authority has. See `VLogInner::key_stripes`.
+pub(crate) const KEY_STRIPES: usize = 64;
+
+/// The stripe of `key`: the top bits of its hash. A shard set routes a key
+/// by the same hash modulo the shard count, from its low bits: a stripe
+/// from those would leave one shard's keys a fraction of the stripes.
+pub(crate) fn key_stripe(key: &[u8]) -> usize {
+    (xxhash_rust::xxh3::xxh3_64(key) >> (64 - KEY_STRIPES.trailing_zeros())) as usize
+}
+
+/// The stripes a batch of `keys` holds: each once, in ascending order, so
+/// two batches never wait on each other's and none waits on its own.
+pub(crate) fn batch_stripes<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Vec<usize> {
+    let mut stripes: Vec<usize> = keys.into_iter().map(key_stripe).collect();
+    stripes.sort_unstable();
+    stripes.dedup();
+    stripes
+}
+
 fn tenant_from_key(key: &[u8]) -> u128 {
     if key.len() >= 16 {
         u128::from_le_bytes(key[..16].try_into().expect("checked >= 16"))
@@ -1996,7 +2023,9 @@ impl VLog {
                 layout_revision: Cell::new(0),
                 retired: Cell::new(0),
                 snapshot_io: tokio::sync::Mutex::new(()),
-                append_lock: tokio::sync::Mutex::new(()),
+                key_stripes: (0..KEY_STRIPES).map(|_| tokio::sync::RwLock::new(())).collect(),
+                #[cfg(test)]
+                stripe_waits: Cell::new(0),
                 clock: Cell::new(max_ts + 1),
                 recovered,
                 recovery_cost: RecoveryCost {
@@ -2268,6 +2297,44 @@ impl VLog {
         tenant: u128,
         disk_limit: Option<u64>,
     ) -> Result<()> {
+        let _key = self.share_stripe(key_stripe(key)).await;
+        self.set_held(key, value, durability, tenant, disk_limit).await
+    }
+
+    /// The authority over `key`'s value (`VLogInner::key_stripes`), alone,
+    /// for a writer that reads the key first; until the guard drops.
+    async fn hold_key(&self, key: &[u8]) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        let stripe = &self.inner.key_stripes[key_stripe(key)];
+        #[cfg(test)]
+        match stripe.try_write() {
+            Ok(held) => return held,
+            Err(_) => self.inner.stripe_waits.set(self.inner.stripe_waits.get() + 1),
+        }
+        stripe.write().await
+    }
+
+    /// One stripe of the key authority, shared with other blind writers;
+    /// until the guard drops.
+    async fn share_stripe(&self, stripe: usize) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        let stripe = &self.inner.key_stripes[stripe];
+        #[cfg(test)]
+        match stripe.try_read() {
+            Ok(held) => return held,
+            Err(_) => self.inner.stripe_waits.set(self.inner.stripe_waits.get() + 1),
+        }
+        stripe.read().await
+    }
+
+    /// [`set_scoped`](Self::set_scoped)'s write, for a caller already holding
+    /// `key`'s stripe ([`hold_key`](Self::hold_key)).
+    async fn set_held(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        durability: Durability,
+        tenant: u128,
+        disk_limit: Option<u64>,
+    ) -> Result<()> {
         // Held until this function returns, so the timestamp it takes and the
         // index entry it publishes are one instant as far as a snapshot is
         // concerned. See `VLogInner::publication`.
@@ -2377,10 +2444,9 @@ impl VLog {
     /// O(n^2) in total; that is the naive log-store cost, fine for bounded
     /// values (e.g. a capped adjacency list) but not for an unbounded one.
     ///
-    /// Atomic against concurrent appends: the read and the write are serialised
-    /// by the store's `append_lock`, so two appends to the same key never both
-    /// read the old value and drop a delta. Appends on one store are therefore
-    /// serial; `set`/`get`/`del` are unaffected.
+    /// Atomic against every other writer of the key: the read and the write
+    /// are under the key's stripe (`VLogInner::key_stripes`), so no write of
+    /// the key lands between them and is written over.
     ///
     /// # Errors
     ///
@@ -2397,7 +2463,7 @@ impl VLog {
         tenant: u128,
         disk_limit: Option<u64>,
     ) -> Result<u64> {
-        let _serialise = self.inner.append_lock.lock().await;
+        let _key = self.hold_key(key).await;
         let combined = match self.get_scoped(key, tenant).await? {
             Some(current) => {
                 let mut buf = Vec::with_capacity(current.len() + value.len());
@@ -2408,9 +2474,47 @@ impl VLog {
             None => value.to_vec(),
         };
         let new_len = combined.len() as u64;
-        self.set_scoped(key, &combined, durability, tenant, disk_limit)
+        self.set_held(key, &combined, durability, tenant, disk_limit)
             .await?;
         Ok(new_len)
+    }
+
+    /// Add `delta` to the counter at `key` (an absent key counts 0) and return
+    /// the new value, as Redis `INCRBY` does. Read, sum and write under the
+    /// key's stripe, so no write of the key lands between the read and the
+    /// write. A value that is not a decimal i64, or a sum past i64, is
+    /// refused with nothing written.
+    ///
+    /// # Errors
+    ///
+    /// IO failure, or the disk quota.
+    pub async fn incr_by(&self, key: &[u8], delta: i64, durability: Durability) -> Result<std::result::Result<i64, crate::counter::Refused>> {
+        self.incr_scoped(key, delta, durability, 0, None).await
+    }
+
+    async fn incr_scoped(
+        &self,
+        key: &[u8],
+        delta: i64,
+        durability: Durability,
+        tenant: u128,
+        disk_limit: Option<u64>,
+    ) -> Result<std::result::Result<i64, crate::counter::Refused>> {
+        use crate::counter::{Refused, counter_add, parse_counter};
+        let _key = self.hold_key(key).await;
+        let current = match self.get_scoped(key, tenant).await? {
+            Some(v) => match parse_counter(&v) {
+                Some(n) => n,
+                None => return Ok(Err(Refused::NotInteger)),
+            },
+            None => 0,
+        };
+        let Some(new) = counter_add(current, delta) else {
+            return Ok(Err(Refused::Overflow));
+        };
+        self.set_held(key, new.to_string().as_bytes(), durability, tenant, disk_limit)
+            .await?;
+        Ok(Ok(new))
     }
 
     /// Atomically write every `(key, value)` pair, or none. The pairs are
@@ -2469,6 +2573,12 @@ impl VLog {
                 std::io::ErrorKind::PermissionDenied,
                 "store opened read-only",
             )));
+        }
+        // Every member's stripe, before the publication: see
+        // `VLogInner::key_stripes`.
+        let mut _keys = Vec::new();
+        for stripe in batch_stripes(pairs.iter().map(|(k, _)| *k)) {
+            _keys.push(self.share_stripe(stripe).await);
         }
         // See `VLogInner::publication`: the batch's timestamps and the entries
         // it publishes are one instant to a snapshot.
@@ -2678,6 +2788,7 @@ impl VLog {
     ///
     /// Returns an error on IO failure.
     pub async fn del(&self, key: &[u8], durability: Durability) -> Result<bool> {
+        let _key = self.hold_key(key).await;
         // See `VLogInner::publication`: the tombstone's timestamp and the
         // removal from the index are one instant to a snapshot.
         let _publication = self.inner.publication.read().await;
@@ -4387,6 +4498,17 @@ impl TenantView<'_> {
             .await
     }
 
+    /// [`VLog::incr_by`], charged and quota-checked against this view's tenant.
+    ///
+    /// # Errors
+    ///
+    /// IO failure, or the disk quota.
+    pub async fn incr_by(&self, key: &[u8], delta: i64, durability: Durability) -> Result<std::result::Result<i64, crate::counter::Refused>> {
+        self.vlog
+            .incr_scoped(key, delta, durability, self.tenant, self.disk_limit)
+            .await
+    }
+
     /// DEL a key. Returns `true` if it existed. Cache release is self-attributed
     /// from the evicted entry, so this needs no tenant argument.
     ///
@@ -4501,6 +4623,9 @@ mod reclaim_damage_tests;
 #[cfg(test)]
 #[path = "vlog_race_tests.rs"]
 mod race_tests;
+#[cfg(test)]
+#[path = "vlog_counter_tests.rs"]
+mod counter_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7745,7 +7870,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_same_key_appends_lose_nothing() {
-        // Without the append_lock, interleaved read-modify-write would drop
+        // Without the key's stripe, interleaved read-modify-write would drop
         // deltas. Fire many single-byte appends at one key concurrently and
         // assert every byte lands (order-agnostic).
         let dir = TempDir::new().unwrap();

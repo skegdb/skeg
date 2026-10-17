@@ -758,6 +758,7 @@ fn is_mutation(req: &ShardReq) -> bool {
             | ShardReq::SetMany(..)
             | ShardReq::SetConverted(..)
             | ShardReq::Append(..)
+            | ShardReq::IncrBy(..)
             | ShardReq::Del(..)
             | ShardReq::EraseTenant { .. }
             | ShardReq::ErasePrefix { .. }
@@ -793,7 +794,7 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         // first half of the `MgetBounded` that follows it, and counting both
         // would double every KV read in the op counters.
         ShardReq::ValueSizes(..) => None,
-        ShardReq::Set(..) | ShardReq::SetMany(..) | ShardReq::Append(..) => Some(Op::Set),
+        ShardReq::Set(..) | ShardReq::SetMany(..) | ShardReq::Append(..) | ShardReq::IncrBy(..) => Some(Op::Set),
         ShardReq::Del(..) => Some(Op::Del),
         ShardReq::Vset { .. } => Some(Op::VSet),
         ShardReq::Vsearch { .. } => Some(Op::VSearch),
@@ -1066,6 +1067,9 @@ async fn process(
         }
         ShardReq::Append(key, val, dur, tenant, disk_limit) => {
             crate::shard::worker::kv::on_append(cx, key, val, dur, tenant, disk_limit).await
+        }
+        ShardReq::IncrBy(key, delta, dur, tenant, disk_limit) => {
+            crate::shard::worker::kv::on_incr_by(cx, key, delta, dur, tenant, disk_limit).await
         }
         ShardReq::Del(key, dur) => crate::shard::worker::kv::on_del(cx, key, dur).await,
         ShardReq::TenantCacheBytes(tenant) => {

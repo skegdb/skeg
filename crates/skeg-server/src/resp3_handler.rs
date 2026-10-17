@@ -1427,7 +1427,7 @@ async fn dispatch_command(
         Command::DecrBy { key, delta } => {
             // DECRBY semantics: subtract delta. Negating without underflow
             // check would silently wrap on i64::MIN; reject explicitly.
-            let signed = match delta.checked_neg() {
+            let signed = match skeg_core::counter::decrement_delta(delta) {
                 Some(v) => v,
                 None => return Frame::Error("ERR value out of range".into()),
             };
@@ -4136,23 +4136,12 @@ async fn kv_incr_by(
 }
 
 async fn incr_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: u128) -> Frame {
+    use skeg_core::counter::Refused;
     // A KV error names no index, so no tenant is needed to descope one.
-    let store = shards.tenant(tenant);
-    let current: i64 = match store.get(key).await {
-        Ok(Some(b)) => match std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok()) {
-            Some(n) => n,
-            None => return Frame::Error("ERR value is not an integer or out of range".into()),
-        },
-        Ok(None) => 0,
-        Err(e) => return shard_error(&e, TenantId::ZERO),
-    };
-    let new = match current.checked_add(delta) {
-        Some(v) => v,
-        None => return Frame::Error("ERR increment or decrement would overflow".into()),
-    };
-    let body = Bytes::from(new.to_string());
-    match store.set(key, &body, DEFAULT_DURABILITY).await {
-        Ok(()) => Frame::Integer(new),
+    match shards.tenant(tenant).incr_by(key, delta, DEFAULT_DURABILITY).await {
+        Ok(Ok(new)) => Frame::Integer(new),
+        Ok(Err(Refused::NotInteger)) => Frame::Error("ERR value is not an integer or out of range".into()),
+        Ok(Err(Refused::Overflow)) => Frame::Error("ERR increment or decrement would overflow".into()),
         Err(e) => shard_error(&e, TenantId::ZERO),
     }
 }

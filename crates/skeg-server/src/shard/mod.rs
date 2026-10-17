@@ -2275,6 +2275,10 @@ enum ShardReq {
     /// `(key, value, durability, tenant, disk_limit)`: append to a scoped key,
     /// reply with the new value length.
     Append(Bytes, Bytes, Durability, u128, Option<u64>),
+    /// `(key, delta, durability, tenant, disk_limit)`: add `delta` to the
+    /// counter at a scoped key - read, sum and write in one request on the
+    /// shard, under the key's authority - and reply with the new value.
+    IncrBy(Bytes, i64, Durability, u128, Option<u64>),
     Del(Bytes, Durability),
     /// Erase everything owned by `tenant` on this shard: its vindexes (with
     /// their payload blobs and vector quota) and every KV key carrying its
@@ -2927,6 +2931,8 @@ enum ShardResp {
     Problems(Vec<String>),
     /// New value length after an APPEND.
     Len(u64),
+    /// A counter update: the new value, or why the counter was left as it was.
+    Counted(Result<i64, skeg_core::counter::Refused>),
     /// Dead bytes physically reclaimed on the answering shard.
     Reclaimed(u64),
     /// Bytes of hot-key cache charged to a tenant on the answering shard.
@@ -5992,6 +5998,7 @@ impl ShardSet {
             ShardReq::Set(..)
             | ShardReq::SetMany(..)
             | ShardReq::Append(..)
+            | ShardReq::IncrBy(..)
             | ShardReq::Del(..)
             | ShardReq::Vset { .. }
             | ShardReq::Vdel { .. }
@@ -6771,6 +6778,25 @@ impl ShardTenantView<'_> {
         self.key_space()?;
         self.shards
             .append_scoped(key, value, durability, self.tenant, self.disk_limit)
+            .await
+    }
+
+    /// INCRBY a counter, charged and quota-checked against this tenant: the
+    /// new value, or why the counter was left as it was.
+    ///
+    /// # Errors
+    ///
+    /// The shard is unavailable, storage fails, or the disk quota would be
+    /// exceeded.
+    pub async fn incr_by(
+        &self,
+        key: &[u8],
+        delta: i64,
+        durability: Durability,
+    ) -> Result<Result<i64, skeg_core::counter::Refused>, ShardError> {
+        self.key_space()?;
+        self.shards
+            .incr_scoped(key, delta, durability, self.tenant, self.disk_limit)
             .await
     }
 

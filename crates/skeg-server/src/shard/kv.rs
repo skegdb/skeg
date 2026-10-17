@@ -212,6 +212,24 @@ impl ShardSet {
         }
     }
 
+    pub(super) async fn incr_scoped(
+        &self,
+        key: &[u8],
+        delta: i64,
+        durability: Durability,
+        tenant: u128,
+        disk_limit: Option<u64>,
+    ) -> Result<Result<i64, skeg_core::counter::Refused>, ShardError> {
+        let shard = shard_for(key, self.inner.n);
+        let req = ShardReq::IncrBy(Bytes::copy_from_slice(key), delta, durability, tenant, disk_limit);
+        match self.call(shard, req).await? {
+            ShardResp::Counted(c) => Ok(c),
+            ShardResp::Err(e) => Err(ShardError::Storage(e)),
+            ShardResp::Refused(e) => Err(e),
+            _ => Err(ShardError::Unavailable),
+        }
+    }
+
     /// MGET multiple keys. Returns a `Vec` parallel to `keys`.
     ///
     /// Keys are bucketed by shard, dispatched in parallel, then reassembled.
