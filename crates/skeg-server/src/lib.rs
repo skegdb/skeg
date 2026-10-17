@@ -23,6 +23,7 @@ mod diag_timing_tests;
 pub mod failpoint;
 pub mod handler;
 pub mod ingress;
+mod native_flags;
 pub mod layout_manifest;
 pub mod memory;
 pub mod payload;

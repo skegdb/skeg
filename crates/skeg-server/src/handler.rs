@@ -477,6 +477,19 @@ async fn dispatch(
     let req_id = frame.header.req_id;
     let payload = &frame.payload;
 
+    // Flags the operation does not implement are refused before its payload
+    // is decoded or any shard is called - NO_REPLY among them, answered with
+    // the refusal: there is no reply to suppress for a flag nothing honours.
+    let raw = frame.header.flags.bits();
+    let allowed = crate::native_flags::allowed_flags_for(frame.header.op as u8);
+    if !crate::native_flags::accepted_flags(raw, skeg_proto::Flags::all().bits(), allowed) {
+        return Some(encode_err(
+            req_id,
+            ErrCode::InvalidRequest,
+            &format!("flags {raw:#x} are not supported by this operation (supported: {allowed:#x})"),
+        ));
+    }
+
     match frame.header.op {
         skeg_proto::Op::Ping => Some(encode_ok(req_id)),
 
