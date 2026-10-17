@@ -7,6 +7,7 @@
 {"id": "capabilities.keys", "cmd": ["SKEG.CAPABILITIES"], "want": {"map_has": ["server", "version", "wire", "resp_versions", "kinds", "kind_constraints", "create_default_kind", "backends", "persistence", "features", "limits", "access_mode", "auth"]}, "note": "a contract: keys never disappear or change type; the server only adds; a client ignores what it does not know"}
 {"id": "capabilities.kinds", "cmd": ["SKEG.CAPABILITIES"], "want": {"map_field": {"server": "skeg", "wire": "resp", "create_default_kind": "tq2", "access_mode": "read-write"}}}
 {"id": "hello.bad.protover", "cmd": ["HELLO", "5"], "want": {"error_contains": "invalid protover, expected 2 or 3"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
+{"id": "hello.auth.without.backend", "cmd": ["HELLO", "3", "AUTH", "cf", "cf"], "want": {"error_contains": "HELLO AUTH is not available on a server started without --tenant-auth"}, "profile": "anon", "note": "no backend verifies credentials, so no AUTH is correct: refused before the HELLO applies"}
 {"id": "ping.msg", "cmd": ["PING", "cf-hi"], "want": {"bulk": "cf-hi"}}
 {"id": "echo.text", "cmd": ["ECHO", "cf-echo"], "want": {"bulk": "cf-echo"}}
 {"id": "echo.binary", "cmd": ["ECHO", "b64:AAH/"], "want": {"bulk": "b64:AAH/"}}
