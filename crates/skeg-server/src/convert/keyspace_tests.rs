@@ -28,7 +28,7 @@ async fn store(root: &Path, kv: &[(Vec<u8>, Vec<u8>)]) {
 async fn convert_at(root: &Path, out: &Path, prefixed: PrefixedKeys) -> (Converted, Option<ShardSet>) {
     let locks = lock_source(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    let c = convert(&locks, &dest, prefixed, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap();
+    let c = convert(&locks, &dest, prefixed, &crate::convert::budget::test_budget()).await.unwrap();
     let s = matches!(c, Converted::Verified(_)).then(|| ShardSet::open_for_conversion(out, N, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap());
     (c, s)
 }

@@ -193,7 +193,7 @@ async fn a_run_refused_at_any_ask_is_resources() {
     let locks = lock_source(src.path()).unwrap();
     let roomy = Budget::new(1 << 30).unwrap();
     let dest = create_destination(&locks, &out.path().join("roomy")).unwrap();
-    let outcome = convert(&locks, &dest, PrefixedKeys::Anonymous, &roomy, Writer::Materialised).await.unwrap();
+    let outcome = convert(&locks, &dest, PrefixedKeys::Anonymous, &roomy).await.unwrap();
     assert!(matches!(outcome, Converted::Verified(_)), "{outcome:?}");
     let at = dest.path().to_path_buf();
     drop(dest);
@@ -206,7 +206,7 @@ async fn a_run_refused_at_any_ask_is_resources() {
         let dest = create_destination(&locks, &out.path().join(format!("refused-{k}"))).unwrap();
         let budget = Budget::new(1 << 30).unwrap();
         budget.asks().refuse.store(k, std::sync::atomic::Ordering::Release);
-        match convert(&locks, &dest, PrefixedKeys::Anonymous, &budget, Writer::Materialised).await {
+        match convert(&locks, &dest, PrefixedKeys::Anonymous, &budget).await {
             Ok(Converted::OutOfBudget(_)) => {}
             other => panic!("ask {k} of {asks}: {other:?}"),
         }

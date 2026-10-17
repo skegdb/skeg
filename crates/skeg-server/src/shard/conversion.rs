@@ -63,8 +63,15 @@ pub(crate) enum Record {
     /// An index the shard declares, rows or none.
     Index { name: String, generation: u128 },
     /// A live row with its version and served payload: `None` for none,
-    /// distinct from an empty one.
-    Row { index: String, id: u64, version: u64, payload: Option<Bytes> },
+    /// distinct from an empty one. The verification reads versions back
+    /// row by row ([`RowRead`]); the enumeration's are for its tests.
+    Row {
+        index: String,
+        id: u64,
+        #[cfg_attr(not(test), allow(dead_code))]
+        version: u64,
+        payload: Option<Bytes>,
+    },
     /// A key the store holds, payload blobs included.
     Key(Bytes),
 }
@@ -78,6 +85,21 @@ impl Record {
             Record::Key(k) => k.len(),
         }
     }
+}
+
+/// A row as a point read finds it on its shard.
+#[derive(Debug)]
+pub(crate) struct RowRead {
+    /// The vector, if the row is live.
+    pub vector: Option<Vec<f32>>,
+    /// The version the index holds for the id: a live row's, a tombstone's,
+    /// zero for an id it has never seen.
+    pub version: u64,
+    /// The generation the shard declares the index under.
+    pub generation: u128,
+    /// A live row's served payload: `None` for none, distinct from an empty
+    /// one.
+    pub payload: Option<Bytes>,
 }
 
 /// What follows a window.
@@ -321,6 +343,17 @@ impl ShardSet {
         done(self.call(shard, req).await?)
     }
 
+    /// Delete a record on `shard`, wherever its key routes.
+    #[cfg(test)]
+    pub(crate) async fn del_converted_on(&self, shard: usize, key: Bytes) -> Result<(), ShardError> {
+        let req = ShardReq::Held { req: Box::new(ShardReq::Del(key, skeg_core::Durability::Kernel)), credit: self.test_credit(1 << 20) };
+        match self.call(shard, req).await? {
+            ShardResp::Existed(true) => Ok(()),
+            ShardResp::Existed(false) => Err(ShardError::InvalidRequest("no such key".to_owned())),
+            other => done(other),
+        }
+    }
+
     /// Create a durable disk index on one shard only, under `generation`: a
     /// destination whose shards disagree, for a test of its verification.
     #[cfg(test)]
@@ -499,6 +532,7 @@ impl ShardSet {
     ///
     /// # Errors
     /// Store not opened for conversion, credit short, or the shard's error.
+    #[cfg(test)]
     pub(crate) async fn vget_answered(&self, name: &str, id: u64, credit: crate::memory::MemoryReservation) -> Result<ReadBack<Option<Vec<f32>>>, ShardError> {
         let shard = {
             let placement = self.placement_shared(name).await?;
@@ -507,6 +541,20 @@ impl ShardSet {
         let a = self.answered(shard, ShardReq::Vget { name: name.to_owned(), id }, credit).await?;
         match a.resp {
             ShardResp::Vector(value) => Ok(ReadBack { value, _credit: a._credit }),
+            _ => Err(ShardError::Unavailable),
+        }
+    }
+
+    /// Row `id` of index `name` read back from the shard its id routes to,
+    /// live or not, credited as [`Self::vget_answered`]: `None` when that
+    /// shard declares no such index.
+    ///
+    /// # Errors
+    /// As [`Self::vget_answered`].
+    pub(crate) async fn row_answered(&self, name: &str, id: u64, credit: crate::memory::MemoryReservation) -> Result<ReadBack<Option<Box<RowRead>>>, ShardError> {
+        let a = self.answered(shard_for(&id.to_le_bytes(), self.inner.n), ShardReq::RowRead { name: name.to_owned(), id }, credit).await?;
+        match a.resp {
+            ShardResp::RowRead(value) => Ok(ReadBack { value, _credit: a._credit }),
             _ => Err(ShardError::Unavailable),
         }
     }
@@ -607,6 +655,28 @@ fn enumeration_fault(dir: &std::path::Path, k: usize) -> Option<ShardResp> {
 #[cfg(not(any(test, feature = "failpoints")))]
 fn enumeration_fault(_: &std::path::Path, _: usize) -> Option<ShardResp> {
     None
+}
+
+/// Row `id` of `name` as this shard holds it: the index as declared here,
+/// never loaded or created by the read.
+pub(super) async fn on_row_read(cx: WorkerCx<'_>, name: String, id: u64) -> ShardResp {
+    let Some(entry) = super::vindex_entry(cx.vindexes, &name) else { return ShardResp::RowRead(None) };
+    let (vector, version, generation) = {
+        let g = entry.read();
+        match g.backend.get(id) {
+            Ok(vector) => (vector, g.backend.version_of(id).get(), g.generation),
+            Err(e) => return ShardResp::Err(format!("reading a row back: {e}")),
+        }
+    };
+    drop(entry);
+    let payload = match vector {
+        Some(_) => match read_payload_blob(cx.vlog, BlobScope { tenant: unscope_key(&name).0, generation, name: &name }, id, version).await {
+            Ok(p) => p,
+            Err(e) => return ShardResp::Err(e.to_string()),
+        },
+        None => None,
+    };
+    ShardResp::RowRead(Some(Box::new(RowRead { vector, version, generation: generation.get(), payload })))
 }
 
 /// The first index after `after` by name, with its generation.

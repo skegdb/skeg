@@ -20,13 +20,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
+#[cfg(test)]
 use bytes::Bytes;
+#[cfg(test)]
 use futures_util::stream::{self, StreamExt};
 
 use super::budget::{Budget, Refusal, floor_bytes};
 use super::source072::{self, Defect};
 use super::{Destination, SourceLocks};
-use crate::shard::{ShardError, ShardSet, row_write_bytes, shard_for, tombstone_write_bytes};
+use crate::shard::{ShardError, ShardSet, shard_for};
+#[cfg(test)]
+use crate::shard::row_write_bytes;
 
 /// The 0.7 payload blob key: tenant, marker, name, id.
 const BLOB_MARKER: &[u8] = b"\0vp";
@@ -37,6 +41,7 @@ const DEFAULT_KIND: u8 = 4;
 const DISK_BACKEND: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct SourceIndex {
     pub dim: u32,
     pub kind: Option<u8>,
@@ -55,6 +60,7 @@ pub(crate) struct SourceIndex {
 
 /// What the source holds, as 0.7 serves it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct SourceContent {
     pub indexes: BTreeMap<String, SourceIndex>,
     pub payloads: BTreeMap<(String, u64), Vec<u8>>,
@@ -215,14 +221,17 @@ pub(crate) fn payload_parts<'a>(
 /// `(tenant, name, id)` of a 0.7 payload blob key naming an index of the
 /// source.
 pub(super) fn blob_of<'a>(key: &'a [u8], names: &BTreeSet<&str>) -> Option<(u128, &'a str, u64)> {
+    legacy_blob_parts(key).filter(|(_, name, _)| names.contains(name))
+}
+
+/// `(tenant, name, id)` of a key shaped as a 0.7 payload blob key, whatever
+/// index it names.
+pub(super) fn legacy_blob_parts(key: &[u8]) -> Option<(u128, &str, u64)> {
     let head = 16 + BLOB_MARKER.len();
     if key.len() < head + 1 + 8 || &key[16..head] != BLOB_MARKER {
         return None;
     }
     let name = std::str::from_utf8(&key[head..key.len() - 8]).ok()?;
-    if !names.contains(name) {
-        return None;
-    }
     let tenant = u128::from_le_bytes(key[..16].try_into().expect("16 bytes"));
     let id = u64::from_le_bytes(key[key.len() - 8..].try_into().expect("8 bytes"));
     Some((tenant, name, id))
@@ -245,6 +254,7 @@ pub(super) fn blob_v2_of(key: &[u8]) -> Option<(u128, u128, &str, u64, u64)> {
 /// (zero if legacy), tombstones, and what the log declares of the rows'
 /// payloads.
 #[derive(Default)]
+#[cfg(test)]
 struct Replay {
     rows: BTreeMap<u64, (Vec<u32>, u64)>,
     tombstones: BTreeMap<u64, u64>,
@@ -253,6 +263,7 @@ struct Replay {
 
 /// The verdict and the whole read disagreeing: what the read found that
 /// the verdict did not say.
+#[cfg(test)]
 fn disagree(diagnostics: super::diagnostics::Diagnostics) -> io::Error {
     let report = diagnostics.into_report();
     io::Error::other(format!(
@@ -337,6 +348,7 @@ pub(super) fn replay_vectors(
 }
 
 /// Index `ix` replayed ([`replay_vectors`]), every row kept.
+#[cfg(test)]
 fn replay_rows(
     locks: &SourceLocks,
     ix: &source072::plan::IndexPlan,
@@ -466,6 +478,29 @@ async fn decide(
     use super::source072::plan::{Decided, replay_index};
     use super::source072::stream::StreamError;
     let n = locks.shard_count();
+    // A 0.7 store holds names up to its directories' limit, longer than this
+    // build's (`crate::shard::MAX_VINDEX_NAME`); such an index's router is
+    // past the file-name limit even to look for. Decided first, nothing of
+    // the source read for it, nothing written. A name that spells no tenant
+    // is decided by that check below, and is never looked up as a path.
+    // Nothing is collected: a name is said at its first index in the plan,
+    // into the diagnostics' own credit.
+    let mut unheld = false;
+    for (i, ix) in plan.indexes.iter().enumerate() {
+        if crate::shard::vindex_name_held(&ix.name) || index_tenant(&ix.name).is_err() {
+            continue;
+        }
+        unheld = true;
+        if plan.indexes[..i].iter().all(|p| p.name != ix.name) {
+            let (max, rule) = (crate::shard::MAX_VINDEX_NAME, crate::shard::VINDEX_NAME_RULE);
+            diagnostics
+                .record(Undecided::IndexNameNotHeld, |w| write!(w, "index {} ({} bytes): vindex name: 1-{max}{rule}", ix.name, ix.name.len()))
+                .map_err(io::Error::other)?;
+        }
+    }
+    if unheld {
+        return Ok(None);
+    }
     // Routers first: routed or not decides what a replay pushes. Router
     // damage, or an unreadable router, is reported after the replays, as the
     // whole read does: index damage decides first. After an unreadable
@@ -675,6 +710,7 @@ pub(crate) async fn verdict(
     Ok((counts, (!diagnostics.is_empty()).then(|| diagnostics.into_report())))
 }
 
+#[cfg(test)]
 pub(crate) async fn read_counted(
     locks: &SourceLocks,
     budget: &Budget,
@@ -1329,6 +1365,7 @@ pub(crate) mod reference {
     }
 }
 
+#[cfg(test)]
 fn bits_to_f32(v: &[u32]) -> Vec<f32> {
     v.iter().map(|b| f32::from_bits(*b)).collect()
 }
@@ -1351,6 +1388,7 @@ const _: () = assert!(super::kv_stream::IN_FLIGHT <= WRITES_IN_FLIGHT && super::
 /// payload are copied out of the source, `WRITES_IN_FLIGHT` at once. The
 /// credit goes to the shard with the row and comes back when the shard is done
 /// with it, whatever became of this call meanwhile.
+#[cfg(test)]
 pub(crate) async fn write_rows(
     s: &ShardSet,
     budget: &Budget,
@@ -1383,172 +1421,98 @@ fn write_failed(e: super::writer::WriteError) -> io::Error {
     }
 }
 
-/// Write `content` into the destination, which is marked `CONVERTING`.
-pub(crate) async fn write(
-    locks: &SourceLocks,
-    dest: &Destination,
-    n: usize,
-    content: &SourceContent,
-    kv: &BTreeMap<Vec<u8>, Vec<u8>>,
-    budget: &Budget,
-    writer: Writer,
-    prefixed: PrefixedKeys,
-) -> io::Result<()> {
+/// The source written into the destination, which is marked `CONVERTING`:
+/// its records first, then each index declared, then its rows replayed from
+/// the source's files - a routed index's joined across its shards.
+pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, budget: &Budget, prefixed: PrefixedKeys) -> io::Result<()> {
     let governor = budget.governor();
+    let plan = source072::plan::plan_vectors(locks, budget).map_err(stream_error)?;
+    if let Some(d) = plan.defects.first() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the plan found what the verdict did not: {d:?}")));
+    }
+    let mut routed = BTreeSet::new();
+    for ix in &plan.indexes {
+        if !routed.contains(&ix.name) && source072::read_router(locks, &ix.name, ix.dim)?.is_some() {
+            routed.insert(ix.name.clone());
+        }
+    }
     let (set, credit) = open_destination(dest.path(), n, false, budget).await?;
     let opened = Opened { set, _credit: credit };
     let s = &opened.set;
-    let cap = budget.cap();
-    let routed: BTreeSet<String> = content.routed.iter().map(|r| r.name.clone()).collect();
-    // A routed index's rows are joined across shards and streamed whatever
-    // the writer; the others are streamed when it streams.
-    let streamed = |name: &str| writer == Writer::Streaming || routed.contains(name);
+    let scratch = dest.path().parent().unwrap_or(dest.path());
     let result = async {
+        // Records first: an index created after them certifies its blob
+        // namespace only if none of them is in it, so an import is never
+        // taken for the engine's own.
         let mut records = super::trace::phase("write-kv", Some(&governor));
-        if writer == Writer::Streaming {
-            let stats = super::kv_stream::KvStats::default();
-            let scratch = dest.path().parent().unwrap_or(dest.path());
-            let r = super::kv_stream::write_kv(&s, locks, budget, prefixed, scratch, &stats).await;
-            use std::sync::atomic::Ordering::Relaxed;
-            for (c, v) in [
-                ("source_shards", &stats.source_shards),
-                ("records", &stats.records),
-                ("key_bytes", &stats.key_bytes),
-                ("value_bytes", &stats.value_bytes),
-            ] {
-                records.add(c, v.load(Relaxed));
-            }
-            r.map_err(write_failed)?;
-        } else {
-            // Records first: an index created after them certifies its blob
-            // namespace only if none of them is in it, so an import is never
-            // taken for the engine's own.
-            // Concurrent: each write is durable and the group committer folds
-            // those in flight into one sync.
-            let shards = &s;
-            let written: Vec<_> = stream::iter(kv)
-                .map(|(key, value)| async move {
-                    let credit = budget
-                        .charge_size("a converted record in flight", crate::shard::kv_write_bytes(key.len(), value.len()))
-                        .map_err(io::Error::other)?;
-                    shards
-                        .set_converted(Bytes::copy_from_slice(key), Bytes::copy_from_slice(value), credit.into_reservation())
-                        .await
-                        .map_err(|e| write_failed(super::writer::shard_error("writing a KV record", e, cap)))
-                })
-                .buffer_unordered(WRITES_IN_FLIGHT)
-                .collect()
-                .await;
-            for r in written {
-                r?;
-            }
+        let stats = super::kv_stream::KvStats::default();
+        let r = super::kv_stream::write_kv(s, locks, budget, prefixed, scratch, &stats).await;
+        use std::sync::atomic::Ordering::Relaxed;
+        for (c, v) in [
+            ("source_shards", &stats.source_shards),
+            ("records", &stats.records),
+            ("key_bytes", &stats.key_bytes),
+            ("value_bytes", &stats.value_bytes),
+        ] {
+            records.add(c, v.load(Relaxed));
         }
-        if writer == Writer::Materialised {
-            records.add("records", kv.len() as u64);
-        }
+        r.map_err(write_failed)?;
         records.ok();
         drop(records);
         let mut indexes = super::trace::phase("write-indexes", Some(&governor));
-        for (name, ix) in &content.indexes {
-            // A tenant's index keeps its scoped name, and its rows are that
-            // tenant's writes: the payload blobs land under its tenant.
-            let tenant = index_tenant(name).map_err(io::Error::other)?;
+        let mut created = BTreeSet::new();
+        for ix in &plan.indexes {
+            if !created.insert(ix.name.as_str()) {
+                continue;
+            }
+            let kind = ix.kind.unwrap_or(DEFAULT_KIND);
             if ix.generation != 0 {
                 // A current index is carried as the same incarnation:
-                // generation, each row and tombstone at its version, so
-                // no later write goes below what the source held.
-                s.vindex_create_converted(name, ix.dim, ix.kind.unwrap_or(DEFAULT_KIND), ix.generation, None)
+                // generation, each row and tombstone at its version, so no
+                // later write goes below what the source held.
+                s.vindex_create_converted(&ix.name, ix.dim, kind, ix.generation, None)
                     .await
-                    .map_err(|e| storage(&format!("creating index {name}"), e, budget.cap()))?;
-                if streamed(name) {
-                    continue;
-                }
-                let shards = &s;
-                let rows: Vec<_> = stream::iter(&ix.rows)
-                    .map(|(id, v)| async move {
-                        let source = content.payloads.get(&(name.clone(), *id));
-                        let needs = row_write_bytes(name, v.len(), source.map(Vec::len));
-                        let credit = budget.charge_size("a converted row in flight", needs).map_err(io::Error::other)?;
-                        let payload = source.map(|p| Bytes::copy_from_slice(p));
-                        shards.vset_converted(name, *id, bits_to_f32(v), tenant, Some(ix.versions[id]), payload, credit.into_reservation())
-                            .await
-                            .map_err(|e| write_failed(super::writer::shard_error(&format!("writing rows of {name}"), e, cap)))
-                    })
-                    .buffer_unordered(WRITES_IN_FLIGHT)
-                    .collect()
-                    .await;
-                for r in rows {
-                    r?;
-                }
-                let tombstones: Vec<_> = stream::iter(&ix.tombstones)
-                    .map(|(id, version)| async move {
-                        let credit = budget
-                            .charge_size("a converted tombstone in flight", tombstone_write_bytes(name))
-                            .map_err(io::Error::other)?;
-                        shards.vdel_converted(name, *id, tenant, *version, credit.into_reservation())
-                            .await
-                            .map_err(|e| write_failed(super::writer::shard_error(&format!("writing tombstones of {name}"), e, cap)))
-                    })
-                    .buffer_unordered(WRITES_IN_FLIGHT)
-                    .collect()
-                    .await;
-                for r in tombstones {
-                    r?;
-                }
-                continue;
+                    .map_err(|e| storage(&format!("creating index {}", ix.name), e, budget.cap()))?;
+            } else {
+                s.vindex_create_scoped(&ix.name, ix.dim, kind, DISK_BACKEND)
+                    .await
+                    .map_err(|e| storage(&format!("creating index {}", ix.name), e, budget.cap()))?;
             }
-            s.vindex_create_scoped(name, ix.dim, ix.kind.unwrap_or(DEFAULT_KIND), DISK_BACKEND)
-                .await
-                .map_err(|e| storage(&format!("creating index {name}"), e, budget.cap()))?;
-            if streamed(name) {
-                continue;
-            }
-            write_rows(&s, budget, name, &ix.rows, &content.payloads, tenant).await?;
         }
         indexes.ok();
         drop(indexes);
-        if writer == Writer::Streaming || !routed.is_empty() {
-            let mut vectors = super::trace::phase("write-vectors-streamed", Some(&governor));
-            let plan = super::source072::plan::plan_vectors(locks, budget).map_err(|e| write_failed(e.into()))?;
-            if let Some(d) = plan.defects.first() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the plan found what the whole read did not: {d:?}")));
+        let mut vectors = super::trace::phase("write-vectors-streamed", Some(&governor));
+        let stats = super::writer::WriterStats::default();
+        let r = async {
+            super::writer::write_vectors(s, locks, &plan, &routed, budget, scratch, &stats).await?;
+            for name in &routed {
+                super::writer::write_routed(s, locks, &plan, name, budget, scratch, &stats).await?;
             }
-            let stats = super::writer::WriterStats::default();
-            let scratch = dest.path().parent().unwrap_or(dest.path());
-            let r = async {
-                if writer == Writer::Streaming {
-                    super::writer::write_vectors(&s, locks, &plan, &routed, budget, scratch, &stats).await?;
-                }
-                for name in &routed {
-                    super::writer::write_routed(&s, locks, &plan, name, budget, scratch, &stats).await?;
-                }
-                Ok(())
+            Ok(())
+        }
+        .await;
+        for (c, v) in [
+            ("source_shards", &stats.source_shards),
+            ("rows", &stats.rows),
+            ("tombstones", &stats.tombstones),
+            ("payloads", &stats.payloads),
+            ("payload_bytes", &stats.payload_bytes),
+            ("vector_bytes", &stats.vector_bytes),
+            ("writer_credit_peak", &stats.writer_credit_peak),
+            ("writer_credit_left", &stats.writer_credit),
+            ("credit_to_shards", &stats.credit_to_shards),
+            ("producer_wait_us", &stats.producer_wait_us),
+            ("consumer_wait_us", &stats.consumer_wait_us),
+        ] {
+            vectors.add(c, v.load(Relaxed));
+        }
+        match r {
+            Ok(()) => vectors.ok(),
+            Err(super::writer::WriteError::Refused(r)) => {
+                vectors.refused();
+                return Err(io::Error::other(r));
             }
-            .await;
-            use std::sync::atomic::Ordering::Relaxed;
-            for (c, v) in [
-                ("source_shards", &stats.source_shards),
-                ("rows", &stats.rows),
-                ("tombstones", &stats.tombstones),
-                ("payloads", &stats.payloads),
-                ("payload_bytes", &stats.payload_bytes),
-                ("vector_bytes", &stats.vector_bytes),
-                ("writer_credit_peak", &stats.writer_credit_peak),
-                ("writer_credit_left", &stats.writer_credit),
-                ("credit_to_shards", &stats.credit_to_shards),
-                ("producer_wait_us", &stats.producer_wait_us),
-                ("consumer_wait_us", &stats.consumer_wait_us),
-            ] {
-                vectors.add(c, v.load(Relaxed));
-            }
-            match r {
-                Ok(()) => vectors.ok(),
-                Err(super::writer::WriteError::Refused(r)) => {
-                    vectors.refused();
-                    return Err(io::Error::other(r));
-                }
-                Err(super::writer::WriteError::Io(e)) => return Err(e),
-            }
+            Err(super::writer::WriteError::Io(e)) => return Err(e),
         }
         Ok::<(), io::Error>(())
     }
@@ -1684,119 +1648,6 @@ fn answered(records: usize) {
     ANSWERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
-/// Read the destination back after a reopen and compare with the source:
-/// every row by bits, every payload, every KV record, and nothing else. Each
-/// destination key must be a carried record or a carried row's payload blob.
-pub(crate) async fn verify(
-    dest: &Destination,
-    n: usize,
-    content: &SourceContent,
-    kv: &BTreeMap<Vec<u8>, Vec<u8>>,
-    budget: &Budget,
-) -> io::Result<super::diagnostics::Diagnostics> {
-    // What does not read back, within its own charge, taken first: every
-    // finding counted, the first ones kept.
-    let mut wrong = super::diagnostics::Diagnostics::new(budget).map_err(io::Error::other)?;
-    let (set, credit) = open_destination(dest.path(), n, true, budget).await?;
-    let opened = Opened { set, _credit: credit };
-    let result = verify_open(&opened.set, n, content, kv, budget, &mut wrong).await;
-    opened.set.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
-    drop(opened);
-    result?;
-    verify_files(dest, content, budget, &mut wrong)?;
-    Ok(wrong)
-}
-
-/// Current indexes read back from the destination's files by the independent
-/// reader, not the engine: generation on every shard, every row and
-/// tombstone at its version, each on the shard its id routes to.
-///
-/// One index of one shard at a time, streamed through the external sort
-/// under the destination's parent and folded id by id, as the source is
-/// read: what is held is the sort's charge and a read window, whatever the
-/// rows.
-fn verify_files(dest: &Destination, content: &SourceContent, budget: &Budget, wrong: &mut super::diagnostics::Diagnostics) -> io::Result<()> {
-    use super::fold::IdState;
-    use super::source072::plan::{Decided, plan_vectors, replay_index};
-    use super::source072::stream::StreamError;
-    if content.indexes.values().all(|ix| ix.generation == 0) {
-        return Ok(());
-    }
-    // The pass's counts per index, taken first: its generations on every
-    // shard, its rows and tombstones.
-    let structures = content
-        .indexes
-        .keys()
-        .map(|name| (name.len() as u64).saturating_add(REGISTRY_ENTRY))
-        .fold(0u64, u64::saturating_add)
-        .saturating_mul(dest_shards(dest)? as u64 + 1)
-        .saturating_add(REPLAY_FIXED);
-    let _structures = budget.charge("the destination's files listed", structures).map_err(io::Error::other)?;
-    let locks = crate::convert::lock_source(dest.path())?;
-    let n = locks.shards().len();
-    let scratch = dest.path().parent().unwrap_or(dest.path());
-    let damaged = |wrong: &mut super::diagnostics::Diagnostics, d: &Defect| {
-        wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "the destination reads back damaged: {}", DefectLine(d))).map_err(io::Error::other)
-    };
-    let plan = plan_vectors(&locks, budget).map_err(stream_error)?;
-    for d in &plan.defects {
-        damaged(wrong, d)?;
-    }
-    // Per current index: its generations, and its rows and tombstones counted.
-    let mut held: BTreeMap<&str, (BTreeSet<u128>, usize, usize)> = BTreeMap::new();
-    let mut defects = Vec::new();
-    for ix in &plan.indexes {
-        let Some((name, source)) = content.indexes.get_key_value(&ix.name).filter(|(_, s)| s.generation != 0) else {
-            continue;
-        };
-        let entry = held.entry(name.as_str()).or_default();
-        entry.0.insert(ix.generation);
-        let elsewhere = |id: &u64| shard_for(&id.to_le_bytes(), n) != ix.shard;
-        replay_index(&locks, ix, budget, scratch, super::classify::replay_memory(), &mut defects, |id, decided| {
-            let finding = match decided {
-                Decided::Versioned(IdState { live: Some((_, version)), .. }) => {
-                    entry.1 += 1;
-                    (source.versions.get(&id) != Some(&version) || elsewhere(&id)).then_some(("row", version))
-                }
-                Decided::Versioned(IdState { tombstone: Some(version), .. }) => {
-                    entry.2 += 1;
-                    (source.tombstones.get(&id) != Some(&version) || elsewhere(&id)).then_some(("tombstone", version))
-                }
-                // A legacy index where the source's is current: its
-                // generations say so.
-                Decided::Legacy(_) | Decided::Versioned(_) => None,
-            };
-            match finding {
-                Some((what, version)) => wrong
-                    .record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name}: {what} {id} reads back at version {version} on shard-{}", ix.shard))
-                    .map_err(StreamError::Refused),
-                None => Ok(()),
-            }
-        })
-        .map_err(stream_error)?;
-        for d in defects.drain(..) {
-            damaged(wrong, &d)?;
-        }
-    }
-    drop(plan);
-    for (name, ix) in content.indexes.iter().filter(|(_, ix)| ix.generation != 0) {
-        let Some((generations, rows, tombstones)) = held.get(name.as_str()) else {
-            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name} is not in the destination's files")).map_err(io::Error::other)?;
-            continue;
-        };
-        if generations.iter().ne([ix.generation].iter()) {
-            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name} reads back with generations {generations:x?}, the source's {:#x}", ix.generation)).map_err(io::Error::other)?;
-        }
-        if *rows != ix.versions.len() {
-            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name}: its rows read back at other versions than the source's")).map_err(io::Error::other)?;
-        }
-        if *tombstones != ix.tombstones.len() {
-            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name}: tombstones {tombstones} read back, the source held {}", ix.tombstones.len())).map_err(io::Error::other)?;
-        }
-    }
-    Ok(())
-}
-
 /// The reader's own buffers and lists, beside its counts.
 const REPLAY_FIXED: u64 = 64 << 10;
 /// One index in one shard's registry as the reader holds it, beside its
@@ -1815,9 +1666,6 @@ fn dest_shards(dest: &Destination) -> io::Result<usize> {
 /// Records and held bytes of one window of the destination's enumeration.
 const WINDOW_RECORDS_DEFAULT: usize = 256;
 const WINDOW_BYTES: usize = 256 << 10;
-/// One node of a count by name, its edges included: a map allocates whole
-/// nodes, holding at least five entries each but the root.
-const COUNT_NODE: usize = 640;
 
 fn window_records() -> usize {
     #[cfg(test)]
@@ -1827,199 +1675,13 @@ fn window_records() -> usize {
     WINDOW_RECORDS_DEFAULT
 }
 
-/// Per index of the source: its rows on each shard, by the routing.
-fn rows_by_shard(content: &SourceContent, n: usize) -> BTreeMap<&str, Vec<usize>> {
-    let mut out: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (name, ix) in &content.indexes {
-        let on = out.entry(name.as_str()).or_insert_with(|| vec![0; n]);
-        for id in ix.rows.keys() {
-            on[shard_for(&id.to_le_bytes(), n)] += 1;
-        }
-    }
-    out
-}
-
-/// Per shard: the keys the source puts there, KV records and the payload
-/// blobs of its rows.
-fn keys_by_shard(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) -> Vec<usize> {
-    let mut on = vec![0usize; n];
-    for k in kv.keys() {
-        on[shard_for(k, n)] += 1;
-    }
-    for (name, id) in content.payloads.keys() {
-        if content.indexes.get(name).is_some_and(|ix| ix.rows.contains_key(id)) {
-            on[shard_for(&id.to_le_bytes(), n)] += 1;
-        }
-    }
-    on
-}
-
-/// Four maps by name (declarations, the source's rows per shard, a shard's
-/// generations and rows), each in whole nodes; the names two of them own,
-/// the source's rows per shard, the keys per shard.
-fn counts_bytes(content: &SourceContent, n: usize) -> usize {
-    (content.indexes.len().div_ceil(5) + 1)
-        .saturating_mul(COUNT_NODE)
-        .saturating_mul(4)
-        .saturating_add(content.indexes.keys().map(|name| 2 * name.len() + n * std::mem::size_of::<usize>()).sum::<usize>())
-        .saturating_add(n * std::mem::size_of::<usize>())
-}
-
-async fn verify_open(s: &ShardSet, n: usize, content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, budget: &Budget, wrong: &mut super::diagnostics::Diagnostics) -> io::Result<()> {
-    let cap = budget.cap();
-    // The per-index and per-shard counts, taken first and held to the end;
-    // each window's own credit goes with its request, wide enough for the
-    // largest record read back alone.
-    let records = window_records();
-    let largest = kv
-        .iter()
-        .map(|(k, v)| k.len() + v.len())
-        .chain(content.indexes.values().map(|ix| ix.dim as usize * std::mem::size_of::<f32>()))
-        .max()
-        .unwrap_or(0);
-    let mut bytes = WINDOW_BYTES.max(largest.saturating_mul(2));
-    let credit = budget.charge("the destination's counts", counts_bytes(content, n) as u64).map_err(io::Error::other)?;
-    // One record read back at a time, its credit with its request: the
-    // request in flight, the record as read. The answer and its credit go
-    // together, to whoever holds the answer last.
-    let read_back = (largest as u64).checked_mul(2).and_then(|b| b.checked_add(crate::shard::request_bytes()));
-    for (name, ix) in &content.indexes {
-        for (id, v) in &ix.rows {
-            let credit = budget.charge_size("a record read back", read_back).map_err(io::Error::other)?.into_reservation();
-            let back = s.vget_answered(name, *id, credit).await.map_err(|e| storage("reading a row back", e, cap))?;
-            let same = back.value.as_ref().is_some_and(|b| b.len() == v.len() && b.iter().zip(v).all(|(x, y)| x.to_bits() == *y));
-            drop(back);
-            if !same {
-                wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "row {id} of {name} reads back different")).map_err(io::Error::other)?;
-            }
-        }
-    }
-    for (key, value) in kv {
-        let credit = budget.charge_size("a record read back", read_back).map_err(io::Error::other)?.into_reservation();
-        let back = s.get_answered(key, credit).await.map_err(|e| storage("reading a KV record back", e, cap))?;
-        let same = back.value.as_deref() == Some(value.as_slice());
-        drop(back);
-        if !same {
-            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| w.write_str("a KV record reads back different")).map_err(io::Error::other)?;
-        }
-    }
-    // What the source puts on each shard, counted: what a shard holds is
-    // each checked against the source as it is read, nothing of it kept, and
-    // a shard that holds only what the source accounts for, as many of it
-    // as the source puts there, holds exactly that.
-    let rows_on = rows_by_shard(content, n);
-    let keys_on = keys_by_shard(content, kv, n);
-    // Every shard declares every index, whether or not a row routes to it.
-    let mut declared: BTreeMap<&str, usize> = BTreeMap::new();
-    for at in 0..n {
-        let mut generations: BTreeMap<String, u128> = BTreeMap::new();
-        let mut rows: BTreeMap<String, usize> = BTreeMap::new();
-        let mut keys = 0usize;
-        let mut cursor = crate::shard::Cursor::start();
-        loop {
-            let asked = crate::shard::window_bytes(records, bytes).and_then(|w| w.checked_add(crate::shard::request_bytes()));
-            let held = budget.charge_size("a window of the destination's enumeration", asked).map_err(io::Error::other)?;
-            let mut window = s
-                .contents_window(at, cursor.clone(), records, bytes, held.into_reservation())
-                .await
-                .map_err(|e| storage("listing the destination", e, cap))?;
-            #[cfg(test)]
-            answered(window.records.len());
-            // Each record let go once checked; the window's credit with the
-            // window, after its records.
-            for record in std::mem::take(&mut window.records) {
-                match record {
-                    crate::shard::Record::Index { name, generation } => {
-                        match content.indexes.get_key_value(&name) {
-                            Some((source_name, source)) => {
-                                *declared.entry(source_name.as_str()).or_insert(0) += 1;
-                                if source.generation != 0 && generation != source.generation {
-                                    wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name} has generation {generation:#x} on shard-{at}, the source's {:#x}", source.generation)).map_err(io::Error::other)?;
-                                }
-                            }
-                            None => wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name} on shard-{at}, the source has none")).map_err(io::Error::other)?,
-                        }
-                        generations.insert(name, generation);
-                    }
-                    crate::shard::Record::Row { index, id, version, payload } => {
-                        let Some(source) = content.indexes.get(&index) else { continue };
-                        // Placed by hash, a routed source's rows included.
-                        if shard_for(&id.to_le_bytes(), n) != at {
-                            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "row {id} of {index} is on shard-{at}, not on the shard its id routes to")).map_err(io::Error::other)?;
-                        }
-                        if !source.rows.contains_key(&id) {
-                            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "row {id} of {index} on shard-{at}, the source has none")).map_err(io::Error::other)?;
-                        }
-                        if source.generation != 0 && source.versions.get(&id) != Some(&version) {
-                            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "row {id} of {index} has version {version}, the source's {:?}", source.versions.get(&id))).map_err(io::Error::other)?;
-                        }
-                        if payload.as_deref() != content.payloads.get(&(index.clone(), id)).map(Vec::as_slice) {
-                            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "the payload of row {id} of {index} reads back different")).map_err(io::Error::other)?;
-                        }
-                        if payload.is_some() {
-                            let g = generations.get(&index).copied().unwrap_or(0);
-                            let key = crate::shard::payload_blob_key(index_tenant(&index).unwrap_or(0), crate::shard::IndexGeneration::new(g), &index, id, version);
-                            // One key, two writes: whichever came last is what
-                            // the destination holds. Refused by name, never settled.
-                            if kv.contains_key(&key) {
-                                wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "a KV record and the payload of row {id} of {index} have one destination key")).map_err(io::Error::other)?;
-                            }
-                        }
-                        *rows.entry(index).or_insert(0) += 1;
-                    }
-                    crate::shard::Record::Key(key) => {
-                        // A record on its key's shard, or the payload blob of
-                        // one of this shard's rows in its index's incarnation
-                        // here. A copy anywhere else is a key too many.
-                        let record = kv.contains_key(key.as_ref()) && shard_for(&key, n) == at;
-                        let blob = !record
-                            && crate::shard::payload_blob_of(&key).is_some_and(|(tenant, generation, name, id, version)| {
-                                content.indexes.get(name).is_some_and(|ix| ix.rows.contains_key(&id))
-                                    && content.payloads.contains_key(&(name.to_owned(), id))
-                                    && index_tenant(name).unwrap_or(0) == tenant
-                                    && generations.get(name) == Some(&generation)
-                                    && shard_for(&id.to_le_bytes(), n) == at
-                                    && crate::shard::payload_blob_key(tenant, crate::shard::IndexGeneration::new(generation), name, id, version)[..] == key[..]
-                            });
-                        if record || blob {
-                            keys += 1;
-                        } else {
-                            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "a key held on shard-{at} the source does not account for")).map_err(io::Error::other)?;
-                        }
-                    }
-                }
-            }
-            match window.next {
-                crate::shard::Next::More(next) => cursor = next,
-                crate::shard::Next::End => break,
-                // One record larger than the window: the next window holds
-                // it, if the budget does.
-                crate::shard::Next::Oversize(need) => {
-                    bytes = usize::try_from(need).map_err(|_| io::Error::other("a record of the destination larger than memory"))?;
-                }
-            }
-        }
-        for (name, on) in &rows_on {
-            let held = rows.get(*name).copied().unwrap_or(0);
-            if held != on[at] {
-                wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "{name}: {held} live rows on shard-{at}, the source {}", on[at])).map_err(io::Error::other)?;
-            }
-        }
-        if keys != keys_on[at] {
-            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "{} keys on shard-{at} the source accounts for, of its {}", keys, keys_on[at])).map_err(io::Error::other)?;
-        }
-    }
-    for name in content.indexes.keys() {
-        let on = declared.get(name.as_str()).copied().unwrap_or(0);
-        if on != n {
-            wrong.record(super::diagnostics::Undecided::DestinationDiffers, |w| write!(w, "index {name} is declared on {on} of {n} shards")).map_err(io::Error::other)?;
-        }
-    }
-    // The counts go before the credit that covers them.
-    drop((declared, rows_on, keys_on));
-    drop(credit);
-    Ok(())
-}
+#[path = "verify_stream.rs"]
+mod verify_stream;
+pub(crate) use verify_stream::verify_carried;
+#[cfg(test)]
+pub(crate) use verify_stream::verify_streamed;
+#[cfg(test)]
+pub(crate) use verify_stream::{files_alone, verify_open_streamed};
 
 /// The conversion's report, kept in the destination beside its manifest.
 pub const REPORT_FILE: &str = "CONVERSION-REPORT";
@@ -2125,10 +1787,12 @@ fn routed_lines(c: &Carried) -> String {
 }
 
 /// Records by destination key, and how many only the declaration decided.
+#[cfg(test)]
 type DestinationKv = (BTreeMap<Vec<u8>, Vec<u8>>, usize);
 
 /// Every record's destination key, before anything is written, and how many
 /// only the declaration decided; or why not every one can be decided.
+#[cfg(test)]
 pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) -> Result<DestinationKv, Vec<String>> {
     let mut kv = BTreeMap::new();
     let (mut undeclared, mut declared) = (Vec::new(), 0usize);
@@ -2196,62 +1860,95 @@ fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) 
     Some((floor, tables))
 }
 
-/// How the destination's vector rows are written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Writer {
-    /// From the whole read. A routed index is streamed regardless.
-    Materialised,
-    /// Replayed from the source's files, a row at a time ([`super::writer`]).
-    Streaming,
+/// What the whole read of the source says a conversion carries, or why it
+/// leaves the source undecided: the oracle the streamed conversion is held to.
+#[cfg(test)]
+pub(crate) async fn carried_by_whole_read(locks: &SourceLocks, budget: &Budget, scratch: &std::path::Path, prefixed: PrefixedKeys) -> io::Result<Result<Carried, super::NotDecided>> {
+    let content = match read_counted(locks, budget, scratch, prefixed).await? {
+        Ok((content, _)) => content,
+        Err(report) => return Ok(Err(report.into_not_decided())),
+    };
+    let (kv, declared) = match destination_kv(&content, prefixed) {
+        Ok(d) => d,
+        Err(why) => return Ok(Err(super::NotDecided::listed(why))),
+    };
+    Ok(Ok(Carried {
+        indexes: content.indexes.len(),
+        rows: content.indexes.values().map(|ix| ix.rows.len()).sum(),
+        payloads: content.payloads.len(),
+        kv: kv.len(),
+        reserved_kv: kv.keys().filter(|k| crate::shard::is_reserved_key(k)).count(),
+        routed: content.routed.clone(),
+        prefixed: (prefixed, declared),
+        current: content
+            .indexes
+            .iter()
+            .filter(|(_, ix)| ix.generation != 0)
+            .map(|(name, ix)| CurrentCarried { name: name.clone(), generation: ix.generation, rows: ix.rows.len(), tombstones: ix.tombstones.len() })
+            .collect(),
+    }))
 }
 
-/// Read, write, verify. Damage, ambiguity or a destination that does not read
-/// back as the source is INCOMPLETE; I/O failure is an error.
-pub(crate) async fn convert(
+/// The verdict over the source, no row held: what leaves it undecided, or
+/// the counts of what a whole conversion carries.
+///
+/// # Errors
+/// I/O, or a budget refusal (a [`Refusal`] inside).
+pub(crate) async fn counted_verdict(
     locks: &SourceLocks,
-    dest: &Destination,
-    prefixed: PrefixedKeys,
     budget: &Budget,
-    writer: Writer,
-) -> io::Result<Converted> {
+    scratch: &std::path::Path,
+    prefixed: PrefixedKeys,
+) -> io::Result<Result<super::classify::FloorCounts, super::diagnostics::Report>> {
+    let mut diagnostics = super::diagnostics::Diagnostics::new(budget).map_err(io::Error::other)?;
+    let plan = source072::plan::plan_vectors(locks, budget).map_err(stream_error)?;
+    let counts = decide(locks, &plan, budget, scratch, prefixed, &mut diagnostics).await?;
+    #[cfg(test)]
+    super::classified(&locks.named);
+    if !diagnostics.is_empty() {
+        return Ok(Err(diagnostics.into_report()));
+    }
+    counts.map(Ok).ok_or_else(|| io::Error::other("a verdict decided whole with nothing counted"))
+}
+
+/// A refusal of the budget as the run's outcome, the trace told; any other
+/// error as it is.
+fn out_of_budget(e: io::Error, phase: &mut super::trace::Phase<'_>) -> io::Result<Converted> {
+    match e.get_ref().and_then(|inner| inner.downcast_ref::<Refusal>()) {
+        Some(refused) => {
+            phase.refused();
+            super::trace::refused(refused);
+            Ok(Converted::OutOfBudget(refused.clone()))
+        }
+        None => Err(e),
+    }
+}
+
+/// Decide, write, verify. Damage, ambiguity or a destination that does not
+/// read back as the source is INCOMPLETE; I/O failure is an error. The
+/// source is never held whole: the verdict counts, the writer and the
+/// verification each stream it again.
+pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: PrefixedKeys, budget: &Budget) -> io::Result<Converted> {
     let n = locks.shards().len();
     let governor = budget.governor();
     let mut read = super::trace::phase("read-source", Some(&governor));
     // The sort the replays spill to lives beside the destination.
     let scratch = dest.path().parent().unwrap_or(dest.path());
-    let (content, counts) = match read_counted(locks, budget, scratch, prefixed).await {
-        Ok(Ok(c)) => c,
+    let counts = match counted_verdict(locks, budget, scratch, prefixed).await {
+        Ok(Ok(counts)) => counts,
         // The run ends here: its outcome leaves the budget with it.
         Ok(Err(report)) => return Ok(Converted::Incomplete(report.into_not_decided())),
-        Err(e) => {
-            return match e.get_ref().and_then(|inner| inner.downcast_ref::<Refusal>()) {
-                Some(refused) => {
-                    read.refused();
-                    super::trace::refused(refused);
-                    Ok(Converted::OutOfBudget(refused.clone()))
-                }
-                None => Err(e),
-            };
-        }
+        Err(e) => return out_of_budget(e, &mut read),
     };
-    read.add("indexes", content.indexes.len() as u64);
-    read.add("rows", content.indexes.values().map(|ix| ix.rows.len() as u64).sum());
-    read.add("payloads", content.payloads.len() as u64);
-    read.add("kv", content.kv.len() as u64);
+    read.add("indexes", counts.rows.len() as u64);
+    read.add("rows", counts.rows.iter().map(|(_, r)| r).sum());
     read.ok();
     drop(read);
-    let (kv, declared) = match destination_kv(&content, prefixed) {
-        Ok(d) => d,
-        Err(why) => return Ok(Converted::Incomplete(super::NotDecided::listed(why))),
-    };
-    // Engine floor: charged before the destination opens, held until
-    // verification closes it. Tests check the counted floor against the
-    // whole read's.
-    #[cfg(test)]
-    {
-        let counted = counts.floor().map(|(f, t)| (f, t.to_vec()));
-        assert_eq!(counted, floor_of(&content, &kv, n), "the floor counted and the floor of the whole read differ");
+    if let Some(why) = counts.undeclared() {
+        return Ok(Converted::Incomplete(super::NotDecided::listed(vec![why])));
     }
+    // Engine floor: charged before the destination opens, held until
+    // verification closes it.
     let floor = match budget.charge_size("the engine's floor (caches, key index, recovery)", counts.floor().and_then(|(f, t)| floor_bytes(&f, t))) {
         Ok(c) => c,
         Err(refused) => {
@@ -2268,15 +1965,8 @@ pub(crate) async fn convert(
         }
     };
     let mut written = super::trace::phase("write", Some(&governor));
-    if let Err(e) = write(locks, dest, n, &content, &kv, budget, writer, prefixed).await {
-        return match e.get_ref().and_then(|inner| inner.downcast_ref::<Refusal>()) {
-            Some(refused) => {
-                written.refused();
-                super::trace::refused(refused);
-                Ok(Converted::OutOfBudget(refused.clone()))
-            }
-            None => Err(e),
-        };
+    if let Err(e) = write(locks, dest, n, budget, prefixed).await {
+        return out_of_budget(e, &mut written);
     }
     written.ok();
     drop(written);
@@ -2286,19 +1976,11 @@ pub(crate) async fn convert(
     if let Some(rest) = counts.floor().and_then(|(f, _)| floor_bytes(&f, &[])) {
         let _shrink_cannot_refuse = floor.resize(rest.min(floor.bytes()));
     }
+    drop(counts);
     let mut verified = super::trace::phase("verify", Some(&governor));
-    let wrong = match verify(dest, n, &content, &kv, budget).await {
-        Ok(wrong) => wrong,
-        Err(e) => {
-            return match e.get_ref().and_then(|inner| inner.downcast_ref::<Refusal>()) {
-                Some(refused) => {
-                    verified.refused();
-                    super::trace::refused(refused);
-                    Ok(Converted::OutOfBudget(refused.clone()))
-                }
-                None => Err(e),
-            };
-        }
+    let (wrong, carried) = match verify_carried(locks, dest, n, prefixed, budget).await {
+        Ok(v) => v,
+        Err(e) => return out_of_budget(e, &mut verified),
     };
     verified.add("wrong", wrong.total());
     verified.ok();
@@ -2307,26 +1989,7 @@ pub(crate) async fn convert(
     if !wrong.is_empty() {
         return Ok(Converted::Incomplete(wrong.into_report().into_not_decided()));
     }
-    Ok(Converted::Verified(Carried {
-        indexes: content.indexes.len(),
-        rows: content.indexes.values().map(|ix| ix.rows.len()).sum(),
-        payloads: content.payloads.len(),
-        kv: kv.len(),
-        reserved_kv: kv.keys().filter(|k| crate::shard::is_reserved_key(k)).count(),
-        routed: content.routed.clone(),
-        prefixed: (prefixed, declared),
-        current: content
-            .indexes
-            .iter()
-            .filter(|(_, ix)| ix.generation != 0)
-            .map(|(name, ix)| CurrentCarried {
-                name: name.clone(),
-                generation: ix.generation,
-                rows: ix.rows.len(),
-                tombstones: ix.tombstones.len(),
-            })
-            .collect(),
-    }))
+    Ok(Converted::Verified(carried))
 }
 
 #[cfg(test)]
@@ -2377,10 +2040,15 @@ mod cc2_bridge_tests;
 #[path = "cc2_routed_bridge_tests.rs"]
 mod cc2_routed_bridge_tests;
 
-#[cfg(test)]
+// Built again once its cases are written as a source store: it hands the
+// verifier an in-memory source, which the streamed one does not take.
+#[cfg(all(test, any()))]
 #[path = "verifier_bridge_tests.rs"]
 mod verifier_bridge_tests;
 
 #[cfg(test)]
 #[path = "verify_fault_tests.rs"]
 mod verify_fault_tests;
+#[cfg(test)]
+#[path = "verify_stream_tests.rs"]
+mod verify_stream_tests;

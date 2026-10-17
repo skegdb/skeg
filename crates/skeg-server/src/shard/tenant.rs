@@ -84,6 +84,7 @@ impl ShardSet {
         tenant: u128,
         durability: Durability,
     ) -> Result<(u64, u64), ShardError> {
+        self.writable()?;
         if tenant == 0 {
             return Err(ShardError::Storage(
                 "cannot erase the anonymous tenant (0)".to_owned(),
@@ -166,6 +167,7 @@ impl ShardSet {
         subject: &[u8],
         durability: Durability,
     ) -> Result<u64, ShardError> {
+        self.writable()?;
         if tenant == 0 {
             return Err(ShardError::Storage(
                 "cannot erase under the anonymous tenant (0)".to_owned(),
@@ -206,6 +208,7 @@ impl ShardSet {
     ///
     /// Returns an error if a shard is unavailable or a compaction fails.
     pub async fn reclaim(&self) -> Result<u64, ShardError> {
+        self.writable()?;
         let mut freed = 0u64;
         for shard in 0..self.inner.n {
             match self.call(shard, ShardReq::Reclaim).await? {

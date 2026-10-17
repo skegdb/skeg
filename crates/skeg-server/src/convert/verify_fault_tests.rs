@@ -76,12 +76,9 @@ async fn a_fault_in_the_destinations_enumeration_never_verifies() {
     let to = out.path().join("converted");
     let locks = lock_source(&src.path().join("data")).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
-    let scratch = tempfile::TempDir::new().unwrap();
     let budget = crate::convert::budget::test_budget();
-    let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
-    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
-    assert!(verify(&dest, 8, &content, &kv, &budget).await.unwrap().is_empty(), "the untouched destination");
+    write(&locks, &dest, 8, &budget, PrefixedKeys::Undeclared).await.unwrap();
+    assert!(verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &budget).await.unwrap().is_empty(), "the untouched destination");
     // Each shard's records, in its enumeration's order: declarations, rows, keys.
     let counts: Vec<(usize, usize, usize)> = {
         let s = ShardSet::open_for_conversion(&to, 8, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
@@ -107,14 +104,14 @@ async fn a_fault_in_the_destinations_enumeration_never_verifies() {
         for (fp, refused) in faults {
             for &(shard, k) in &positions {
                 let armed = Armed::new(fp, at(shard, k));
-                let r = verify(&dest, 8, &content, &kv, &budget).await;
+                let r = verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &budget).await;
                 assert!(armed.fired(), "{fp:?} at {} (window {window}) never reached", armed.1);
                 let e = r.expect_err(&format!("{fp:?} at {} (window {window}): a verdict from a cut enumeration", armed.1));
                 assert_eq!(refusal(&e).is_some(), refused, "{fp:?} at {}: {e}", armed.1);
             }
         }
     }
-    assert!(verify(&dest, 8, &content, &kv, &budget).await.unwrap().is_empty(), "the destination after the faults");
+    assert!(verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &budget).await.unwrap().is_empty(), "the destination after the faults");
 }
 
 /// The run's outcome, not only the verification's error: the engine's
@@ -130,7 +127,7 @@ async fn the_conversion_ends_out_of_budget_on_a_refusal_in_its_verification() {
         let dest = create_destination(&locks, &to).unwrap();
         let key = format!("{}:0", to.join("shard-0").display());
         let armed = Armed::new(fp, key);
-        let r = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget(), Writer::Materialised).await;
+        let r = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await;
         assert!(armed.fired(), "{fp:?} never reached");
         drop(armed);
         match (r, refused) {
@@ -152,16 +149,13 @@ async fn the_verification_reads_the_destination_in_windows() {
     let to = out.path().join("converted");
     let locks = lock_source(&src.path().join("data")).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
-    let scratch = tempfile::TempDir::new().unwrap();
     let budget = crate::convert::budget::test_budget();
-    let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
-    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    write(&locks, &dest, 8, &budget, PrefixedKeys::Undeclared).await.unwrap();
     for window in [1usize, 4, 7] {
         let windows = Windows::of(window);
         LARGEST_ANSWER.swap(0, AcqRel);
         ANSWERS.swap(0, AcqRel);
-        let wrong = verify(&dest, 8, &content, &kv, &budget).await;
+        let wrong = verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &budget).await;
         drop(windows);
         assert!(wrong.unwrap().is_empty(), "window {window}: the untouched destination");
         let (largest, answers) = (LARGEST_ANSWER.load(std::sync::atomic::Ordering::Acquire), ANSWERS.load(std::sync::atomic::Ordering::Acquire));
@@ -194,18 +188,17 @@ async fn a_record_larger_than_the_window_widens_it_within_the_budget() {
     let budget = crate::convert::budget::test_budget();
     let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
     assert_eq!(content.payloads.len(), 1, "the large payload carried");
-    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    write(&locks, &dest, 8, &budget, PrefixedKeys::Undeclared).await.unwrap();
     let wide = crate::convert::budget::Budget::new(budget.cap()).unwrap();
-    assert!(verify(&dest, 8, &content, &kv, &wide).await.unwrap().is_empty(), "verified through a wider window");
+    assert!(verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &wide).await.unwrap().is_empty(), "verified through a wider window");
     let peak = wide.peak();
     // One cap: its outcome, the verdict (`true`) or the run's refusal, by
     // what it refused.
     let at_cap = |cap: u64| {
-        let (dest, content, kv) = (&dest, &content, &kv);
+        let (dest, locks) = (&dest, &locks);
         async move {
             let b = crate::convert::budget::Budget::new(cap).unwrap();
-            let r = verify(dest, 8, content, kv, &b).await;
+            let r = verify_streamed(locks, dest, 8, PrefixedKeys::Undeclared, &b).await;
             // The reopen admits the destination's indexes before it loads
             // them: nothing is ever held past the cap, refused or verified.
             assert!(b.peak() <= cap, "cap {cap}: the governor's peak {} over it", b.peak());
@@ -251,7 +244,7 @@ async fn a_record_larger_than_the_window_widens_it_within_the_budget() {
     // its widening for the large record.
     use std::sync::atomic::Ordering::Acquire;
     let counted = crate::convert::budget::Budget::new(peak).unwrap();
-    assert!(verify(&dest, 8, &content, &kv, &counted).await.unwrap().is_empty());
+    assert!(verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &counted).await.unwrap().is_empty());
     let asks = counted.asks().seen.load(Acquire);
     // The sizes of the windows refused: the default, and the one widened
     // for the large record.
@@ -259,7 +252,7 @@ async fn a_record_larger_than_the_window_widens_it_within_the_budget() {
     for ask in 0..asks {
         let b = crate::convert::budget::Budget::new(peak).unwrap();
         b.asks().refuse.store(ask, std::sync::atomic::Ordering::Release);
-        let e = verify(&dest, 8, &content, &kv, &b).await.expect_err(&format!("ask {ask} of {asks} refused: a verdict"));
+        let e = verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &b).await.expect_err(&format!("ask {ask} of {asks} refused: a verdict"));
         let r = refusal(&e).unwrap_or_else(|| panic!("ask {ask}: an error, not the run's refusal: {e}"));
         eprintln!("ask {ask}: refused: {r}");
         if let Refusal::Exceeds { what, requested, .. } = r
@@ -278,27 +271,50 @@ const WIDE_KEY: usize = 32 << 10;
 const WIDE_KEYS: usize = 48;
 
 /// A source of `scale` thousand rows (half with a payload) and as many KV
-/// records, one large one and a few wide keys, converted: the destination,
-/// what the source holds, its records.
+/// records, one large one and a few wide keys, converted from `root/src`:
+/// the destination, what the source holds, its records.
 async fn scaled(scale: u64, root: &std::path::Path) -> (crate::convert::destination::Destination, std::path::PathBuf, SourceContent, BTreeMap<Vec<u8>, Vec<u8>>) {
     let src = root.join("src");
+    scaled_source(scale, &src, false).await;
+    let to = root.join("converted");
+    let locks = lock_source(&src).unwrap();
+    let dest = create_destination(&locks, &to).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let budget = crate::convert::budget::test_budget();
+    let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
+    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+    write(&locks, &dest, 8, &budget, PrefixedKeys::Undeclared).await.unwrap();
+    (dest, to, content, kv)
+}
+
+/// The records of [`scaled`]'s source that are not a row's payload: one per
+/// row, the large one, the wide keys.
+fn scaled_records(scale: u64) -> usize {
+    scale as usize * 1000 + 1 + WIDE_KEYS
+}
+
+/// [`scaled`]'s source written at `src`; `altered`, every record not a
+/// row's payload holds its bytes inverted: the same keys and rows, each such
+/// record a finding.
+async fn scaled_source(scale: u64, src: &std::path::Path, altered: bool) {
     let rows = scale * 1000;
+    let flip = |v: Vec<u8>| if altered { v.into_iter().map(|b| !b).collect() } else { v };
     let mut shards = vec![Vec::new(); 8];
     for id in 0..rows {
         shards[shard_for(&id.to_le_bytes(), 8)].push((id, (0..8).map(|d| (id * 8 + d) as f32 / 7.0).collect()));
     }
-    crate::convert::test_store::write(&src, 8, &[crate::convert::test_store::Index { name: "docs", dim: 8, shards }]);
-    crate::convert::test_store::ensure_logs(&src, 8).await;
+    crate::convert::test_store::write(src, 8, &[crate::convert::test_store::Index { name: "docs", dim: 8, shards }]);
+    crate::convert::test_store::ensure_logs(src, 8).await;
     let mut by_shard: Vec<Vec<(Vec<u8>, Vec<u8>)>> = vec![Vec::new(); 8];
     for id in (0..rows).step_by(2) {
         by_shard[shard_for(&id.to_le_bytes(), 8)].push((crate::convert::test_store::payload_key("docs", id), vec![id as u8; 64]));
     }
     for k in 0..rows {
         let key = format!("record-{k:08}").into_bytes();
-        by_shard[shard_for(&key, 8)].push((key, vec![k as u8; 32]));
+        by_shard[shard_for(&key, 8)].push((key, flip(vec![k as u8; 32])));
     }
     // One record far past the rest: what reading it back holds is its own.
-    by_shard[shard_for(b"record-large", 8)].push((b"record-large".to_vec(), vec![7; LARGE_RECORD]));
+    by_shard[shard_for(b"record-large", 8)].push((b"record-large".to_vec(), flip(vec![7; LARGE_RECORD])));
     // Keys far wider than the rest, enough of them on shard-0 to fill a
     // window while their records are read: the read is the window's too.
     // Anonymous: their first sixteen bytes are zero.
@@ -309,20 +325,11 @@ async fn scaled(scale: u64, root: &std::path::Path) -> (crate::convert::destinat
         k
     });
     for k in wide.filter(|k| shard_for(k, 8) == 0 && shard_for(&k[16..], 8) == 0).take(WIDE_KEYS) {
-        by_shard[0].push((k, vec![1; 8]));
+        by_shard[0].push((k, flip(vec![1; 8])));
     }
     for (s, records) in by_shard.iter().enumerate() {
-        crate::convert::test_store::put(&src, s, records).await;
+        crate::convert::test_store::put(src, s, records).await;
     }
-    let to = root.join("converted");
-    let locks = lock_source(&src).unwrap();
-    let dest = create_destination(&locks, &to).unwrap();
-    let scratch = tempfile::TempDir::new().unwrap();
-    let budget = crate::convert::budget::test_budget();
-    let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
-    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
-    (dest, to, content, kv)
 }
 
 /// In the child: the destination open on a governor of its own, its
@@ -331,10 +338,19 @@ async fn scaled(scale: u64, root: &std::path::Path) -> (crate::convert::destinat
 /// way, beside it.
 fn measure_verification(scale: u64) {
     use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
+    // Every sort spilled at any scale: what is held is the windows' and
+    // the sorts' credit, never the records.
+    crate::convert::classify::SMALL_SORTS.store(true, std::sync::atomic::Ordering::Release);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let root = tempfile::TempDir::new().unwrap();
         let (_dest, to, content, kv) = scaled(scale, root.path()).await;
+        drop(content);
+        let locks = lock_source(&root.path().join("src")).unwrap();
+        let altered = root.path().join("src-altered");
+        scaled_source(scale, &altered, true).await;
+        let locks_altered = lock_source(&altered).unwrap();
+        let scratch = root.path().to_path_buf();
         // The reopen itself, on a budget of its own: what it allocates
         // against what it was admitted for, to its close.
         let reopen = {
@@ -364,7 +380,7 @@ fn measure_verification(scale: u64) {
         // A first pass outside the measure: whatever a first use sets up.
         let warm = crate::convert::budget::Budget::new(1 << 30).unwrap();
         let mut wrong = crate::convert::diagnostics::Diagnostics::new(&warm).unwrap();
-        verify_open(&s, 8, &content, &kv, &warm, &mut wrong).await.unwrap();
+        verify_open_streamed(&s, &locks, &scratch, 8, PrefixedKeys::Undeclared, &warm, &mut wrong).await.unwrap();
         assert!(wrong.is_empty());
         drop(wrong);
         drop(warm);
@@ -377,7 +393,7 @@ fn measure_verification(scale: u64) {
         }
         let watch = ProcessWatch::arm(&budget.governor());
         let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
-        verify_open(&s, 8, &content, &kv, &budget, &mut wrong).await.unwrap();
+        verify_open_streamed(&s, &locks, &scratch, 8, PrefixedKeys::Undeclared, &budget, &mut wrong).await.unwrap();
         let seen = watch.finish();
         if traced {
             crate::counting_allocator::deficit_trace::print();
@@ -396,7 +412,7 @@ fn measure_verification(scale: u64) {
             }
             let watch = ProcessWatch::arm(&budget.governor());
             let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
-            let r = verify_open(&s, 8, &content, &kv, &budget, &mut wrong).await;
+            let r = verify_open_streamed(&s, &locks, &scratch, 8, PrefixedKeys::Undeclared, &budget, &mut wrong).await;
             drop(wrong);
             let seen = watch.finish();
             if traced {
@@ -411,10 +427,10 @@ fn measure_verification(scale: u64) {
             let error = holding - process_live_bytes();
             cut.push((seen.deficit, process_live_bytes() - before, error));
         }
-        // A destination unlike its source on every record: each KV record
-        // reads back different. Every finding counted, the first kept, all
-        // within the credit, the heap not growing with the findings.
-        let altered: BTreeMap<Vec<u8>, Vec<u8>> = kv.iter().map(|(k, v)| (k.clone(), v.iter().map(|b| !b).collect())).collect();
+        // A destination unlike its source on every record: each record not
+        // a row's payload reads back different. Every finding counted, the
+        // first kept, all within the credit, the heap not growing with the
+        // findings.
         let mismatch = {
             let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
             let before = process_live_bytes();
@@ -425,7 +441,7 @@ fn measure_verification(scale: u64) {
             }
             let watch = ProcessWatch::arm(&budget.governor());
             let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
-            verify_open(&s, 8, &content, &altered, &budget, &mut wrong).await.unwrap();
+            verify_open_streamed(&s, &locks_altered, &scratch, 8, PrefixedKeys::Undeclared, &budget, &mut wrong).await.unwrap();
             let (total, kept) = (wrong.total(), wrong.examples().len());
             drop(wrong);
             let seen = watch.finish();
@@ -434,7 +450,6 @@ fn measure_verification(scale: u64) {
             }
             (seen.deficit, process_peak_bytes() - before, total, kept)
         };
-        drop(altered);
         let before = process_live_bytes();
         process_reset_peak();
         let whole = s.contents().await.unwrap();
@@ -459,8 +474,9 @@ fn measure_verification(scale: u64) {
             mismatch.1,
             mismatch.2,
             mismatch.3,
-            kv.len()
+            scaled_records(scale)
         );
+        drop(kv);
     });
 }
 
@@ -545,7 +561,7 @@ async fn payload_on_shard_0(root: &std::path::Path) -> (std::path::PathBuf, Sour
     let budget = crate::convert::budget::test_budget();
     let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
     let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    write(&locks, &dest, 8, &budget, PrefixedKeys::Undeclared).await.unwrap();
     (to, content, kv)
 }
 
@@ -558,17 +574,18 @@ async fn a_windows_credit_outlives_a_caller_that_gave_up() {
     use crate::failpoint::{fired_gate_at, wait_reached};
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     let root = tempfile::TempDir::new().unwrap();
-    let (to, content, kv) = payload_on_shard_0(root.path()).await;
+    let (to, _content, _kv) = payload_on_shard_0(root.path()).await;
+    let locks = lock_source(&root.path().join("src")).unwrap();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let (s, open) = open_destination(&to, 8, true, &budget).await.unwrap();
     let before = budget.reserved();
     let key = to.join("shard-0").display().to_string();
     let gate = Gate::arm(WindowBuilt, key.clone());
     let caller = tokio::spawn({
-        let (s, budget, content, kv) = (s.clone(), budget.clone(), std::sync::Arc::new(content), std::sync::Arc::new(kv));
+        let (s, budget, scratch) = (s.clone(), budget.clone(), root.path().to_path_buf());
         async move {
             let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
-            verify_open(&s, 8, &content, &kv, &budget, &mut wrong).await
+            verify_open_streamed(&s, &locks, &scratch, 8, PrefixedKeys::Undeclared, &budget, &mut wrong).await
         }
     });
     wait_reached(WindowBuilt, &key).await;
@@ -672,8 +689,7 @@ fn measure_files(scale: u64) {
         let scratch = tempfile::TempDir::new().unwrap();
         let budget = crate::convert::budget::test_budget();
         let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
-        let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-        write(&locks, &dest, n, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+        write(&locks, &dest, n, &budget, PrefixedKeys::Undeclared).await.unwrap();
         let (name, ix) = content.indexes.iter().find(|(_, ix)| ix.generation != 0).expect("a current index");
         {
             let g = crate::memory::MemoryGovernor::unlimited_for_tests();
@@ -687,7 +703,7 @@ fn measure_files(scale: u64) {
         // A first read outside the measure: whatever a first use sets up.
         let warm = crate::convert::budget::Budget::new(1 << 30).unwrap();
         let mut wrong = crate::convert::diagnostics::Diagnostics::new(&warm).unwrap();
-        verify_files(&dest, &content, &warm, &mut wrong).unwrap();
+        files_alone(&locks, &dest, &warm, &mut wrong).unwrap();
         drop((wrong, warm));
         let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
         let before = process_live_bytes();
@@ -698,7 +714,7 @@ fn measure_files(scale: u64) {
         }
         let watch = ProcessWatch::arm(&budget.governor());
         let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
-        crate::convert::unrecorded(|| verify_files(&dest, &content, &budget, &mut wrong)).unwrap();
+        crate::convert::unrecorded(|| files_alone(&locks, &dest, &budget, &mut wrong)).unwrap();
         let total = wrong.total();
         drop(wrong);
         let seen = watch.finish();
@@ -743,7 +759,9 @@ fn the_files_replay_holds_its_credit_at_any_scale() {
     let (one, ten) = (measured_files(1), measured_files(10));
     for m in [&one, &ten] {
         assert_eq!(m["deficit"], 0, "the replay allocates past what it was admitted for: {m:?}");
-        assert!(m["total"] >= m["grown"], "the rows grown not all found: {m:?}");
+        // The rows grown read back as their index's count, not row by row:
+        // each row of the source is read back from the source's side.
+        assert!(m["total"] >= 1, "the rows grown not found: {m:?}");
         assert!(m["heap_after"] <= 64 << 10, "held after the read: {m:?}");
     }
     assert!(ten["heap_peak"] - one["heap_peak"] <= 64 << 10, "the replay's heap grows with the rows: {one:?} {ten:?}");
@@ -808,10 +826,7 @@ async fn a_verification_given_up_keeps_its_credit_with_what_it_opened() {
     let to = out.path().join("converted");
     let locks = lock_source(&src.path().join("data")).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
-    let scratch = tempfile::TempDir::new().unwrap();
-    let content = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap().unwrap();
-    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-    write(&locks, &dest, 8, &content, &kv, &crate::convert::budget::test_budget(), Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    write(&locks, &dest, 8, &crate::convert::budget::test_budget(), PrefixedKeys::Undeclared).await.unwrap();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let before = budget.reserved();
     // The charge opening the destination to verify it keeps.
@@ -827,7 +842,7 @@ async fn a_verification_given_up_keeps_its_credit_with_what_it_opened() {
     let gate = Gate::arm(WindowBuilt, key.clone());
     let caller = tokio::spawn({
         let budget = budget.clone();
-        async move { verify(&dest, 8, &content, &kv, &budget).await.map(drop) }
+        async move { verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &budget).await.map(drop) }
     });
     wait_reached(WindowBuilt, &key).await;
     caller.abort();
@@ -858,11 +873,8 @@ async fn an_unreadable_record_never_hides_the_keys_after_it() {
     let to = out.path().join("converted");
     let locks = lock_source(&src.path().join("data")).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
-    let scratch = tempfile::TempDir::new().unwrap();
     let budget = crate::convert::budget::test_budget();
-    let content = read_source(&locks, &budget, scratch.path()).await.unwrap().unwrap();
-    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-    write(&locks, &dest, 8, &content, &kv, &budget, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    write(&locks, &dest, 8, &budget, PrefixedKeys::Undeclared).await.unwrap();
     // A key the source does not hold, its first record dead behind its
     // second, both covered by the snapshot the destination reopens from.
     let s = ShardSet::open_for_conversion(&to, 8, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
@@ -871,7 +883,7 @@ async fn an_unreadable_record_never_hides_the_keys_after_it() {
     s.write_snapshot_and_payload_indexes().await;
     s.shutdown().await.unwrap();
     drop(s);
-    assert!(!verify(&dest, 8, &content, &kv, &budget).await.unwrap().is_empty(), "the extra key, readable, is a finding");
+    assert!(!verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &budget).await.unwrap().is_empty(), "the extra key, readable, is a finding");
     // Its dead record made unreadable.
     let dead = b"zz-extrafirst-record";
     let mut hit = None;
@@ -886,40 +898,9 @@ async fn an_unreadable_record_never_hides_the_keys_after_it() {
     }
     let (path, at) = hit.expect("the dead record on shard-0");
     std::os::unix::fs::FileExt::write_all_at(&std::fs::OpenOptions::new().write(true).open(&path).unwrap(), b"X", at as u64).unwrap();
-    match verify(&dest, 8, &content, &kv, &budget).await {
+    match verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &budget).await {
         Err(_) => {}
         Ok(wrong) => panic!("a verdict past an unreadable record, {} findings", if wrong.is_empty() { "no" } else { "some" }),
-    }
-}
-
-/// The counts a verification holds to its end, built as it builds them for
-/// every name on one shard, hold no more than `counts_bytes` at any
-/// allocation: across node boundaries, long names and many indexes.
-#[test]
-fn the_counts_hold_no_more_than_their_credit() {
-    for (names, len) in [(1usize, 4usize), (5, 4), (6, 4), (11, 40), (64, 4), (300, 200), (2000, 12)] {
-        let index = SourceIndex { dim: 8, kind: None, rows: BTreeMap::new(), generation: 0, versions: BTreeMap::new(), tombstones: BTreeMap::new(), declared: BTreeMap::new() };
-        let content = SourceContent { indexes: (0..names).map(|i| (format!("{i:0len$}"), index.clone())).collect(), ..SourceContent::default() };
-        let kv = BTreeMap::new();
-        let n = 8;
-        let g = crate::memory::MemoryGovernor::unlimited_for_tests();
-        let credit = g.try_reserve(counts_bytes(&content, n) as u64).unwrap();
-        let mut held = None;
-        let excess = crate::counting_allocator::excess_over(&g, || {
-            let rows_on = rows_by_shard(&content, n);
-            let keys_on = keys_by_shard(&content, &kv, n);
-            // One at a time, as records arrive: nodes split half full, not
-            // packed as a bulk build would.
-            let (mut declared, mut generations, mut rows) = (BTreeMap::<&str, usize>::new(), BTreeMap::<String, u128>::new(), BTreeMap::<String, usize>::new());
-            for k in content.indexes.keys() {
-                *declared.entry(k.as_str()).or_insert(0) += 1;
-                generations.insert(k.clone(), 1);
-                *rows.entry(k.clone()).or_insert(0) += 1;
-            }
-            held = Some((rows_on, keys_on, declared, generations, rows));
-        });
-        drop((held, credit));
-        assert_eq!(excess, 0, "{names} names of {len} bytes: {excess} bytes past {}", counts_bytes(&content, n));
     }
 }
 

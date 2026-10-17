@@ -134,6 +134,8 @@ pub(crate) use vector::tests::write_legacy_registry_named;
 pub use vector::{ProbeCost, SearchExplain};
 mod vindex;
 mod worker;
+mod writable;
+pub(crate) use writable::WritableRoot;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1563,23 +1565,38 @@ pub(crate) fn shard_for_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>, n_s
 /// native binary protocol does not - this is the choke point both protocols
 /// cross, so it must hold on its own. Permits `:` for the `{tenant}::{name}`
 /// scope prefix the RESP3 layer prepends; rejects anything that could traverse.
+/// The length is the scoped name's: every file a name becomes must fit
+/// [`MAX_VINDEX_NAME`].
 pub(crate) fn validate_vindex_name(name: &str) -> Result<(), ShardError> {
-    let ok = !name.is_empty()
-        && name.len() <= 255
+    if vindex_name_held(name) {
+        Ok(())
+    } else {
+        Err(ShardError::Storage(format!("vindex name: 1-{MAX_VINDEX_NAME}{VINDEX_NAME_RULE}")))
+    }
+}
+
+/// [`validate_vindex_name`]'s rule, without allocating its error.
+pub(crate) fn vindex_name_held(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_VINDEX_NAME
         && name != "."
         && name != ".."
         && !name.contains("..")
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
-    if ok {
-        Ok(())
-    } else {
-        Err(ShardError::Storage(
-            "vindex name: 1-255 chars, [A-Za-z0-9._:-] only, no '..'".to_owned(),
-        ))
-    }
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
+
+/// What [`vindex_name_held`] admits after `1-{MAX_VINDEX_NAME}`, as its
+/// refusals say it.
+pub(crate) const VINDEX_NAME_RULE: &str = " bytes with its tenant scope, [A-Za-z0-9._:-] only, no '..'";
+
+/// The longest scoped vindex name. The longest file a name becomes is the
+/// router's temporary sidecar, `router-<name>.bin.tmp` (15 bytes around the
+/// name), and a file name is at most 255 bytes. Every other one is shorter:
+/// `vindex-<name>` (7), `router-<name>.bin` (11); the files inside an index's
+/// directory have fixed names.
+pub(crate) const MAX_VINDEX_NAME: usize = 255 - "router-.bin.tmp".len();
 
 /// The separator that carries the tenant scope inside a vindex map key: a key
 /// is either a bare name (tenant 0) or `<32 hex>::<name>`. Written by
@@ -2428,6 +2445,12 @@ enum ShardReq {
         name: String,
         id: u64,
     },
+    /// A row of a store opened for conversion read back for its
+    /// verification, live or not ([`conversion::RowRead`]).
+    RowRead {
+        name: String,
+        id: u64,
+    },
     /// Uniform sample of up to `count` live f32 vectors from `name` on this
     /// shard (router training input).
     SampleVectors {
@@ -2934,6 +2957,8 @@ enum ShardResp {
     Graph(Vec<(u64, u32)>, Vec<(u64, u64)>),
     /// VGET result: the stored f32 vector, or `None` if absent.
     Vector(Option<Vec<f32>>),
+    /// The answer to `RowRead`: `None` when the shard declares no such index.
+    RowRead(Option<Box<conversion::RowRead>>),
     /// The answer to `VindexIdentity`.
     VindexIdentity(IdentityAnswer),
     /// The answer to `Census`: `(structure, length, capacity)`, then the
@@ -5879,7 +5904,9 @@ impl ShardSet {
                 }
             }
             for (_, name) in crate::catalog_intent::pending(base_dir)? {
-                crate::catalog_intent::clear(base_dir, &name)?;
+                set.writable()
+                    .map_err(std::io::Error::other)?
+                    .clear_intent(&name)?;
             }
         }
         Ok(set)
@@ -8730,6 +8757,46 @@ mod tests {
         assert!(validate_vindex_name(&"a".repeat(256)).is_err());
     }
 
+    /// The limit is the scoped name's, so a tenant's prefix counts.
+    #[test]
+    fn the_name_limit_counts_the_tenant_scope() {
+        let scope = format!("{}::", "ab".repeat(16));
+        for (name, ok) in [
+            ("n".repeat(MAX_VINDEX_NAME), true),
+            ("n".repeat(MAX_VINDEX_NAME + 1), false),
+            (format!("{scope}{}", "n".repeat(MAX_VINDEX_NAME - scope.len())), true),
+            (format!("{scope}{}", "n".repeat(MAX_VINDEX_NAME - scope.len() + 1)), false),
+        ] {
+            assert_eq!(validate_vindex_name(&name).is_ok(), ok, "{} bytes", name.len());
+        }
+    }
+
+    /// Every file a name becomes fits a file name: a name of the limit is
+    /// created, resharded (the router's temporary file is the longest) and
+    /// reopened on a real file system; one byte more is refused before
+    /// anything of it exists.
+    #[tokio::test]
+    async fn a_name_of_the_limit_lives_on_disk_and_one_byte_more_is_refused_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let name = "n".repeat(MAX_VINDEX_NAME);
+        shards.vindex_create(&name, 4, 0, 1).await.unwrap();
+        for id in 0..64u64 {
+            shards.vset(&name, id, vec![id as f32, 1.0, 2.0, 3.0], 0, None, None).await.unwrap();
+        }
+        shards.reshard(&name, 0.5, 4, 0).await.expect("reshard");
+        assert!(crate::router::router_path(dir.path(), &name).exists());
+        let long = "n".repeat(MAX_VINDEX_NAME + 1);
+        assert!(shards.vindex_create(&long, 4, 0, 1).await.is_err(), "{} bytes created", long.len());
+        shards.shutdown().await.unwrap();
+        for shard in 0..2 {
+            assert!(!dir.path().join(format!("shard-{shard}/vindex-{long}")).exists(), "shard {shard}");
+        }
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        assert!(shards.router(&name).is_some(), "the router reopens");
+        shards.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn vsearch_pool_rejects_work_when_its_queue_is_full() {
         let pool = VsearchPool::new(1).unwrap();
@@ -11407,17 +11474,17 @@ mod tests {
         }
 
         #[test]
-        fn sixteen_maximum_length_names_survive_a_round_trip() {
+        fn seventeen_maximum_length_names_survive_a_round_trip() {
             // The exact shape that broke: the reader used the 4 KiB SIDECAR bound
             // on a file that grows with the number of indexes, while the writer had
-            // no bound at all. `validate_vindex_name` allows 255 bytes, so
-            // 8 + 16 x (2 + 255 + 4 + 1) = 4,200 - the sixteenth index wrote
-            // successfully and the next open refused to read the catalogue back.
+            // no bound at all. At the name cap, 8 + 17 x (2 + 240 + 4 + 1) =
+            // 4,207 - an index past 4 KiB writes, and the next open has to read
+            // the catalogue back.
             let dir = TempDir::new().unwrap();
-            let names: Vec<String> = (0..16)
-                .map(|i| format!("{i:02}{}", "n".repeat(253)))
+            let names: Vec<String> = (0..17)
+                .map(|i| format!("{i:02}{}", "n".repeat(MAX_VINDEX_NAME - 2)))
                 .collect();
-            assert!(names.iter().all(|n| n.len() == 255));
+            assert!(names.iter().all(|n| n.len() == MAX_VINDEX_NAME));
             let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
                 .iter()
                 .map(|n| (n.as_str(), 1024usize, 2u8, IndexGeneration::LEGACY))
@@ -11430,8 +11497,8 @@ mod tests {
             assert!(size > 4096, "the case only bites over 4 KiB, got {size}");
 
             let back = read_registry(dir.path()).unwrap();
-            assert_eq!(back.len(), 16);
-            assert_eq!(back[15].name, names[15]);
+            assert_eq!(back.len(), 17);
+            assert_eq!(back[16].name, names[16]);
         }
 
         #[test]
@@ -11460,7 +11527,7 @@ mod tests {
             // The two bounds are one number, checked here rather than trusted.
             let dir = TempDir::new().unwrap();
             let names: Vec<String> = (0..MAX_VINDEXES_PER_SHARD)
-                .map(|i| format!("{i:04}{}", "x".repeat(251)))
+                .map(|i| format!("{i:04}{}", "x".repeat(MAX_VINDEX_NAME - 4)))
                 .collect();
             let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
                 .iter()

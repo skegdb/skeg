@@ -302,3 +302,165 @@ fn two_shards_converted_together_stay_under_one_budget() {
     assert_eq!(m.outcome, "verified", "{m:?}");
     assert!(m.heap_peak <= m.cap, "the run held {} B at once under a budget of {} B", m.heap_peak, m.cap);
 }
+
+/// Rows of the scale fixture at one times; the run is measured at this and
+/// ten times as many.
+const SCALE_ROWS: u64 = 2_000;
+/// Records besides the rows, the same at every scale.
+const SCALE_RECORDS: u64 = 1_000;
+const SCALE_CHILD: &str = "SKEG_TEST_CONVERSION_ROWS";
+/// The phases a streamed run traces, each once: the judge compares these at
+/// both scales and nothing else. A slice that removes a phase removes it here.
+const SCALE_PHASES: [&str; 11] = [
+    "lock",
+    "digest-first",
+    "convert",
+    "read-source",
+    "write",
+    "write-kv",
+    "write-indexes",
+    "write-vectors-streamed",
+    "verify",
+    "digest-second",
+    "publish",
+];
+/// Written to stderr by the child before the measured run: the phases
+/// before it are the first run's.
+const SCALE_MEASURED: &str = "conversion-scale-measured-run";
+
+/// One measure of the scale fixture: the run's line, and each phase's.
+#[derive(Debug)]
+struct Scaled {
+    run: std::collections::BTreeMap<String, i64>,
+    /// Phase name -> (heap_peak, heap_start).
+    phases: std::collections::BTreeMap<String, (i64, i64)>,
+}
+
+/// In the child: eight shards, one index of width 8, a 64-byte payload on
+/// every other row and the same records at every scale; only the rows
+/// change. The whole run, streamed, with the small sorts, to its drain;
+/// then the published destination alone, opened read-only as a store serves
+/// it: what holding it costs at this
+/// scale, apart from the conversion's temporaries.
+fn measure_scale(rows: u64) {
+    use crate::counting_allocator::{process_live_bytes, process_peak_bytes, process_reset_peak};
+    const N: usize = 8;
+    super::classify::SMALL_SORTS.store(true, std::sync::atomic::Ordering::Release);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let build = |root: &Path, rows: u64| {
+        one_index(root, N, rows, 8);
+        let mut by_shard: Vec<Vec<(Vec<u8>, Vec<u8>)>> = vec![Vec::new(); N];
+        for id in (0..rows).step_by(2) {
+            by_shard[crate::shard::shard_for(&id.to_le_bytes(), N)].push((test_store::payload_key("docs", id), vec![id as u8; 64]));
+        }
+        for i in 0..SCALE_RECORDS {
+            let k = format!("record-{i:08}").into_bytes();
+            by_shard[crate::shard::shard_for(&k, N)].push((k, vec![i as u8; 32]));
+        }
+        for (s, records) in by_shard.iter().enumerate() {
+            rt.block_on(test_store::put(root, s, records));
+        }
+    };
+    // A first run outside the measure: whatever a first use sets up for the
+    // life of the process.
+    {
+        let (src, out) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+        build(src.path(), 64);
+        let report = super::run_with(src.path(), &out.path().join("converted"), PrefixedKeys::Undeclared, 1 << 32);
+        assert!(matches!(report.outcome, super::Outcome::Verified(_)), "the first run: {:?}", report.stopped);
+    }
+    let src = tempfile::TempDir::new().unwrap();
+    build(src.path(), rows);
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("converted");
+    eprintln!("{SCALE_MEASURED}");
+    let before = process_live_bytes();
+    process_reset_peak();
+    let report = super::run_with(src.path(), &to, PrefixedKeys::Undeclared, 1 << 32);
+    let heap_peak = process_peak_bytes() - before;
+    let verified = matches!(report.outcome, super::Outcome::Verified(_));
+    drop(report);
+    let heap_after = process_live_bytes() - before;
+    // Declared with no auth and no quotas, as an operator activates it.
+    let none = crate::conversion_marker::Security { auth: crate::conversion_marker::Declared::None, quotas: crate::conversion_marker::Declared::None };
+    super::declare(&to, &none).unwrap();
+    let before = process_live_bytes();
+    process_reset_peak();
+    let s = crate::shard::ShardSet::open_mode(&to, N, true, skeg_vector::QuantKind::Int8).unwrap();
+    let dest_held = process_live_bytes() - before;
+    rt.block_on(s.shutdown()).unwrap();
+    drop(s);
+    let dest_peak = process_peak_bytes() - before;
+    println!("CONVERSION-SCALE rows={rows} verified={verified} heap_peak={heap_peak} heap_after={heap_after} dest_held={dest_held} dest_peak={dest_peak}");
+}
+
+fn scaled(rows: u64) -> Scaled {
+    let (succeeded, stdout, stderr) =
+        run_child("only_the_destination_grows_with_the_rows", &[(SCALE_CHILD, rows.to_string()), ("SKEG_CONVERT_TRACE", "1".to_owned())]);
+    assert!(succeeded, "{rows} rows: the child failed\n{stdout}\n{stderr}");
+    let fields = |l: &str| -> std::collections::BTreeMap<String, String> {
+        l.split(' ').filter_map(|f| f.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+    };
+    let lines: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("CONVERSION-SCALE ").map(|(_, m)| m)).collect();
+    assert_eq!(lines.len(), 1, "{rows} rows: {stdout}");
+    let run = fields(lines[0]).into_iter().filter(|(k, _)| k != "verified").map(|(k, v)| (k, v.parse().unwrap())).collect();
+    assert!(lines[0].contains(" verified=true "), "{rows} rows: {}", lines[0]);
+    let mut phases = std::collections::BTreeMap::new();
+    let measured = stderr.split_once(SCALE_MEASURED).unwrap_or_else(|| panic!("{rows} rows: no measured run\n{stderr}")).1;
+    for l in measured.lines().filter_map(|l| l.strip_prefix("convert-phase ")) {
+        let f = fields(l);
+        let at = (f["heap_peak"].parse().unwrap(), f["heap_start"].parse().unwrap());
+        assert!(phases.insert(f["name"].clone(), at).is_none(), "{rows} rows: phase {} twice", f["name"]);
+    }
+    let m = Scaled { run, phases };
+    eprintln!("CONVERSION-SCALE {rows} {m:?}");
+    m
+}
+
+/// F6-0, the scale judge: the same store at one and ten times the rows,
+/// nothing else changed. What the destination holds may grow with them; the
+/// run past it may not - no phase's own peak, no heap carried from one phase
+/// into the next, nothing after the drain. The destination's share is
+/// measured apart, by reopening it alone. Small sorts: this is a diagnosis
+/// of copies held, not of the production sizes (R5).
+#[test]
+#[ignore = "F6-0 scale judge, red while the source is read whole: cargo test -p skeg-server --lib convert::memory_tests::only_the_destination_grows_with_the_rows -- --exact --include-ignored --nocapture --test-threads=1"]
+fn only_the_destination_grows_with_the_rows() {
+    if let Ok(rows) = std::env::var(SCALE_CHILD) {
+        measure_scale(rows.parse().unwrap());
+        return;
+    }
+    const SLACK: i64 = 64 << 10;
+    let (one, ten) = (scaled(SCALE_ROWS), scaled(10 * SCALE_ROWS));
+    let grew = |k: &str| ten.run[k] - one.run[k];
+    let dest_peak = grew("dest_peak");
+    let mut wrong = Vec::new();
+    for m in [&one, &ten] {
+        if m.run["heap_after"] > SLACK {
+            wrong.push(format!("held after the drain: {:?}", m.run));
+        }
+    }
+    let expected: std::collections::BTreeSet<&str> = SCALE_PHASES.into_iter().collect();
+    for m in [&one, &ten] {
+        let traced: std::collections::BTreeSet<&str> = m.phases.keys().map(String::as_str).collect();
+        assert_eq!(traced, expected, "the phases traced at {} rows are not the expected ones", m.run["rows"]);
+    }
+    let start = |m: &Scaled| m.phases["convert"].1;
+    for name in SCALE_PHASES {
+        let ((peak, at), (peak10, at10)) = (&one.phases[name], &ten.phases[name]);
+        // Carried: what was live as the phase began, past the conversion's
+        // start. The destination is opened inside a phase (write, verify),
+        // never held from one into the next: nothing of it is carried.
+        let carried = (at10 - start(&ten)) - (at - start(&one));
+        if carried > SLACK {
+            wrong.push(format!("{name}: {carried} B more carried into it at ten times"));
+        }
+        if peak10 - peak > dest_peak + SLACK {
+            wrong.push(format!("{name}: its own peak {} B higher at ten times (destination {dest_peak})", peak10 - peak));
+        }
+    }
+    if grew("heap_peak") > dest_peak + SLACK {
+        wrong.push(format!("the run's peak {} B higher at ten times (destination {dest_peak})", grew("heap_peak")));
+    }
+    assert!(wrong.is_empty(), "{}\none {one:?}\nten {ten:?}", wrong.join("\n"));
+}

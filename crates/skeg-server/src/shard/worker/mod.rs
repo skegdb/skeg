@@ -810,6 +810,7 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::Answered { .. }
         | ShardReq::CountTenantKeys(_)
         | ShardReq::Vget { .. }
+        | ShardReq::RowRead { .. }
         | ShardReq::SampleVectors { .. }
         | ShardReq::CollectMoves { .. }
         | ShardReq::LiveIds { .. }
@@ -957,6 +958,7 @@ async fn process(
             .await
         }
         ShardReq::Vget { name, id } => crate::shard::worker::vector::on_vget(cx, name, id).await,
+        ShardReq::RowRead { name, id } => crate::shard::conversion::on_row_read(cx, name, id).await,
         ShardReq::SampleVectors { name, count } => {
             crate::shard::worker::vector::on_sample_vectors(cx, name, count).await
         }

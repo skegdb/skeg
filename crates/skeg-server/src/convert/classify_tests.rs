@@ -132,7 +132,7 @@ async fn undecided(root: &Path) -> Vec<String> {
     let out = tempfile::TempDir::new().unwrap();
     let locks = lock_source(root).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
-    match convert(&locks, &dest, PrefixedKeys::Tenant, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap() {
+    match convert(&locks, &dest, PrefixedKeys::Tenant, &crate::convert::budget::test_budget()).await.unwrap() {
         Converted::Incomplete(why) => why.examples,
         other => panic!("not left undecided: {other:?}"),
     }
@@ -224,7 +224,7 @@ async fn mixed_undecided(data: &Path) -> Vec<String> {
     let out = tempfile::TempDir::new().unwrap();
     let locks = lock_source(data).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
-    match convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap() {
+    match convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap() {
         Converted::Incomplete(why) => why.examples,
         other => panic!("not left undecided: {other:?}"),
     }
@@ -426,7 +426,7 @@ async fn a_current_row_off_its_shard_naming_a_blob_is_undecided() {
         let out = tempfile::TempDir::new().unwrap();
         let locks = lock_source(&data).unwrap();
         let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
-        let outcome = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap();
+        let outcome = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap();
         let Converted::Incomplete(why) = outcome else { panic!("blob {blob}: not left undecided: {outcome:?}") };
         assert!(names(&why.examples, &[&format!("row {id} of fresh is on shard-2, where no read of it goes")]), "blob {blob}: {why:?}");
         drop(locks);

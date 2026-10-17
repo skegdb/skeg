@@ -889,7 +889,7 @@ fn a_create_s_ledgers_are_copied_within_their_promise() {
     };
     let catalogue = parking_lot::RwLock::new(IdentityCatalogue::new());
     let mut provenance = super::provenance::Provenance::load(dir);
-    let name = |i: usize| format!("{i:03}-{}", "n".repeat(200 + i % 40));
+    let name = |i: usize| format!("{i:03}-{}", "n".repeat(200 + i % (crate::shard::MAX_VINDEX_NAME - 203)));
     let made = 64;
     for i in 0..made {
         std::fs::create_dir(dir.join(format!("vindex-{}", name(i)))).unwrap();

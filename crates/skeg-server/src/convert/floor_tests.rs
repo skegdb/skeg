@@ -170,7 +170,7 @@ async fn a_conversion_without_a_declaration_asks_no_floor() {
     let locks = lock_source(src.path()).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     let budget = Budget::new(1 << 30).unwrap();
-    match convert(&locks, &dest, PrefixedKeys::Undeclared, &budget, Writer::Streaming).await.unwrap() {
+    match convert(&locks, &dest, PrefixedKeys::Undeclared, &budget).await.unwrap() {
         Converted::Incomplete(why) => assert!(why.examples.iter().any(|w| w.contains("--declare-prefixed-keys")), "{why:?}"),
         other => panic!("{other:?}"),
     }
@@ -676,7 +676,7 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
         let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("WRITE-WATCH ")).collect();
-        assert_eq!(lines.len(), 2 * 2 * 2, "{stdout}");
+        assert_eq!(lines.len(), 2 * 2, "{stdout}");
         for l in &lines {
             println!("{l}");
         }
@@ -689,10 +689,10 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
     use crate::counting_allocator::{ProcessWatch, process_peak_bytes, process_reset_peak};
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     for (source, rows) in [("legacy", 2_000u64), ("legacy", 20_000), ("routed", 2_000), ("routed", 20_000)] {
-        for writer in [Writer::Materialised, Writer::Streaming] {
-            // `SKEG_WRITE_CASE=legacy:2000:Streaming` runs that case alone, for an attribution.
+        {
+            // `SKEG_WRITE_CASE=legacy:2000` runs that case alone, for an attribution.
             if let Some(only) = std::env::var_os("SKEG_WRITE_CASE")
-                && only.to_string_lossy() != format!("{source}:{rows}:{writer:?}")
+                && only.to_string_lossy() != format!("{source}:{rows}")
             {
                 continue;
             }
@@ -707,8 +707,7 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
             let budget = Budget::new(1 << 32).unwrap();
             let governor = budget.governor();
             let out = tempfile::TempDir::new().unwrap();
-            let (content, counts) = rt.block_on(read_counted(&locks, &budget, out.path(), PrefixedKeys::Undeclared)).unwrap().unwrap();
-            let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
+            let counts = rt.block_on(counted_verdict(&locks, &budget, out.path(), PrefixedKeys::Undeclared)).unwrap().unwrap();
             let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
             // What the run charges before it writes, as `convert` does.
             let floor = budget.charge_size("the engine's floor", counts.floor().and_then(|(f, t)| floor_bytes(&f, t))).unwrap();
@@ -723,7 +722,7 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
                     }
                     let watch = ProcessWatch::arm(&governor);
                     process_reset_peak();
-                    let written = write(&locks, &dest, n, &content, &kv, &budget, writer, PrefixedKeys::Undeclared).await;
+                    let written = write(&locks, &dest, n, &budget, PrefixedKeys::Undeclared).await;
                     let ok = written.is_ok();
                     drop(written);
                     let heap = process_peak_bytes();
@@ -735,9 +734,9 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
             if std::env::var_os("SKEG_DEFICIT_TRACE").is_some() {
                 crate::counting_allocator::deficit_trace::print();
             }
-            drop((floor, inboxes, kv, content, counts));
+            drop((floor, inboxes, counts));
             println!(
-                "WRITE-WATCH source={source} rows={rows} writer={writer:?} ok={ok} deficit={} heap={heap} credit_peak={credit} reserved={}",
+                "WRITE-WATCH source={source} rows={rows} ok={ok} deficit={} heap={heap} credit_peak={credit} reserved={}",
                 seen.deficit,
                 budget.reserved()
             );
@@ -827,7 +826,7 @@ fn a_conversion_runs_within_the_threads_it_declares() {
         println!("{stdout}");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("THREADS source=")).collect();
-        assert_eq!(lines.len(), 4, "{stdout}");
+        assert_eq!(lines.len(), 2, "{stdout}");
         for l in lines {
             assert!(l.contains(" within=true "), "a conversion ran over its declared threads: {l}");
         }
@@ -835,7 +834,7 @@ fn a_conversion_runs_within_the_threads_it_declares() {
     }
     let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    for (source, writer) in [("legacy", Writer::Materialised), ("legacy", Writer::Streaming), ("routed", Writer::Materialised), ("routed", Writer::Streaming)] {
+    for source in ["legacy", "routed"] {
         let src = tempfile::TempDir::new().unwrap();
         if source == "legacy" {
             rt.block_on(legacy_mixed(src.path(), 2_000));
@@ -861,13 +860,13 @@ fn a_conversion_runs_within_the_threads_it_declares() {
                 (peak, names)
             })
         };
-        let report = crate::convert::run_with_writer(src.path(), &out.path().join("converted"), PrefixedKeys::Undeclared, 1 << 34, writer);
+        let report = crate::convert::run_with(src.path(), &out.path().join("converted"), PrefixedKeys::Undeclared, 1 << 34);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let (peak, names) = sampler.join().unwrap();
         let after = process_threads().unwrap();
         // The sampler is one of the threads it counts.
         let within = peak - before <= declared + 1 && report.stopped.0 == crate::convert::Phase::Publish;
-        println!("THREADS source={source} writer={writer:?} before={before} peak={peak} after={after} declared={declared} within={within} outcome={:?}", report.stopped.0);
+        println!("THREADS source={source} before={before} peak={peak} after={after} declared={declared} within={within} outcome={:?}", report.stopped.0);
         println!("THREADS-AT-PEAK {names:?}");
         println!("THREADS-AFTER {:?}", thread_names());
     }

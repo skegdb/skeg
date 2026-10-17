@@ -47,19 +47,24 @@ fn u(v: &Value) -> u64 {
 /// The case's store under `root`: one shard, the index `ix` of dim 1 at
 /// the case's generation.
 pub(crate) fn write_case(root: &Path, case: &Value) {
+    write_case_named(root, NAME, case);
+}
+
+/// [`write_case`] for the index `name`.
+pub(crate) fn write_case_named(root: &Path, name: &str, case: &Value) {
     let shard = root.join("shard-0");
     std::fs::create_dir_all(&shard).unwrap();
     std::fs::write(shard.join(skeg_platform::LOCK_FILE), b"").unwrap();
     let generation = u128::from(u(&case["generation"]));
     let mut reg = b"SVI3".to_vec();
     reg.extend_from_slice(&1u32.to_le_bytes());
-    reg.extend_from_slice(&(NAME.len() as u16).to_le_bytes());
-    reg.extend_from_slice(NAME.as_bytes());
+    reg.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    reg.extend_from_slice(name.as_bytes());
     reg.extend_from_slice(&1u32.to_le_bytes());
     reg.push(1);
     reg.extend_from_slice(&generation.to_le_bytes());
     std::fs::write(shard.join("vindexes.registry"), reg).unwrap();
-    let index = shard.join(format!("vindex-{NAME}"));
+    let index = shard.join(format!("vindex-{name}"));
     std::fs::create_dir_all(&index).unwrap();
     std::fs::write(index.join("CURRENT"), b"1\n").unwrap();
     let rows = |layer: &Value| -> Vec<(u64, u64, u32)> {

@@ -102,24 +102,28 @@ async fn a_parked_read_on_one_shard_blocks_admission_on_another() {
                 .await
         }
     });
-    // Shard 0's read is parked, holding the whole byte budget. `read_within`
-    // gates AFTER admission succeeds, so shard 1's gate firing would mean its
-    // admission went through independently - which is only possible if the
-    // two shards do not share one budget.
-    wait_search_reached(SearchFailpoint::PayloadReadHolds, &zero_key).await;
+    // Whichever shard is admitted first parks holding the whole byte
+    // budget; which one is a race. `read_within` gates AFTER admission
+    // succeeds, so the other's gate firing would mean its admission went
+    // through independently - only possible if the two shards do not share
+    // one budget.
+    let (first, second) = tokio::select! {
+        () = wait_search_reached(SearchFailpoint::PayloadReadHolds, &zero_key) => (&zero_key, &one_key),
+        () = wait_search_reached(SearchFailpoint::PayloadReadHolds, &one_key) => (&one_key, &zero_key),
+    };
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !fired_search_gate_at(SearchFailpoint::PayloadReadHolds, &one_key),
-        "shard 1 was admitted to read while shard 0 held the whole budget: \
-         the budget is not actually shared across shards"
+        !fired_search_gate_at(SearchFailpoint::PayloadReadHolds, second),
+        "row {second} was admitted to read while row {first}'s read held the whole \
+         budget: the budget is not actually shared across shards"
     );
 
-    release_search_gate_at(SearchFailpoint::PayloadReadHolds, &zero_key);
-    // Now that shard 0's read has released its bytes, shard 1's admission
-    // can proceed and its gate is reached in turn.
-    wait_search_reached(SearchFailpoint::PayloadReadHolds, &one_key).await;
-    release_search_gate_at(SearchFailpoint::PayloadReadHolds, &one_key);
+    release_search_gate_at(SearchFailpoint::PayloadReadHolds, first);
+    // Now that the first read has released its bytes, the other shard's
+    // admission can proceed and its gate is reached in turn.
+    wait_search_reached(SearchFailpoint::PayloadReadHolds, second).await;
+    release_search_gate_at(SearchFailpoint::PayloadReadHolds, second);
 
     let hits = tokio::time::timeout(BOUND, searching)
         .await

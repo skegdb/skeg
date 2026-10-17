@@ -15,7 +15,7 @@
 //! Phases nest: an inner phase's peak is its own window; the outer reports
 //! the most held across all of it. Under `cargo test` a line also carries
 //! `heap_peak=`: how far the process heap grew past what was live at phase
-//! start, in the same nested windows.
+//! start, in the same nested windows, and `heap_start=`: what was live then.
 
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -137,7 +137,7 @@ impl Drop for Phase<'_> {
         {
             use crate::counting_allocator::{process_peak_bytes, process_raise_peak};
             let peak = process_peak_bytes();
-            line.push_str(&format!(" heap_peak={}", peak - self.heap.0));
+            line.push_str(&format!(" heap_peak={} heap_start={}", peak - self.heap.0, self.heap.0));
             process_raise_peak(self.heap.1.max(peak));
         }
         // After the phase's peak is read: printing the sites allocates, which

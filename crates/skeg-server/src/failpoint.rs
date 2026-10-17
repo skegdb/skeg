@@ -98,6 +98,10 @@ pub enum WriteFailpoint {
     /// The same, the shard no longer answering: an enumeration cut short,
     /// not a cancelled future.
     VerifyEnumerationInterrupted,
+    /// A read of the source failing: the `k`-th vector read of an index's
+    /// files on a shard, keyed `<index>@shard-<s>:vector:<k>`, or the `k`-th
+    /// value read of a shard's records, keyed `shard-<s>:value:<k>`.
+    SourceReadError,
 }
 
 impl WriteFailpoint {
@@ -126,6 +130,7 @@ impl WriteFailpoint {
             WriteFailpoint::VerifyEnumerationError => 1 << 17,
             WriteFailpoint::VerifyEnumerationRefused => 1 << 18,
             WriteFailpoint::VerifyEnumerationInterrupted => 1 << 19,
+            WriteFailpoint::SourceReadError => 1 << 20,
         }
     }
 }

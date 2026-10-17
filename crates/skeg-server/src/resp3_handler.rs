@@ -81,9 +81,6 @@ fn public_vindex_name(tenant: TenantId, scoped: &str) -> String {
 /// could pass `"<victim-tenant-hex>::idx"` and have `scoped_vindex_name` return
 /// it verbatim, reaching another tenant's index (read/write/drop). Every vector
 /// op scopes through this helper so none can forget the check.
-/// Longest accepted index name. Generous, but bounds the on-disk `vindex-<name>`
-/// path and the registry key.
-const MAX_VINDEX_NAME_LEN: usize = 255;
 
 /// Delay applied before returning a failed-auth error, to throttle online
 /// password guessing on the HELLO/AUTH path (which bypasses the QoS gate).
@@ -167,7 +164,7 @@ fn scope_vindex_or_reject(tenant: TenantId, raw_name: &str) -> Result<String, Fr
     // only a safe filename charset; reject empties, over-long, and any path
     // separator, parent ref, or control byte.
     let ok = !raw_name.is_empty()
-        && raw_name.len() <= MAX_VINDEX_NAME_LEN
+        && raw_name.len() <= crate::shard::MAX_VINDEX_NAME
         && raw_name != "."
         && raw_name != ".."
         && !raw_name.contains("..")
@@ -176,10 +173,16 @@ fn scope_vindex_or_reject(tenant: TenantId, raw_name: &str) -> Result<String, Fr
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
     if !ok {
         return Err(Frame::Error(
-            "ERR VINDEX name: 1-255 chars, [A-Za-z0-9._-] only, no '..'".into(),
+            format!("ERR VINDEX name: 1-{} bytes, [A-Za-z0-9._-] only, no '..'", crate::shard::MAX_VINDEX_NAME),
         ));
     }
-    Ok(scoped_vindex_name(tenant, raw_name))
+    // The limit is the scoped name's: a tenant's prefix takes from it.
+    let scoped = scoped_vindex_name(tenant, raw_name);
+    if scoped.len() > crate::shard::MAX_VINDEX_NAME {
+        let most = crate::shard::MAX_VINDEX_NAME - (scoped.len() - raw_name.len());
+        return Err(Frame::Error(format!("ERR VINDEX name: at most {most} bytes for an authenticated tenant")));
+    }
+    Ok(scoped)
 }
 
 /// A key in its stored form: `owner(16) ‖ key`, the owner the connection's
@@ -1364,6 +1367,11 @@ async fn dispatch_command(
                         }
                     }
                 }
+            } else if args.auth.is_some() {
+                // No backend verifies credentials: an AUTH accepted here would
+                // mean nothing was checked. Refused before the HELLO applies,
+                // so the session is as it was.
+                return Frame::Error("ERR HELLO AUTH is not available on a server started without --tenant-auth".into());
             }
             state.apply_hello_with(
                 &args,
@@ -1456,6 +1464,11 @@ async fn dispatch_command(
         Command::SkegSubjectErase { args } => skeg_subject_erase(&args, shards, *tenant).await,
         Command::SkegTenantErase { args } => {
             skeg_tenant_erase(&args, shards, *tenant, tenant_backend).await
+        }
+        // Serve mode: refused before the backend is called, whatever backend
+        // is mounted - a custom one included, whose effects nobody here sees.
+        Command::SkegTenantDelete { .. } | Command::SkegQuotaSet { .. } | Command::SkegQosSet { .. } if shards.is_read_only() => {
+            serve_refuses_credentials()
         }
         Command::SkegTenantDelete { args } => {
             skeg_tenant_delete(&args, shards, *tenant, tenant_backend).await
@@ -2583,6 +2596,11 @@ fn admin_target<'a>(
         .resolve_tenant(name)
         .map(|target| (backend, target))
         .ok_or_else(|| Frame::Error("ERR unknown tenant".into()))
+}
+
+/// A credentials or quota mutation in serve mode.
+fn serve_refuses_credentials() -> Frame {
+    Frame::Error("ERR server is in serve mode (read-only): credentials and quotas are not changed".to_owned())
 }
 
 /// `SKEG.QUOTA.SET tenant max_vectors max_disk_bytes`. Admin only: sets a
@@ -4778,6 +4796,22 @@ mod tests {
 
     use super::*;
     use tempfile::TempDir;
+
+    /// The name limit is the scoped name's: an anonymous client has all of
+    /// it, a tenant's client what its prefix leaves.
+    #[test]
+    fn a_vindex_name_is_limited_with_its_tenant_scope() {
+        let max = crate::shard::MAX_VINDEX_NAME;
+        let tenant = tid_from_name("t");
+        let prefix = scoped_vindex_name(tenant, "").len();
+        assert!(scope_vindex_or_reject(TenantId::ZERO, &"n".repeat(max)).is_ok());
+        assert!(scope_vindex_or_reject(TenantId::ZERO, &"n".repeat(max + 1)).is_err());
+        assert_eq!(scope_vindex_or_reject(tenant, &"n".repeat(max - prefix)).unwrap().len(), max);
+        let Err(Frame::Error(e)) = scope_vindex_or_reject(tenant, &"n".repeat(max - prefix + 1)) else {
+            panic!("a scoped name past the limit was accepted")
+        };
+        assert!(e.contains(&format!("at most {}", max - prefix)), "{e}");
+    }
 
     #[test]
     fn anon_cannot_forge_tenant_scope_via_double_colon() {
@@ -9312,5 +9346,221 @@ mod tests {
         assert!(matches!(kv_get(&args(&["a"]), &shards, TenantId::ZERO, None).await, Frame::Bulk(ref v) if &v[..] == b"1"));
         assert!(matches!(kv_get(&args(&["b"]), &shards, TenantId::ZERO, None).await, Frame::Bulk(ref v) if &v[..] == b"2"));
         shards.shutdown().await.unwrap();
+    }
+}
+
+/// HELLO AUTH on the real dispatcher: a refusal changes none of the five
+/// fields of the session.
+#[cfg(test)]
+mod command_auth_tests {
+    use super::*;
+    use skeg_resp3::{HelloArgs, ProtoVersion};
+
+    struct Backend {
+        strict: bool,
+    }
+    fn owner() -> TenantId {
+        TenantId::from_bytes([1; 16])
+    }
+    impl TenantBackend for Backend {
+        fn verify_login(&self, user: &str, password: &[u8]) -> Option<TenantId> {
+            (user == "u" && password == b"valid-password").then(owner)
+        }
+        fn has_tenant(&self, id: TenantId) -> bool {
+            id == owner()
+        }
+        fn anonymous_policy(&self) -> AnonymousPolicy {
+            if self.strict {
+                AnonymousPolicy::Strict
+            } else {
+                AnonymousPolicy::Lenient
+            }
+        }
+    }
+
+    fn hello(version: u8, user: &str, password: &str) -> Command {
+        Command::Hello(HelloArgs {
+            protover: Some(version),
+            auth: Some((user.into(), password.into())),
+            setname: Some("replacement-name".into()),
+        })
+    }
+
+    #[tokio::test]
+    async fn missing_backend_refuses_auth_before_changing_protocol_or_client_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let shards =
+            ShardSet::open_mode_with_workers(dir.path(), 1, false, QuantKind::Int8, 1).unwrap();
+        let mut failures: Vec<String> = Vec::new();
+        for original in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
+            let requested = if original == ProtoVersion::Resp2 {
+                3
+            } else {
+                2
+            };
+            let mut state = ConnectionState::new(42);
+            state.version = original;
+            state.name = Some("original-name".into());
+            let mut tenant = TenantId::ZERO;
+            let mut authenticated = false;
+            let reply = dispatch_command(
+                hello(requested, "u", "unique-rejected-secret"),
+                &mut state,
+                &mut tenant,
+                &mut authenticated,
+                &shards,
+                None,
+                None,
+                None,
+            )
+            .await;
+            // Collect both directions before failing. No peer IP here: the
+            // test targets dispatch/state, not the process-global throttle.
+            if !matches!(&reply, Frame::Error(message) if message.contains("without --tenant-auth"))
+            {
+                failures.push(format!(
+                    "{original:?}: AUTH without backend was not refused"
+                ));
+            }
+            if state.version != original {
+                failures.push(format!("{original:?}: protocol changed"));
+            }
+            if state.name.as_deref() != Some("original-name") {
+                failures.push(format!("{original:?}: client name changed"));
+            }
+            if state.id != 42 || !tenant.is_zero() || authenticated {
+                failures.push(format!("{original:?}: session identity changed"));
+            }
+            if format!("{reply:?}").contains("unique-rejected-secret") {
+                failures.push("password exposed".into());
+            }
+        }
+        shards.shutdown().await.unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    #[tokio::test]
+    async fn rejected_reauthentication_preserves_every_session_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let shards =
+            ShardSet::open_mode_with_workers(dir.path(), 1, false, QuantKind::Int8, 1).unwrap();
+        let mut failures: Vec<String> = Vec::new();
+        for strict in [false, true] {
+            let backend: Arc<dyn TenantBackend> = Arc::new(Backend { strict });
+            for original in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
+                let version = if original == ProtoVersion::Resp2 {
+                    2
+                } else {
+                    3
+                };
+                let requested = if version == 2 { 3 } else { 2 };
+                let mut state = ConnectionState::new(42);
+                let mut tenant = TenantId::ZERO;
+                let mut authenticated = false;
+                let login = dispatch_command(
+                    hello(version, "u", "valid-password"),
+                    &mut state,
+                    &mut tenant,
+                    &mut authenticated,
+                    &shards,
+                    Some(&backend),
+                    None,
+                    None,
+                )
+                .await;
+                assert!(matches!(login, Frame::Map(_)), "positive login failed");
+                assert_eq!(tenant, owner());
+                assert!(authenticated);
+                state.name = Some("original-name".into());
+                let reply = dispatch_command(
+                    hello(requested, "other-user", "unique-rejected-secret"),
+                    &mut state,
+                    &mut tenant,
+                    &mut authenticated,
+                    &shards,
+                    Some(&backend),
+                    None,
+                    None,
+                )
+                .await;
+                if !matches!(&reply, Frame::Error(message) if message.starts_with("WRONGPASS")) {
+                    failures.push("failed credentials were admitted".into());
+                }
+                if tenant != owner() || !authenticated {
+                    failures.push("failed reauth changed identity".into());
+                }
+                if state.version != original {
+                    failures.push("failed reauth changed protocol".into());
+                }
+                if state.name.as_deref() != Some("original-name") || state.id != 42 {
+                    failures.push("failed reauth changed connection metadata".into());
+                }
+                if format!("{reply:?}").contains("unique-rejected-secret") {
+                    failures.push("password exposed".into());
+                }
+            }
+        }
+        shards.shutdown().await.unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+    #[tokio::test]
+    async fn rejected_initial_login_preserves_protocol_name_and_anonymous_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let shards =
+            ShardSet::open_mode_with_workers(dir.path(), 1, false, QuantKind::Int8, 1).unwrap();
+        let mut failures: Vec<String> = Vec::new();
+        for strict in [false, true] {
+            let backend: Arc<dyn TenantBackend> = Arc::new(Backend { strict });
+            let attempts: &[bool] = if strict { &[true, false] } else { &[true] };
+            for with_auth in attempts {
+                for original in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
+                    let requested = if original == ProtoVersion::Resp2 {
+                        3
+                    } else {
+                        2
+                    };
+                    let mut state = ConnectionState::new(42);
+                    state.version = original;
+                    state.name = Some("original-name".into());
+                    let mut tenant = TenantId::ZERO;
+                    let mut authenticated = false;
+                    let cmd = if *with_auth {
+                        hello(requested, "u", "unique-rejected-secret")
+                    } else {
+                        Command::Hello(HelloArgs {
+                            protover: Some(requested),
+                            auth: None,
+                            setname: Some("replacement-name".into()),
+                        })
+                    };
+                    let reply = dispatch_command(
+                        cmd,
+                        &mut state,
+                        &mut tenant,
+                        &mut authenticated,
+                        &shards,
+                        Some(&backend),
+                        None,
+                        None,
+                    )
+                    .await;
+                    let expected = if *with_auth { "WRONGPASS" } else { "NOAUTH" };
+                    if !matches!(&reply, Frame::Error(message) if message.starts_with(expected)) {
+                        failures.push("initial login was not refused as required".into());
+                    }
+                    if !tenant.is_zero() || authenticated {
+                        failures.push("failed initial login changed identity".into());
+                    }
+                    if state.version != original {
+                        failures.push("failed initial login changed protocol".into());
+                    }
+                    if state.name.as_deref() != Some("original-name") || state.id != 42 {
+                        failures.push("failed initial login changed metadata".into());
+                    }
+                }
+            }
+        }
+        shards.shutdown().await.unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("; "));
     }
 }

@@ -886,11 +886,11 @@ fn read_ingress_held(addr: std::net::SocketAddr) -> u64 {
 /// from a request an order of magnitude smaller.
 ///
 /// The long name is what makes the test about the REPLY. Each item's error is
-/// "vindex '<255 chars>' not found", capped at 256 bytes, so the answer is
+/// "vindex '<240 bytes>' not found", capped at 256 bytes, so the answer is
 /// about 1 MiB while the request stays around 100 KiB - and the request is
 /// already charged today.
 fn vmset_of_failing_items(items: usize) -> Vec<u8> {
-    let name = "n".repeat(255); // MAX_VINDEX_NAME_LEN
+    let name = "n".repeat(240); // the longest vindex name
     let mut out = Vec::new();
     out.extend_from_slice(format!("*{}\r\n", 2 + items * 3).as_bytes());
     let bulk = |arg: &[u8], out: &mut Vec<u8>| {

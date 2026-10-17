@@ -140,19 +140,9 @@ pub fn run(from: &Path, to: &Path) -> Report {
 }
 
 /// [`run`] with the operator's declaration of the long keys' owner (see
-/// [`copy::PrefixedKeys`]) and a memory budget in bytes. Vector rows are
-/// streamed when `SKEG_CONVERT_WRITER` is `stream`.
+/// [`copy::PrefixedKeys`]) and a memory budget in bytes.
 #[must_use]
 pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_budget: u64) -> Report {
-    let writer = match std::env::var("SKEG_CONVERT_WRITER").as_deref() {
-        Ok("stream") => copy::Writer::Streaming,
-        _ => copy::Writer::Materialised,
-    };
-    run_with_writer(from, to, prefixed, memory_budget, writer)
-}
-
-/// [`run_with`] with the vector writer named.
-pub fn run_with_writer(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_budget: u64, writer: copy::Writer) -> Report {
     let stop = |phase, why: String| Report {
         stopped: (phase, why),
         outcome: Outcome::Failed,
@@ -270,7 +260,7 @@ pub fn run_with_writer(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, mem
                     .max_blocking_threads(super::budget::CONVERT_BLOCKING)
                     .enable_all()
                     .build()
-                    .and_then(|rt| rt.block_on(copy::convert(&locks, &destination, prefixed, &budget, writer)))
+                    .and_then(|rt| rt.block_on(copy::convert(&locks, &destination, prefixed, &budget)))
             })
             .join()
             .unwrap_or_else(|_| Err(std::io::Error::other("the conversion's thread panicked")))

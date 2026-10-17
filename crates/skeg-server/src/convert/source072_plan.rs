@@ -581,11 +581,20 @@ pub(crate) struct VectorFiles<'a> {
     plan: &'a IndexPlan,
     /// Most recently used last.
     open: Vec<(Source, SourceFile<'a>)>,
+    /// Vectors read so far: where a test makes a read fail.
+    #[cfg(any(test, feature = "failpoints"))]
+    reads: usize,
 }
 
 impl<'a> VectorFiles<'a> {
     pub(crate) fn new(locks: &'a SourceLocks, plan: &'a IndexPlan) -> Self {
-        Self { locks, plan, open: Vec::with_capacity(OPEN_FILES) }
+        Self {
+            locks,
+            plan,
+            open: Vec::with_capacity(OPEN_FILES),
+            #[cfg(any(test, feature = "failpoints"))]
+            reads: 0,
+        }
     }
 
     #[cfg(test)]
@@ -631,6 +640,12 @@ impl<'a> VectorFiles<'a> {
                 io::ErrorKind::InvalidInput,
                 format!("a buffer of {} bytes for a row of {row_bytes}", out.len()),
             ));
+        }
+        #[cfg(any(test, feature = "failpoints"))]
+        {
+            let key = format!("{}@shard-{}:vector:{}", self.plan.name, self.plan.shard, self.reads);
+            self.reads += 1;
+            crate::fp_at!(crate::failpoint::WriteFailpoint::SourceReadError, &key, Err(io::Error::other("failpoint: a source read failed")));
         }
         match at {
             Location::Segment { run, row } => {

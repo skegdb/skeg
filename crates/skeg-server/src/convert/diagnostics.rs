@@ -40,6 +40,9 @@ pub(crate) enum Undecided {
     /// The indexes' files: damage, read no further.
     IndexDamage,
     RouterDamage,
+    /// A name this build cannot use as a path: decided before any file of
+    /// the source is read by it.
+    IndexNameNotHeld,
     IndexWithoutTenant,
     IndexOfTwoDims,
     IndexOfTwoKinds,
@@ -70,9 +73,10 @@ pub(crate) enum Undecided {
 }
 
 impl Undecided {
-    pub(crate) const ALL: [Undecided; 28] = [
+    pub(crate) const ALL: [Undecided; 29] = [
         Self::IndexDamage,
         Self::RouterDamage,
+        Self::IndexNameNotHeld,
         Self::IndexWithoutTenant,
         Self::IndexOfTwoDims,
         Self::IndexOfTwoKinds,
@@ -106,6 +110,7 @@ impl Undecided {
         match self {
             Self::IndexDamage => "damage in the indexes",
             Self::RouterDamage => "a router that does not read",
+            Self::IndexNameNotHeld => "an index name this build cannot hold",
             Self::IndexWithoutTenant => "an index naming no tenant",
             Self::IndexOfTwoDims => "an index of two dims",
             Self::IndexOfTwoKinds => "an index of two kinds",
@@ -302,6 +307,7 @@ impl Report {
         &self.lines
     }
 
+    #[cfg(test)]
     pub(crate) fn examples(&self) -> &[String] {
         &self.lines[..self.shown]
     }

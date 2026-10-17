@@ -64,6 +64,9 @@ pub(crate) fn open_bytes(bound: &OpenBound) -> Option<(u64, u64)> {
 pub(crate) struct SourceKv {
     vlog: VLog,
     _index: Charge,
+    /// The shard, and its values read so far: where a test makes a read fail.
+    #[cfg(any(test, feature = "failpoints"))]
+    at: (usize, std::sync::atomic::AtomicUsize),
 }
 
 impl SourceKv {
@@ -103,7 +106,12 @@ impl SourceKv {
         let vlog = VLog::open_read_only_beneath(dir, &path, lock).await.map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
         vlog.set_cache_budget(1);
         charge.resize(index).map_err(StreamError::Refused)?;
-        Ok(Self { vlog, _index: charge })
+        Ok(Self {
+            vlog,
+            _index: charge,
+            #[cfg(any(test, feature = "failpoints"))]
+            at: (shard, std::sync::atomic::AtomicUsize::new(0)),
+        })
     }
 
     /// Visit every key the shard holds, borrowed from its index: no list of
@@ -123,6 +131,12 @@ impl SourceKv {
     /// # Errors
     /// Budget refusal, I/O, or a damaged record.
     pub(crate) fn value(&self, key: &[u8], budget: &Budget) -> Result<Option<(Bytes, Charge)>, StreamError> {
+        #[cfg(any(test, feature = "failpoints"))]
+        {
+            let k = self.at.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let key = format!("shard-{}:value:{k}", self.at.0);
+            crate::fp_at!(crate::failpoint::WriteFailpoint::SourceReadError, &key, Err(StreamError::Io(io::Error::other("failpoint: a source read failed"))));
+        }
         let Some(size) = self.vlog.record_size(key) else { return Ok(None) };
         let mut charge = budget.charge("a source value in flight", u64::from(size) * 2).map_err(StreamError::Refused)?;
         // On the caller's thread: a blocking-pool task is freed after it

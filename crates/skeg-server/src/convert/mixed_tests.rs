@@ -20,7 +20,7 @@ async fn convert_variant(root: &Path, variant: &str) -> Converted {
     let out = tempfile::TempDir::new().unwrap();
     let locks = lock_source(&root.join(variant).join("data")).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
-    convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap()
+    convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]

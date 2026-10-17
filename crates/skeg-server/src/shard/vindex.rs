@@ -159,6 +159,7 @@ impl ShardSet {
         l_search: Option<u32>,
         given: Option<IndexGeneration>,
     ) -> Result<(), ShardError> {
+        let writable = self.writable()?;
         validate_vindex_name(name)?;
         if l_search.is_some() && backend == 0 {
             return Err(ShardError::Storage(
@@ -251,7 +252,7 @@ impl ShardSet {
                 "vindex '{name}' has an unfinished catalogue operation; reopen                  the store to resolve it"
             )));
         }
-        crate::catalog_intent::record(&root, crate::catalog_intent::Op::Create, &name)
+        writable.record_intent(crate::catalog_intent::Op::Create, &name)
             .map_err(intent)?;
 
         // ONE generation for the whole fan-out. Every shard records the same
@@ -278,7 +279,7 @@ impl ShardSet {
                 // stands, the operation is not acknowledged, and the next open
                 // will undo it. Failing to clear therefore has to be reported
                 // as a failure - which the next open then makes true.
-                crate::catalog_intent::clear(&root, &name).map_err(intent)?;
+                writable.clear_intent(&name).map_err(intent)?;
                 Ok(())
             }
             Err(e) => {
@@ -301,7 +302,7 @@ impl ShardSet {
                 match undone {
                     // Fully undone, so the record has nothing left to describe.
                     Ok(()) => {
-                        crate::catalog_intent::clear(&root, &name).map_err(intent)?;
+                        writable.clear_intent(&name).map_err(intent)?;
                     }
                     // Left dirty. The record stays and the next open finishes
                     // it; the caller still hears the original failure, which is
@@ -323,10 +324,10 @@ impl ShardSet {
     ///
     /// Returns an error if the index does not exist or a shard is unavailable.
     pub async fn vindex_drop(&self, name: &str, tenant: u128) -> Result<(), ShardError> {
+        let writable = self.writable()?;
         validate_vindex_name(name)?;
         let name = name.to_owned();
         let _catalog = self.inner.catalog.lock().await;
-        let root = self.inner.root.clone();
         let intent = |e: std::io::Error| ShardError::Storage(format!("catalogue intent: {e}"));
 
         // How many LOGICAL rows this index holds, read before anything is
@@ -370,7 +371,7 @@ impl ShardSet {
         };
         // A drop cannot be undone - by the time one shard refuses, the others
         // have already deleted their data - so it is recorded to be FINISHED.
-        crate::catalog_intent::record(&root, crate::catalog_intent::Op::Drop, &name)
+        writable.record_intent(crate::catalog_intent::Op::Drop, &name)
             .map_err(intent)?;
         let outcome = self
             .broadcast_drop(&name, || ShardReq::VindexDrop {
@@ -394,12 +395,12 @@ impl ShardSet {
                 if let Some(rows) = logical {
                     self.inner.quota.sub(tenant, rows);
                 }
-                crate::catalog_intent::clear(&root, &name).map_err(intent)?;
+                writable.clear_intent(&name).map_err(intent)?;
             }
             // No shard had it: nothing was dropped, nothing is left to clear,
             // and the client is told the index does not exist, as it is.
             Err(e @ ShardError::NotFound { .. }) => {
-                crate::catalog_intent::clear(&root, &name).map_err(intent)?;
+                writable.clear_intent(&name).map_err(intent)?;
                 return Err(e);
             }
             Err(e) => {
@@ -427,6 +428,9 @@ impl ShardSet {
     /// shard. Best effort per shard: failures are logged, not returned, since
     /// the result is only ever an optimisation for the next open.
     pub async fn write_snapshot_and_payload_indexes(&self) {
+        if self.is_read_only() {
+            return;
+        }
         let _ = self
             .broadcast("", || ShardReq::SnapshotAndPayloadIndexes)
             .await;
@@ -485,6 +489,7 @@ impl ShardSet {
     ///
     /// Returns an error if the index is missing or a shard is unavailable.
     pub async fn vindex_consolidate(&self, name: &str) -> Result<(), ShardError> {
+        self.writable()?;
         validate_vindex_name(name)?;
         let name = name.to_owned();
         self.broadcast(&name, || ShardReq::VindexConsolidate { name: name.clone() })

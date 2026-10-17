@@ -25,9 +25,9 @@ const VINDEX_REGISTRY_V3_MAGIC: [u8; 4] = *b"SVI3";
 pub(crate) const MAX_VINDEXES_PER_SHARD: usize = 1024;
 
 /// The widest a single registry record can be: a 2-byte name length, a name
-/// at the 255-byte cap `validate_vindex_name` enforces, a 4-byte dim, a
-/// 1-byte tier and a 16-byte generation.
-const MAX_REGISTRY_RECORD: usize = 2 + 255 + 4 + 1 + 16;
+/// at the cap `validate_vindex_name` enforces, a 4-byte dim, a 1-byte tier
+/// and a 16-byte generation.
+const MAX_REGISTRY_RECORD: usize = 2 + super::MAX_VINDEX_NAME + 4 + 1 + 16;
 
 /// What the registry may weigh: magic, count, and every record at its widest.
 ///

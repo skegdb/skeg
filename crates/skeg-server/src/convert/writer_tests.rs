@@ -1,11 +1,11 @@
-//! The streamed vector writer against the materialised one, on every store
-//! the conversion is qualified on; its refusals; the files and memory it
+//! The streamed conversion against the whole read, on every store the
+//! conversion is qualified on; the writer's refusals; the files and memory it
 //! holds.
 
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::convert::copy::{PrefixedKeys, Writer};
+use crate::convert::copy::PrefixedKeys;
 use crate::convert::run::Outcome;
 
 fn unpack(tgz: &str) -> tempfile::TempDir {
@@ -16,10 +16,18 @@ fn unpack(tgz: &str) -> tempfile::TempDir {
     d
 }
 
-fn run(src: &Path, prefixed: PrefixedKeys, writer: Writer) -> crate::convert::run::Report {
+fn run(src: &Path, prefixed: PrefixedKeys) -> crate::convert::run::Report {
     let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
     let out = tempfile::TempDir::new().unwrap();
-    crate::convert::run::run_with_writer(src, &out.path().join("converted"), prefixed, 1 << 30, writer)
+    crate::convert::run::run_with(src, &out.path().join("converted"), prefixed, 1 << 30)
+}
+
+/// What the whole read of `src` says is carried, or why it is undecided.
+fn whole(src: &Path, prefixed: PrefixedKeys) -> Result<crate::convert::Carried, crate::convert::NotDecided> {
+    let locks = crate::convert::lock_source(src).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(crate::convert::copy::carried_by_whole_read(&locks, &crate::convert::budget::test_budget(), scratch.path(), prefixed)).unwrap()
 }
 
 /// A store with a known history without its one undecidable record, as the
@@ -43,12 +51,12 @@ fn decided(store: &str) -> (tempfile::TempDir, PathBuf) {
     (d, data)
 }
 
-/// Every qualified store, streamed: the outcome the materialised writer
-/// reaches, and for every VERIFIED one the same carried - VERIFIED being the
-/// destination read back equal to the source read whole, row by row,
-/// payload by payload.
+/// Every qualified store, streamed: the outcome the whole read reaches, and
+/// for every VERIFIED one what it says is carried - VERIFIED being the
+/// destination read back equal to the source, row by row, payload by
+/// payload.
 #[test]
-fn every_qualified_store_streamed_is_verified_and_carries_what_the_whole_write_does() {
+fn every_qualified_store_streamed_is_verified_and_carries_what_the_whole_read_does() {
     let mut stores: Vec<(String, tempfile::TempDir, PathBuf, PrefixedKeys)> = Vec::new();
     let d = unpack("store-0.7.2.tgz");
     let data = d.path().join("data");
@@ -67,14 +75,14 @@ fn every_qualified_store_streamed_is_verified_and_carries_what_the_whole_write_d
     }
     let mut verified = 0;
     for (what, _keep, data, prefixed) in &stores {
-        let whole = run(data, *prefixed, Writer::Materialised);
-        let streamed = run(data, *prefixed, Writer::Streaming);
+        let whole = whole(data, *prefixed);
+        let streamed = run(data, *prefixed);
         // A store the whole read leaves undecided is undecided streamed too,
         // for the same reasons: the writer never runs on it.
-        match (&whole.outcome, &streamed.outcome) {
-            (Outcome::Verified(a), Outcome::Verified(b)) => assert_eq!(a, b, "{what}: carried"),
-            (Outcome::Incomplete(a), Outcome::Incomplete(b)) => assert_eq!(a, b, "{what}: undecided"),
-            (a, b) => panic!("{what}: materialised {a:?} ({:?}), streamed {b:?} ({:?})", whole.stopped, streamed.stopped),
+        match (&whole, &streamed.outcome) {
+            (Ok(a), Outcome::Verified(b)) => assert_eq!(a, b, "{what}: carried"),
+            (Err(a), Outcome::Incomplete(b)) => assert_eq!(a, b, "{what}: undecided"),
+            (a, b) => panic!("{what}: the whole read {a:?}, streamed {b:?} ({:?})", streamed.stopped),
         }
         verified += usize::from(matches!(streamed.outcome, Outcome::Verified(_)));
     }
@@ -563,9 +571,6 @@ fn a_source_shard_changed_after_its_locks_are_taken_is_refused_never_followed_or
 /// run's budget is back to nothing once the destination is closed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
-    // Its failpoint is keyed by an index name every conversion of this store
-    // writes: the other conversions wait for it.
-    let _one_destination = crate::convert::DESTINATIONS.lock().await;
     let d = unpack("store-0.7.2.tgz");
     let data = d.path().join("data");
     let locks = crate::convert::lock_source(&data).unwrap();
@@ -627,20 +632,23 @@ async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
 
     // The other side: the destination fails a write while rows wait in the
     // channel and others are in flight - the consumer stops, and what it and
-    // the channel held is dropped, not handed over.
+    // the channel held is dropped, not handed over. Failpoints are the
+    // process's: the index has a name no other test writes.
+    let name = "writer-stopped-part-way".to_owned();
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = (0..8u64).map(|s| (0..64u64).map(|i| (s * 64 + i, vec![i as f32, 1.0, 0.5, 0.25])).collect()).collect();
+    crate::convert::test_store::write(src.path(), 8, &[crate::convert::test_store::Index { name: &name, dim: 4, shards }]);
+    crate::convert::test_store::ensure_logs(src.path(), 8).await;
+    let locks = crate::convert::lock_source(src.path()).unwrap();
+    let plan = super::super::source072::plan::plan_vectors(&locks, &Budget::new(64 << 20).unwrap()).unwrap();
     let out = tempfile::TempDir::new().unwrap();
     let dest = out.path().join("converted");
     std::fs::create_dir(&dest).unwrap();
     std::fs::write(dest.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let s = ShardSet::open_for_conversion(&dest, locks.shards().len(), false, budget.governor()).unwrap();
-    let mut created = std::collections::BTreeSet::new();
-    for ix in &plan.indexes {
-        if created.insert(ix.name.clone()) {
-            s.vindex_create_scoped(&ix.name, ix.dim, ix.kind.unwrap_or(4), 1).await.unwrap();
-        }
-    }
-    let name = plan.indexes[0].name.clone();
+    let ix = &plan.indexes[0];
+    s.vindex_create_scoped(&ix.name, ix.dim, ix.kind.unwrap_or(4), 1).await.unwrap();
     // Disarmed when dropped, a failing assertion included.
     struct Armed(String);
     impl Drop for Armed {

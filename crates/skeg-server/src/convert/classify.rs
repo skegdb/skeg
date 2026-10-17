@@ -373,12 +373,17 @@ pub(crate) async fn classify(
 /// carried payload blobs on the row's shard) and each index's rows. Names
 /// and tables stay charged while it lives. Says nothing of an undecided
 /// source.
+/// Leading bytes of an undeclared key a refusal shows.
+const UNDECLARED_SHOWN: usize = 32;
+
 pub(crate) struct FloorCounts {
     pub(crate) tables: Vec<super::budget::KeyTable>,
     /// Every index's rows, by name.
     pub(crate) rows: Vec<(String, u64)>,
     /// Rows per index, sorted by name: `row` binary-searches it.
     pub(crate) undeclared: u64,
+    /// The first undeclared key's leading bytes, and its length.
+    first_undeclared: ([u8; UNDECLARED_SHOWN], usize),
     overflowed: bool,
     prefixed: super::copy::PrefixedKeys,
     _charge: super::budget::Charge,
@@ -394,13 +399,20 @@ impl FloorCounts {
         let _charge = budget.charge_size("the floor's counts", bytes).map_err(refused)?;
         let mut rows = Vec::with_capacity(names.len());
         rows.extend(names.keys().map(|name| ((*name).to_owned(), 0)));
-        Ok(Self { tables: vec![super::budget::KeyTable::default(); n], rows, undeclared: 0, overflowed: false, prefixed, _charge })
+        Ok(Self { tables: vec![super::budget::KeyTable::default(); n], rows, undeclared: 0, first_undeclared: ([0; UNDECLARED_SHOWN], 0), overflowed: false, prefixed, _charge })
     }
 
     /// A record carried under the source key `parts` make: on the shard its
     /// destination key routes to, with that key's length, the key never made.
     pub(crate) fn record(&mut self, parts: &[&[u8]]) {
         let Some(gains) = super::copy::gains_owner(parts, self.prefixed) else {
+            if self.undeclared == 0 {
+                let (shown, len) = &mut self.first_undeclared;
+                for (to, b) in shown.iter_mut().zip(parts.iter().flat_map(|p| p.iter())) {
+                    *to = *b;
+                }
+                *len = parts.iter().map(|p| p.len()).sum();
+            }
             self.undeclared = self.undeclared.saturating_add(1);
             return;
         };
@@ -426,6 +438,23 @@ impl FloorCounts {
             let len = (16 + 3 + 16 + 8 + 8 + name.len()) as u64;
             self.add(shard_for(&id.to_le_bytes(), self.tables.len()), len);
         }
+    }
+
+    /// Why the conversion cannot go on without the operator's declaration:
+    /// keys whose owner only it can say.
+    pub(crate) fn undeclared(&self) -> Option<String> {
+        let (shown, len) = &self.first_undeclared;
+        let hex: String = shown[..(*len).min(UNDECLARED_SHOWN)].iter().map(|b| format!("{b:02x}")).collect();
+        (self.undeclared != 0).then(|| {
+            format!(
+                "{} key{} of sixteen bytes or more begin with a non-zero prefix (first: {hex}{}): the old layout does \
+                 not say whether each is an anonymous key or a tenant's; declare it with \
+                 --declare-prefixed-keys tenant|anonymous",
+                self.undeclared,
+                if self.undeclared == 1 { "" } else { "s" },
+                if *len > UNDECLARED_SHOWN { "..." } else { "" },
+            )
+        })
     }
 
     fn add(&mut self, shard: usize, len: u64) {

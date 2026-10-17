@@ -26,6 +26,7 @@ impl ShardSet {
     ///
     /// A present sidecar that cannot be removed.
     pub(super) async fn drop_router_state(&self, name: &str) -> Result<(), ShardError> {
+        self.writable()?;
         let _placement = self.placement_exclusive(name).await;
         self.drop_router_state_locked(name)
     }
@@ -35,6 +36,7 @@ impl ShardSet {
     /// `ShardSet` has not been handed to anybody yet and there is nothing to
     /// order against.
     pub(super) fn drop_router_state_locked(&self, name: &str) -> Result<(), ShardError> {
+        let writable = self.writable()?;
         self.inner.routers.write().remove(name);
         self.inner.owners.write().remove(name);
         // The authority itself goes too, so a recreated name starts from a
@@ -46,26 +48,7 @@ impl ShardSet {
         // in itself, but it is derived state describing data nobody has, which
         // is exactly what the owner map is dropped here for.
         self.inner.versions.write().remove(name);
-        let path = crate::router::router_path(&self.inner.root, name);
-        match std::fs::remove_file(&path) {
-            // An unlink is a change to the directory, the same as the rename
-            // that created the file, and it is durable under the same rule.
-            // Without this a crash can bring the sidecar back after a DROP
-            // that already committed: the index is gone from the registry and
-            // a file describing its partition is not, which is the state the
-            // whole commit-then-delete order exists to avoid.
-            Ok(()) => skeg_platform::sync_dir(&self.inner.root).map_err(|e| {
-                ShardError::Storage(format!(
-                    "router sidecar {} removed but the directory was not synced: {e}",
-                    path.display()
-                ))
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(ShardError::Storage(format!(
-                "router sidecar {} not removed: {e}",
-                path.display()
-            ))),
-        }
+        writable.remove_router_file(name)
     }
 
     /// Train (or re-train) the semantic router for `name`: sample every
@@ -83,6 +66,7 @@ impl ShardSet {
         lambda: f32,
         iters: usize,
     ) -> Result<u64, ShardError> {
+        let writable = self.writable()?;
         const SAMPLE_PER_SHARD: usize = 4096;
         let mut data: Vec<f32> = Vec::new();
         let mut dim: Option<u32> = None;
@@ -133,8 +117,8 @@ impl ShardSet {
             generation,
             centroids,
         };
-        router
-            .save(&crate::router::router_path(&self.inner.root, name))
+        writable
+            .save_router(name, &router)
             .map_err(|e| ShardError::Storage(format!("router save failed: {e}")))?;
         let arc = Arc::new(router);
         self.inner.routers.write().insert(name.to_owned(), arc);
@@ -159,6 +143,7 @@ impl ShardSet {
         iters: usize,
         tenant: u128,
     ) -> Result<u64, ShardError> {
+        self.writable()?;
         const BATCH: usize = 512;
         self.train_router(name, lambda, iters).await?;
         let router = self.router(name).expect("router just trained");
@@ -384,6 +369,7 @@ impl ShardSet {
         tenant: u128,
         disk_limit: Option<u64>,
     ) -> Result<u64, ShardError> {
+        self.writable()?;
         const BATCH: usize = 512;
         let Some(router) = self.router(name) else {
             return Err(ShardError::Storage(format!(

@@ -56,13 +56,13 @@ fn router() -> Vec<u8> {
 }
 
 async fn convert_at(root: &Path, out: &Path) -> Converted {
-    convert_with(root, out, Writer::Materialised, &crate::convert::budget::test_budget()).await.unwrap()
+    convert_with(root, out, &crate::convert::budget::test_budget()).await.unwrap()
 }
 
-async fn convert_with(root: &Path, out: &Path, writer: Writer, budget: &Budget) -> io::Result<Converted> {
+async fn convert_with(root: &Path, out: &Path, budget: &Budget) -> io::Result<Converted> {
     let locks = lock_source(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    convert(&locks, &dest, PrefixedKeys::Undeclared, budget, writer).await
+    convert(&locks, &dest, PrefixedKeys::Undeclared, budget).await
 }
 
 fn incomplete(c: Converted) -> crate::convert::NotDecided {
@@ -73,25 +73,22 @@ fn incomplete(c: Converted) -> crate::convert::NotDecided {
     }
 }
 
-/// Whichever the writer: the routed rows are streamed, joined across shards.
+/// The routed rows streamed, joined across shards.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_routed_index_is_carried_by_hash_one_row_per_id() {
-    for writer in [Writer::Materialised, Writer::Streaming] {
-        carried_by_hash(writer).await;
-    }
-}
-
-async fn carried_by_hash(writer: Writer) {
     let (src, out) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
     store(src.path(), routed_rows(), router(), &[]).await;
     let to = out.path().join("converted");
     let budget = Budget::new(crate::convert::budget::DEFAULT_BUDGET).unwrap();
-    let carried = match convert_with(src.path(), &to, writer, &budget).await.unwrap() {
+    let carried = match convert_with(src.path(), &to, &budget).await.unwrap() {
         Converted::Verified(c) => c,
         Converted::Incomplete(why) => panic!("{why:?}"),
         Converted::OutOfBudget(r) => panic!("{r}"),
     };
     assert_eq!(carried.rows, 4 + 1, "one row per id");
+    // r1, r3 (empty, not absent), r4 and h10: a routed row's payload once,
+    // whatever its copies.
+    assert_eq!(carried.payloads, 3 + 1, "one payload per row that has one");
     assert_eq!(carried.routed, vec![RoutedCarried { name: "r".into(), epoch: 7, copies_collapsed: 2, ids: 4 }]);
     let s = ShardSet::open_for_conversion(&to, N, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
     let mut payloads = BTreeMap::new();
@@ -126,7 +123,7 @@ async fn carried_by_hash(writer: Writer) {
     let text = report_text(&carried, &[0; 32]);
     assert!(text.contains("index r was routed") && text.contains("placed by hash"), "{text}");
     assert!(text.contains("recall and cost"), "{text}");
-    assert_eq!(budget.reserved(), 0, "{writer:?}: credit outlived the run");
+    assert_eq!(budget.reserved(), 0, "credit outlived the run");
 }
 
 /// A routed write failing once the destination holds a prefix - the KV
@@ -138,20 +135,20 @@ async fn a_routed_write_failing_after_a_prefix_leaves_the_destination_unpublishe
     // A name of its own: the failpoint is the process's.
     const NAME: &str = "failing-routed";
     let p: Option<&[u8]> = Some(b"p");
-    for writer in [Writer::Materialised, Writer::Streaming] {
+    {
         let (src, out) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
         three_copies(src.path(), NAME, None, 2, [p, p, p]).await;
         let to = out.path().join("converted");
         let budget = Budget::new(crate::convert::budget::DEFAULT_BUDGET).unwrap();
         arm_at(WriteFailpoint::VectorCommit, NAME);
-        let r = convert_with(src.path(), &to, writer, &budget).await;
+        let r = convert_with(src.path(), &to, &budget).await;
         let fired = crate::failpoint::fired_at(WriteFailpoint::VectorCommit, NAME);
         disarm_at(WriteFailpoint::VectorCommit, NAME);
-        assert!(fired, "{writer:?}: the routed write was never reached");
-        assert!(r.is_err(), "{writer:?}: {:?}", r.map(|_| ()));
-        assert!(to.join(crate::conversion_marker::CONVERTING).exists(), "{writer:?}");
-        assert!(!to.join(crate::conversion_marker::CONVERTED).exists(), "{writer:?}: published");
-        assert_eq!(budget.reserved(), 0, "{writer:?}: credit outlived the run");
+        assert!(fired, "the routed write was never reached");
+        assert!(r.is_err(), "{:?}", r.map(|_| ()));
+        assert!(to.join(crate::conversion_marker::CONVERTING).exists());
+        assert!(!to.join(crate::conversion_marker::CONVERTED).exists(), "published");
+        assert_eq!(budget.reserved(), 0, "credit outlived the run");
     }
 }
 
@@ -629,7 +626,7 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
         }
         // Every line, before any is judged: the run's numbers kept whatever fails.
         println!("{}\nDESTINATION-ALONE {alone:?}", lines.join("\n"));
-        assert_eq!(lines.len(), 2 * WRITE_RUNS.len(), "{stdout}\n{stderr}");
+        assert_eq!(lines.len(), WRITE_RUNS.len(), "{stdout}\n{stderr}");
         let (small, large) = (WRITE_RUNS[0].1 as i64, WRITE_RUNS[1].1 as i64);
         let grown = alone[&large] - alone[&small];
         assert!(grown > 0, "the destination alone did not grow: the bound proves nothing: {alone:?}");
@@ -639,25 +636,18 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
             assert_eq!(field(l, "deficit"), 0, "{l}");
             assert_eq!(field(l, "reserved"), 0, "{l}");
         }
-        // Both writers judged before either fails: the verdict names every one over.
-        let mut over = Vec::new();
-        for writer in ["Materialised", "Streaming"] {
-            let small: Vec<i64> = lines.iter().filter(|l| l.contains(&format!("writer={writer} ")) && l.contains("sorts=small ")).map(|l| field(l, "emit_heap")).collect();
-            assert_eq!(small.len(), 2, "{writer}: {lines:?}");
-            let excess = small[1] - small[0] - grown - WRITE_JITTER;
-            println!("ROUTED-WRITE-GROWTH writer={writer} grew={} bound={} excess={excess}", small[1] - small[0], grown + WRITE_JITTER);
-            if excess > 0 {
-                over.push(format!("{writer} by {excess}"));
-            }
-        }
-        assert!(over.is_empty(), "the routed emission's heap grew past the destination's: {} {lines:?}", over.join(", "));
+        let small: Vec<i64> = lines.iter().filter(|l| l.contains("sorts=small ")).map(|l| field(l, "emit_heap")).collect();
+        assert_eq!(small.len(), 2, "{lines:?}");
+        let excess = small[1] - small[0] - grown - WRITE_JITTER;
+        println!("ROUTED-WRITE-GROWTH grew={} bound={} excess={excess}", small[1] - small[0], grown + WRITE_JITTER);
+        assert!(excess <= 0, "the routed emission's heap grew past the destination's by {excess}: {lines:?}");
         return;
     }
     use crate::counting_allocator::{ProcessWatch, process_peak_bytes, process_reset_peak};
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     for (sorts, rows) in WRITE_RUNS {
         crate::convert::classify::SMALL_SORTS.store(sorts == "small", std::sync::atomic::Ordering::Release);
-        for writer in [Writer::Materialised, Writer::Streaming] {
+        {
             let src = tempfile::TempDir::new().unwrap();
             super::classify_tests::routed_rows(src.path(), rows, false);
             let locks = lock_source(src.path()).unwrap();
@@ -666,28 +656,31 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
             let governor = budget.governor();
             let out = tempfile::TempDir::new().unwrap();
             governor.reset_peak();
-            let (content, verdict, verdict_heap) = crate::convert::unrecorded(|| {
+            let (counts, verdict, verdict_heap) = crate::convert::unrecorded(|| {
                 rt.block_on(async {
                     let watch = ProcessWatch::arm(&governor);
                     process_reset_peak();
-                    let read = read_source(&locks, &budget, out.path()).await;
+                    let read = counted_verdict(&locks, &budget, out.path(), PrefixedKeys::Undeclared).await;
                     let heap = process_peak_bytes();
                     let seen = watch.finish();
                     (read, seen, heap - seen.unwatched)
                 })
             });
             let verdict_credit = budget.peak();
-            let content = match content {
+            let counts = match counts {
                 Ok(Ok(c)) => c,
-                other => panic!("{sorts} {rows} {writer:?}: not decided whole: {:?}", other.map(|r| r.map(|_| ()).map_err(|r| r.lines().to_vec()))),
+                other => panic!("{sorts} {rows}: not decided whole: {:?}", other.map(|r| r.map(|_| ()).map_err(|r| r.lines().to_vec()))),
             };
-            let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-            if sorts == "small" && writer == Writer::Materialised {
+            if sorts == "small" {
+                // The reference: the destination of these records alone, from
+                // the whole read.
+                let content = rt.block_on(read_source(&locks, &budget, out.path())).unwrap().unwrap();
+                let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
                 destination_alone(&rt, &kv, rows);
             }
             let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
             // What the run charges before it writes, as `convert` does.
-            let floor = budget.charge_size("the engine's floor", floor_of(&content, &kv, n).and_then(|(f, t)| floor_bytes(&f, &t))).unwrap();
+            let floor = budget.charge_size("the engine's floor", counts.floor().and_then(|(f, t)| floor_bytes(&f, t))).unwrap();
             let inboxes = budget
                 .charge_size("the destination's inboxes", crate::shard::inbox_bytes(WRITES_IN_FLIGHT).and_then(|b| b.checked_mul(n as u64)))
                 .unwrap();
@@ -696,7 +689,7 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
                 rt.block_on(async {
                     let watch = ProcessWatch::arm(&governor);
                     process_reset_peak();
-                    let written = write(&locks, &dest, n, &content, &kv, &budget, writer, PrefixedKeys::Undeclared).await;
+                    let written = write(&locks, &dest, n, &budget, PrefixedKeys::Undeclared).await;
                     let ok = written.is_ok();
                     drop(written);
                     let heap = process_peak_bytes();
@@ -705,9 +698,9 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
                 })
             });
             let credit = budget.peak();
-            drop((floor, inboxes, kv, content));
+            drop((floor, inboxes, counts));
             eprintln!(
-                "ROUTED-WRITE-WATCH sorts={sorts} writer={writer:?} rows={rows} ok={ok} deficit={} heap={heap} credit_peak={credit} verdict_deficit={} verdict_heap={verdict_heap} verdict_credit_peak={verdict_credit} reserved={}",
+                "ROUTED-WRITE-WATCH sorts={sorts} rows={rows} ok={ok} deficit={} heap={heap} credit_peak={credit} verdict_deficit={} verdict_heap={verdict_heap} verdict_credit_peak={verdict_credit} reserved={}",
                 seen.deficit,
                 verdict.deficit,
                 budget.reserved()
@@ -716,7 +709,7 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
     }
 }
 
-/// The routed conversion, each writer, every ask for credit refused in turn
+/// The routed conversion, every ask for credit refused in turn
 /// - the verdict's and the read's, the write's, the routed writer's among
 /// them: a refusal, never another error or an outcome; the credit back,
 /// nothing published, the scratch empty.
@@ -725,32 +718,32 @@ async fn a_routed_conversion_refused_at_any_ask_is_a_refusal() {
     let p: Option<&[u8]> = Some(b"p");
     let src = tempfile::TempDir::new().unwrap();
     three_copies(src.path(), "r", None, 2, [p, p, p]).await;
-    for writer in [Writer::Materialised, Writer::Streaming] {
+    {
         let roomy = Budget::new(1 << 30).unwrap();
         let out = tempfile::TempDir::new().unwrap();
-        let c = convert_with(src.path(), &out.path().join("converted"), writer, &roomy).await.unwrap();
-        assert!(matches!(c, Converted::Verified(_)), "{writer:?}");
+        let c = convert_with(src.path(), &out.path().join("converted"), &roomy).await.unwrap();
+        assert!(matches!(c, Converted::Verified(_)));
         let asks = roomy.asks().seen.load(std::sync::atomic::Ordering::Acquire);
-        // The verdict and its read alone: the asks past them are the write's.
+        // The verdict alone: the asks past it are the write's.
         let read = Budget::new(1 << 30).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
-        drop(read_source(&lock_source(src.path()).unwrap(), &read, scratch.path()).await.unwrap().unwrap());
+        drop(counted_verdict(&lock_source(src.path()).unwrap(), &read, scratch.path(), PrefixedKeys::Undeclared).await.unwrap().unwrap());
         let reading = read.asks().seen.load(std::sync::atomic::Ordering::Acquire);
-        assert!(asks > reading, "{writer:?}: no ask past the read: {asks} {reading}");
-        eprintln!("REFUSE-EACH writer={writer:?} asks={asks} reading={reading}");
+        assert!(asks > reading, "no ask past the verdict: {asks} {reading}");
+        eprintln!("REFUSE-EACH asks={asks} reading={reading}");
         for k in 0..asks {
             let budget = Budget::new(1 << 30).unwrap();
             budget.asks().refuse.store(k, std::sync::atomic::Ordering::Release);
             let out = tempfile::TempDir::new().unwrap();
             let to = out.path().join("converted");
-            match convert_with(src.path(), &to, writer, &budget).await {
+            match convert_with(src.path(), &to, &budget).await {
                 Ok(Converted::OutOfBudget(_)) => {}
-                other => panic!("{writer:?}, ask {k} of {asks}: {:?}", other.map(|c| matches!(c, Converted::Verified(_)))),
+                other => panic!("ask {k} of {asks}: {:?}", other.map(|c| matches!(c, Converted::Verified(_)))),
             }
-            assert_eq!(budget.reserved(), 0, "{writer:?}, ask {k}: credit left");
-            assert!(!to.join(crate::conversion_marker::CONVERTED).exists(), "{writer:?}, ask {k}: published");
+            assert_eq!(budget.reserved(), 0, "ask {k}: credit left");
+            assert!(!to.join(crate::conversion_marker::CONVERTED).exists(), "ask {k}: published");
             let left: Vec<_> = std::fs::read_dir(out.path()).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != "converted").collect();
-            assert!(left.is_empty(), "{writer:?}, ask {k}: scratch left {left:?}");
+            assert!(left.is_empty(), "ask {k}: scratch left {left:?}");
         }
     }
 }

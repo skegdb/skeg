@@ -368,12 +368,12 @@ pub(crate) mod diagnostics;
 mod classify;
 pub(crate) mod source072;
 
-pub use copy::{Carried, Converted, CurrentCarried, PrefixedKeys, RoutedCarried, Writer};
+pub use copy::{Carried, Converted, CurrentCarried, PrefixedKeys, RoutedCarried};
 pub use declare::{CheckedFile, DeclareError, DeclareOutcome, DeclareReached, declare, headline};
 pub use destination::{Destination, DestinationError, Reached, check_destination, create_destination};
 pub use digest::{Change, SourceDigest, differences};
 pub use budget::DEFAULT_BUDGET;
-pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, NotDecided, Outcome, Phase, Report, SourceCheck, run, run_with, run_with_writer};
+pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, NotDecided, Outcome, Phase, Report, SourceCheck, run, run_with};
 
 /// A converted destination preallocates every shard's segments: tests that
 /// make one take turns, so the disk holds one at a time.

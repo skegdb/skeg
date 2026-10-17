@@ -36,6 +36,9 @@ pub struct AuthStoreBackend {
     /// and its `.quotas` beside it.
     auth_file: Option<std::fs::File>,
     quotas_file: Option<std::fs::File>,
+    /// Opened for a serve-mode server: nothing of the credentials or the
+    /// quotas is changed, in memory or on disk.
+    read_only: bool,
 }
 
 impl AuthStoreBackend {
@@ -52,8 +55,30 @@ impl AuthStoreBackend {
         strict: bool,
         admin_tenant: Option<&str>,
     ) -> Result<Arc<Self>, Box<dyn Error>> {
-        let path = path.as_ref();
+        Self::open_as(path.as_ref(), strict, admin_tenant, false)
+    }
+
+    /// [`open`](Self::open) for a serve-mode server: logins and quotas are
+    /// read, and every mutation is refused before it touches memory or disk.
+    /// The auth file must exist (an absent one is an error, decided on what
+    /// was read, nothing created); an absent quota sidecar is no limits.
+    ///
+    /// # Errors
+    ///
+    /// No auth file, or the underlying store / hashing error.
+    pub fn open_read_only(
+        path: impl AsRef<Path>,
+        strict: bool,
+        admin_tenant: Option<&str>,
+    ) -> Result<Arc<Self>, Box<dyn Error>> {
+        Self::open_as(path.as_ref(), strict, admin_tenant, true)
+    }
+
+    fn open_as(path: &Path, strict: bool, admin_tenant: Option<&str>, read_only: bool) -> Result<Arc<Self>, Box<dyn Error>> {
         let (store, auth_file) = AuthStore::open_identified(path)?;
+        if read_only && auth_file.is_none() {
+            return Err(format!("{}: no auth file, and a read-only server creates none", path.display()).into());
+        }
         let quotas_path: std::path::PathBuf = format!("{}.quotas", path.to_string_lossy()).into();
         let (limits, quotas_file) = LimitsStore::open_identified(&quotas_path)?;
         // Precomputed decoy hash used when verifying an unknown user, so the
@@ -67,6 +92,7 @@ impl AuthStoreBackend {
             admin: admin_tenant.map(TenantTenantId::from_name),
             auth_file,
             quotas_file,
+            read_only,
         }))
     }
 }
@@ -140,6 +166,9 @@ impl TenantBackend for AuthStoreBackend {
     }
 
     fn set_limits(&self, id: TenantId, limits: TenantLimits) -> Result<(), QuotaAdminError> {
+        if self.read_only {
+            return Err(QuotaAdminError::Unsupported);
+        }
         self.limits
             .write()
             .set(
@@ -150,6 +179,9 @@ impl TenantBackend for AuthStoreBackend {
     }
 
     fn remove_tenant(&self, id: TenantId) -> Result<u64, QuotaAdminError> {
+        if self.read_only {
+            return Err(QuotaAdminError::Unsupported);
+        }
         let engine_tid = tid_from_engine(id);
         // Auth first, persisted: once its logins are gone the tenant can no
         // longer authenticate, which must hold even if the limits write below
@@ -297,5 +329,143 @@ mod tests {
         let acme_id = tid_to_engine(TenantTenantId::from_name("acme"));
         assert!(!be.is_admin(acme_id));
         assert!(be.set_limits(acme_id, TenantLimits::default()).is_ok());
+    }
+}
+
+/// The backend opened read-only: every mutation refused before memory or disk
+/// changes, the auth file required, nothing created.
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+
+    fn fixture(root: &Path) -> std::path::PathBuf {
+        let path = root.join("auth.kdb");
+        let mut store = AuthStore::open(&path).unwrap();
+        let hash = hash_password_with(b"pw", Argon2Params::default()).unwrap();
+        store
+            .upsert("alice", TenantTenantId::from_name("acme"), hash)
+            .unwrap();
+        store.save().unwrap();
+        let writable = AuthStoreBackend::open(&path, true, None).unwrap();
+        let id = writable.resolve_tenant("acme").unwrap();
+        writable
+            .set_limits(
+                id,
+                TenantLimits {
+                    max_vectors: Some(17),
+                    max_disk_bytes: Some(65536),
+                },
+            )
+            .unwrap();
+        path
+    }
+
+    fn files(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut out: Vec<(std::path::PathBuf, Vec<u8>)> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path.file_name().unwrap().into(), bytes)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn direct_read_only_quota_set_is_refused_before_ram_or_disk_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let before = files(dir.path());
+        let ro = AuthStoreBackend::open_read_only(&path, true, None).unwrap();
+        let id = ro.resolve_tenant("acme").unwrap();
+        let old = ro.limits(id);
+        let refused = ro.set_limits(id, TenantLimits::default());
+        assert!(
+            refused.is_err(),
+            "direct read-only backend accepted quota mutation"
+        );
+        assert_eq!(ro.limits(id), old, "refused quota mutation changed RAM");
+        assert!(
+            files(dir.path()) == before,
+            "refused quota mutation changed files"
+        );
+    }
+
+    #[test]
+    fn direct_read_only_tenant_delete_preserves_logins_and_quotas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let before = files(dir.path());
+        let ro = AuthStoreBackend::open_read_only(&path, true, None).unwrap();
+        let id = ro.resolve_tenant("acme").unwrap();
+        let old = ro.limits(id);
+        let refused = ro.remove_tenant(id);
+        assert!(
+            refused.is_err(),
+            "direct read-only backend accepted tenant deletion"
+        );
+        assert_eq!(
+            ro.verify_login("alice", b"pw"),
+            Some(id),
+            "refused deletion changed RAM"
+        );
+        assert_eq!(ro.limits(id), old, "refused deletion changed quotas");
+        assert!(
+            files(dir.path()) == before,
+            "refused deletion changed files"
+        );
+        drop(ro);
+        let reopened = AuthStoreBackend::open_read_only(&path, true, None).unwrap();
+        assert_eq!(reopened.verify_login("alice", b"pw"), Some(id));
+        assert_eq!(reopened.limits(id), old);
+    }
+
+    #[test]
+    fn read_only_open_requires_an_existing_auth_file_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent/credentials/auth.kdb");
+        assert!(
+            AuthStoreBackend::open_read_only(&path, true, None).is_err(),
+            "missing auth file opened in serve mode"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "failed open created files or directories"
+        );
+    }
+
+    #[test]
+    fn read_only_open_does_not_replace_a_malformed_quota_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        std::fs::write(dir.path().join("auth.kdb.quotas"), "broken quota row\n").unwrap();
+        let before = files(dir.path());
+        assert!(
+            AuthStoreBackend::open_read_only(&path, true, None).is_err(),
+            "malformed quotas lifted the limits"
+        );
+        assert!(
+            files(dir.path()) == before,
+            "failed open changed credential files"
+        );
+    }
+    #[test]
+    fn read_only_open_without_quota_sidecar_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        std::fs::remove_file(dir.path().join("auth.kdb.quotas")).unwrap();
+        let before = files(dir.path());
+        let ro = AuthStoreBackend::open_read_only(&path, true, None).unwrap();
+        let id = ro.resolve_tenant("acme").unwrap();
+        assert_eq!(ro.limits(id), TenantLimits::default());
+        assert_eq!(ro.verify_login("alice", b"pw"), Some(id));
+        drop(ro);
+        assert!(
+            files(dir.path()) == before,
+            "read-only open created a sidecar"
+        );
     }
 }

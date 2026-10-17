@@ -521,11 +521,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 tracing::info!("--tenant-auth {path} (lenient): anonymous HELLO maps to ZERO");
             }
-            let backend = skeg_server::tenant_auth::AuthStoreBackend::open(
-                path,
-                cfg.tenant_strict,
-                cfg.admin_tenant.as_deref(),
-            )?;
+            let open = if cfg.serve {
+                skeg_server::tenant_auth::AuthStoreBackend::open_read_only
+            } else {
+                skeg_server::tenant_auth::AuthStoreBackend::open
+            };
+            let backend = open(path, cfg.tenant_strict, cfg.admin_tenant.as_deref())?;
             server.with_tenant_backend(backend)
         }
         None => server,

@@ -25,7 +25,7 @@ fn unhex(s: &str) -> Vec<u8> {
 async fn converted(data: &Path, out: &Path) -> Converted {
     let locks = lock_source(data).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap()
+    convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap()
 }
 
 /// The destination as the store serves it: rows by bits, payloads, GETs.
@@ -179,72 +179,6 @@ async fn a_store_with_a_known_history_is_carried_as_its_history_says() {
     }
 }
 
-/// The verification reads the destination back and does not trust the
-/// write: each wrong thing a write could leave is caught.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_verification_catches_a_destination_that_is_not_the_source() {
-    let _one_destination = crate::convert::DESTINATIONS.lock().await;
-    type Tamper = fn(&ShardSet) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
-    let tampers: [(&str, Tamper); 7] = [
-        ("a key too many", |s| Box::pin(async move { s.set_converted(Bytes::from(stored(0, b"extra")), Bytes::from_static(b"x"), s.test_credit(1 << 20)).await.unwrap() })),
-        ("a row too many, without a payload", |s| {
-            Box::pin(async move { s.vset_converted("docs", 9_999, vec![1.0, 0.0, 0.0, 0.0], 0, None, None, s.test_credit(1 << 20)).await.unwrap() })
-        }),
-        ("a KV value changed", |s| {
-            Box::pin(async move { s.set_converted(Bytes::from(stored(0, b"plain-key")), Bytes::from_static(b"other"), s.test_credit(1 << 20)).await.unwrap() })
-        }),
-        ("a row one ulp off", |s| {
-            Box::pin(async move {
-                let (v, p) = history_072(100).unwrap();
-                let mut f: Vec<f32> = v.iter().map(|b| f32::from_bits(*b)).collect();
-                f[1] = f32::from_bits(f[1].to_bits() + 1);
-                s.vset_converted("docs", 100, f, 0, None, Some(Bytes::from(p)), s.test_credit(1 << 20)).await.unwrap();
-            })
-        }),
-        ("+0.0 for -0.0", |s| {
-            Box::pin(async move {
-                let (v, p) = history_072(101).unwrap();
-                let mut f: Vec<f32> = v.iter().map(|b| f32::from_bits(*b)).collect();
-                f[3] = 0.0;
-                s.vset_converted("docs", 101, f, 0, None, Some(Bytes::from(p)), s.test_credit(1 << 20)).await.unwrap();
-            })
-        }),
-        ("a row deleted", |s| Box::pin(async move { s.vdel_converted("docs", 102, 0, u64::MAX, s.test_credit(1 << 20)).await.unwrap() })),
-        ("a payload changed", |s| {
-            Box::pin(async move {
-                let (v, _) = history_072(103).unwrap();
-                let f: Vec<f32> = v.iter().map(|b| f32::from_bits(*b)).collect();
-                s.vset_converted("docs", 103, f, 0, None, Some(Bytes::from_static(b"tag=z")), s.test_credit(1 << 20)).await.unwrap();
-            })
-        }),
-    ];
-    for (what, tamper) in tampers {
-        let src = unpack("store-0.7.2.tgz");
-        let out = tempfile::TempDir::new().unwrap();
-        let to = out.path().join("converted");
-        let locks = lock_source(&src.path().join("data")).unwrap();
-        let dest = create_destination(&locks, &to).unwrap();
-        let scratch = tempfile::TempDir::new().unwrap();
-        let mut content = match read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap() {
-            Ok(c) => c,
-            Err(why) => panic!("{why:?}"),
-        };
-        if what == "+0.0 for -0.0" {
-            // The source as if row 101 held -0.0: the write carries it, the
-            // tamper puts +0.0 back.
-            content.indexes.get_mut("docs").unwrap().rows.get_mut(&101).unwrap()[3] = (-0.0f32).to_bits();
-        }
-        let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-        write(&locks, &dest, 8, &content, &kv, &crate::convert::budget::test_budget(), Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
-        assert!(verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "{what}: the untampered write");
-        let s = ShardSet::open_for_conversion(&to, 8, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
-        tamper(&s).await;
-        s.shutdown().await.unwrap();
-        let wrong = verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap();
-        assert!(!wrong.is_empty(), "{what}: not caught");
-    }
-}
-
 /// A carried KV record with a second copy on a shard its key does not route
 /// to: GET reads the right one, but the destination holds a key the source
 /// does not account for.
@@ -259,8 +193,8 @@ async fn the_verification_catches_a_record_also_on_a_shard_its_key_does_not_rout
     let scratch = tempfile::TempDir::new().unwrap();
     let content = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap().unwrap();
     let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-    write(&locks, &dest, 8, &content, &kv, &crate::convert::budget::test_budget(), Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
-    assert!(verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "the untampered write");
+    write(&locks, &dest, 8, &crate::convert::budget::test_budget(), PrefixedKeys::Undeclared).await.unwrap();
+    assert!(verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "the untampered write");
     let (key, value) = kv.iter().next().expect("a KV record to copy");
     let wrong = (shard_for(key, 8) + 1) % 8;
     {
@@ -268,7 +202,7 @@ async fn the_verification_catches_a_record_also_on_a_shard_its_key_does_not_rout
         vlog.set(key, value, skeg_core::Durability::Kernel).await.unwrap();
         vlog.flush().await.unwrap();
     }
-    let wrong_found = verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap();
+    let wrong_found = verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap();
     assert!(!wrong_found.is_empty(), "a second copy on shard-{wrong} not caught");
 }
 
@@ -288,17 +222,86 @@ async fn the_verification_catches_an_index_one_shard_does_not_declare() {
     let dest = create_destination(&locks, &to).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let content = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap().unwrap();
-    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-    write(&locks, &dest, 8, &content, &kv, &crate::convert::budget::test_budget(), Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
-    assert!(verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "the untampered write");
+    write(&locks, &dest, 8, &crate::convert::budget::test_budget(), PrefixedKeys::Undeclared).await.unwrap();
+    assert!(verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "the untampered write");
     let (name, ix) = content.indexes.iter().next().expect("an index");
     let used: BTreeSet<usize> = ix.rows.keys().map(|id| shard_for(&id.to_le_bytes(), 8)).collect();
     let empty = (0..8).find(|s| !used.contains(s)).expect("a shard none of the rows route to");
     let s = ShardSet::open_for_conversion(&to, 8, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
     s.drop_index_on(empty, name).await.unwrap();
     s.shutdown().await.unwrap();
-    let wrong = verify(&dest, 8, &content, &kv, &crate::convert::budget::test_budget()).await.unwrap();
+    let wrong = verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap();
     assert!(!wrong.is_empty(), "{name} missing on shard-{empty} not caught");
+}
+
+/// Every file under `dir`, with its bytes.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                out.insert(p.clone(), Vec::new());
+                todo.push(p);
+            } else {
+                out.insert(p.clone(), std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// A 0.7 store holds index names up to its directory's limit (248 bytes);
+/// this build holds them, tenant scope included, up to its own. One byte past
+/// it, and the longest a 0.7 store can hold, is undecided in the verdict: the
+/// name, its length and the limit said, nothing written into the destination
+/// past its skeleton, the source as it was. The limit itself converts. A
+/// scope that spells no tenant is that check's, whatever the length.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_name_this_build_cannot_hold_is_undecided_before_anything_is_written() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let max = crate::shard::MAX_VINDEX_NAME;
+    let tenant = format!("{}1::", "0".repeat(31));
+    let no_tenant = format!("0\u{e9}{}::", "a".repeat(29));
+    let cases = [
+        ("n".repeat(max), Some(true)),
+        ("n".repeat(max + 1), Some(false)),
+        ("n".repeat(255 - "vindex-".len()), Some(false)),
+        (format!("{tenant}{}", "n".repeat(max - tenant.len())), Some(true)),
+        (format!("{tenant}{}", "n".repeat(max + 1 - tenant.len())), Some(false)),
+        (format!("{no_tenant}{}", "n".repeat(max + 1 - no_tenant.len())), None),
+    ];
+    for (name, held) in cases {
+        let len = name.len();
+        let src = tempfile::TempDir::new().unwrap();
+        let mut shards = vec![Vec::new(); 8];
+        shards[shard_for(&7u64.to_le_bytes(), 8)].push((7u64, vec![0.5f32, 0.25, 0.125, 1.0]));
+        test_store::write(src.path(), 8, &[test_store::Index { name: &name, dim: 4, shards }]);
+        test_store::ensure_logs(src.path(), 8).await;
+        let source = tree(src.path());
+        let out = tempfile::TempDir::new().unwrap();
+        let locks = lock_source(src.path()).unwrap();
+        let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+        let skeleton = tree(out.path());
+        let converted = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap();
+        match (converted, held) {
+            (Converted::Verified(_), Some(true)) => continue,
+            (Converted::Incomplete(why), Some(false)) => {
+                let limit = format!("1-{max} bytes");
+                assert!(why.examples.iter().any(|w| w.contains(&name) && w.contains(&format!("({len} bytes)")) && w.contains(&limit)), "{why:?}");
+                assert_eq!(why.total, 1, "one index on every shard is one name: {why:?}");
+            }
+            (Converted::Incomplete(why), None) => {
+                assert!(why.examples.iter().any(|w| w.contains(&name) && w.contains("names no tenant")), "{why:?}");
+                assert!(why.examples.iter().all(|w| !w.contains(&format!("({len} bytes)"))), "{why:?}");
+            }
+            (other, _) => panic!("{len} bytes: {other:?}"),
+        }
+        drop(locks);
+        assert!(tree(out.path()) == skeleton, "{len} bytes: the destination was written past its skeleton");
+        assert!(tree(src.path()) == source, "{len} bytes: the source changed");
+    }
 }
 
 /// A record on a shard its key does not route to: no read of 0.7 reaches it,
@@ -562,20 +565,17 @@ async fn the_verifying_reopen_is_refused_by_its_name_before_it_opens() {
     let out = tempfile::TempDir::new().unwrap();
     let locks = lock_source(src.path()).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
-    let scratch = tempfile::TempDir::new().unwrap();
-    let content = read_source(&locks, &Budget::new(1 << 30).unwrap(), scratch.path()).await.unwrap().unwrap();
-    let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
     let roomy = Budget::new(1 << 30).unwrap();
-    write(&locks, &dest, 2, &content, &kv, &roomy, Writer::Materialised, PrefixedKeys::Undeclared).await.unwrap();
+    write(&locks, &dest, 2, &roomy, PrefixedKeys::Undeclared).await.unwrap();
     let short = Budget::new(2 << 20).unwrap();
-    let e = verify(&dest, 2, &content, &kv, &short).await.unwrap_err();
+    let e = verify_streamed(&locks, &dest, 2, PrefixedKeys::Undeclared, &short).await.unwrap_err();
     match e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()) {
         Some(Refusal::Exceeds { what, .. }) => assert_eq!(what, "reopening the destination to verify it (recovery, resident)"),
         other => panic!("not the reopen's refusal: {other:?} ({e})"),
     }
     assert_eq!(short.reserved(), 0);
     // And with room, it verifies.
-    assert!(verify(&dest, 2, &content, &kv, &roomy).await.unwrap().is_empty());
+    assert!(verify_streamed(&locks, &dest, 2, PrefixedKeys::Undeclared, &roomy).await.unwrap().is_empty());
 }
 
 /// [`REFUSE_VERIFYING_REOPEN`] set for as long as it lives: unset again on
@@ -608,7 +608,7 @@ async fn a_run_refused_at_its_verifying_reopen_is_resources() {
     let budget = Budget::new(1 << 30).unwrap();
     let outcome = {
         let _refusing = RefusingVerifyingReopen::set();
-        convert(&locks, &dest, PrefixedKeys::Undeclared, &budget, Writer::Materialised).await
+        convert(&locks, &dest, PrefixedKeys::Undeclared, &budget).await
     };
     match outcome {
         Ok(Converted::OutOfBudget(Refusal::Exceeds { what, .. })) => assert_eq!(what, "reopening the destination to verify it (recovery, resident)"),

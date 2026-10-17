@@ -49,9 +49,9 @@ const MAGIC: &str = "SCI1";
 /// hold indexes is not in a state worth parsing further.
 const MAX_NAMES: usize = MAX_VINDEXES_PER_SHARD;
 /// magic line, then one line per entry - the longest operation word, a space, a
-/// 255-byte name and a newline - then the crc line. Budgeted for the operation
-/// word too: without it a legitimately full file parsed as oversized.
-const MAX_LINE: usize = "create".len() + 1 + 255 + 1;
+/// name at its cap and a newline - then the crc line. Budgeted for the
+/// operation word too: without it a legitimately full file parsed as oversized.
+const MAX_LINE: usize = "create".len() + 1 + crate::shard::MAX_VINDEX_NAME + 1;
 const MAX_BYTES: u64 = (MAGIC.len() + 1 + MAX_NAMES * MAX_LINE + "crc=".len() + 8 + 1) as u64;
 
 fn path(root: &Path) -> PathBuf {
@@ -178,7 +178,17 @@ fn write(root: &Path, entries: &[(Op, String)]) -> io::Result<()> {
 /// Record `name` as in flight under `op`. Idempotent for the same pair; a
 /// later operation on a name already in flight replaces the earlier one,
 /// because the later is what the store is now in the middle of.
+pub(crate) fn record_held(root: &crate::shard::WritableRoot<'_>, op: Op, name: &str) -> io::Result<()> {
+    record_at(root.path(), op, name)
+}
+
+/// Fixture writer for interrupted catalogue operations.
+#[cfg(test)]
 pub fn record(root: &Path, op: Op, name: &str) -> io::Result<()> {
+    record_at(root, op, name)
+}
+
+fn record_at(root: &Path, op: Op, name: &str) -> io::Result<()> {
     let mut entries = pending(root)?;
     if entries.iter().any(|(o, n)| *o == op && n == name) {
         return Ok(());
@@ -194,14 +204,14 @@ pub fn record(root: &Path, op: Op, name: &str) -> io::Result<()> {
     write(root, &entries)
 }
 
-/// The paths [`pending`], [`record`], [`clear`] and [`record_bytes`] build
+/// The paths used to read, record and clear intents, including [`record_bytes`],
 /// under `root`, at most at once: known without allocating, so promised
 /// before any of them is made.
 pub fn path_bytes(root: &Path) -> u64 {
     3 * (root.as_os_str().len() + FILE.len() + 32) as u64
 }
 
-/// The most [`pending`], [`record`] or [`clear`] of `name` allocates at once
+/// The most reading, recording or clearing an intent for `name` allocates at once
 /// over the file as it is, beside [`path_bytes`]: its text read, its entries
 /// and the text written. A line holds at least four bytes, so the file
 /// bounds its count.
@@ -219,7 +229,17 @@ pub fn record_bytes(root: &Path, name: &str) -> io::Result<u64> {
 }
 
 /// Forget `name`, whatever it was doing. Idempotent.
+pub(crate) fn clear_held(root: &crate::shard::WritableRoot<'_>, name: &str) -> io::Result<()> {
+    clear_at(root.path(), name)
+}
+
+/// Fixture cleanup for interrupted catalogue operations.
+#[cfg(test)]
 pub fn clear(root: &Path, name: &str) -> io::Result<()> {
+    clear_at(root, name)
+}
+
+fn clear_at(root: &Path, name: &str) -> io::Result<()> {
     let mut entries = pending(root)?;
     let before = entries.len();
     entries.retain(|(_, n)| n != name);

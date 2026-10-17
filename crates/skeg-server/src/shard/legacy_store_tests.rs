@@ -775,19 +775,19 @@ async fn a_create_that_fails_its_first_registry_leaves_nothing_unresolved() {
         let blocked = shard1.join(format!("{VINDEX_REGISTRY}.tmp"));
         std::fs::create_dir(&blocked).unwrap();
         if dir_stays {
-            arm_at(WriteFailpoint::DropDirRemove, "docs");
+            arm_at(WriteFailpoint::DropDirRemove, "first-docs");
         }
-        assert!(s.vindex_create("docs", DIM, 0, 1).await.is_err(), "the commit failed");
+        assert!(s.vindex_create("first-docs", DIM, 0, 1).await.is_err(), "the commit failed");
         if dir_stays {
-            disarm_at(WriteFailpoint::DropDirRemove, "docs");
+            disarm_at(WriteFailpoint::DropDirRemove, "first-docs");
         }
         assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the undo is done");
         s.shutdown().await.unwrap();
         std::fs::remove_dir(&blocked).unwrap();
-        assert_eq!(shard1.join("vindex-docs").exists(), dir_stays, "dir_stays={dir_stays}");
+        assert_eq!(shard1.join("vindex-first-docs").exists(), dir_stays, "dir_stays={dir_stays}");
         match ShardSet::open(d.path(), SHARDS) {
             Ok(s) if !dir_stays => s.shutdown().await.unwrap(),
-            Err(e) if dir_stays => assert!(e.to_string().contains("docs"), "{e}"),
+            Err(e) if dir_stays => assert!(e.to_string().contains("first-docs"), "{e}"),
             Ok(_) => panic!("an index directory nothing catalogues was opened over"),
             Err(e) => panic!("{e}"),
         }

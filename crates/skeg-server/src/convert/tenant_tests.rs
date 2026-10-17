@@ -73,7 +73,7 @@ async fn store(root: &Path, extra: &[(usize, Vec<u8>, Vec<u8>)]) {
 async fn convert_at(root: &Path, out: &Path) -> Converted {
     let locks = lock_source(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
-    convert(&locks, &dest, PrefixedKeys::Tenant, &crate::convert::budget::test_budget(), Writer::Materialised).await.unwrap()
+    convert(&locks, &dest, PrefixedKeys::Tenant, &crate::convert::budget::test_budget()).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -235,4 +235,43 @@ async fn a_scoped_prefix_in_uppercase_leaves_the_conversion_incomplete() {
         Converted::Verified(_) => panic!("verified"),
         Converted::OutOfBudget(r) => panic!("{r}"),
     }
+}
+
+/// A tenant's current index under `--declare-prefixed-keys tenant`: its row's
+/// 0.8 payload key, a GET away on the row's shard, is kept whole - one record
+/// of the destination and the row's payload there. Carried once, verified,
+/// read back both ways.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenants_current_payload_a_get_reaches_is_one_record_and_the_rows_payload() {
+    use serde_json::json;
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    const VERSION: u64 = 2;
+    let (name, generation) = (scoped(ALICE, "docs"), 0x5eedu64);
+    let blob = |id: u64| crate::shard::payload_blob_key(ALICE, crate::shard::IndexGeneration::new(u128::from(generation)), &name, id, VERSION);
+    let id = (1u64..).find(|id| shard_for(&blob(*id), N) == shard_for(&id.to_le_bytes(), N)).unwrap();
+    let own = shard_for(&id.to_le_bytes(), N);
+    let src = tempfile::TempDir::new().unwrap();
+    for s in 0..N {
+        let wal = if s == own { vec![json!(["insert", id, VERSION, ["blob", VERSION], 7])] } else { Vec::new() };
+        let one = tempfile::TempDir::new().unwrap();
+        crate::convert::source072::plan::replay_bridge_tests::write_case_named(one.path(), &name, &json!({ "generation": generation, "layers": [[]], "wal": wal }));
+        std::fs::rename(one.path().join("shard-0"), src.path().join(format!("shard-{s}"))).unwrap();
+    }
+    for s in 0..N {
+        test_store::put_within(src.path(), s, &[], 1 << 20).await;
+    }
+    test_store::put_within(src.path(), own, &[(blob(id), b"payload".to_vec())], 1 << 20).await;
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("converted");
+    let locks = lock_source(src.path()).unwrap();
+    let dest = create_destination(&locks, &to).unwrap();
+    let c = convert(&locks, &dest, PrefixedKeys::Tenant, &crate::convert::budget::test_budget()).await.unwrap();
+    let Converted::Verified(carried) = c else { panic!("{c:?}") };
+    assert_eq!((carried.rows, carried.payloads, carried.kv), (1, 1, 1), "{carried:?}");
+    let s = ShardSet::open_for_conversion(&to, N, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+    let back = s.row_answered(&name, id, s.test_credit(1 << 20)).await.unwrap();
+    assert_eq!(back.value.as_deref().and_then(|r| r.payload.as_deref()), Some(&b"payload"[..]), "the row's payload");
+    drop(back);
+    assert_eq!(s.get(&blob(id)).await.unwrap().as_deref(), Some(&b"payload"[..]), "the record a GET reached");
+    s.shutdown().await.unwrap();
 }
