@@ -240,6 +240,10 @@ fn opening_a_source_shard_and_reading_it_stays_inside_its_charge() {
         }
         return;
     }
+    // A store holds a descriptor per segment, and `many-segments` has 4097
+    // on one shard: the limit raised as the server raises it at boot.
+    let fds = skeg_platform::raise_fd_limit(8192);
+    assert!(fds >= 8192, "the descriptor limit stays at {fds}, short of the 4097 segments of one shard");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let scenarios = WATCHED;
     for tgz in scenarios {

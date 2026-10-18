@@ -58,9 +58,10 @@ fn a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write() {
         return;
     }
     let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
-    // 40 MiB: past the verdict's two sorts (about 34 MB), short of this
-    // store's floor (about 128 MiB).
-    for (cap, short_of) in [(1u64 << 20, "an external sort"), (40 << 20, "floor")] {
+    // 1 MiB: short of the verdict's sorts, admitted as one phase before any
+    // is charged. 40 MiB: past them (about 34 MB), short of this store's
+    // floor (about 128 MiB).
+    for (cap, short_of) in [(1u64 << 20, "the verdict's sorts"), (40 << 20, "floor")] {
         let d = unpack_072();
         let src = d.path().join("data");
         let out = tempfile::TempDir::new().unwrap();

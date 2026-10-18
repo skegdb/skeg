@@ -230,11 +230,12 @@ async fn a_converted_write_holds_its_credit_until_the_shard_is_done_with_it() {
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
     s.vindex_create_converted("held", 2, 1, G, None).await.unwrap();
-    s.vset_converted("held", 2, vec![0.0, 1.0], 0, Some(1), None, credit(&s)).await.unwrap();
     // That write's credit back once its task is reaped, before anything is
-    // set against what is reserved.
-    let written = budget.reserved();
-    settles(&budget, written - (1 << 20) + 1).await;
+    // set against what is reserved. Measured before the write: the shard may
+    // reap the task before its caller reads the reply.
+    let unwritten = budget.reserved();
+    s.vset_converted("held", 2, vec![0.0, 1.0], 0, Some(1), None, credit(&s)).await.unwrap();
+    settles(&budget, unwritten + 1).await;
     for tombstone in [false, true] {
         let before = budget.reserved();
         let held = budget.charge("in flight", IN_FLIGHT).unwrap().into_reservation();
