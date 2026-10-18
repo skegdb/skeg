@@ -206,7 +206,12 @@ impl TenantBackend for ObservedBackend {
     }
 }
 
+/// The authentication workers are the process's, not one server's: two of
+/// these logins at once can find them busy. One login scenario at a time.
+static LOGINS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn mutation_is_refused(command: &'static [&'static str]) {
+    let _one_at_a_time = LOGINS.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path()).await;
     let before = inventory(dir.path());

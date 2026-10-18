@@ -265,7 +265,9 @@ def main() -> int:
         "SKEG_SHARDS": "4",
     }
     proc = subprocess.Popen(
-        [args.bin, "--mode", "rw", "--addr", f"127.0.0.1:{port}", "--data-dir", str(data_dir)],
+        # The anonymous profile's connection is the local operator: the cases
+        # read the store-wide figures. Who else may is command_scope.rs's.
+        [args.bin, "--mode", "rw", "--admin-channel", "loopback", "--addr", f"127.0.0.1:{port}", "--data-dir", str(data_dir)],
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

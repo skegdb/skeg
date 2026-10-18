@@ -129,7 +129,9 @@ async fn stats_reports_every_gauge_the_metrics_dump_reports() {
     let server = Server::bind_with_shards("127.0.0.1:0", dir.path(), 1, 0)
         .await
         .expect("bind")
-        .with_ingress_budget(Arc::clone(&ingress));
+        .with_ingress_budget(Arc::clone(&ingress))
+        // SKEG.STATS is the local operator's.
+        .with_admin_channel(skeg_server::AdminChannel::Loopback);
     let addr = server.local_addr().expect("addr");
     tokio::spawn(async move {
         let _ = server.run_resp3().await;

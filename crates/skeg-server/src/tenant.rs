@@ -187,6 +187,13 @@ pub trait TenantBackend: Send + Sync {
         Err(QuotaAdminError::Unsupported)
     }
 
+    /// Whether this backend stores QoS limits, so `SKEG.QOS.GET`/`SET` have
+    /// something to read and write. Default `false`: the commands answer
+    /// unsupported. Says the store exists, not that any admission enforces it.
+    fn supports_qos(&self) -> bool {
+        false
+    }
+
     /// Read a tenant's QoS limits. Default: all-unlimited, so existing backends
     /// and single-tenant deployments are unaffected.
     fn qos(&self, id: TenantId) -> crate::quota::TenantQos {

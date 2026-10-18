@@ -37,10 +37,14 @@ pub async fn handle_connection(
     shards: ShardSet,
     budget: ConnectionBudget,
     fp_key: Arc<str>,
+    admin_channel: crate::AdminChannel,
 ) {
     let mut budget = crate::ingress::HeldForWork::new(budget);
     let peer = stream.peer_addr().ok();
     debug!(?peer, "connection accepted");
+    // The native wire has no backend: the operator is the local channel's,
+    // decided once from the socket accepted.
+    let operator = crate::admin_channel::local_operator(admin_channel, peer.map(|p| p.ip()));
 
     // The parser refuses a declared payload_len larger than this connection
     // will ever be allowed to hold, ON THE HEADER. Without it the 24 bytes
@@ -104,6 +108,7 @@ pub async fn handle_connection(
                         &mut crate::resp3_handler::ReadAdmission::new(&mut budget, held)
                             .with_reply_cap(NATIVE_REPLY_CAP)
                             .with_work(work),
+                        operator,
                     )
                     .await
                 };
@@ -473,6 +478,7 @@ async fn dispatch(
     frame: &Frame,
     shards: &ShardSet,
     read_admission: &mut crate::resp3_handler::ReadAdmission<'_>,
+    operator: bool,
 ) -> Option<Bytes> {
     let req_id = frame.header.req_id;
     let payload = &frame.payload;
@@ -492,6 +498,13 @@ async fn dispatch(
 
     match frame.header.op {
         skeg_proto::Op::Ping => Some(encode_ok(req_id)),
+
+        // Store-wide figures are the operator's.
+        skeg_proto::Op::Stats | skeg_proto::Op::Shards if !operator => Some(encode_err(
+            req_id,
+            ErrCode::InvalidRequest,
+            "admin privileges required: the store-wide figures are the operator's (--admin-channel loopback)",
+        )),
 
         skeg_proto::Op::Stats => match shards.stats().await {
             Ok(stats) => Some(encode_ok_stats(req_id, stats)),
@@ -904,6 +917,7 @@ mod tests {
             shards,
             &mut crate::resp3_handler::ReadAdmission::new(&mut budget, 0)
                 .with_reply_cap(NATIVE_REPLY_CAP),
+            true,
         )
         .await
         .expect("a response");

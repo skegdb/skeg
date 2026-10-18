@@ -377,9 +377,11 @@ fn scenarios(addr: SocketAddr) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_native_flags_refuse_before_effects_and_supported_no_reply_stays_silent() {
     let dir = tempfile::tempdir().unwrap();
+    // Stats and Shards are among the zero-flag positives: the local operator's.
     let server = Server::bind_with_shards("127.0.0.1:0", dir.path(), 1, 1)
         .await
-        .unwrap();
+        .unwrap()
+        .with_admin_channel(skeg_server::AdminChannel::Loopback);
     server.shards().vindex_create("idx", 4, 0, 1).await.unwrap();
     server
         .shards()

@@ -97,6 +97,15 @@ OPTIONS:
                             still applies. Env: SKEG_TENANT_STRICT=1.
     --admin-tenant <NAME>  The one tenant allowed to run SKEG.QUOTA.SET/GET.
                             Env: SKEG_ADMIN_TENANT.
+    --admin-channel <none|loopback>
+                            Who runs the store-wide operator commands (global
+                            SKEG.STATS / SKEG.SHARDS, SKEG.RECLAIM; native Stats
+                            and Shards) on a server without --tenant-auth.
+                            none (default): nobody, loopback included.
+                            loopback: any peer on a loopback address - every
+                            local process that reaches the port, not one user.
+                            With --tenant-auth only its admin does, and this
+                            flag is refused. Env: SKEG_ADMIN_CHANNEL.
     --allow-unauthenticated-network
                             Without --tenant-auth --tenant-strict this server
                             has no authentication, and a non-loopback --addr is
@@ -531,6 +540,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => server,
     };
+    let server = server.with_admin_channel(cfg.admin_channel.unwrap_or_default());
     print_startup_summary(&server, &cfg).await;
     let run_result = match cfg.protocol {
         Protocol::Resp3 => server.run_resp3_until(skeg_server::shutdown_signal()).await,
@@ -837,6 +847,9 @@ struct Config {
     tenant_strict: bool,
     /// Env var `SKEG_ADMIN_TENANT`.
     admin_tenant: Option<String>,
+    /// Who is the operator without a backend; `None` when neither flag nor
+    /// env named one (the policy's default). Env var `SKEG_ADMIN_CHANNEL`.
+    admin_channel: Option<skeg_server::AdminChannel>,
     /// Shard count override for read-write mode; `None` is the
     /// performance-core count. Env var `SKEG_SHARDS`, at least 1.
     shards: Option<usize>,
@@ -861,6 +874,7 @@ struct Cli {
     tenant_auth: Option<String>,
     tenant_strict: bool,
     admin_tenant: Option<String>,
+    admin_channel: Option<skeg_server::AdminChannel>,
 }
 
 impl Cli {
@@ -873,7 +887,7 @@ impl Cli {
                 // Value options: the value is the next argument and must
                 // not be a flag itself.
                 "--protocol" | "--addr" | "--data-dir" | "--mode" | "--tier" | "--workers"
-                | "--metrics-port" | "--tenant-auth" | "--admin-tenant" => {
+                | "--metrics-port" | "--tenant-auth" | "--admin-tenant" | "--admin-channel" => {
                     let value = value_of(args, i)?;
                     match flag {
                         "--protocol" => {
@@ -912,6 +926,10 @@ impl Cli {
                         }
                         "--tenant-auth" => cli.tenant_auth = Some(value.to_owned()),
                         "--admin-tenant" => cli.admin_tenant = Some(value.to_owned()),
+                        "--admin-channel" => {
+                            cli.admin_channel =
+                                Some(value.parse().map_err(|why| format!("--admin-channel: {why}"))?);
+                        }
                         _ => unreachable!("listed above"),
                     }
                     i += 2;
@@ -996,6 +1014,13 @@ impl Config {
             Some(name) => Some(name),
             None => env_str("SKEG_ADMIN_TENANT")?,
         };
+        let admin_channel = match cli.admin_channel {
+            Some(channel) => Some(channel),
+            None => match env_str("SKEG_ADMIN_CHANNEL")? {
+                Some(v) => Some(v.parse().map_err(|why| format!("SKEG_ADMIN_CHANNEL: {why}"))?),
+                None => None,
+            },
+        };
         let flag_or_env_bool = |flag: bool, name: &str| -> Result<bool, String> {
             if flag { Ok(true) } else { env_bool(name) }
         };
@@ -1039,6 +1064,7 @@ impl Config {
             tenant_auth,
             tenant_strict: flag_or_env_bool(cli.tenant_strict, "SKEG_TENANT_STRICT")?,
             admin_tenant,
+            admin_channel,
             shards: match env_parsed::<usize>("SKEG_SHARDS")? {
                 Some(0) => return Err("SKEG_SHARDS=0: at least one shard".to_owned()),
                 other => other,
@@ -1081,6 +1107,13 @@ impl Config {
         // Combinations that mean nothing are refused, not defaulted: a
         // strict flag without an auth store is the dangerous typo, a lenient
         // server where a strict one was meant.
+        // With a backend its admin is the operator; a local channel beside it
+        // would be a second operator the backend does not know.
+        if cfg.admin_channel.is_some() && cfg.tenant_auth.is_some() {
+            return Err("--admin-channel is for a server without --tenant-auth: with one, its admin \
+                        tenant is the operator"
+                .to_owned());
+        }
         if cfg.tenant_auth.is_none() {
             if cfg.tenant_strict {
                 return Err("--tenant-strict needs --tenant-auth <auth.kdb>".to_owned());

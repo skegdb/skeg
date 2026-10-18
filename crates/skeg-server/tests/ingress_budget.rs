@@ -107,7 +107,9 @@ async fn resp3_server(
         .await
         .expect("bind")
         .with_ingress_budget(Arc::clone(ingress))
-        .with_max_connections(max_connections);
+        .with_max_connections(max_connections)
+        // The tests read SKEG.STATS as the local operator.
+        .with_admin_channel(skeg_server::AdminChannel::Loopback);
     let addr = server.local_addr().expect("addr");
     let (stop, rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
@@ -144,7 +146,9 @@ async fn native_server(
         .await
         .expect("bind")
         .with_ingress_budget(Arc::clone(ingress))
-        .with_max_connections(max_connections);
+        .with_max_connections(max_connections)
+        // The tests read SKEG.STATS as the local operator.
+        .with_admin_channel(skeg_server::AdminChannel::Loopback);
     let addr = server.local_addr().expect("addr");
     let (stop, rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
@@ -709,7 +713,10 @@ fn slowloris_one_thousand_idle_connections_hold_only_the_floor() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_skeg"));
-    cmd.arg("--addr")
+    // SKEG.STATS, read below, is the local operator's.
+    cmd.arg("--admin-channel")
+        .arg("loopback")
+        .arg("--addr")
         .arg("127.0.0.1:0")
         .arg("--data-dir")
         .arg(dir.path())

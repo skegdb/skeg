@@ -428,6 +428,7 @@ pub async fn handle_connection_resp3(
     tenant_backend: Option<Arc<dyn TenantBackend>>,
     budget: ConnectionBudget,
     fp_key: Arc<str>,
+    admin_channel: crate::AdminChannel,
 ) {
     let mut budget = HeldForWork::new(budget);
     let peer = stream.peer_addr().ok();
@@ -583,7 +584,7 @@ pub async fn handle_connection_resp3(
                                             &mut authenticated,
                                             &shards,
                                             tenant_backend.as_ref(),
-                                            peer.map(|p| p.ip()),
+                                            Peer { ip: peer.map(|p| p.ip()), admin_channel },
                                             None,
                                         )
                                         .await
@@ -604,7 +605,7 @@ pub async fn handle_connection_resp3(
                                         &mut authenticated,
                                         &shards,
                                         tenant_backend.as_ref(),
-                                        peer.map(|p| p.ip()),
+                                        Peer { ip: peer.map(|p| p.ip()), admin_channel },
                                         Some(&mut ReadAdmission::new(&mut budget, held).with_work(work)),
                                     )
                                     .await
@@ -1224,6 +1225,35 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
     }
 }
 
+/// The accepted socket's address and the server's admin channel: what the
+/// operator is decided from when there is no backend.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Peer {
+    pub(crate) ip: Option<IpAddr>,
+    pub(crate) admin_channel: crate::AdminChannel,
+}
+
+#[cfg(test)]
+impl Peer {
+    /// No address, no channel: never the operator without a backend.
+    pub(crate) const UNKNOWN: Self = Self { ip: None, admin_channel: crate::AdminChannel::None };
+}
+
+/// Whether the caller is the operator of the store-wide commands: a backend's
+/// verified admin, or - with no backend - a loopback peer of a server that
+/// opted into that channel. Nothing the command carries takes part.
+fn is_operator(tenant: TenantId, authenticated: bool, backend: Option<&Arc<dyn TenantBackend>>, peer: Peer) -> bool {
+    let (known, loopback) = crate::admin_channel::peer_facts(peer.ip);
+    crate::admin_channel::operator_granted(
+        backend.is_some(),
+        authenticated,
+        backend.is_some_and(|b| b.is_admin(tenant)),
+        peer.admin_channel == crate::AdminChannel::Loopback,
+        known,
+        loopback,
+    )
+}
+
 /// Run one pipelineable command with owned inputs so it can be driven
 /// concurrently with its neighbours. Admission gate + the command's handler;
 /// same behaviour as the matching `dispatch_command` arm, minus the `&mut`
@@ -1276,9 +1306,10 @@ async fn dispatch_command(
     authenticated: &mut bool,
     shards: &ShardSet,
     tenant_backend: Option<&Arc<dyn TenantBackend>>,
-    peer_ip: Option<IpAddr>,
+    peer: Peer,
     read_admission: Option<&mut ReadAdmission<'_>>,
 ) -> Frame {
+    let peer_ip = peer.ip;
     // Per-command admission (multi-tenant QoS). Hello/SkegAuth establish or
     // change the tenant and are never gated. Single-tenant (no backend) skips
     // entirely. `_admit` is held until this function returns, so a concurrency
@@ -1434,6 +1465,11 @@ async fn dispatch_command(
             kv_incrby_apply(&key, signed, shards, *tenant).await
         }
         Command::Select { db } => kv_select_db(db),
+        Command::SkegStats | Command::SkegShards | Command::SkegReclaim
+            if !is_operator(*tenant, *authenticated, tenant_backend, peer) =>
+        {
+            Frame::Error("ERR admin privileges required".into())
+        }
         Command::SkegStats => skeg_stats(shards).await,
         Command::SkegCapabilities => server_capabilities(shards, tenant_backend.map(|b| &**b)),
         Command::SkegShards => skeg_shards(shards).await,
@@ -1473,7 +1509,7 @@ async fn dispatch_command(
         Command::SkegTenantDelete { args } => {
             skeg_tenant_delete(&args, shards, *tenant, tenant_backend).await
         }
-        Command::SkegReclaim => skeg_reclaim(shards, *tenant, tenant_backend).await,
+        Command::SkegReclaim => skeg_reclaim(shards, *tenant).await,
         Command::SkegQuotaSet { args } => skeg_quota_set(&args, *tenant, tenant_backend),
         Command::SkegQuotaGet { args } => skeg_quota_get(&args, *tenant, tenant_backend),
         Command::SkegQosSet { args } => skeg_qos_set(&args, *tenant, tenant_backend),
@@ -2047,20 +2083,11 @@ async fn skeg_tenant_delete(
     ])
 }
 
-/// `SKEG.RECLAIM`. Admin only. Physically reclaim every dead byte across the
-/// store - the durable half of an erase. Store-wide (a segment interleaves all
-/// tenants), so it is admin-gated, not tenant-facing. Returns bytes reclaimed.
-async fn skeg_reclaim(
-    shards: &ShardSet,
-    caller: TenantId,
-    ctx: Option<&Arc<dyn TenantBackend>>,
-) -> Frame {
-    let Some(backend) = ctx else {
-        return Frame::Error("ERR multi-tenant backend not configured".into());
-    };
-    if !backend.is_admin(caller) {
-        return Frame::Error("ERR admin privileges required".into());
-    }
+/// `SKEG.RECLAIM`. The operator's ([`is_operator`], checked by the dispatch).
+/// Physically reclaim every dead byte across the store - the durable half of
+/// an erase. Store-wide (a segment interleaves all tenants), so not
+/// tenant-facing. Returns bytes reclaimed.
+async fn skeg_reclaim(shards: &ShardSet, caller: TenantId) -> Frame {
     match shards.reclaim().await {
         Ok(freed) => Frame::Integer(freed as i64),
         Err(e) => shard_error(&e, caller),
@@ -2652,6 +2679,9 @@ fn skeg_qos_set(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantBac
         Ok(t) => t,
         Err(e) => return e,
     };
+    if !backend.supports_qos() {
+        return qos_unsupported();
+    }
     let rate = match parse_qos_limit(&args[1]) {
         Ok(v) => v,
         Err(e) => return e,
@@ -2684,6 +2714,11 @@ fn skeg_qos_get(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantBac
         Ok(t) => t,
         Err(e) => return e,
     };
+    // A backend that stores no QoS answers no limits, which would read as
+    // a policy of none configured.
+    if !backend.supports_qos() {
+        return qos_unsupported();
+    }
     let qos = backend.qos(target);
     let fmt = |o: Option<u32>| o.map_or_else(|| "*".to_string(), |v| v.to_string());
     Frame::Array(vec![
@@ -2691,6 +2726,11 @@ fn skeg_qos_get(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantBac
         Frame::Bulk(Bytes::from(fmt(qos.burst))),
         Frame::Bulk(Bytes::from(fmt(qos.max_concurrent))),
     ])
+}
+
+/// The answer to a QoS command on a backend that stores none.
+fn qos_unsupported() -> Frame {
+    Frame::Error("ERR qos is not supported by this server's tenant backend".into())
 }
 
 /// Parse a QoS limit field: `*` = unlimited (`None`), else a `u32`.
@@ -4981,7 +5021,7 @@ mod tests {
             &mut authed,
             &shards,
             Some(&backend),
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -5001,7 +5041,7 @@ mod tests {
             &mut authed,
             &shards,
             Some(&backend),
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -5038,7 +5078,7 @@ mod tests {
             &mut authed,
             &shards,
             Some(&backend),
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -5055,7 +5095,7 @@ mod tests {
             &mut authed,
             &shards,
             Some(&backend),
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -5072,7 +5112,7 @@ mod tests {
             &mut authed,
             &shards,
             Some(&backend),
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -5093,7 +5133,7 @@ mod tests {
             &mut authed,
             &shards,
             Some(&backend),
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -5127,7 +5167,7 @@ mod tests {
                 &mut authed,
                 &shards,
                 None,
-                None,
+                Peer::UNKNOWN,
                 None,
             )
             .await;
@@ -8098,7 +8138,7 @@ mod tests {
             &mut authed,
             shards,
             backend,
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await
@@ -8410,7 +8450,7 @@ mod tests {
             &mut authed,
             &shards,
             None,
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -8428,7 +8468,7 @@ mod tests {
             &mut authed,
             &shards,
             None,
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -8444,7 +8484,7 @@ mod tests {
             &mut authed,
             &shards,
             None,
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -8478,7 +8518,7 @@ mod tests {
             &mut authed,
             shards,
             backend,
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -8670,7 +8710,7 @@ mod tests {
             &mut authed,
             &shards,
             Some(&backend),
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -8691,7 +8731,7 @@ mod tests {
             &mut authed,
             &shards,
             Some(&backend),
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -8707,7 +8747,7 @@ mod tests {
             &mut authed,
             &shards,
             Some(&backend),
-            None,
+            Peer::UNKNOWN,
             None,
         )
         .await;
@@ -9399,7 +9439,7 @@ mod command_auth_tests {
                 &mut authenticated,
                 &shards,
                 None,
-                None,
+                Peer::UNKNOWN,
                 None,
             )
             .await;
@@ -9453,7 +9493,7 @@ mod command_auth_tests {
                     &mut authenticated,
                     &shards,
                     Some(&backend),
-                    None,
+                    Peer::UNKNOWN,
                     None,
                 )
                 .await;
@@ -9468,7 +9508,7 @@ mod command_auth_tests {
                     &mut authenticated,
                     &shards,
                     Some(&backend),
-                    None,
+                    Peer::UNKNOWN,
                     None,
                 )
                 .await;
@@ -9529,7 +9569,7 @@ mod command_auth_tests {
                         &mut authenticated,
                         &shards,
                         Some(&backend),
-                        None,
+                        Peer::UNKNOWN,
                         None,
                     )
                     .await;
@@ -9551,5 +9591,212 @@ mod command_auth_tests {
         }
         shards.shutdown().await.unwrap();
         assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod command_qos_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Unavailable {
+        admin: bool,
+        mutations: AtomicUsize,
+    }
+    fn id() -> TenantId {
+        TenantId::from_bytes([1; 16])
+    }
+    impl TenantBackend for Unavailable {
+        fn verify_login(&self, _: &str, _: &[u8]) -> Option<TenantId> {
+            Some(id())
+        }
+        fn has_tenant(&self, t: TenantId) -> bool {
+            t == id()
+        }
+        fn is_admin(&self, _: TenantId) -> bool {
+            self.admin
+        }
+        fn resolve_tenant(&self, name: &str) -> Option<TenantId> {
+            (name == "acme").then(id)
+        }
+        fn set_qos(&self, _: TenantId, _: crate::TenantQos) -> Result<(), crate::QuotaAdminError> {
+            self.mutations.fetch_add(1, Ordering::SeqCst);
+            Err(crate::QuotaAdminError::Unsupported)
+        }
+    }
+    fn args(parts: &[&str]) -> Vec<Bytes> {
+        parts
+            .iter()
+            .map(|x| Bytes::copy_from_slice(x.as_bytes()))
+            .collect()
+    }
+    #[test]
+    fn unavailable_qos_get_is_not_reported_as_unlimited_enforcement() {
+        let backend: Arc<dyn TenantBackend> = Arc::new(Unavailable {
+            admin: true,
+            mutations: AtomicUsize::new(0),
+        });
+        let reply = skeg_qos_get(&args(&["acme"]), id(), Some(&backend));
+        assert!(
+            matches!(&reply, Frame::Error(message) if message.contains("support")),
+            "unavailable QoS returned success: {reply:?}"
+        );
+    }
+    #[test]
+    fn unavailable_qos_set_is_explicitly_refused() {
+        let observed = Arc::new(Unavailable {
+            admin: true,
+            mutations: AtomicUsize::new(0),
+        });
+        let backend: Arc<dyn TenantBackend> = observed.clone();
+        let reply = skeg_qos_set(&args(&["acme", "1", "2", "3"]), id(), Some(&backend));
+        assert!(
+            matches!(&reply, Frame::Error(message) if message.contains("support")),
+            "unavailable QoS SET returned success: {reply:?}"
+        );
+        assert_eq!(observed.mutations.load(Ordering::SeqCst), 0, "the mutator of a backend without QoS was called");
+    }
+    #[tokio::test]
+    async fn ordinary_tenant_does_not_reach_the_qos_mutator() {
+        let observed = Arc::new(Unavailable {
+            admin: false,
+            mutations: AtomicUsize::new(0),
+        });
+        let backend: Arc<dyn TenantBackend> = observed.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let shards =
+            ShardSet::open_mode_with_workers(dir.path(), 1, false, QuantKind::Int8, 1).unwrap();
+        let mut state = ConnectionState::new(1);
+        let mut tenant = id();
+        let mut authenticated = true;
+        let mut replies = Vec::new();
+        for command in [
+            Command::SkegQosGet {
+                args: args(&["acme"]),
+            },
+            Command::SkegQosSet {
+                args: args(&["acme", "1", "2", "3"]),
+            },
+        ] {
+            replies.push(
+                dispatch_command(
+                    command,
+                    &mut state,
+                    &mut tenant,
+                    &mut authenticated,
+                    &shards,
+                    Some(&backend),
+                    Peer::UNKNOWN,
+                    None,
+                )
+                .await,
+            );
+        }
+        shards.shutdown().await.unwrap();
+        for reply in replies {
+            assert!(
+                matches!(reply, Frame::Error(ref message) if message.contains("admin")),
+                "wrong refusal: {reply:?}"
+            );
+        }
+        assert_eq!(
+            observed.mutations.load(Ordering::SeqCst),
+            0,
+            "unauthorized mutation invoked backend"
+        );
+    }
+
+    /// A backend that stores QoS: the commands reach it, and what was set is
+    /// what is read back.
+    struct Available {
+        stored: std::sync::Mutex<Option<crate::TenantQos>>,
+        mutations: AtomicUsize,
+    }
+    impl TenantBackend for Available {
+        fn verify_login(&self, _: &str, _: &[u8]) -> Option<TenantId> {
+            Some(id())
+        }
+        fn has_tenant(&self, t: TenantId) -> bool {
+            t == id()
+        }
+        fn is_admin(&self, _: TenantId) -> bool {
+            true
+        }
+        fn resolve_tenant(&self, name: &str) -> Option<TenantId> {
+            (name == "acme").then(id)
+        }
+        fn supports_qos(&self) -> bool {
+            true
+        }
+        fn qos(&self, _: TenantId) -> crate::TenantQos {
+            self.stored.lock().unwrap().unwrap_or_default()
+        }
+        fn set_qos(&self, _: TenantId, qos: crate::TenantQos) -> Result<(), crate::QuotaAdminError> {
+            self.mutations.fetch_add(1, Ordering::SeqCst);
+            *self.stored.lock().unwrap() = Some(qos);
+            Ok(())
+        }
+    }
+    #[test]
+    fn available_qos_is_set_and_read_back() {
+        let observed = Arc::new(Available {
+            stored: std::sync::Mutex::new(None),
+            mutations: AtomicUsize::new(0),
+        });
+        let backend: Arc<dyn TenantBackend> = observed.clone();
+        assert!(matches!(skeg_qos_set(&args(&["acme", "1", "*", "3"]), id(), Some(&backend)), Frame::Simple(_)));
+        assert_eq!(observed.mutations.load(Ordering::SeqCst), 1);
+        let bulk = |s: &str| Frame::Bulk(Bytes::copy_from_slice(s.as_bytes()));
+        assert_eq!(
+            skeg_qos_get(&args(&["acme"]), id(), Some(&backend)),
+            Frame::Array(vec![bulk("1"), bulk("*"), bulk("3")])
+        );
+    }
+}
+
+#[cfg(test)]
+mod command_scope_tests {
+    use super::*;
+
+    fn admin() -> TenantId {
+        TenantId::from_bytes([9; 16])
+    }
+    struct Backend;
+    impl TenantBackend for Backend {
+        fn verify_login(&self, _: &str, _: &[u8]) -> Option<TenantId> {
+            Some(admin())
+        }
+        fn has_tenant(&self, t: TenantId) -> bool {
+            t == admin()
+        }
+        fn is_admin(&self, t: TenantId) -> bool {
+            t == admin()
+        }
+    }
+    fn local(channel: crate::AdminChannel) -> Peer {
+        Peer { ip: Some("127.0.0.1".parse().unwrap()), admin_channel: channel }
+    }
+
+    #[test]
+    fn a_backend_admin_must_be_authenticated() {
+        let backend: Arc<dyn TenantBackend> = Arc::new(Backend);
+        assert!(!is_operator(admin(), false, Some(&backend), Peer::UNKNOWN), "admin id, not authenticated");
+        assert!(is_operator(admin(), true, Some(&backend), Peer::UNKNOWN));
+        assert!(
+            !is_operator(TenantId::ZERO, true, Some(&backend), local(crate::AdminChannel::Loopback)),
+            "the local channel does not stand in for the backend's admin"
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_remote_peer_is_not_the_local_operator() {
+        for ip in [None, Some("192.0.2.1"), Some("2001:db8::1"), Some("::ffff:192.0.2.1")] {
+            let peer = Peer { ip: ip.map(|p| p.parse().unwrap()), admin_channel: crate::AdminChannel::Loopback };
+            assert!(!is_operator(TenantId::ZERO, false, None, peer), "{ip:?}");
+        }
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let peer = Peer { ip: Some(ip.parse().unwrap()), admin_channel: crate::AdminChannel::Loopback };
+            assert!(is_operator(TenantId::ZERO, false, None, peer), "{ip}");
+        }
+        assert!(!is_operator(TenantId::ZERO, false, None, local(crate::AdminChannel::None)), "no implicit local operator");
     }
 }

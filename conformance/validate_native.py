@@ -277,7 +277,8 @@ def main() -> int:
     port = free_port()
     data_dir = Path(tempfile.mkdtemp(prefix="skeg-native-conformance-"))
     proc = subprocess.Popen(
-        [args.bin, "--protocol", "native", "--mode", "rw", "--addr", f"127.0.0.1:{port}", "--data-dir", str(data_dir)],
+        # Stats and Shards are the local operator's; see validate.py.
+        [args.bin, "--protocol", "native", "--mode", "rw", "--admin-channel", "loopback", "--addr", f"127.0.0.1:{port}", "--data-dir", str(data_dir)],
         env={**os.environ, "RUST_LOG": os.environ.get("RUST_LOG", "warn")},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

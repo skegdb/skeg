@@ -48,6 +48,8 @@ use tracing::{info, warn};
 
 pub use admission::{AdmissionError, Retryability};
 pub use bind_policy::{ALLOW_ENV, ALLOW_FLAG, check_unauthenticated_bind};
+pub mod admin_channel;
+pub use admin_channel::AdminChannel;
 use handler::handle_connection;
 pub use ingress::{ConnectionBudget, IngressBudget, IngressCap, IngressRejected};
 pub use quota::{TenantLimits, TenantQos, TenantVectorQuota};
@@ -89,6 +91,8 @@ pub struct Server {
     /// semantics; wiring an `Arc<dyn TenantBackend>` enables RESP3
     /// AUTH + per-tenant key scoping on this listener.
     tenant_backend: Option<Arc<dyn TenantBackend>>,
+    /// Who is the operator when there is no backend. See [`AdminChannel`].
+    admin_channel: AdminChannel,
 }
 
 impl Server {
@@ -183,6 +187,7 @@ impl Server {
             ingress,
             max_connections: max_connections_from_env(),
             tenant_backend: None,
+            admin_channel: AdminChannel::None,
         })
     }
 
@@ -199,6 +204,14 @@ impl Server {
     #[must_use]
     pub fn with_tenant_backend(mut self, backend: Arc<dyn TenantBackend>) -> Self {
         self.tenant_backend = Some(backend);
+        self
+    }
+
+    /// Who runs the operator commands (global STATS and SHARDS, RECLAIM)
+    /// when there is no tenant backend; with one, only its admin does.
+    #[must_use]
+    pub fn with_admin_channel(mut self, channel: AdminChannel) -> Self {
+        self.admin_channel = channel;
         self
     }
 
@@ -323,6 +336,7 @@ impl Server {
             ingress,
             max_connections: max_connections_from_env(),
             tenant_backend: None,
+            admin_channel: AdminChannel::None,
         })
     }
 
@@ -427,6 +441,7 @@ impl Server {
             ingress,
             max_connections,
             tenant_backend,
+            admin_channel,
         } = self;
         // The backend authenticates and scopes keys inside the RESP3 handler;
         // the native branch of the dispatch below drops it. Serving the native
@@ -529,10 +544,10 @@ impl Server {
                 let _permit = permit;
                 match protocol {
                     WireProtocol::Native => {
-                        handle_connection(stream, shards, budget, fp_key).await;
+                        handle_connection(stream, shards, budget, fp_key, admin_channel).await;
                     }
                     WireProtocol::Resp3 => {
-                        handle_connection_resp3(stream, shards, backend, budget, fp_key).await;
+                        handle_connection_resp3(stream, shards, backend, budget, fp_key, admin_channel).await;
                     }
                 }
             });
