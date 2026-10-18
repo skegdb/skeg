@@ -357,3 +357,50 @@ async fn two_deletes_of_one_key_answer_once() {
     assert_eq!(found, [false, true], "both deletes found the key");
     assert_eq!(value(&v, b"c").await, None);
 }
+
+/// An update whose write fails after its reservation: an error, the credit
+/// given back, the counter as it was (on reopen too), and the key's next
+/// writers run - the stripe went with the failed update.
+#[tokio::test]
+async fn an_update_whose_write_fails_after_its_reservation_leaves_nothing_held() {
+    use crate::failpoint::{self, CommitFailpoint};
+    use skeg_platform::durability::{self, DurabilityModel};
+    let _model = failpoint::DURABILITY_MODEL_LOCK.write().await;
+    let _counter = failpoint::FLUSH_FAILURE_COUNTER_LOCK.lock().await;
+    struct ResetModel;
+    impl Drop for ResetModel {
+        fn drop(&mut self) {
+            durability::reset_durability_model_cache_for_tests();
+        }
+    }
+    durability::set_durability_model_for_tests(DurabilityModel::PerFile);
+    let _reset = ResetModel;
+    const T: u128 = 0xC07;
+    let key = crate::keyspace::stored(T, b"c");
+    let dir = tempfile::TempDir::new().unwrap();
+    {
+        let v = VLog::open(dir.path()).await.unwrap();
+        v.tenant(T).set(&key, b"5", Durability::Power).await.unwrap();
+        let used = v.tenant_disk_bytes(T);
+        let file = v.inner.read_segments.borrow()[0].file.clone();
+        let fp = failpoint::file_key(&file);
+        failpoint::arm_at(CommitFailpoint::PerFileBatchWrite, fp);
+        let failed = v.tenant(T).with_disk_limit(Some(1 << 20)).incr_by(&key, 1, Durability::Power).await;
+        assert!(failpoint::fired_at(CommitFailpoint::PerFileBatchWrite, fp), "the write must actually fail");
+        failpoint::disarm_at(CommitFailpoint::PerFileBatchWrite, fp);
+        assert!(failed.is_err(), "a failed write answered {failed:?}");
+        assert_eq!(v.tenant_disk_bytes(T), used, "the reservation was given back");
+        assert_eq!(value(&v, &key).await.as_deref(), Some("5"));
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let incr = v.tenant(T).incr_by(&key, 1, Durability::Power).await;
+            v.tenant(T).set(b"other", b"x", Durability::Power).await.unwrap();
+            incr
+        })
+        .await
+        .expect("the key's next writer waited on the failed update's stripe");
+        assert_eq!(counted(next), 6);
+        assert_eq!(v.tenant_disk_bytes(T), used, "one record of the counter, charged once");
+    }
+    let v = VLog::open(dir.path()).await.unwrap();
+    assert_eq!(value(&v, &key).await.as_deref(), Some("6"), "after reopen");
+}

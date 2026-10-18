@@ -212,13 +212,36 @@ pub(crate) fn zeros(pf: &PlatformFile, from: u64, to: u64) -> io::Result<bool> {
 
 /// [`zeros`], through `buf` at its capacity: no buffer taken beside it.
 /// Only an empty `buf` takes one, no wider than the range or `chunk`.
+/// Holes are skipped unread: a hole reads as zeros. A range past the file's
+/// end is an error, holes or not.
 pub(crate) fn zeros_in(pf: &PlatformFile, from: u64, to: u64, buf: &mut Vec<u8>, chunk: usize) -> io::Result<bool> {
     if from >= to {
         return Ok(true);
     }
+    if pf.size()? < to {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "segment shorter than its length"));
+    }
     if buf.capacity() == 0 {
         buf.reserve_exact(zero_check_bytes(from, to).min(chunk.max(1)));
     }
+    let mut at = from;
+    while at < to {
+        let Some((start, end)) = pf.next_data(at)? else {
+            return Ok(true);
+        };
+        if start >= to {
+            return Ok(true);
+        }
+        if !zeros_read(pf, start.max(at), end.min(to), buf)? {
+            return Ok(false);
+        }
+        at = end.min(to);
+    }
+    Ok(true)
+}
+
+/// `[from, to)` read through `buf` at its capacity, every byte zero.
+fn zeros_read(pf: &PlatformFile, from: u64, to: u64, buf: &mut Vec<u8>) -> io::Result<bool> {
     let width = buf.capacity() as u64;
     let mut at = from;
     while at < to {
@@ -1136,5 +1159,47 @@ mod tests {
         assert!(err.is_err(), "no partial success: {err:?}");
         assert_eq!(std::fs::read(&p).unwrap(), before);
         assert_eq!(listing(d.path()).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod zeros_tests {
+    use super::zeros_in;
+    use skeg_platform::PlatformFile;
+
+    const MB: u64 = 1 << 20;
+
+    /// A sparse file of `len` with `writes` placed.
+    fn sparse(dir: &std::path::Path, len: u64, writes: &[(u64, &[u8])]) -> PlatformFile {
+        let path = dir.join("s");
+        let pf = PlatformFile::create(&path).unwrap();
+        pf.truncate_sync(len).unwrap();
+        for (at, bytes) in writes {
+            pf.write_at_sync(*at, bytes).unwrap();
+        }
+        pf
+    }
+
+    /// A hole reads as zeros by definition: a range of holes is all zeros
+    /// with its data read, not its holes.
+    #[test]
+    fn a_hole_is_zeros_without_being_read() {
+        let d = tempfile::TempDir::new().unwrap();
+        let pf = sparse(d.path(), 64 * MB, &[(0, b"head")]);
+        let before = pf.sync_read_count();
+        assert!(zeros_in(&pf, 4096, 64 * MB, &mut Vec::new(), 1 << 20).unwrap());
+        assert!(pf.sync_read_count() - before < 4, "read {} times for a hole", pf.sync_read_count() - before);
+    }
+
+    #[test]
+    fn a_byte_past_a_hole_is_found_and_the_ends_still_hold() {
+        let d = tempfile::TempDir::new().unwrap();
+        let pf = sparse(d.path(), 64 * MB, &[(0, b"head"), (40 * MB, b"x")]);
+        assert!(!zeros_in(&pf, 4096, 64 * MB, &mut Vec::new(), 1 << 20).unwrap(), "the byte after the hole");
+        assert!(zeros_in(&pf, 40 * MB + 1, 64 * MB, &mut Vec::new(), 1 << 20).unwrap());
+        assert!(!zeros_in(&pf, 0, 4, &mut Vec::new(), 1 << 20).unwrap(), "data at the start");
+        assert!(zeros_in(&pf, 4, 4, &mut Vec::new(), 1 << 20).unwrap(), "an empty range");
+        let short = zeros_in(&pf, 60 * MB, 80 * MB, &mut Vec::new(), 1 << 20);
+        assert!(short.is_err(), "a range past the end is not zeros: {short:?}");
     }
 }

@@ -420,6 +420,16 @@ impl PlatformFile {
     /// # Errors
     ///
     /// Returns an IO error on read failure.
+    /// [`next_data`] on this file: the first region at or after `from` that
+    /// may hold data, everything before it reading as zeros.
+    ///
+    /// # Errors
+    ///
+    /// As [`next_data`].
+    pub fn next_data(&self, from: u64) -> io::Result<Option<(u64, u64)>> {
+        next_data(&self.inner, from)
+    }
+
     pub fn pread_sync(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         self.sync_read_count.fetch_add(1, Ordering::Relaxed);
         SYNC_READS_HERE.with(|reads| reads.set(reads.get() + 1));
