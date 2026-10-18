@@ -1482,6 +1482,10 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
             records.add(c, v.load(Relaxed));
         }
         r.map_err(write_failed)?;
+        #[cfg(test)]
+        if super::trace::traced_run() {
+            super::trace::drained(budget).await;
+        }
         records.ok();
         drop(records);
         let mut indexes = super::trace::phase("write-indexes", Some(&governor));
@@ -1503,6 +1507,10 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
                     .await
                     .map_err(|e| storage(&format!("creating index {}", ix.name), e, budget.cap()))?;
             }
+        }
+        #[cfg(test)]
+        if super::trace::traced_run() {
+            super::trace::drained(budget).await;
         }
         indexes.ok();
         drop(indexes);
@@ -1528,6 +1536,7 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
             ("credit_to_shards", &stats.credit_to_shards),
             ("producer_wait_us", &stats.producer_wait_us),
             ("consumer_wait_us", &stats.consumer_wait_us),
+            ("pipeline_full_min", &stats.pipeline_full_min),
         ] {
             vectors.add(c, v.load(Relaxed));
         }

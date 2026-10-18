@@ -129,6 +129,10 @@ pub(crate) struct WriterStats {
     pub producer_wait_us: AtomicU64,
     pub consumer_wait_us: AtomicU64,
     pub source_shards: AtomicU64,
+    /// For each source shard's index, the most rows its pipeline held at once
+    /// - in the channel and in writes in flight - read at the producer's
+    /// sends; the least of these over the indexes written. 0 before any.
+    pub pipeline_full_min: AtomicU64,
 }
 
 impl WriterStats {
@@ -139,6 +143,10 @@ impl WriterStats {
 
     fn release(&self, bytes: u64) {
         self.writer_credit.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    fn pipeline_peak(&self, peak: u64) {
+        let _ = self.pipeline_full_min.fetch_update(Ordering::AcqRel, Ordering::Acquire, |min| (min == 0 || peak < min).then_some(peak));
     }
 }
 
@@ -234,16 +242,27 @@ async fn write_index(
     let dim = usize::try_from(ix.dim).map_err(io::Error::other)?;
     let (tx, rx) = tokio::sync::mpsc::channel::<Item<'_>>(IN_FLIGHT);
     let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| {
+    let pipeline = Pipeline::default();
+    let done = tokio::task::block_in_place(|| {
         std::thread::scope(|scope| {
-            let producer = scope.spawn(|| produce(locks, ix, tenant, dim, budget, scratch, stats, tx));
-            let consumed = handle.block_on(consume(s, &ix.name, tenant, dim, Some(kv), budget, stats, rx));
+            let producer = scope.spawn(|| produce(locks, ix, tenant, dim, budget, scratch, stats, &pipeline, tx));
+            let consumed = handle.block_on(consume(s, &ix.name, tenant, dim, Some(kv), budget, stats, Some(&pipeline.writes), rx));
             let produced = producer.join().map_err(|_| WriteError::Io(io::Error::other("the replay's thread panicked")))?;
             // The consumer's error first: a producer stopped because the
             // consumer went away says only that.
             consumed.and(produced)
         })
-    })
+    });
+    stats.pipeline_peak(pipeline.peak.load(Ordering::Acquire) as u64);
+    done
+}
+
+/// One index's pipeline, as the producer sees it: the consumer's writes in
+/// flight, and the most rows channel and writes held at once.
+#[derive(Default)]
+struct Pipeline {
+    writes: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,15 +274,21 @@ fn produce<'s>(
     budget: &Budget,
     scratch: &Path,
     stats: &'s WriterStats,
+    pipeline: &Pipeline,
     tx: tokio::sync::mpsc::Sender<Item<'s>>,
 ) -> Result<(), WriteError> {
     let mut files = VectorFiles::new(locks, ix);
     let mut defects = Vec::new();
     let closed = || StreamError::Io(io::Error::other("the writer stopped taking rows"));
     let send = |item: Item<'s>| -> Result<(), StreamError> {
+        // Read as the send begins, when a full channel blocks it, and again
+        // once it has gone through.
+        let held = || tx.max_capacity() - tx.capacity() + pipeline.writes.load(Ordering::Acquire);
+        pipeline.peak.fetch_max(held(), Ordering::AcqRel);
         let t = std::time::Instant::now();
         let r = tx.blocking_send(item).map_err(|_| closed());
         stats.producer_wait_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        pipeline.peak.fetch_max(held(), Ordering::AcqRel);
         r
     };
     // A row's share, and the key its payload is looked up by: at most a
@@ -321,6 +346,7 @@ async fn consume(
     kv: Option<&SourceKv>,
     budget: &Budget,
     stats: &WriterStats,
+    in_flight: Option<&std::sync::atomic::AtomicUsize>,
     rx: tokio::sync::mpsc::Receiver<Item<'_>>,
 ) -> Result<(), WriteError> {
     let cap = budget.cap();
@@ -332,6 +358,20 @@ async fn consume(
     });
     let writes = items
         .map(|item| async move {
+            // Counted while it is the consumer's: taken from the channel and
+            // not yet written.
+            struct Writing<'a>(Option<&'a std::sync::atomic::AtomicUsize>);
+            impl Drop for Writing<'_> {
+                fn drop(&mut self) {
+                    if let Some(n) = self.0 {
+                        n.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            if let Some(n) = in_flight {
+                n.fetch_add(1, Ordering::AcqRel);
+            }
+            let _writing = Writing(in_flight);
             match item {
                 Item::Row { id, version, vector, mut charge, payload } => {
                     let blob = match payload {
@@ -492,7 +532,7 @@ pub(crate) async fn write_routed(
                 crate::gate_blocking_at!(crate::failpoint::PlacementFailpoint::RoutedMergeStopped, name);
                 produced
             });
-            let consumed = handle.block_on(consume(s, name, tenant, dim, None, budget, stats, rx));
+            let consumed = handle.block_on(consume(s, name, tenant, dim, None, budget, stats, None, rx));
             let produced = producer.join().map_err(|_| WriteError::Io(io::Error::other("the routed merge's thread panicked")))?;
             consumed.and(produced)
         })

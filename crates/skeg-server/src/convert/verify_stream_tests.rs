@@ -447,6 +447,36 @@ async fn each_version_and_tombstone_that_differs_is_caught() {
     caught(|| { let d = current(); let p = d.path().join("M-ab").join("data"); (d, p) }, &tampers).await;
 }
 
+/// A shared lock on shard-0 of `dest`, released `after` on a thread of its
+/// own: a holder on its way out, as a process spawned while the destination
+/// was open is until it execs.
+fn released_after(dest: std::path::PathBuf, after: std::time::Duration) -> Box<dyn FnOnce() + Send> {
+    Box::new(move || {
+        let held = skeg_platform::DirLock::acquire_shared(&dest.join("shard-0")).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            drop(held);
+        });
+    })
+}
+
+/// The files' pass takes the lock of the destination its own reopen has just
+/// closed: a holder on its way out is waited for. A source is refused at
+/// once, the same holder included.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_files_pass_waits_for_a_destination_lock_on_its_way_out() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let d = legacy();
+    let c = converted(&d.path().join("data")).await;
+    let dest = c.dest.path().to_path_buf();
+    crate::convert::ROOT_OPENED.lock().push((dest.clone(), released_after(dest.clone(), std::time::Duration::from_millis(50))));
+    let wrong = verified(&c, PrefixedKeys::Undeclared).await.expect("the destination's lock on its way out");
+    assert!(wrong.is_empty(), "{wrong:?}");
+    crate::convert::ROOT_OPENED.lock().push((dest.clone(), released_after(dest.clone(), std::time::Duration::from_millis(300))));
+    let e = lock_source(&dest).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+}
+
 /// A read error in the middle of the destination's enumeration is an error,
 /// never the end of what it holds.
 #[tokio::test(flavor = "multi_thread")]

@@ -27,6 +27,31 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("SKEG_CONVERT_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
+/// Once a phase's writes have returned, wait for the shards to reap their
+/// tasks: each gives its credit back then, and what the destination keeps
+/// stays. `budget` is settled once its reservations hold still across
+/// consecutive reads. The point a phase's heap is read at is then the same in
+/// a run and in a reference built by the engine.
+#[cfg(test)]
+pub(crate) async fn drained(budget: &super::budget::Budget) {
+    const STILL: u32 = 5;
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let (mut last, mut still) = (budget.reserved(), 0);
+    while still < STILL {
+        assert!(Instant::now() < deadline, "the phase's reservations never settled: {} reserved", budget.reserved());
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let now = budget.reserved();
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+    }
+}
+
+/// Whether phases are traced.
+#[cfg(test)]
+pub(crate) fn traced_run() -> bool {
+    on()
+}
+
 fn unix_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
 }

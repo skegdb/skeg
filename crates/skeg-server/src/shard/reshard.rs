@@ -215,8 +215,10 @@ impl ShardSet {
             #[cfg(any(test, feature = "failpoints"))]
             crate::failpoint::record_training_thread(&key);
             crate::gate_blocking_at!(PlacementFailpoint::PlacementTraining, &key);
-            crate::fp_check_at!(WriteFailpoint::PlacementTrainingPanic, &key, Err(()))
-                .expect("placement training failpoint");
+            // Typed here: without the failpoints feature the check is a bare
+            // `Ok(())` and names no error type of its own.
+            let armed: Result<(), ()> = crate::fp_check_at!(WriteFailpoint::PlacementTrainingPanic, &key, Err(()));
+            armed.expect("placement training failpoint");
             skeg_vector::balanced_kmeans(&data, n, dim, k, lambda, iters, 0x5eed_5eed)
         })
         .await

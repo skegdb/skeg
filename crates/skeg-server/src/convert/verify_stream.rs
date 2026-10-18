@@ -672,7 +672,7 @@ fn files(dest: &Destination, expected: &BTreeMap<String, Expected>, budget: &Bud
         .saturating_mul(super::dest_shards(dest)? as u64 + 1)
         .saturating_add(super::REPLAY_FIXED);
     let _structures = budget.charge("the destination's files listed", structures).map_err(io::Error::other)?;
-    let locks = crate::convert::lock_source(dest.path())?;
+    let locks = crate::convert::lock_destination(dest.path())?;
     let n = locks.shards().len();
     let scratch = dest.path().parent().unwrap_or(dest.path());
     let plan = plan_vectors(&locks, budget).map_err(stream_error)?;

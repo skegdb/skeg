@@ -109,6 +109,23 @@ fn refused(root: &Path, what: impl std::fmt::Display) -> io::Error {
 /// shards, a shard without its lock file (nothing is created in its place),
 /// a shard another process holds, or an error listing the root.
 pub fn lock_source(root: &Path) -> io::Result<SourceLocks> {
+    lock_store(root, std::time::Duration::ZERO)
+}
+
+/// [`lock_source`] for a destination this conversion has just closed: a
+/// shard's lock on its way out is waited for, as the engine's own reopens
+/// wait. A process spawned while the destination was open inherits its
+/// descriptors, and holds its locks until it execs.
+///
+/// # Errors
+/// As [`lock_source`]; a shard is held elsewhere once the wait has passed.
+pub(crate) fn lock_destination(root: &Path) -> io::Result<SourceLocks> {
+    lock_store(root, std::time::Duration::from_millis(500))
+}
+
+/// Every shard of `root` locked, each lock waited for until `wait` has passed.
+fn lock_store(root: &Path, wait: std::time::Duration) -> io::Result<SourceLocks> {
+    const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
     let dir = Dir::open(root)?;
     #[cfg(test)]
     root_opened(root);
@@ -150,20 +167,26 @@ pub fn lock_source(root: &Path) -> io::Result<SourceLocks> {
         let held = dir
             .subdir(std::ffi::OsStr::new(&format!("shard-{id}")))
             .map_err(|e| io::Error::new(e.kind(), format!("shard-{id} of {} cannot be opened: {e}", root.display())))?;
-        let lock = held
-            .open_beneath(Path::new(LOCK_FILE))
-            .and_then(ExclusiveDirLock::lock_existing)
-            .map_err(|e| {
-                let why = match e.kind() {
-                    io::ErrorKind::NotFound => {
-                        "has no lock file: a store skeg opened always has one, and without it \
-                         nothing keeps a writer out"
-                    }
-                    io::ErrorKind::WouldBlock => "is open by another process",
-                    _ => "cannot be locked",
-                };
-                io::Error::new(e.kind(), format!("shard-{id} of {} {why}: {e}", root.display()))
-            })?;
+        let deadline = std::time::Instant::now() + wait;
+        let lock = loop {
+            match held.open_beneath(Path::new(LOCK_FILE)).and_then(ExclusiveDirLock::lock_existing) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(LOCK_POLL);
+                }
+                other => break other,
+            }
+        }
+        .map_err(|e| {
+            let why = match e.kind() {
+                io::ErrorKind::NotFound => {
+                    "has no lock file: a store skeg opened always has one, and without it \
+                     nothing keeps a writer out"
+                }
+                io::ErrorKind::WouldBlock => "is open by another process",
+                _ => "cannot be locked",
+            };
+            io::Error::new(e.kind(), format!("shard-{id} of {} {why}: {e}", root.display()))
+        })?;
         #[cfg(test)]
         record(root, SourceEvent::Locked(id));
         shards.push((id, held, lock));

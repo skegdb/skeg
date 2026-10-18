@@ -303,9 +303,41 @@ fn two_shards_converted_together_stay_under_one_budget() {
     assert!(m.heap_peak <= m.cap, "the run held {} B at once under a budget of {} B", m.heap_peak, m.cap);
 }
 
-/// Rows of the scale fixture at one times; the run is measured at this and
-/// ten times as many.
-const SCALE_ROWS: u64 = 2_000;
+/// Rows of the scale fixture's index on each of its `n_shards` source shards.
+fn rows_per_shard(n_shards: usize, rows: u64) -> Vec<usize> {
+    let mut on = vec![0; n_shards];
+    for id in 0..rows {
+        on[crate::shard::shard_for(&id.to_le_bytes(), n_shards)] += 1;
+    }
+    on
+}
+
+/// The writer's pipeline for one source shard's index, full: its channel and
+/// its writes in flight.
+const PIPELINE_FULL: usize = 2 * super::writer::IN_FLIGHT;
+
+/// Rows of the index each source shard needs to reach the pipeline's bound
+/// and stay at it for a while: two full pipelines. With one, the rows run out
+/// before the producer is a whole pipeline ahead.
+const SHARD_ROWS_AT_BOUND: usize = 2 * PIPELINE_FULL;
+
+/// The judge's 1x scale: the fewest thousands of rows that give every source
+/// shard [`SHARD_ROWS_AT_BOUND`] rows of the index, so both scales run its
+/// pipeline at its bound (observed by the judge) and what grows between them
+/// grows with the rows.
+fn scale_rows() -> u64 {
+    (1..).map(|k| k * 1_000).find(|&rows| rows_per_shard(8, rows).into_iter().min().unwrap() >= SHARD_ROWS_AT_BOUND).unwrap()
+}
+
+#[test]
+fn the_scale_fixture_fills_the_writers_pipeline_on_every_shard() {
+    let rows = scale_rows();
+    let on = rows_per_shard(8, rows);
+    println!("SCALE-FIXTURE rows={rows} per_shard={on:?} at_bound={SHARD_ROWS_AT_BOUND}");
+    assert!(on.iter().all(|&n| n >= SHARD_ROWS_AT_BOUND), "{rows} rows: {on:?} per shard, {SHARD_ROWS_AT_BOUND} wanted");
+    let fewer = rows_per_shard(8, rows - 1_000);
+    assert!(fewer.iter().any(|&n| n < SHARD_ROWS_AT_BOUND), "{} rows already reach it on every shard: {fewer:?}", rows - 1_000);
+}
 /// Records besides the rows, the same at every scale.
 const SCALE_RECORDS: u64 = 1_000;
 const SCALE_CHILD: &str = "SKEG_TEST_CONVERSION_ROWS";
@@ -362,22 +394,23 @@ fn engine_build(rows: u64) -> EngineBuilt {
     // Marked as a conversion's destination is: opened the way it is opened.
     std::fs::write(to.join(crate::conversion_marker::CONVERTING), b"").unwrap();
     let budget = super::budget::Budget::new(1 << 32).unwrap();
-    let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for id in (0..rows).step_by(2) {
-        let key = test_store::payload_key("docs", id);
-        if crate::shard::shard_for(&key, N) == crate::shard::shard_for(&id.to_le_bytes(), N) {
-            records.push((stored(0, &key), vec![id as u8; 64]));
-        }
-    }
-    for i in 0..SCALE_RECORDS {
-        records.push((stored(0, format!("record-{i:08}").as_bytes()), vec![i as u8; 32]));
-    }
     let (mut after_records, mut after_index) = (0, 0);
     let before = process_live_bytes();
     process_reset_peak();
+    // Made inside the watch, one at a time as they are written: a record the
+    // destination keeps is counted when it is made.
+    let records = (0..rows)
+        .step_by(2)
+        .filter_map(|id| {
+            let key = test_store::payload_key("docs", id);
+            (crate::shard::shard_for(&key, N) == crate::shard::shard_for(&id.to_le_bytes(), N)).then(|| (stored(0, &key), vec![id as u8; 64]))
+        })
+        .chain((0..SCALE_RECORDS).map(|i| (stored(0, format!("record-{i:08}").as_bytes()), vec![i as u8; 32])));
     rt.block_on(async {
         let s = crate::shard::ShardSet::open_for_conversion(&to, N, false, budget.governor()).unwrap();
         let (s, budget) = (&s, &budget);
+        // Read where the run reads its phases: the writes returned and their
+        // tasks reaped.
         stream::iter(records)
             .map(|(k, v)| async move {
                 let credit = budget.charge_size("a record in flight", crate::shard::kv_write_bytes(k.len(), v.len())).unwrap();
@@ -387,8 +420,10 @@ fn engine_build(rows: u64) -> EngineBuilt {
             .try_collect::<Vec<()>>()
             .await
             .unwrap();
+        super::trace::drained(budget).await;
         after_records = process_live_bytes() - before;
         s.vindex_create_scoped("docs", DIM, super::copy::DEFAULT_KIND, super::copy::DISK_BACKEND).await.unwrap();
+        super::trace::drained(budget).await;
         after_index = process_live_bytes() - before;
         stream::iter(0..rows)
             .map(|id| async move {
@@ -482,6 +517,20 @@ fn measure_scale(rows: u64) {
     super::writer::RETAINED.lock().clear();
     super::writer::RETAINED.lock().shrink_to_fit();
     let heap_after = process_live_bytes() - before;
+    // The source's shards, each opened as the writer opens one for its index
+    // rows (one at a time): the most one of them holds once open.
+    let src_kv = rt.block_on(async {
+        let locks = super::lock_source(src.path()).unwrap();
+        let budget = super::budget::Budget::new(1 << 32).unwrap();
+        let mut most = 0;
+        for shard in 0..N {
+            let before = process_live_bytes();
+            let kv = super::source_kv::SourceKv::open(&locks, shard, &budget).await.unwrap();
+            most = most.max(process_live_bytes() - before);
+            drop(kv);
+        }
+        most
+    });
     // Declared with no auth and no quotas, as an operator activates it.
     let none = crate::conversion_marker::Security { auth: crate::conversion_marker::Declared::None, quotas: crate::conversion_marker::Declared::None };
     super::declare(&to, &none).unwrap();
@@ -492,7 +541,7 @@ fn measure_scale(rows: u64) {
     rt.block_on(s.shutdown()).unwrap();
     drop(s);
     let dest_peak = process_peak_bytes() - before;
-    println!("CONVERSION-SCALE rows={rows} verified={verified} heap_peak={heap_peak} heap_after={heap_after} dest_held={dest_held} dest_peak={dest_peak}");
+    println!("CONVERSION-SCALE rows={rows} verified={verified} heap_peak={heap_peak} heap_after={heap_after} dest_held={dest_held} dest_peak={dest_peak} src_kv={src_kv}");
 }
 
 fn scaled(rows: u64, retain: bool) -> Scaled {
@@ -521,6 +570,9 @@ fn scaled(rows: u64, retain: bool) -> Scaled {
     let measured = stderr.split_once(SCALE_MEASURED).unwrap_or_else(|| panic!("{rows} rows: no measured run\n{stderr}")).1;
     for l in measured.lines().filter_map(|l| l.strip_prefix("convert-phase ")) {
         let f = fields(l);
+        if f["name"] == "write-vectors-streamed" {
+            run.insert("pipeline_full_min".to_owned(), f["pipeline_full_min"].parse().unwrap());
+        }
         let at = (f["heap_peak"].parse().unwrap(), f["heap_start"].parse().unwrap());
         assert!(phases.insert(f["name"].clone(), at).is_none(), "{rows} rows: phase {} twice", f["name"]);
     }
@@ -550,6 +602,13 @@ fn judged(one: &Scaled, ten: &Scaled) -> Vec<String> {
             wrong.push(format!("held after the drain: {:?}", m.run));
         }
     }
+    // Both scales run every index's pipeline at its bound, observed: the
+    // channel and the writes in flight full at once on every source shard.
+    for m in [one, ten] {
+        if m.run["pipeline_full_min"] != PIPELINE_FULL as i64 {
+            wrong.push(format!("{} rows: an index's pipeline held at most {} rows at once, {PIPELINE_FULL} when full", m.run["rows"], m.run["pipeline_full_min"]));
+        }
+    }
     let expected: std::collections::BTreeSet<&str> = SCALE_PHASES.into_iter().collect();
     for m in [one, ten] {
         let traced: std::collections::BTreeSet<&str> = m.phases.keys().map(String::as_str).collect();
@@ -577,10 +636,40 @@ fn judged(one: &Scaled, ten: &Scaled) -> Vec<String> {
             wrong.push(format!("{name}: its own peak {} B higher at ten times (reference {reference}, dest_peak {dest_peak})", peak10 - peak));
         }
     }
+    // Reported, not admitted: a write phase's excess over the reference beside
+    // what one open source shard grew by.
+    for name in ["write", "write-vectors-streamed"] {
+        let excess = (ten.phases[name].0 - one.phases[name].0) - reference;
+        eprintln!("SOURCE-ALIVE {name}: excess {excess} B, one open source shard grew {} B", grew("src_kv"));
+    }
     if grew("heap_peak") > reference + SLACK {
         wrong.push(format!("the run's peak {} B higher at ten times (reference {reference}, dest_peak {dest_peak})", grew("heap_peak")));
     }
     wrong
+}
+
+/// Set in the boundary test's child.
+const BOUNDARY_CHILD: &str = "SKEG_TEST_REFERENCE_BOUNDARY";
+
+/// The reference measures what its destination holds once its records are
+/// written: the payload keys grow with the rows, and so does that point. An
+/// input made before the watch and consumed inside it comes in unmeasured,
+/// and its release lowers the delta.
+#[test]
+#[ignore = "F6-0 reference boundary: cargo test -p skeg-server --lib convert::memory_tests::the_reference_counts_its_records_inside_the_watch -- --exact --include-ignored --nocapture --test-threads=1"]
+fn the_reference_counts_its_records_inside_the_watch() {
+    if std::env::var_os(BOUNDARY_CHILD).is_some() {
+        let _ = engine_build(64);
+        let (small, large) = (engine_build(500), engine_build(5_000));
+        println!("REFERENCE-BOUNDARY small={} large={}", small.after_records, large.after_records);
+        return;
+    }
+    let (ok, out, err) = run_child("the_reference_counts_its_records_inside_the_watch", &[(BOUNDARY_CHILD, "1".to_owned())]);
+    assert!(ok, "{out}\n{err}");
+    let line = out.lines().find_map(|l| l.split_once("REFERENCE-BOUNDARY ").map(|(_, m)| m)).unwrap_or_else(|| panic!("{out}"));
+    println!("REFERENCE-BOUNDARY {line}");
+    let at: std::collections::BTreeMap<&str, i64> = line.split(' ').filter_map(|f| f.split_once('=')).map(|(k, v)| (k, v.parse().unwrap())).collect();
+    assert!(at["large"] > at["small"], "ten times the rows, and the destination holds no more once its records are written: {line}");
 }
 
 /// F6-0, the scale judge: the same store at one and ten times the rows,
@@ -597,7 +686,7 @@ fn only_the_destination_grows_with_the_rows() {
         measure_scale(rows.parse().unwrap());
         return;
     }
-    let (one, ten) = (scaled(SCALE_ROWS, false), scaled(10 * SCALE_ROWS, false));
+    let (one, ten) = (scaled(scale_rows(), false), scaled(10 * scale_rows(), false));
     let wrong = judged(&one, &ten);
     assert!(wrong.is_empty(), "{}\none {one:?}\nten {ten:?}", wrong.join("\n"));
 }
@@ -607,7 +696,7 @@ fn only_the_destination_grows_with_the_rows() {
 #[test]
 #[ignore = "F6-0 scale judge's own counterexample: cargo test -p skeg-server --lib convert::memory_tests::the_scale_judge_finds_a_copy_held -- --exact --include-ignored --nocapture --test-threads=1"]
 fn the_scale_judge_finds_a_copy_held() {
-    let (one, ten) = (scaled(SCALE_ROWS, true), scaled(10 * SCALE_ROWS, true));
+    let (one, ten) = (scaled(scale_rows(), true), scaled(10 * scale_rows(), true));
     let wrong = judged(&one, &ten);
     println!("RETAINED-COPY {}", wrong.join(" | "));
     assert!(!wrong.is_empty(), "a copy of every row held, and the judge found nothing\none {one:?}\nten {ten:?}");
