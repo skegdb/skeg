@@ -102,6 +102,13 @@ pub enum WriteFailpoint {
     /// files on a shard, keyed `<index>@shard-<s>:vector:<k>`, or the `k`-th
     /// value read of a shard's records, keyed `shard-<s>:value:<k>`.
     SourceReadError,
+    /// A placement job, its work done, failing before it asks to publish.
+    /// Keyed by the scoped index name.
+    PlacementJobError,
+    /// A placement job's training panicking on its blocking thread.
+    PlacementTrainingPanic,
+    /// Saving a trained router's sidecar, after the job won publication.
+    RouterSave,
 }
 
 impl WriteFailpoint {
@@ -131,6 +138,9 @@ impl WriteFailpoint {
             WriteFailpoint::VerifyEnumerationRefused => 1 << 18,
             WriteFailpoint::VerifyEnumerationInterrupted => 1 << 19,
             WriteFailpoint::SourceReadError => 1 << 20,
+            WriteFailpoint::PlacementJobError => 1 << 21,
+            WriteFailpoint::PlacementTrainingPanic => 1 << 22,
+            WriteFailpoint::RouterSave => 1 << 23,
         }
     }
 }
@@ -619,6 +629,14 @@ pub enum PlacementFailpoint {
     /// the answer: the caller free to give up meanwhile. Keyed by the
     /// shard's directory.
     ReadAnswered,
+    /// A placement job's training, on its blocking thread, its samples in
+    /// hand. SYNCHRONOUS: the thread parks. Keyed by the scoped index name.
+    PlacementTraining,
+    /// A placement job, its work done, before it asks to publish: the
+    /// decision still pending.
+    PlacementBeforeArbitration,
+    /// A placement job that won publication, before its commit.
+    PlacementPublishWon,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -735,6 +753,9 @@ impl PlacementFailpoint {
             PlacementFailpoint::IngressClassCharged => 1 << 7,
             PlacementFailpoint::WindowBuilt => 1 << 8,
             PlacementFailpoint::ReadAnswered => 1 << 9,
+            PlacementFailpoint::PlacementTraining => 1 << 10,
+            PlacementFailpoint::PlacementBeforeArbitration => 1 << 11,
+            PlacementFailpoint::PlacementPublishWon => 1 << 12,
         }
     }
 }
@@ -754,6 +775,9 @@ const _: () = {
         IngressClassCharged,
         WindowBuilt,
         ReadAnswered,
+        PlacementTraining,
+        PlacementBeforeArbitration,
+        PlacementPublishWon,
     ];
     let mut seen = 0u64;
     let mut i = 0;
@@ -1489,6 +1513,31 @@ macro_rules! fp_check {
         let _: $crate::failpoint::WriteFailpoint = $fp;
         Ok(())
     }};
+}
+
+/// The thread each index's placement training last ran on, for a test to
+/// tell it from the runtime's.
+#[cfg(any(test, feature = "failpoints"))]
+static TRAINING_THREADS: std::sync::Mutex<Vec<(String, std::thread::ThreadId)>> = std::sync::Mutex::new(Vec::new());
+
+/// Record that `key`'s training runs on this thread.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn record_training_thread(key: &str) {
+    let mut seen = TRAINING_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    seen.retain(|(k, _)| k != key);
+    seen.push((key.to_owned(), std::thread::current().id()));
+}
+
+/// The thread `key`'s training last ran on.
+#[cfg(any(test, feature = "failpoints"))]
+#[must_use]
+pub fn training_thread(key: &str) -> Option<std::thread::ThreadId> {
+    TRAINING_THREADS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, t)| *t)
 }
 
 /// A converted KV record's write is held under the empty key (it names no

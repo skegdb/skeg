@@ -122,6 +122,7 @@ use registry::{persist_registry, persist_registry_removing, read_registry};
 // Seen by the tests through `use super::*`.
 #[cfg(test)]
 use registry::{VINDEX_REGISTRY, VINDEX_REGISTRY_V2_MAGIC, write_registry};
+mod job;
 mod reshard;
 mod reshard_page;
 mod tenant;
@@ -5125,6 +5126,10 @@ struct ShardSetInner {
     /// internal, never on the wire, and not persisted: the map is derived, and
     /// the store lock is what guarantees a single authority per store.
     placement: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::RwLock<u64>>>>,
+    /// The store's one placement-job permit (reshard, overlap, router
+    /// training), whatever the tenant: held by the job's task until it ends,
+    /// not by its caller.
+    placement_jobs: Arc<tokio::sync::Semaphore>,
     /// Test-only wakeup for the actual periodic snapshot task. It reaches the
     /// task owned by the worker's `JoinSet`, not the request handler that can
     /// also force a snapshot, so shutdown tests can distinguish drain from
@@ -5885,6 +5890,7 @@ impl ShardSet {
                 catalog: tokio::sync::Mutex::new(()),
                 owner_locks: (0..256).map(|_| tokio::sync::Mutex::new(())).collect(),
                 placement: parking_lot::Mutex::new(HashMap::new()),
+                placement_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
                 #[cfg(test)]
                 snapshot_tick,
                 #[cfg(test)]
@@ -6841,6 +6847,9 @@ impl ShardTenantView<'_> {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
+#[path = "placement_job_tests.rs"]
+mod placement_job_tests;
 #[cfg(test)]
 mod reshard_page_audit;
 

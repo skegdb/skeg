@@ -109,6 +109,9 @@ pub enum AdmissionError {
     /// process budget. No snapshot or mutation happened; retry after other
     /// work releases memory.
     MaintenanceBusy,
+    /// Another placement job (a reshard, an overlap, a router training) is
+    /// running on this store: one at a time, whatever the tenant.
+    PlacementJobBusy,
     /// A multi-key command whose keys do not all route to one shard, refused
     /// whole before any of it ran.
     ///
@@ -193,7 +196,7 @@ impl AdmissionError {
             // What fills a bounded queue is other traffic, and other traffic
             // ends. Telling a client `ERR` here is telling it to give up on
             // the one condition where waiting a moment is exactly right.
-            Self::Busy | Self::MaintenanceBusy => Retryable,
+            Self::Busy | Self::MaintenanceBusy | Self::PlacementJobBusy => Retryable,
             // The same keys hash the same way on every attempt, and the shard
             // count does not move while the store is open. Nothing about a
             // retry can change the answer.
@@ -234,6 +237,7 @@ impl AdmissionError {
             Self::CrossSlot => 7,
             Self::Backend { .. } => 8,
             Self::ValueChangedUnderRead { .. } => 9,
+            Self::PlacementJobBusy => 10,
         }
     }
 
@@ -262,6 +266,7 @@ impl AdmissionError {
             | Self::RequestTooLarge { .. }
             | Self::Busy
             | Self::MaintenanceBusy
+            | Self::PlacementJobBusy
             | Self::ValueChangedUnderRead { .. }
             | Self::Backend { .. } => match self.retryability() {
                 Retryability::Retryable => "BACKPRESSURE",
@@ -336,6 +341,7 @@ impl AdmissionError {
             | Self::RequestTooLarge { .. }
             | Self::Busy
             | Self::MaintenanceBusy
+            | Self::PlacementJobBusy
             // The key SET is what is wrong with it: send the same keys in one
             // batch per shard and every one of them is accepted.
             | Self::CrossSlot => ErrCode::InvalidRequest,
@@ -418,12 +424,12 @@ impl Default for WarnSampler {
 
 /// Kinds the sampler keeps a clock for: one per [`AdmissionError`] variant,
 /// plus [`KIND_INVALID_REQUEST`].
-pub const REFUSAL_KINDS: usize = 11;
+pub const REFUSAL_KINDS: usize = 12;
 
 /// The slot for [`crate::shard::ShardError::InvalidRequest`], which is not an
 /// admission refusal but is the same THING for this purpose: permanent, and
 /// decided entirely by what the client sent.
-pub const KIND_INVALID_REQUEST: usize = 10;
+pub const KIND_INVALID_REQUEST: usize = 11;
 
 static REFUSAL_WARNS: WarnSampler = WarnSampler::new();
 static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -673,6 +679,7 @@ impl fmt::Display for AdmissionError {
             // only the code word in front of it changes.
             Self::Busy => write!(f, "vsearch queue is full"),
             Self::MaintenanceBusy => write!(f, "maintenance memory budget is busy"),
+            Self::PlacementJobBusy => write!(f, "another placement job is running on this store"),
             // Redis's own wording, so that `wire_message` renders the line a
             // Redis client already knows character for character. Changing a
             // word here changes the wire.
@@ -785,6 +792,7 @@ mod tests {
             ),
             (AdmissionError::Busy, Retryability::Retryable),
             (AdmissionError::MaintenanceBusy, Retryability::Retryable),
+            (AdmissionError::PlacementJobBusy, Retryability::Retryable),
             (AdmissionError::CrossSlot, Retryability::Permanent),
             (
                 AdmissionError::Backend {
@@ -824,6 +832,7 @@ mod tests {
             AdmissionError::RequestTooLarge { .. } => "request_too_large",
             AdmissionError::Busy => "busy",
             AdmissionError::MaintenanceBusy => "maintenance_busy",
+            AdmissionError::PlacementJobBusy => "placement_job_busy",
             AdmissionError::CrossSlot => "cross_slot",
             AdmissionError::ValueChangedUnderRead { .. } => "value_changed_under_read",
             AdmissionError::Backend { .. } => "backend",
@@ -848,6 +857,7 @@ mod tests {
                 "ingress",
                 "maintenance_busy",
                 "memory_at_write",
+                "placement_job_busy",
                 "quota_exceeded",
                 "request_too_large",
                 "value_changed_under_read"
@@ -1167,11 +1177,11 @@ mod tests {
         seen.dedup();
         assert_eq!(
             seen,
-            (0..10).collect::<Vec<_>>(),
+            (0..11).collect::<Vec<_>>(),
             "each variant needs its own clock, and KIND_INVALID_REQUEST owns \
              the slot after them"
         );
-        assert_eq!(KIND_INVALID_REQUEST, 10);
+        assert_eq!(KIND_INVALID_REQUEST, 11);
         assert_eq!(REFUSAL_KINDS, KIND_INVALID_REQUEST + 1);
     }
 

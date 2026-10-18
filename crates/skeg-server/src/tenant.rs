@@ -90,6 +90,9 @@ pub enum CommandKind {
     VindexDrop,
     /// Consolidate a vector index's delta (VINDEX.CONSOLIDATE).
     VindexConsolidate,
+    /// Re-place a vector index's rows across shards (VINDEX.RESHARD,
+    /// VINDEX.OVERLAP): one such job per store at a time.
+    VindexPlacement,
     /// List vector indexes (VINDEX.LIST).
     VindexList,
     /// Administrative command (QUOTA / QOS SET or GET).

@@ -8,9 +8,33 @@
 //! planes through `reshard`, `overlap` and `router`, and from the tenant
 //! plane and shutdown through the two `drop_router_state` methods.
 
+use std::future::Future;
 use std::sync::Arc;
 
-use super::{ShardError, ShardReq, ShardResp, ShardSet};
+use super::job::Arbiter;
+use super::{IndexGeneration, ShardError, ShardReq, ShardResp, ShardSet};
+use crate::admission::AdmissionError;
+use crate::failpoint::{PlacementFailpoint, WriteFailpoint};
+
+/// A placement job: the index it was granted - its scoped name, as resolved
+/// for the caller's tenant, and the incarnation it held then - and its one
+/// decision between being cancelled and publishing.
+pub(crate) struct PlacementJob {
+    name: String,
+    generation: IndexGeneration,
+    dim: u32,
+    arbiter: Arbiter,
+}
+
+/// Held by a job's caller: a caller that goes away cancels the job, which
+/// still runs until it ends and only then gives its permit back.
+struct CancelOnDrop(Arc<PlacementJob>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.arbiter.cancel();
+    }
+}
 
 impl ShardSet {
     /// Remove a vindex's semantic-router sidecar and its in-RAM router, owner
@@ -66,9 +90,94 @@ impl ShardSet {
         lambda: f32,
         iters: usize,
     ) -> Result<u64, ShardError> {
-        let writable = self.writable()?;
+        self.run_placement(name, move |set, job| async move { set.train_in(&job, lambda, iters).await })
+            .await
+    }
+
+    /// Run `body` as the store's placement job on `name`: refused while
+    /// another one runs, in a task of its own that owns the permit and
+    /// whatever the body takes, so a caller that goes away cancels the job
+    /// and does not end it.
+    async fn run_placement<T, F, Fut>(&self, name: &str, body: F) -> Result<T, ShardError>
+    where
+        F: FnOnce(ShardSet, Arc<PlacementJob>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, ShardError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.writable()?;
+        let permit = Arc::clone(&self.inner.placement_jobs)
+            .try_acquire_owned()
+            .map_err(|_| ShardError::Admission(AdmissionError::PlacementJobBusy))?;
+        let row = self
+            .vindex_info_scoped(name)
+            .await?
+            .ok_or_else(|| ShardError::NotFound { index: name.to_owned() })?;
+        let job = Arc::new(PlacementJob {
+            name: name.to_owned(),
+            generation: IndexGeneration::new(row.generation),
+            dim: row.dim,
+            arbiter: Arbiter::new(),
+        });
+        let _cancel = CancelOnDrop(Arc::clone(&job));
+        let set = self.clone();
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            body(set, job).await
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(e) => Err(ShardError::Storage(format!("placement job on '{name}' failed: {e}"))),
+        }
+    }
+
+    /// The job's publication point, under the catalogue lock DROP and CREATE
+    /// take: its index still the incarnation it was granted, and the decision
+    /// claimed - refused if a cancel won it. The guard returned keeps the
+    /// index from being dropped until the commit is done.
+    async fn claim_publication(&self, job: &PlacementJob) -> Result<tokio::sync::MutexGuard<'_, ()>, ShardError> {
+        crate::gate_at!(PlacementFailpoint::PlacementBeforeArbitration, &job.name);
+        crate::fp_at!(
+            WriteFailpoint::PlacementJobError,
+            &job.name,
+            Err(ShardError::Storage(format!("placement job on '{}' failed before publishing", job.name)))
+        );
+        let catalog = self.inner.catalog.lock().await;
+        let current = self.vindex_info_scoped(&job.name).await?.map(|row| IndexGeneration::new(row.generation));
+        if current != Some(job.generation) {
+            return Err(ShardError::InvalidRequest(format!(
+                "vindex '{}' was dropped or recreated while its placement job ran",
+                job.name
+            )));
+        }
+        if !job.arbiter.claim_publish() {
+            return Err(ShardError::Storage(format!("placement job on '{}' cancelled", job.name)));
+        }
+        crate::gate_at!(PlacementFailpoint::PlacementPublishWon, &job.name);
+        Ok(catalog)
+    }
+
+    /// [`train_router`](Self::train_router)'s work, inside its job.
+    async fn train_in(&self, job: &PlacementJob, lambda: f32, iters: usize) -> Result<u64, ShardError> {
         const SAMPLE_PER_SHARD: usize = 4096;
-        let mut data: Vec<f32> = Vec::new();
+        let name = job.name.as_str();
+        // The samples, the centroids and the training's assignments, charged
+        // at their capacity before any of them is made; given back after the
+        // job is done with them (declared first, dropped last).
+        let k = self.inner.n;
+        let rows = SAMPLE_PER_SHARD * self.inner.n;
+        let floats = rows.saturating_add(k).saturating_mul(job.dim as usize);
+        // `balanced_kmeans`'s own: an order and an assignment per sample, and
+        // per centroid a sum, a size and a count.
+        let scratch = rows
+            .saturating_mul(2 * std::mem::size_of::<usize>())
+            .saturating_add(k.saturating_mul(job.dim as usize * 4 + std::mem::size_of::<f32>() + std::mem::size_of::<usize>()));
+        let _credit = self
+            .inner
+            .memory
+            .try_reserve((floats.saturating_mul(4).saturating_add(scratch)) as u64)
+            .map_err(|_| ShardError::Admission(AdmissionError::MaintenanceBusy))?;
+        // At the capacity charged: grown by doubling it could pass it.
+        let mut data: Vec<f32> = Vec::with_capacity(rows.saturating_mul(job.dim as usize));
         let mut dim: Option<u32> = None;
         for shard in 0..self.inner.n {
             let req = ShardReq::SampleVectors {
@@ -99,24 +208,38 @@ impl ShardSet {
                 "not enough live vectors to train a router: {n}"
             )));
         }
-        let k = self.inner.n;
-        let centroids = skeg_vector::balanced_kmeans(&data, n, dim, k, lambda, iters, 0x5eed_5eed);
+        // Off the runtime: a balanced k-means over every shard's sample is
+        // seconds of CPU, and the runtime's workers serve everyone else.
+        let key = name.to_owned();
+        let centroids = tokio::task::spawn_blocking(move || {
+            #[cfg(any(test, feature = "failpoints"))]
+            crate::failpoint::record_training_thread(&key);
+            crate::gate_blocking_at!(PlacementFailpoint::PlacementTraining, &key);
+            crate::fp_check_at!(WriteFailpoint::PlacementTrainingPanic, &key, Err(()))
+                .expect("placement training failpoint");
+            skeg_vector::balanced_kmeans(&data, n, dim, k, lambda, iters, 0x5eed_5eed)
+        })
+        .await
+        .map_err(|e| ShardError::Storage(format!("router training for '{name}' failed: {e}")))?;
+        // The incarnation this partition is trained for is the one the job
+        // was granted, checked again at publication: a sidecar that does not
+        // name one cannot be told from the sidecar of the index that held
+        // this name before.
+        let _catalog = self.claim_publication(job).await?;
+        let writable = self.writable()?;
         let epoch = self.inner.routers.read().get(name).map_or(0, |r| r.epoch) + 1;
-        // The incarnation this partition is trained for, read from the index
-        // itself: a sidecar that does not name one cannot be told from the
-        // sidecar of the index that held this name before.
-        let generation = self
-            .vindex_info_scoped(name)
-            .await?
-            .map(|row| crate::shard::IndexGeneration::new(row.generation))
-            .ok_or_else(|| ShardError::InvalidRequest(format!("vindex '{name}' not found")))?;
         let router = crate::router::Router {
             k,
             dim,
             epoch,
-            generation,
+            generation: job.generation,
             centroids,
         };
+        crate::fp_at!(
+            WriteFailpoint::RouterSave,
+            name,
+            Err(ShardError::Storage("router save failed: failpoint".to_owned()))
+        );
         writable
             .save_router(name, &router)
             .map_err(|e| ShardError::Storage(format!("router save failed: {e}")))?;
@@ -143,9 +266,17 @@ impl ShardSet {
         iters: usize,
         tenant: u128,
     ) -> Result<u64, ShardError> {
-        self.writable()?;
+        self.run_placement(name, move |set, job| async move { set.reshard_in(&job, lambda, iters, tenant).await })
+            .await
+    }
+
+    /// [`reshard`](Self::reshard)'s work, inside its job: the training, then
+    /// the moves. Once the router is published the moves follow it; a
+    /// cancel after that does not undo them.
+    async fn reshard_in(&self, job: &PlacementJob, lambda: f32, iters: usize, tenant: u128) -> Result<u64, ShardError> {
+        let name = job.name.as_str();
         const BATCH: usize = 512;
-        self.train_router(name, lambda, iters).await?;
+        self.train_in(job, lambda, iters).await?;
         let router = self.router(name).expect("router just trained");
         // From here every write routes semantically; the map records them.
         let mut moved = 0u64;
@@ -369,14 +500,34 @@ impl ShardSet {
         tenant: u128,
         disk_limit: Option<u64>,
     ) -> Result<u64, ShardError> {
-        self.writable()?;
+        self.run_placement(name, move |set, job| async move { set.overlap_in(&job, tau, tenant, disk_limit).await })
+            .await
+    }
+
+    /// [`overlap_with_disk_limit`](Self::overlap_with_disk_limit)'s work,
+    /// inside its job: publication is claimed before the first replica, for
+    /// the router of the incarnation granted.
+    async fn overlap_in(
+        &self,
+        job: &PlacementJob,
+        tau: f32,
+        tenant: u128,
+        disk_limit: Option<u64>,
+    ) -> Result<u64, ShardError> {
+        let name = job.name.as_str();
         const BATCH: usize = 512;
         let Some(router) = self.router(name) else {
             return Err(ShardError::Storage(format!(
                 "vindex '{name}' has no semantic router; reshard first"
             )));
         };
+        if router.generation != job.generation {
+            return Err(ShardError::InvalidRequest(format!(
+                "vindex '{name}' has a router of another incarnation; reshard first"
+            )));
+        }
         self.ensure_owner_map(name).await?;
+        drop(self.claim_publication(job).await?);
         let mut replicated = 0u64;
         for source in 0..self.inner.n {
             let mut after = None;

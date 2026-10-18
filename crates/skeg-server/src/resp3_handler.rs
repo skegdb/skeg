@@ -813,6 +813,10 @@ fn command_cost(cmd: &Command) -> u32 {
         | Command::SkegTenantErase { .. }
         | Command::SkegTenantDelete { .. } => 100,
         Command::SkegReclaim => 1000,
+        // Policy credits, not CPU measured: a placement job walks every row
+        // of an index on every shard, a consolidation one index's delta.
+        Command::SkegVindexReshard { .. } | Command::SkegVindexOverlap { .. } => 1000,
+        Command::SkegVindexConsolidate { .. } => 100,
         _ => 1,
     }
 }
@@ -839,7 +843,7 @@ fn command_kind(cmd: &Command) -> CommandKind {
         }
         Command::SkegVindexCreate { .. } => CommandKind::VindexCreate,
         Command::SkegVindexReshard { .. } | Command::SkegVindexOverlap { .. } => {
-            CommandKind::VectorWrite
+            CommandKind::VindexPlacement
         }
         Command::SkegVindexDrop { .. } => CommandKind::VindexDrop,
         Command::SkegVindexConsolidate { .. } => CommandKind::VindexConsolidate,

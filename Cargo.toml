@@ -36,7 +36,8 @@ categories = ["database", "data-structures"]
 
 [workspace.lints.rust]
 # Private cache benchmark: do not instrument allocations while timing.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(skeg_rerank_bench)'] }
+# `loom`: the lab builds extracted kernels against loom's primitives.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(skeg_rerank_bench)', 'cfg(loom)'] }
 # Allow muting lints that exist in newer rustc but not in MSRV
 # stable. Without this, CI rustc (older than the dev toolchain) errors
 # on the `clippy::manual_is_multiple_of` allow below as `unknown lint`.
