@@ -67,6 +67,15 @@ FD_FIXED_COST = 96      # 70 measured, rounded up
 FD_PER_THREAD = 24      # 16 measured, rounded up
 FD_SAFETY_FACTOR = 2    # a fixture heavier than the typical one must still fit
 FD_SOCKET_STRESS = 1024  # 1,000 sockets, rounded up; ingress_budget slowloris
+# Tests whose child process raises its own descriptor limit, by the test
+# binary's crate and the test's name, and that limit: the child is held to it,
+# outside the suite's budget. The child is the binary run on that one test,
+# `--exact`.
+FD_OWN_LIMIT = {
+    # `many-segments` holds a descriptor per segment, 4097 on one shard.
+    ("skeg_server", "convert::writer::tests::opening_a_source_shard_and_reading_it_stays_inside_its_charge"): 8192,
+}
+TEST_BINARY = re.compile(r"(?P<crate>\w+)-[0-9a-f]{16}")
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -117,8 +126,38 @@ def open_fds(pid):
                 if line.startswith("f") and line[1:].isdigit()})
 
 
+def own_limit_fixture(command):
+    """The `FD_OWN_LIMIT` test this process runs alone, or None."""
+    argv = command.split()
+    binary = TEST_BINARY.fullmatch(Path(argv[0]).name) if argv else None
+    if not binary or "--exact" not in argv[1:]:
+        return None
+    return next((name for crate, name in FD_OWN_LIMIT
+                 if crate == binary["crate"] and name in argv[1:]), None)
+
+
+def own_limit_report(observed, log):
+    """Per declared test: whether the suite ran it, and if so whether the
+    sampler saw its child (`measured`, its pids with peak and samples) or not
+    (`not observed`). A peak is the most the samples saw, not a bound."""
+    report = {}
+    for (_, name), limit in FD_OWN_LIMIT.items():
+        ran = any(line.startswith(f"test {name} ... ") for line in log.splitlines())
+        seen = observed.get(name, {})
+        status = "measured" if seen else "not observed" if ran else "not run"
+        report[name] = {"limit": limit, "ran": ran, "status": status,
+                        "processes": {str(pid): o for pid, o in seen.items()}}
+    return report
+
+
+def own_limit_overruns(report):
+    return [f"{name} pid {pid} peaked at {o['peak']} descriptors, past its own limit {r['limit']}"
+            for name, r in report.items() for pid, o in r["processes"].items()
+            if o["peak"] > r["limit"]]
+
+
 def group_processes(pgid):
-    listed = subprocess.run(["ps", "-Ao", "pid=,pgid=,stat=,comm="],
+    listed = subprocess.run(["ps", "-Ao", "pid=,pgid=,stat=,args="],
                             capture_output=True, text=True, check=True, timeout=3)
     return {int(parts[0]): {"state": parts[2], "command": parts[3]}
             for line in listed.stdout.splitlines()
@@ -174,6 +213,7 @@ def run_bounded(command, environment, log, diagnostic, deadline):
         return {"exit_code": child.returncode, "timed_out": timed_out,
                 "surviving_processes": survivors, "remaining_processes": remaining,
                 "fd_peak_observed": sampler.peak_fd, "fd_peak_pid": sampler.peak_pid,
+                "fd_own_limit_observed": sampler.own_limit,
                 "fd_samples": sampler.samples, "fd_skipped": sampler.skipped,
                 "sampler_errors": sampler.errors,
                 "sampler_stopped": not sampler.is_alive()}
@@ -188,18 +228,19 @@ class Sampler(threading.Thread):
         self.interval = interval
         self.peak_fd = 0
         self.peak_pid = None
+        self.own_limit = {}  # test name -> pid -> {"peak", "samples"}
         self.samples = 0
         self.skipped = 0
         self.errors = []
         self.stopped = threading.Event()
 
     def descendants(self):
-        return list(group_processes(self.parent_pid))
+        return {pid: p["command"] for pid, p in group_processes(self.parent_pid).items()}
 
     def run(self):
         while not self.stopped.wait(self.interval):
             try:
-                for pid in self.descendants():
+                for pid, command in self.descendants().items():
                     if self.stopped.is_set():
                         break
                     count = open_fds(pid)
@@ -210,7 +251,11 @@ class Sampler(threading.Thread):
                         # counted, so a run that read nothing is visible.
                         self.skipped += 1
                         continue
-                    if count > self.peak_fd:
+                    own = own_limit_fixture(command)
+                    if own:
+                        o = self.own_limit.setdefault(own, {}).setdefault(pid, {"peak": 0, "samples": 0})
+                        o["peak"], o["samples"] = max(o["peak"], count), o["samples"] + 1
+                    elif count > self.peak_fd:
                         self.peak_fd, self.peak_pid = count, pid
                 self.samples += 1
             except Exception as exc:
@@ -408,8 +453,10 @@ def main():
     sha_after, dirty_after = provenance(Path(args.output))
     source_changed = sha_after != source_sha or dirty_after != source_dirty
 
+    own_limit = own_limit_report(result.pop("fd_own_limit_observed"), output)
     evidence = {
         **result,
+        "fd_own_limit": own_limit,
         "threads": wanted, "profile": args.profile, "elapsed_seconds": elapsed,
         "mode": "serial" if wanted == 1 else "parallel",
         "fd_budget": needed, "fd_soft_limit_before": soft, "fd_soft_limit_raised_to": None,
@@ -425,6 +472,11 @@ def main():
 
     print(f"{passed} passed, {failed} failed in {elapsed}s; "
           f"peak {result['fd_peak_observed']} of {needed} descriptors budgeted", flush=True)
+    for name, r in own_limit.items():
+        seen = ", ".join(f"pid {pid} peak {o['peak']} in {o['samples']} samples"
+                         for pid, o in r["processes"].items())
+        print(f"own limit {r['limit']}: {name}: {r['status']}" + (f" ({seen})" if seen else ""),
+              flush=True)
 
     problems = []
     if result["exit_code"] != 0:
@@ -444,6 +496,7 @@ def main():
         problems.append(f"{len(residue)} fixture directories left in TMPDIR: {residue}")
     if result["fd_peak_observed"] > needed:
         problems.append(f"peak {result['fd_peak_observed']} descriptors exceeded the {needed} budgeted")
+    problems.extend(own_limit_overruns(own_limit))
     if source_changed:
         problems.append(f"source changed during the run: {source_sha[:12]} dirty={source_dirty} "
                         f"before, {sha_after[:12]} dirty={dirty_after} after")

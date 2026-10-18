@@ -160,7 +160,7 @@ class ProvenanceAfterRunTests(RepoCase):
         out = self.repo / "evidence"
         sys.argv = ["x", "--serial", "--output", str(out), "--deadline", "60"]
         result = {"exit_code": 0, "timed_out": False, "fd_peak_observed": 10, "fd_peak_pid": 1,
-                  "fd_samples": 1, "sampler_errors": [], "sampler_stopped": True,
+                  "fd_own_limit_observed": {}, "fd_samples": 1, "sampler_errors": [], "sampler_stopped": True,
                   "surviving_processes": {}, "remaining_processes": {}}
 
         def fake_suite(command, environment, log, diagnostic, deadline):
@@ -225,7 +225,7 @@ class SamplerTests(unittest.TestCase):
         answers = itertools.cycle([None, 41, None, 97])
         with (
             patch.object(runner, "open_fds", side_effect=lambda _pid: next(answers)),
-            patch.object(runner.Sampler, "descendants", return_value=[11, 12]),
+            patch.object(runner.Sampler, "descendants", return_value={11: "t", 12: "t"}),
         ):
             sampler.start()
             while sampler.samples < 2 and sampler.is_alive():
@@ -236,6 +236,58 @@ class SamplerTests(unittest.TestCase):
         self.assertEqual(sampler.peak_fd, 97, "the sweeps that worked must count")
         self.assertEqual(sampler.errors, [], "a pid that would not answer is not a fault")
         self.assertGreaterEqual(sampler.skipped, 2, "and must be reported as skipped")
+
+    def test_a_fixture_that_raises_its_own_limit_is_judged_against_that_limit(self):
+        # A declared fixture raises its own descriptor limit: its peak is held
+        # against that limit, per process, not added to the suite's.
+        (crate, name), limit = next(iter(runner.FD_OWN_LIMIT.items()))
+        child = f"/t/target/qualify/release/deps/{crate}-0123456789abcdef {name} --exact --nocapture"
+        sampler = runner.Sampler(parent_pid=1, interval=0)
+        counts = {11: 41, 12: limit + 1}
+        with (
+            patch.object(runner, "open_fds", side_effect=lambda pid: counts[pid]),
+            patch.object(runner.Sampler, "descendants",
+                         return_value={11: f"/t/deps/{crate}-0123456789abcdef", 12: child}),
+        ):
+            sampler.start()
+            while sampler.samples < 2 and sampler.is_alive():
+                pass
+            sampler.stopped.set()
+            sampler.join(timeout=5)
+
+        self.assertEqual(sampler.peak_fd, 41, "the fixture's own peak is not the suite's")
+        observed = sampler.own_limit[name][12]
+        self.assertEqual(observed["peak"], limit + 1)
+        self.assertGreaterEqual(observed["samples"], 2, "each sample of the child is counted")
+        report = runner.own_limit_report(sampler.own_limit, f"test {name} ... ok\n")
+        self.assertEqual(report[name]["status"], "measured")
+        self.assertEqual(runner.own_limit_overruns(report),
+                         [f"{name} pid 12 peaked at {limit + 1} descriptors, past its own limit {limit}"])
+        at_limit = runner.own_limit_report({name: {12: {"peak": limit, "samples": 1}}}, "")
+        self.assertEqual(runner.own_limit_overruns(at_limit), [])
+
+    def test_only_the_binary_running_that_one_test_exactly_has_its_own_limit(self):
+        (crate, name), _ = next(iter(runner.FD_OWN_LIMIT.items()))
+        binary = f"/t/deps/{crate}-0123456789abcdef"
+        self.assertEqual(runner.own_limit_fixture(f"{binary} {name} --exact --test-threads=1"), name)
+        for command in [
+            f"{binary} {name}_slow --exact",            # a similar name
+            f"{binary} {name}",                          # a filter, not that test alone
+            f"{binary} --exact --skip={name}",           # the name inside another argument
+            f"/t/deps/skeg_core-0123456789abcdef {name} --exact",  # another crate's binary
+            f"/t/deps/{crate} {name} --exact",           # not a test binary
+            f"{binary} --test-threads=10",               # the suite's own run of the binary
+            "",
+        ]:
+            self.assertIsNone(runner.own_limit_fixture(command), command)
+
+    def test_a_declared_test_that_ran_unseen_is_not_observed_not_measured(self):
+        (_, name), _ = next(iter(runner.FD_OWN_LIMIT.items()))
+        ran = runner.own_limit_report({}, f"running 3 tests\ntest {name} ... ok\n")
+        self.assertEqual(ran[name]["status"], "not observed")
+        self.assertEqual(ran[name]["processes"], {})
+        self.assertEqual(runner.own_limit_report({}, f"test {name}_slow ... ok\n")[name]["status"],
+                         "not run")
 
     def test_a_fault_listing_the_processes_still_stops_the_sampler(self):
         # The other half: if the sweep cannot even learn which processes to look
@@ -254,7 +306,7 @@ class SamplerTests(unittest.TestCase):
         sampler = runner.Sampler(parent_pid=1, interval=0)
         with (
             patch.object(runner, "open_fds", return_value=None),
-            patch.object(runner.Sampler, "descendants", return_value=[11]),
+            patch.object(runner.Sampler, "descendants", return_value={11: "t"}),
         ):
             sampler.start()
             while sampler.samples < 1 and sampler.is_alive():
@@ -278,7 +330,7 @@ class SamplerTests(unittest.TestCase):
                 "open_fds",
                 side_effect=[41, RuntimeError("inspection exploded")],
             ),
-            patch.object(runner.Sampler, "descendants", return_value=[11]),
+            patch.object(runner.Sampler, "descendants", return_value={11: "t"}),
             patch.object(runner.threading, "excepthook", side_effect=capture_thread_failure),
         ):
             sampler.start()
@@ -311,6 +363,7 @@ class EvidenceRetentionTests(RepoCase):
                 "timed_out": False,
                 "fd_peak_observed": 10,
                 "fd_peak_pid": 1,
+                "fd_own_limit_observed": {},
                 "fd_samples": 1,
                 "sampler_errors": [],
                 "sampler_stopped": True,
