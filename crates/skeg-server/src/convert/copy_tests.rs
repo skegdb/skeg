@@ -304,6 +304,47 @@ async fn an_index_name_this_build_cannot_hold_is_undecided_before_anything_is_wr
     }
 }
 
+/// An index whose kind the disk backend does not build (f32, binary): every
+/// destination index is a disk index, so it is undecided in the verdict - the
+/// index and its kind said, nothing written past the skeleton, the source as
+/// it was - and never refused by the destination halfway through the write.
+/// A kind it builds converts.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_kind_the_disk_backend_does_not_build_is_undecided_before_anything_is_written() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let name = format!("{}1::kinds", "0".repeat(31));
+    for (kind, built) in [(0u8, false), (2, false), (1, true)] {
+        let src = tempfile::TempDir::new().unwrap();
+        let mut shards = vec![Vec::new(); 8];
+        shards[shard_for(&7u64.to_le_bytes(), 8)].push((7u64, vec![0.5f32, 0.25, 0.125, 1.0]));
+        test_store::write(src.path(), 8, &[test_store::Index { name: &name, dim: 4, shards }]);
+        for s in 0..8 {
+            let reg = src.path().join(format!("shard-{s}")).join("vindexes.registry");
+            let mut bytes = std::fs::read(&reg).unwrap();
+            bytes[4 + 4 + 2 + name.len() + 4] = kind;
+            std::fs::write(&reg, bytes).unwrap();
+        }
+        test_store::ensure_logs(src.path(), 8).await;
+        let source = tree(src.path());
+        let out = tempfile::TempDir::new().unwrap();
+        let locks = lock_source(src.path()).unwrap();
+        let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+        let skeleton = tree(out.path());
+        let converted = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap();
+        match (converted, built) {
+            (Converted::Verified(_), true) => continue,
+            (Converted::Incomplete(why), false) => {
+                assert!(why.examples.iter().any(|w| w.contains(&name) && w.contains("disk backend")), "kind {kind}: {why:?}");
+                assert_eq!(why.total, 1, "one index on every shard is one kind: {why:?}");
+            }
+            (other, _) => panic!("kind {kind}: {other:?}"),
+        }
+        drop(locks);
+        assert!(tree(out.path()) == skeleton, "kind {kind}: the destination was written past its skeleton");
+        assert!(tree(src.path()) == source, "kind {kind}: the source changed");
+    }
+}
+
 /// A record on a shard its key does not route to: no read of 0.7 reaches it,
 /// so the conversion cannot say what it is.
 #[tokio::test(flavor = "multi_thread")]

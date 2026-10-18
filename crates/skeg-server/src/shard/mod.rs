@@ -1578,6 +1578,12 @@ pub(crate) fn validate_vindex_name(name: &str) -> Result<(), ShardError> {
 }
 
 /// [`validate_vindex_name`]'s rule, without allocating its error.
+/// Whether the disk backend builds an index of wire kind `kind`: the
+/// create's own rule ([`code_policy::select_create_kind`]).
+pub(crate) fn disk_builds_kind(kind: u8) -> bool {
+    skeg_vector::QuantKind::from_wire(kind).is_some_and(|k| code_policy::select_create_kind(k, true).is_some())
+}
+
 pub(crate) fn vindex_name_held(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_VINDEX_NAME

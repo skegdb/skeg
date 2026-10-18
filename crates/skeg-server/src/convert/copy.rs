@@ -487,11 +487,27 @@ async fn decide(
     // into the diagnostics' own credit.
     let mut unheld = false;
     for (i, ix) in plan.indexes.iter().enumerate() {
+        let first = plan.indexes[..i].iter().all(|p| p.name != ix.name);
+        // Every destination index is a disk index: a kind the disk backend
+        // does not build is refused here, not by the destination halfway
+        // through the write.
+        let kind = ix.kind.unwrap_or(DEFAULT_KIND);
+        if !crate::shard::disk_builds_kind(kind) {
+            unheld = true;
+            if first {
+                diagnostics
+                    .record(Undecided::IndexKindNotBuilt, |w| {
+                        write!(w, "index {} has kind {kind}, which the disk backend does not build", ix.name)
+                    })
+                    .map_err(io::Error::other)?;
+            }
+            continue;
+        }
         if crate::shard::vindex_name_held(&ix.name) || index_tenant(&ix.name).is_err() {
             continue;
         }
         unheld = true;
-        if plan.indexes[..i].iter().all(|p| p.name != ix.name) {
+        if first {
             let (max, rule) = (crate::shard::MAX_VINDEX_NAME, crate::shard::VINDEX_NAME_RULE);
             diagnostics
                 .record(Undecided::IndexNameNotHeld, |w| write!(w, "index {} ({} bytes): vindex name: 1-{max}{rule}", ix.name, ix.name.len()))

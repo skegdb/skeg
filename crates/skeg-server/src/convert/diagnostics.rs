@@ -43,6 +43,9 @@ pub(crate) enum Undecided {
     /// A name this build cannot use as a path: decided before any file of
     /// the source is read by it.
     IndexNameNotHeld,
+    /// An index of a kind the disk backend does not build: every
+    /// destination index is a disk one.
+    IndexKindNotBuilt,
     IndexWithoutTenant,
     IndexOfTwoDims,
     IndexOfTwoKinds,
@@ -73,10 +76,11 @@ pub(crate) enum Undecided {
 }
 
 impl Undecided {
-    pub(crate) const ALL: [Undecided; 29] = [
+    pub(crate) const ALL: [Undecided; 30] = [
         Self::IndexDamage,
         Self::RouterDamage,
         Self::IndexNameNotHeld,
+        Self::IndexKindNotBuilt,
         Self::IndexWithoutTenant,
         Self::IndexOfTwoDims,
         Self::IndexOfTwoKinds,
@@ -111,6 +115,7 @@ impl Undecided {
             Self::IndexDamage => "damage in the indexes",
             Self::RouterDamage => "a router that does not read",
             Self::IndexNameNotHeld => "an index name this build cannot hold",
+            Self::IndexKindNotBuilt => "an index kind the disk backend does not build",
             Self::IndexWithoutTenant => "an index naming no tenant",
             Self::IndexOfTwoDims => "an index of two dims",
             Self::IndexOfTwoKinds => "an index of two kinds",
