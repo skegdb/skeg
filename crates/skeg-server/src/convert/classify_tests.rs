@@ -1093,8 +1093,8 @@ async fn a_source_changed_between_the_verdict_and_its_read_is_an_error() {
     }
 }
 
-/// The verdict and the read after it, every ask for credit refused in
-/// turn, on a store left undecided and on one decided whole: a refusal,
+/// The product's verdict, every ask for credit refused in turn, on a store
+/// left undecided and on one decided whole: a refusal,
 /// never another error or an outcome; the credit back and the scratch
 /// empty.
 #[test]
@@ -1109,7 +1109,7 @@ fn a_read_refused_at_any_ask_is_a_refusal() {
         let locks = lock_source(src.path()).unwrap();
         let roomy = Budget::new(1 << 30).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
-        let read = rt.block_on(read_source(&locks, &roomy, scratch.path())).unwrap();
+        let read = rt.block_on(counted_verdict(&locks, &roomy, scratch.path(), PrefixedKeys::Undeclared)).unwrap();
         assert_eq!(read.is_ok(), *what == "decided", "{what}");
         drop(read);
         let asks = roomy.asks().seen.load(std::sync::atomic::Ordering::Acquire);
@@ -1118,7 +1118,7 @@ fn a_read_refused_at_any_ask_is_a_refusal() {
             let budget = Budget::new(1 << 30).unwrap();
             budget.asks().refuse.store(k, std::sync::atomic::Ordering::Release);
             let scratch = tempfile::TempDir::new().unwrap();
-            match rt.block_on(read_source(&locks, &budget, scratch.path())) {
+            match rt.block_on(counted_verdict(&locks, &budget, scratch.path(), PrefixedKeys::Undeclared)) {
                 Err(e) if e.get_ref().is_some_and(|i| i.is::<Refusal>()) => {}
                 other => panic!("{what}, ask {k} of {asks}: {:?}", other.map(|r| r.map(|_| ()).map_err(|r| r.lines().to_vec()))),
             }

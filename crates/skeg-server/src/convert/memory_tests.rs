@@ -330,6 +330,8 @@ const SCALE_PHASES: [&str; 11] = [
 /// Written to stderr by the child before the measured run: the phases
 /// before it are the first run's.
 const SCALE_MEASURED: &str = "conversion-scale-measured-run";
+/// Set in the reference's own child: the rows the engine builds.
+const REFERENCE_CHILD: &str = "SKEG_TEST_REFERENCE_ROWS";
 
 /// One measure of the scale fixture: the run's line, and each phase's.
 #[derive(Debug)]
@@ -344,8 +346,10 @@ struct Scaled {
 /// the same records first (the reached 0.7 payload keys among them), then the
 /// index, then its rows with their payloads, as many in flight at once -
 /// from data of its own, no buffer of the converter's. Measured from its
-/// first write to its drain.
-fn engine_build(rows: u64) -> (isize, isize) {
+/// first write to its drain; what it holds once its records are written and
+/// once its index exists, the destination alive at both - the points the
+/// conversion's nested write phases start at.
+fn engine_build(rows: u64) -> EngineBuilt {
     use bytes::Bytes;
     use futures_util::{StreamExt, TryStreamExt, stream};
     use skeg_core::keyspace::stored;
@@ -368,6 +372,7 @@ fn engine_build(rows: u64) -> (isize, isize) {
     for i in 0..SCALE_RECORDS {
         records.push((stored(0, format!("record-{i:08}").as_bytes()), vec![i as u8; 32]));
     }
+    let (mut after_records, mut after_index) = (0, 0);
     let before = process_live_bytes();
     process_reset_peak();
     rt.block_on(async {
@@ -382,7 +387,9 @@ fn engine_build(rows: u64) -> (isize, isize) {
             .try_collect::<Vec<()>>()
             .await
             .unwrap();
+        after_records = process_live_bytes() - before;
         s.vindex_create_scoped("docs", DIM, super::copy::DEFAULT_KIND, super::copy::DISK_BACKEND).await.unwrap();
+        after_index = process_live_bytes() - before;
         stream::iter(0..rows)
             .map(|id| async move {
                 let vector: Vec<f32> = (0..DIM).map(|k| ((id * 31 + u64::from(k)) % 97) as f32 / 97.0 + 0.01).collect();
@@ -396,7 +403,33 @@ fn engine_build(rows: u64) -> (isize, isize) {
             .unwrap();
         s.shutdown().await.unwrap();
     });
-    (process_peak_bytes() - before, process_live_bytes() - before)
+    let built = EngineBuilt {
+        peak: process_peak_bytes() - before,
+        after: process_live_bytes() - before,
+        after_records,
+        after_index,
+    };
+    // The fixtures outlive the measure: nothing of them is freed inside it.
+    drop((out, budget, rt));
+    built
+}
+
+struct EngineBuilt {
+    peak: isize,
+    after: isize,
+    after_records: isize,
+    after_index: isize,
+}
+
+/// In the reference's own child: a first build outside the measure (what a
+/// first use sets up for the life of the process), then the measured one.
+fn measure_reference(rows: u64) {
+    let _ = engine_build(64);
+    let b = engine_build(rows);
+    println!(
+        "REFERENCE-SCALE rows={rows} ref_peak={} ref_after={} ref_records={} ref_index={}",
+        b.peak, b.after, b.after_records, b.after_index
+    );
 }
 
 /// In the child: eight shards, one index of width 8, a 64-byte payload on
@@ -459,8 +492,7 @@ fn measure_scale(rows: u64) {
     rt.block_on(s.shutdown()).unwrap();
     drop(s);
     let dest_peak = process_peak_bytes() - before;
-    let (ref_peak, ref_after) = engine_build(rows);
-    println!("CONVERSION-SCALE rows={rows} verified={verified} heap_peak={heap_peak} heap_after={heap_after} dest_held={dest_held} dest_peak={dest_peak} ref_peak={ref_peak} ref_after={ref_after}");
+    println!("CONVERSION-SCALE rows={rows} verified={verified} heap_peak={heap_peak} heap_after={heap_after} dest_held={dest_held} dest_peak={dest_peak}");
 }
 
 fn scaled(rows: u64, retain: bool) -> Scaled {
@@ -475,8 +507,16 @@ fn scaled(rows: u64, retain: bool) -> Scaled {
     };
     let lines: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("CONVERSION-SCALE ").map(|(_, m)| m)).collect();
     assert_eq!(lines.len(), 1, "{rows} rows: {stdout}");
-    let run = fields(lines[0]).into_iter().filter(|(k, _)| k != "verified").map(|(k, v)| (k, v.parse().unwrap())).collect();
+    let mut run: std::collections::BTreeMap<String, i64> =
+        fields(lines[0]).into_iter().filter(|(k, _)| k != "verified").map(|(k, v)| (k, v.parse().unwrap())).collect();
     assert!(lines[0].contains(" verified=true "), "{rows} rows: {}", lines[0]);
+    // The reference in a process of its own: what the conversion's run left
+    // in its allocator is not the reference's.
+    let (built, ref_out, ref_err) = run_child("only_the_destination_grows_with_the_rows", &[(REFERENCE_CHILD, rows.to_string())]);
+    assert!(built, "{rows} rows: the reference's child failed\n{ref_out}\n{ref_err}");
+    let refs: Vec<&str> = ref_out.lines().filter_map(|l| l.split_once("REFERENCE-SCALE ").map(|(_, m)| m)).collect();
+    assert_eq!(refs.len(), 1, "{rows} rows: {ref_out}");
+    run.extend(fields(refs[0]).into_iter().filter(|(k, _)| k != "rows").map(|(k, v)| (k, v.parse().unwrap())));
     let mut phases = std::collections::BTreeMap::new();
     let measured = stderr.split_once(SCALE_MEASURED).unwrap_or_else(|| panic!("{rows} rows: no measured run\n{stderr}")).1;
     for l in measured.lines().filter_map(|l| l.strip_prefix("convert-phase ")) {
@@ -491,9 +531,12 @@ fn scaled(rows: u64, retain: bool) -> Scaled {
 
 /// The scale judge on a run at one and at ten times the rows: what grows past
 /// the reference - the destination the engine builds of the same content,
-/// measured the same way - is the conversion's. Nothing held after the drain;
-/// no heap carried from one phase into the next; no phase's own peak, nor the
-/// run's, growing past the reference's growth. The published destination
+/// measured the same way, in a process of its own - is the conversion's.
+/// Nothing held after the drain; no heap carried from one phase into the
+/// next, but for the destination itself already alive when a write phase
+/// nested in its open begins - as much as the reference's destination holds
+/// at the same point (records written; index made), named by phase; no
+/// phase's own peak, nor the run's, growing past the reference's growth. The published destination
 /// reopened read-only (`dest_peak`), the earlier reference, is reported: it
 /// holds none of what building it costs (delta, flushes, staging, requests in
 /// flight), so it measured another destination.
@@ -513,14 +556,22 @@ fn judged(one: &Scaled, ten: &Scaled) -> Vec<String> {
         assert_eq!(traced, expected, "the phases traced at {} rows are not the expected ones", m.run["rows"]);
     }
     let start = |m: &Scaled| m.phases["convert"].1;
+    // The destination alive as a nested write phase begins: owned by the
+    // destination open in `write`, at the reference's same point.
+    let destination_alive = |name: &str| match name {
+        "write-indexes" => grew("ref_records"),
+        "write-vectors-streamed" => grew("ref_index"),
+        _ => 0,
+    };
     for name in SCALE_PHASES {
         let ((peak, at), (peak10, at10)) = (&one.phases[name], &ten.phases[name]);
         // Carried: what was live as the phase began, past the conversion's
         // start. The destination is opened inside a phase (write, verify),
-        // never held from one into the next: nothing of it is carried.
+        // never held from one top-level phase into the next.
         let carried = (at10 - start(ten)) - (at - start(one));
-        if carried > SLACK {
-            wrong.push(format!("{name}: {carried} B more carried into it at ten times"));
+        let admitted = destination_alive(name);
+        if carried > admitted + SLACK {
+            wrong.push(format!("{name}: {carried} B more carried into it at ten times (destination alive: {admitted})"));
         }
         if peak10 - peak > reference + SLACK {
             wrong.push(format!("{name}: its own peak {} B higher at ten times (reference {reference}, dest_peak {dest_peak})", peak10 - peak));
@@ -538,6 +589,10 @@ fn judged(one: &Scaled, ten: &Scaled) -> Vec<String> {
 #[test]
 #[ignore = "F6-0 scale judge: cargo test -p skeg-server --lib convert::memory_tests::only_the_destination_grows_with_the_rows -- --exact --include-ignored --nocapture --test-threads=1"]
 fn only_the_destination_grows_with_the_rows() {
+    if let Ok(rows) = std::env::var(REFERENCE_CHILD) {
+        measure_reference(rows.parse().unwrap());
+        return;
+    }
     if let Ok(rows) = std::env::var(SCALE_CHILD) {
         measure_scale(rows.parse().unwrap());
         return;

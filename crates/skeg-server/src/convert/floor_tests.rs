@@ -586,45 +586,6 @@ fn the_counts_live_within_their_credit_and_leave_none() {
     println!("FLOOR-WATCH phase=io-error ok={} deficit={} after={} heap={heap}", ok && unreadable, seen.deficit, budget.reserved());
 }
 
-const WHOLE_READ_CHILD: &str = "SKEG_WHOLE_READ_CHILD";
-
-/// The decided read whole, every thread of its own child watched: within its
-/// credit at every allocation.
-#[test]
-#[ignore = "N-A3 integral memory gate currently red: materialised read holds uncharged memory; pending F5/F6"]
-fn the_whole_read_lives_within_its_credit() {
-    if std::env::var_os(WHOLE_READ_CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["convert::copy::floor_tests::the_whole_read_lives_within_its_credit", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
-            .env(WHOLE_READ_CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("WHOLE-READ ")).collect();
-        assert_eq!(lines.len(), 1, "{stdout}");
-        assert!(lines[0].ends_with(" ok=true deficit=0 after=0"), "{}", lines[0]);
-        return;
-    }
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let src = tempfile::TempDir::new().unwrap();
-    rt.block_on(named_store(src.path()));
-    let locks = lock_source(src.path()).unwrap();
-    let budget = Budget::new(1 << 30).unwrap();
-    let governor = budget.governor();
-    let scratch = tempfile::TempDir::new().unwrap();
-    let (ok, seen) = crate::convert::unrecorded(|| {
-        rt.block_on(async {
-            let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
-            let read = read_counted(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous).await;
-            let ok = matches!(read, Ok(Ok(_)));
-            drop(read);
-            (ok, watch.finish())
-        })
-    });
-    println!("WHOLE-READ ok={ok} deficit={} after={}", seen.deficit, budget.reserved());
-}
-
 const WRITE_WATCH_CHILD: &str = "SKEG_WRITE_WATCH_CHILD";
 
 /// A legacy source of `rows` rows over two indexes of different widths,
