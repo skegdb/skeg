@@ -144,7 +144,7 @@ impl Resp3Tenant {
     /// `Resp3Tenant`s targeting the same endpoint can share the
     /// same pool by cloning the `Arc` and passing it here.
     ///
-    /// The constructor acquires one connection to run `VINDEX.LIST`
+    /// The constructor acquires one connection to run `VINDEX.INFO`
     /// for the initial `(dim, record_count)`; that connection is
     /// returned to the pool before the tenant becomes usable.
     pub fn from_pool(
@@ -182,50 +182,73 @@ impl Resp3Tenant {
     }
 }
 
-/// Issue `SKEG.VINDEX.LIST` and parse out `(dim, n_vectors)` for the
-/// named index.
+/// What `SKEG.VINDEX.INFO` says of one index: its dimension and row count,
+/// and its kind when the server names one.
+pub(crate) struct VindexInfo {
+    pub(crate) dim: u32,
+    pub(crate) count: u64,
+    pub(crate) kind: Option<String>,
+}
+
+/// Issue `SKEG.VINDEX.INFO <name>` and parse out `(dim, count)`.
 pub(crate) fn vindex_info(
     conn: &mut Resp3Connection,
     index_name: &str,
 ) -> Result<(u32, u64), NetError> {
-    let reply = conn.call("SKEG.VINDEX.LIST", &[])?;
-    let rows = match reply {
-        Frame::Array(rows) => rows,
+    let info = vindex_info_map(conn, index_name)?;
+    Ok((info.dim, info.count))
+}
+
+/// `SKEG.VINDEX.INFO <name>`, read as the Map the server answers: `dim` an
+/// integer that fits a u32, `count` a non-negative integer, both required.
+/// The server's own error (an index not found among them) comes back from
+/// `call` as `NetError::Remote`, as it said it.
+pub(crate) fn vindex_info_map(
+    conn: &mut Resp3Connection,
+    index_name: &str,
+) -> Result<VindexInfo, NetError> {
+    let reply = conn.call(
+        "SKEG.VINDEX.INFO",
+        &[bytes::Bytes::copy_from_slice(index_name.as_bytes())],
+    )?;
+    let pairs = match reply {
+        Frame::Map(pairs) => pairs,
         other => {
             return Err(NetError::Protocol(format!(
-                "VINDEX.LIST: expected Array, got {other:?}"
+                "VINDEX.INFO {index_name}: expected Map, got {other:?}"
             )));
         }
     };
-    for row in rows {
-        let line = match row {
-            Frame::Bulk(b) => String::from_utf8_lossy(&b).into_owned(),
-            Frame::Simple(s) => s,
-            _ => continue,
-        };
-        let mut name = None;
-        let mut dim = None;
-        let mut count = None;
-        for kv in line.split_whitespace() {
-            if let Some((k, v)) = kv.split_once('=') {
-                match k {
-                    "name" => name = Some(v.to_string()),
-                    "dim" => dim = v.parse().ok(),
-                    "n_vectors" => count = v.parse().ok(),
-                    _ => {}
-                }
-            }
-        }
-        if name.as_deref() == Some(index_name) {
-            let dim =
-                dim.ok_or_else(|| NetError::Protocol("VINDEX.LIST row missing dim=".into()))?;
-            let count = count.unwrap_or(0);
-            return Ok((dim, count));
-        }
-    }
-    Err(NetError::Protocol(format!(
-        "index '{index_name}' not found on remote"
-    )))
+    let field = |name: &str| {
+        pairs.iter().find_map(|(k, v)| match k {
+            Frame::Simple(s) if s == name => Some(v),
+            Frame::Bulk(b) if b.as_ref() == name.as_bytes() => Some(v),
+            _ => None,
+        })
+    };
+    let integer = |name: &str| match field(name) {
+        Some(Frame::Integer(n)) => Ok(*n),
+        Some(other) => Err(NetError::Protocol(format!(
+            "VINDEX.INFO {index_name}: {name} is not an integer: {other:?}"
+        ))),
+        None => Err(NetError::Protocol(format!(
+            "VINDEX.INFO {index_name}: no {name}"
+        ))),
+    };
+    let dim = integer("dim")?;
+    let dim = u32::try_from(dim).map_err(|_| {
+        NetError::Protocol(format!("VINDEX.INFO {index_name}: dim {dim} is not a u32"))
+    })?;
+    let count = integer("count")?;
+    let count = u64::try_from(count).map_err(|_| {
+        NetError::Protocol(format!("VINDEX.INFO {index_name}: count {count} is negative"))
+    })?;
+    let kind = match field("kind") {
+        Some(Frame::Simple(s)) => Some(s.clone()),
+        Some(Frame::Bulk(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+        _ => None,
+    };
+    Ok(VindexInfo { dim, count, kind })
 }
 
 impl IterVectors for Resp3Tenant {

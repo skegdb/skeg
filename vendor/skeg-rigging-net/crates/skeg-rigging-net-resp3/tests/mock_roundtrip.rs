@@ -134,10 +134,12 @@ fn dispatch(frame: Frame, records: &[MockRecord]) -> Frame {
             ),
             (Frame::Bulk(Bytes::from_static(b"proto")), Frame::Integer(3)),
         ]),
-        "SKEG.VINDEX.LIST" => Frame::Array(vec![Frame::Bulk(Bytes::from(format!(
-            "name=hansa dim={DIM} kind=f32 backend=flat n_vectors={}",
-            records.len()
-        )))]),
+        "SKEG.VINDEX.INFO" => Frame::Map(vec![
+            (Frame::Simple("dim".into()), Frame::Integer(i64::from(DIM))),
+            (Frame::Simple("kind".into()), Frame::Simple("f32".into())),
+            (Frame::Simple("backend".into()), Frame::Simple("flat".into())),
+            (Frame::Simple("count".into()), Frame::Integer(records.len() as i64)),
+        ]),
         "SKEG.VSEARCH" => {
             // args: [index, k, l_search, vector_bytes]
             let _index = &args[0];

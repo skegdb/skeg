@@ -9,7 +9,7 @@
 //!
 //! The bridge sits on three primitives that ship in skeg-server today:
 //!
-//! - `SKEG.VINDEX.LIST` - discover the vector index for this tenant.
+//! - `SKEG.VINDEX.INFO` - the vector index's dimension and row count.
 //! - `SKEG.VSEARCH` - query the top-k nearest neighbours.
 //! - `GET` / `MGET` - fetch a [`RecordEnvelope`](skeg_rigging_net::RecordEnvelope)
 //!   for each hit, decode the `shareable` flag and tags, apply the

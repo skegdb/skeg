@@ -23,26 +23,38 @@ pub struct Resp3Writer {
 
 impl Resp3Writer {
     /// Construct against an existing connection. Ensures the named
-    /// index exists at `embedding_dim` (creates if missing).
+    /// index exists at `embedding_dim` (creates if missing): an f32 flat
+    /// ephemeral index, created if absent, and the one found checked to be
+    /// that - its dimension and kind, read back with `SKEG.VINDEX.INFO`.
+    /// A refused CREATE is the server's error, as it said it.
     pub fn ensure(
         mut conn: Resp3Connection,
         embedding_dim: u32,
         index_name: &str,
     ) -> Result<Self, NetError> {
-        // Try to create. If it already exists, skeg-server returns an
-        // error string - we swallow it as long as it mentions "exists".
-        let reply = conn.call(
+        let arg = |s: &str| Bytes::copy_from_slice(s.as_bytes());
+        // A refusal comes back as `NetError::Remote` from `call`, as the
+        // server said it.
+        conn.call(
             "SKEG.VINDEX.CREATE",
             &[
-                Bytes::copy_from_slice(index_name.as_bytes()),
-                Bytes::copy_from_slice(embedding_dim.to_string().as_bytes()),
-                Bytes::copy_from_slice(b"f32"),
-                Bytes::copy_from_slice(b"flat"),
+                arg(index_name),
+                arg(&embedding_dim.to_string()),
+                arg("KIND"),
+                arg("f32"),
+                arg("BACKEND"),
+                arg("flat"),
+                arg("PERSISTENCE"),
+                arg("ephemeral"),
+                arg("IFNOTEXISTS"),
             ],
-        );
-        match reply {
-            Ok(_) | Err(NetError::Remote(_)) => {}
-            Err(e) => return Err(e),
+        )?;
+        let info = crate::tenant::vindex_info_map(&mut conn, index_name)?;
+        if info.dim != embedding_dim || info.kind.as_deref() != Some("f32") {
+            return Err(NetError::Protocol(format!(
+                "VINDEX.INFO {index_name}: an index of dim {} kind {:?} exists, not dim {embedding_dim} kind f32",
+                info.dim, info.kind
+            )));
         }
         Ok(Self {
             conn,

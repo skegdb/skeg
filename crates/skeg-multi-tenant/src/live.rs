@@ -107,7 +107,7 @@ impl LiveAttachRoot {
     /// Open a tenant by id, bypassing token verification. The
     /// `embedding_dim` is informational on the bridge side (the
     /// server validates the actual index dim during the initial
-    /// `VINDEX.LIST` round-trip).
+    /// `VINDEX.INFO` round-trip).
     pub fn open(
         &self,
         tenant: SkegTenantId,

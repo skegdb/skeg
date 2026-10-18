@@ -35,7 +35,7 @@ fn skip_unless_release() -> bool {
 // ── Thresholds ──────────────────────────────────────────────────────
 
 /// `LiveAttachRoot::open` over loopback = TCP connect + HELLO +
-/// VINDEX.LIST + return. Best-of-20 below 10 ms.
+/// VINDEX.INFO + return. Best-of-20 below 10 ms.
 const GATE_LIVE_OPEN_MS: u128 = 10;
 
 /// 8 concurrent loopback queries via shared pool. Best-of-3 below
@@ -103,9 +103,15 @@ fn dispatch(frame: Frame, expected_index: &str) -> Frame {
             Frame::Bulk(Bytes::from_static(b"proto")),
             Frame::Integer(3),
         )]),
-        "SKEG.VINDEX.LIST" => Frame::Array(vec![Frame::Bulk(Bytes::from(format!(
-            "name={expected_index} dim={DIM} kind=f32 backend=flat n_vectors=1"
-        )))]),
+        "SKEG.VINDEX.INFO" => match args.first() {
+            Some(Frame::Bulk(b)) if b.as_ref() == expected_index.as_bytes() => Frame::Map(vec![
+                (Frame::Simple("dim".into()), Frame::Integer(i64::from(DIM))),
+                (Frame::Simple("kind".into()), Frame::Simple("f32".into())),
+                (Frame::Simple("backend".into()), Frame::Simple("flat".into())),
+                (Frame::Simple("count".into()), Frame::Integer(1)),
+            ]),
+            _ => Frame::Error("ERR vindex not found".into()),
+        },
         "SKEG.VSEARCH" => {
             let _k = &args[1];
             // Return a single hit so MGET has work.
