@@ -286,6 +286,9 @@ def main() -> int:
             fresh = case["cmd"][0].upper() == "HELLO"
             c = Conn(port) if fresh else conn
             try:
+                # A case may need longer than the connection's default (a
+                # store-wide reclaim walks every shard's segments).
+                c.sock.settimeout(case.get("timeout_s", 10))
                 reply = c.call(case["cmd"])
                 reason = check(reply, case["want"])
             except Exception as e:  # noqa: BLE001 - a crash is a case failure

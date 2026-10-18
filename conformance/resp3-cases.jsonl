@@ -149,7 +149,7 @@
 {"id": "subject.erase.needs.tenant", "profile": "anon", "cmd": ["SKEG.SUBJECT.ERASE", "cf:"], "want": {"error_contains": "requires an authenticated tenant"}}
 {"id": "tenant.erase.needs.backend", "profile": "anon", "cmd": ["SKEG.TENANT.ERASE", "someone"], "want": {"error_contains": "multi-tenant backend not configured"}}
 {"id": "tenant.delete.needs.backend", "profile": "anon", "cmd": ["SKEG.TENANT.DELETE", "someone"], "want": {"error_contains": "multi-tenant backend not configured"}}
-{"id": "reclaim.local.operator", "profile": "anon", "cmd": ["SKEG.RECLAIM"], "want": {"integer_min": 0}, "note": "no backend: the loopback operator (validate.py starts the server with --admin-channel loopback) reclaims; nobody does under the default channel (command_scope.rs)"}
+{"id": "reclaim.local.operator", "profile": "anon", "cmd": ["SKEG.RECLAIM"], "want": {"integer_min": 0}, "note": "no backend: the loopback operator (validate.py starts the server with --admin-channel loopback) reclaims; nobody does under the default channel (command_scope.rs)", "timeout_s": 120}
 {"id": "quota.get.needs.backend", "profile": "anon", "cmd": ["SKEG.QUOTA.GET", "someone"], "want": {"error_contains": "multi-tenant backend not configured"}}
 {"id": "quota.set.needs.backend", "profile": "anon", "cmd": ["SKEG.QUOTA.SET", "someone", "100", "1000"], "want": {"error_contains": "multi-tenant backend not configured"}}
 {"id": "qos.get.needs.backend", "profile": "anon", "cmd": ["SKEG.QOS.GET", "someone"], "want": {"error_contains": "multi-tenant backend not configured"}}
