@@ -27,7 +27,7 @@ fn vec_at(i: u64) -> Vec<f32> {
 
 async fn set(dir: &std::path::Path) -> ShardSet {
     let shards = ShardSet::open_mode_with_workers(dir, 1, false, QuantKind::Int8, 1).unwrap();
-    shards.vindex_create("q", DIM as u32, 0, 1).await.unwrap();
+    shards.vindex_create("q", DIM as u32, 1, 1).await.unwrap();
     shards
 }
 

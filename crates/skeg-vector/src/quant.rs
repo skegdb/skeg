@@ -216,10 +216,9 @@ impl QuantKind {
     /// is reachable only from the `skeg-server` CLI's `--tier pq` flag, a
     /// build-time choice, never from a client byte or the disk registry) but
     /// they have no wire representation, so there is no byte to return. A
-    /// shard configured with `--tier pq` as its default still needs to
-    /// reason about this: see `skeg-server::shard::recover_vindexes`, which
-    /// falls back to a default wire kind when the configured tier itself
-    /// has none.
+    /// server configured with `--tier pq` may still open indexes with a
+    /// recorded kind, but refuses a legacy PQ open without a qualified
+    /// durable model. It must never label PQ as a default wire kind.
     #[must_use]
     pub fn to_wire(&self) -> Option<u8> {
         WIRE_KINDS

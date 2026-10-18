@@ -62,7 +62,7 @@ fn open(dir: &std::path::Path) -> ShardSet {
 
 async fn create(shards: &ShardSet, name: &str) {
     shards
-        .vindex_create(name, DIM as u32, 0, 1)
+        .vindex_create(name, DIM as u32, 1, 1)
         .await
         .expect("vindex create");
 }
@@ -73,7 +73,7 @@ async fn create(shards: &ShardSet, name: &str) {
 /// authenticated tenant to scope with.
 async fn create_scoped(shards: &ShardSet, name: &str) {
     shards
-        .vindex_create_scoped(name, DIM as u32, 0, 1)
+        .vindex_create_scoped(name, DIM as u32, 1, 1)
         .await
         .expect("scoped vindex create");
 }
@@ -653,7 +653,7 @@ async fn a_name_shaped_like_a_scope_key_cannot_be_created() {
     let name = scope_key_of(1, "x");
     let shards = open(dir.path());
     let err = shards
-        .vindex_create(&name, DIM as u32, 0, 1)
+        .vindex_create(&name, DIM as u32, 1, 1)
         .await
         .expect_err("a raw name shaped like another tenant's scope key must be refused");
     assert!(

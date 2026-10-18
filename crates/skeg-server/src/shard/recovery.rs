@@ -247,10 +247,15 @@ pub(super) fn recover_vindexes(
     // alternative is opening a store with an unknown number of its indexes
     // missing, which is precisely how serve mode served an eighth of one.
     for entry in read_registry(dir)? {
-        let open_tier = entry.kind.and_then(QuantKind::from_wire).unwrap_or(tier);
-        let kind = entry
-            .kind
-            .unwrap_or_else(|| open_tier.to_wire().unwrap_or(1));
+        let open_tier = super::code_policy::resolve_open_kind(entry.kind, tier).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!(
+                "shard {shard_id}: vindex '{}': recorded or legacy quantizer {tier:?} cannot open without a qualified model/registry encoding",
+                entry.name
+            ))
+        })?;
+        let kind = open_tier
+            .to_wire()
+            .expect("resolved kind has a registry encoding");
         let vdir = dir.join(format!("vindex-{}", entry.name));
         // Admitted for before it loads, when the opener took the credit: the
         // index's bound, from its files, out of what this shard was given.
@@ -371,10 +376,14 @@ pub(super) async fn get_or_reopen(
             ));
         }
     };
-    let open_tier = registry.kind.and_then(QuantKind::from_wire).unwrap_or(tier);
-    let kind = registry
-        .kind
-        .unwrap_or_else(|| open_tier.to_wire().unwrap_or(1));
+    let open_tier = super::code_policy::resolve_open_kind(registry.kind, tier).ok_or_else(|| {
+        ReopenFailure::unreadable(name, format!(
+            "recorded or legacy quantizer {tier:?} cannot reopen without a qualified model/registry encoding"
+        ))
+    })?;
+    let kind = open_tier
+        .to_wire()
+        .expect("resolved kind has a registry encoding");
     // Reopen OFF the shard thread (see the doc comment). No guard is held here.
     let vdir = dir.join(format!("vindex-{name}"));
     // Serve mode reopens read-only: the writable open would create the

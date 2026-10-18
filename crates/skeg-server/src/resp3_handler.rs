@@ -1848,6 +1848,11 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
         Ok(s) => s,
         Err(e) => return e,
     };
+    // Validate before IFNOTEXISTS probes INFO: INFO can reopen an evicted
+    // index, whereas an unsupported CREATE must have no such side effect.
+    if let Err(e) = crate::shard::code_policy::validate_wire_create(spec.kind, spec.backend) {
+        return shard_error(&e, tenant);
+    }
     // IFNOTEXISTS: the idempotence is decided here, on the server, against
     // the index's effective configuration, because on a client it would be
     // a race between an INFO and a CREATE. Identical is a no-op; divergent
@@ -6956,7 +6961,7 @@ mod tests {
         let squat = format!("{victim}::x");
 
         let f = skeg_vindex_create(
-            &args(&[&squat, "8", "f32", "disk"]),
+            &args(&[&squat, "8", "int8", "disk"]),
             &shards,
             TenantId::ZERO,
         )
@@ -7140,7 +7145,7 @@ mod tests {
         let victim = tid_from_name("victim");
 
         let squatted = skeg_vindex_create(
-            &args(&[&format!("{victim}::x"), "8", "f32", "disk"]),
+            &args(&[&format!("{victim}::x"), "8", "int8", "disk"]),
             &shards,
             TenantId::ZERO,
         )
@@ -7150,7 +7155,7 @@ mod tests {
             "tenant 0 must not reach tenant B's namespace"
         );
 
-        let mine = skeg_vindex_create(&args(&["x", "8", "f32", "disk"]), &shards, victim).await;
+        let mine = skeg_vindex_create(&args(&["x", "8", "int8", "disk"]), &shards, victim).await;
         assert!(
             matches!(&mine, Frame::Simple(s) if s == "OK"),
             "the victim's own create must still succeed, got {mine:?}"
@@ -7172,7 +7177,7 @@ mod tests {
 
         {
             let shards = ShardSet::open(dir.path(), 1).unwrap();
-            let created = skeg_vindex_create(&args(&["idx", "8", "f32", "disk"]), &shards, t).await;
+            let created = skeg_vindex_create(&args(&["idx", "8", "int8", "disk"]), &shards, t).await;
             assert!(matches!(&created, Frame::Simple(s) if s == "OK"));
             for (id, who) in [("1", "user=bob"), ("2", "user=alice")] {
                 let set = skeg_vset(
@@ -8221,14 +8226,22 @@ mod tests {
                 _ => 1,
             };
             assert_eq!(multiple, expected, "{kind}");
+            // The disk backend builds int8 and TurboQuant; f32 and binary are
+            // the flat backend's: each kind's rule is tried where it is made.
+            let on_disk = !matches!(kind.as_str(), "f32" | "binary");
+            let home = if on_disk { "disk" } else { "flat" };
             let creates = |dim: i64| {
                 let shards = &shards;
                 async move {
                     let name = format!("k-{kind}-{dim}");
                     let dim = dim.to_string();
-                    let created =
-                        skeg_vindex_create(&args(&[&name, &dim, kind, "disk"]), shards, tenant)
-                            .await;
+                    let persistence = if on_disk { "durable" } else { "ephemeral" };
+                    let created = skeg_vindex_create(
+                        &args(&[&name, &dim, "KIND", kind, "BACKEND", home, "PERSISTENCE", persistence]),
+                        shards,
+                        tenant,
+                    )
+                    .await;
                     matches!(created, Frame::Simple(ref s) if s == "OK")
                 }
             };
@@ -8239,8 +8252,13 @@ mod tests {
             );
             if multiple > 1 {
                 let odd = (multiple + 1).to_string();
-                let refused =
-                    skeg_vindex_create(&args(&["odd", &odd, kind, "disk"]), &shards, tenant).await;
+                let persistence = if on_disk { "durable" } else { "ephemeral" };
+                let refused = skeg_vindex_create(
+                    &args(&["odd", &odd, "KIND", kind, "BACKEND", home, "PERSISTENCE", persistence]),
+                    &shards,
+                    tenant,
+                )
+                .await;
                 assert!(
                     matches!(refused, Frame::Error(ref e) if e.contains("divisible")),
                     "{kind}: a dimension off the multiple is refused: {refused:?}"
@@ -8275,6 +8293,13 @@ mod tests {
                     tenant,
                 )
                 .await;
+                if backend == "disk" && !on_disk {
+                    assert!(
+                        matches!(created, Frame::Error(ref e) if e.contains("not supported by the disk backend")),
+                        "{kind} {backend}: {created:?}"
+                    );
+                    continue;
+                }
                 assert!(
                     matches!(created, Frame::Simple(ref s) if s == "OK"),
                     "{kind} {backend} {persistence}: {created:?}"
@@ -9802,5 +9827,31 @@ mod command_scope_tests {
             assert!(is_operator(TenantId::ZERO, false, None, peer), "{ip}");
         }
         assert!(!is_operator(TenantId::ZERO, false, None, local(crate::AdminChannel::None)), "no implicit local operator");
+    }
+}
+
+#[cfg(test)]
+mod trained_code_contract_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn trained_contract_if_not_exists_refuses_before_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        shards.vindex_create("existing", 8, 5, 1).await.unwrap();
+        assert!(shards.control_handle().evict(0, "existing").await.unwrap());
+        // If INFO is reached it has to open this broken graph and report an
+        // unreadable index. The type refusal must precede that work.
+        std::fs::write(dir.path().join("shard-0/vindex-existing/g0/graph.vmn"), b"broken").unwrap();
+        for kind in ["f32", "binary"] {
+            let args = ["existing", "8", "KIND", kind, "BACKEND", "disk", "IFNOTEXISTS"]
+                .map(|s| Bytes::copy_from_slice(s.as_bytes()));
+            let Frame::Error(message) = skeg_vindex_create(&args, &shards, TenantId::ZERO).await else {
+                panic!("unsupported CREATE must be refused");
+            };
+            assert!(message.contains("not supported by the disk backend"), "INFO ran before validation: {message}");
+        }
+        assert!(shards.vindex_info_scoped("existing").await.is_err(), "fixture must make a real INFO fail to reopen");
+        shards.shutdown().await.unwrap();
     }
 }

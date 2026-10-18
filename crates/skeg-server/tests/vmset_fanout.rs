@@ -41,7 +41,7 @@ async fn a_maximum_vmset_never_runs_more_than_the_inflight_bound() {
     let dir = tempfile::tempdir().expect("tempdir");
     let shards = ShardSet::open(dir.path(), 2).expect("a store");
     shards
-        .vindex_create("fanout", DIM, 0, 1)
+        .vindex_create("fanout", DIM, 1, 1)
         .await
         .expect("index");
 
@@ -74,7 +74,7 @@ async fn a_batch_larger_than_the_window_still_answers_in_request_order() {
     let dir = tempfile::tempdir().expect("tempdir");
     let shards = ShardSet::open(dir.path(), 2).expect("a store");
     shards
-        .vindex_create("order", DIM, 0, 1)
+        .vindex_create("order", DIM, 1, 1)
         .await
         .expect("index");
 
@@ -115,7 +115,7 @@ fn vmset_fanout_resident_cost() {
     let dir = tempfile::tempdir().expect("tempdir");
     let shards = rt.block_on(async {
         let shards = ShardSet::open(dir.path(), 2).expect("a store");
-        shards.vindex_create("rss", DIM, 0, 1).await.expect("index");
+        shards.vindex_create("rss", DIM, 1, 1).await.expect("index");
         shards
     });
 
@@ -174,7 +174,7 @@ fn vmset_batch_throughput() {
     let dir = tempfile::tempdir().expect("tempdir");
     rt.block_on(async {
         let shards = ShardSet::open(dir.path(), 2).expect("a store");
-        shards.vindex_create("tp", DIM, 0, 1).await.expect("index");
+        shards.vindex_create("tp", DIM, 1, 1).await.expect("index");
         // One warm batch first: the first write of an index pays for opening
         // it, which is not what this measures.
         let _ = shards.vmset("tp", items(4096), 0, None).await;

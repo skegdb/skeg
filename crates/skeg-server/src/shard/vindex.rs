@@ -6,6 +6,7 @@
 //! rest of the impl: it orchestrates the per-shard workers and the placement
 //! registry beneath it.
 
+#[cfg(test)]
 use skeg_vector::QuantKind;
 use tracing::error;
 
@@ -181,8 +182,7 @@ impl ShardSet {
                 "vindex dim must be positive".to_owned(),
             ));
         }
-        let kind = QuantKind::from_wire(kind)
-            .ok_or_else(|| ShardError::Storage(format!("unknown vindex kind {kind}")))?;
+        let kind = super::code_policy::validate_wire_create(kind, backend)?;
         let disk = match backend {
             0 => false,
             1 => true,
@@ -757,6 +757,29 @@ mod tests {
     use crate::shard::{
         VINDEX_REGISTRY, persist_registry_removing, read_registry, remove_vindex_dir, scope_key,
     };
+
+    #[tokio::test]
+    async fn trained_contract_worker_refuses_unregistered_kinds() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        for (kind, disk) in [
+            (QuantKind::F32, true),
+            (QuantKind::Binary, true),
+            (QuantKind::TurboQuant { bits: 3 }, false),
+            (QuantKind::Pq { m: 1, k: 2 }, false),
+            (QuantKind::Pq { m: 1, k: 2 }, true),
+        ] {
+            let response = shards.call(0, ShardReq::VindexCreate {
+                name: "internal-unsupported".to_owned(), dim: 8, kind, disk,
+                persistence: Persistence::Durable, l_search: 32,
+                generation: mint_generation(),
+            }).await.unwrap();
+            assert!(matches!(response, ShardResp::Err(ref message) if message.contains("not supported by the disk backend")),
+                "worker did not refuse unsupported kind before building");
+            assert!(shards.vindex_info_scoped("internal-unsupported").await.unwrap().is_none());
+        }
+        shards.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn erase_tenant_drops_its_vindexes_and_leaves_no_disk_charged() {
@@ -1726,7 +1749,7 @@ mod tests {
     async fn test_vindex_consolidate() {
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // disk
+        shards.vindex_create("idx", 64, 1, 1).await.unwrap(); // disk
         for id in 0u64..200 {
             shards
                 .vset("idx", id, tvec(id + 1), 0, None, None)

@@ -256,8 +256,9 @@ impl Server {
     /// rejected; the index is served at its clean resident footprint.
     ///
     /// `data_dir` is a directory produced by `skeg-tool build`. `tier` is the
-    /// tier-1 quantisation built for the served index: `QuantKind::Int8` or
-    /// `QuantKind::Pq { m, k }` (smaller footprint). `workers > 0` enables
+    /// compatibility code for a legacy index without a recorded kind. A
+    /// recorded kind wins; legacy PQ is refused until a durable model is
+    /// qualified. `workers > 0` enables
     /// the VSEARCH dispatch pool described in [`Server::bind_with_shards`].
     ///
     /// # Errors

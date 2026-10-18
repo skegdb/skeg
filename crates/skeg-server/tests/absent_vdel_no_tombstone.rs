@@ -74,7 +74,7 @@ async fn an_absent_id_vdel_allocates_no_resident_memory() {
 async fn an_absent_id_vdel_on_disk_backend_allocates_no_resident_memory() {
     let dir = tempfile::TempDir::new().unwrap();
     let shards = ShardSet::open_mode_with_workers(dir.path(), 1, false, QuantKind::F32, 1).unwrap();
-    shards.vindex_create("dk", DIM as u32, 0, 1).await.unwrap();
+    shards.vindex_create("dk", DIM as u32, 1, 1).await.unwrap();
     shards
         .vset("dk", 1, vec_for(1), 0, None, None)
         .await
@@ -151,7 +151,7 @@ async fn an_absent_vdel_racing_a_reshard_does_not_leak_or_resurrect() {
     let dir = tempfile::TempDir::new().unwrap();
     const N: u64 = 400;
     let shards = ShardSet::open_mode_with_workers(dir.path(), 2, false, QuantKind::F32, 1).unwrap();
-    shards.vindex_create("rc", DIM as u32, 0, 1).await.unwrap();
+    shards.vindex_create("rc", DIM as u32, 1, 1).await.unwrap();
     for id in 0..N {
         shards
             .vset("rc", id, vec_for(id), 0, None, None)
@@ -212,7 +212,7 @@ async fn reopen_after_absent_deletes_persists_no_tombstones() {
     {
         let shards =
             ShardSet::open_mode_with_workers(dir.path(), 1, false, QuantKind::F32, 1).unwrap();
-        shards.vindex_create("ro", DIM as u32, 0, 1).await.unwrap();
+        shards.vindex_create("ro", DIM as u32, 1, 1).await.unwrap();
         shards
             .vset("ro", 1, vec_for(1), 0, None, None)
             .await
@@ -226,7 +226,7 @@ async fn reopen_after_absent_deletes_persists_no_tombstones() {
     let control_dir = tempfile::TempDir::new().unwrap();
     let clean =
         ShardSet::open_mode_with_workers(control_dir.path(), 1, false, QuantKind::F32, 1).unwrap();
-    clean.vindex_create("ro", DIM as u32, 0, 1).await.unwrap();
+    clean.vindex_create("ro", DIM as u32, 1, 1).await.unwrap();
     clean
         .vset("ro", 1, vec_for(1), 0, None, None)
         .await

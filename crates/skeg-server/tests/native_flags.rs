@@ -382,7 +382,7 @@ async fn unsupported_native_flags_refuse_before_effects_and_supported_no_reply_s
         .await
         .unwrap()
         .with_admin_channel(skeg_server::AdminChannel::Loopback);
-    server.shards().vindex_create("idx", 4, 0, 1).await.unwrap();
+    server.shards().vindex_create("idx", 4, 1, 1).await.unwrap();
     server
         .shards()
         .vset("idx", 1, vec![1.0, 0.0, 0.0, 0.0], 0, None, None)

@@ -90,7 +90,7 @@ async fn clean_shutdown_flushes_joins_and_releases_the_store_lock() {
         .unwrap();
     server
         .shards()
-        .vindex_create("durable", 4, 0, 1)
+        .vindex_create("durable", 4, 1, 1)
         .await
         .unwrap();
     server

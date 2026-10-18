@@ -440,7 +440,7 @@ async fn explicit_force_recreates_payload_even_when_log_is_unchanged() {
     let shards =
         ShardSet::open_mode_with_workers(dir.path(), 1, false, skeg_vector::QuantKind::Int8, 1)
             .unwrap();
-    shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+    shards.vindex_create("idx", 4, 1, 1).await.unwrap();
     shards
         .vset(
             "idx",

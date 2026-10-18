@@ -47,7 +47,7 @@ fn open(dir: &std::path::Path) -> ShardSet {
 
 async fn create_scoped(shards: &ShardSet, name: &str) {
     shards
-        .vindex_create_scoped(name, DIM as u32, 0, 1)
+        .vindex_create_scoped(name, DIM as u32, 1, 1)
         .await
         .expect("scoped vindex create");
 }

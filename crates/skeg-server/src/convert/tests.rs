@@ -7,7 +7,7 @@ const SHARDS: usize = 3;
 
 async fn made(dir: &Path) {
     let s = ShardSet::open(dir, SHARDS).unwrap();
-    s.vindex_create("docs", 4, 0, 1).await.unwrap();
+    s.vindex_create("docs", 4, 1, 1).await.unwrap();
     for id in 0..30u64 {
         s.vset("docs", id, vec![1.0, id as f32, 0.5, 0.25], 0, None, None).await.unwrap();
     }

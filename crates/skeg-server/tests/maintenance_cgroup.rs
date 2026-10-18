@@ -710,7 +710,7 @@ async fn ingest_and_fold_stay_alive_under_the_cgroup_budget() {
     );
 
     shards
-        .vindex_create("bounded", dim as u32, 0, 1)
+        .vindex_create("bounded", dim as u32, 1, 1)
         .await
         .unwrap();
     for id in 0..base_rows {

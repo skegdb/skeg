@@ -234,7 +234,7 @@ async fn run_case(cache: Cache) {
     // The qualification script's `memory.max` sizing must have headroom for
     // it on top of the payload-only formula below.
     shards
-        .vindex_create("gate", dim as u32, 0, 1)
+        .vindex_create("gate", dim as u32, 1, 1)
         .await
         .unwrap();
     let ids = ingest_with_two_folds(&shards, "gate", dim, rows, hex_chars).await;

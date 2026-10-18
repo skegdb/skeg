@@ -1035,6 +1035,25 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn trained_contract_native_v1_v2_refuse_disk_substitution() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        for kind in [0, 2] {
+            let requests = [
+                skeg_proto::encode_vindex_create_v1(7, "unsupported", 8, kind, 1),
+                skeg_proto::encode_vindex_create_v2(8, "unsupported", 8, kind, 1, 1),
+            ];
+            for request in requests {
+                let frame = native_roundtrip(&shards, request).await;
+                assert_eq!(frame.header.op, skeg_proto::Op::Err);
+                assert!(err_message(&frame).contains("not supported by the disk backend"));
+                assert!(shards.vindex_info_scoped("unsupported").await.unwrap().is_none());
+            }
+        }
+        shards.shutdown().await.unwrap();
+    }
+
     /// The native wire states the same backend/persistence contract RESP3
     /// does, refusal for refusal - the two protocols must not disagree
     /// about which combinations exist.
@@ -1076,7 +1095,7 @@ mod tests {
         // bytes were swapped or defaulted, one of these two reads is wrong.
         let frame = native_roundtrip(
             &shards,
-            skeg_proto::encode_vindex_create_v2(7, "dur", 8, 0, 1, 1),
+            skeg_proto::encode_vindex_create_v2(7, "dur", 8, 1, 1, 1),
         )
         .await;
         assert_eq!(
@@ -1133,7 +1152,7 @@ mod tests {
         payload.extend_from_slice(&(name.len() as u16).to_le_bytes());
         payload.extend_from_slice(name);
         payload.extend_from_slice(&8_u32.to_le_bytes());
-        payload.extend_from_slice(&[0, 1]); // f32, disk: the shipped V1 shape
+        payload.extend_from_slice(&[1, 1]); // int8, disk: a shipped V1 shape the disk backend still builds
         let request = skeg_proto::encode_frame_versioned(
             VERSION_V1,
             skeg_proto::Op::VindexCreate,

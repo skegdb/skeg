@@ -275,6 +275,9 @@ pub(in crate::shard) async fn on_vindex_create(
     l_search: usize,
     generation: IndexGeneration,
 ) -> ShardResp {
+    let Some(kind) = super::super::code_policy::select_create_kind(kind, disk) else {
+        return ShardResp::Err(format!("kind {kind:?} is not supported by the disk backend"));
+    };
     let WorkerCx {
         vlog,
         vindexes,
@@ -333,13 +336,7 @@ pub(in crate::shard) async fn on_vindex_create(
                         vdir.display()
                     ))
                 } else {
-                    // The disk tier is int8 by default; TurboQuant gives
-                    // sub-int8 RAM on the live write path (it needs no trained
-                    // codebook). f32/binary are flat-only -> fall back to int8.
-                    let tier = match kind {
-                        QuantKind::TurboQuant { .. } => kind,
-                        _ => QuantKind::Int8,
-                    };
+                    let tier = kind;
                     let kind = tier.to_wire().expect("disk tier has a VINDEX wire kind");
                     // What making the index allocates - its base's entry
                     // cache, and the scratch of writing its empty base -
@@ -377,7 +374,7 @@ pub(in crate::shard) async fn on_vindex_create(
                     &created_name,
                     Vindex::new_at(
                         VectorBackend::Flat(Box::new(FlatIndex::new(dim, kind))),
-                        kind.to_wire().unwrap_or(0),
+                        kind.to_wire().expect("accepted flat kind has a wire encoding"),
                         generation,
                         Arc::clone(memory),
                     )

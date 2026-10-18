@@ -56,7 +56,7 @@ async fn every_commit_window_is_counted() {
 
     {
         let shards = ShardSet::open(dir.path(), 1).unwrap();
-        shards.vindex_create(name, DIM as u32, 0, 1).await.unwrap();
+        shards.vindex_create(name, DIM as u32, 1, 1).await.unwrap();
 
         // One write with a payload: one blob staged.
         shards

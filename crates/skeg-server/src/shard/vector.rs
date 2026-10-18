@@ -1092,7 +1092,7 @@ pub(in crate::shard) mod tests {
     async fn a_stale_internal_write_stores_neither_its_vector_nor_its_payload() {
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 1).unwrap();
-        shards.vindex_create("p", 4, 0, 1).await.unwrap();
+        shards.vindex_create("p", 4, 1, 1).await.unwrap();
         let newer = vec![1.0f32, 0.0, 0.0, 0.0];
         let older = vec![0.0f32, 1.0, 0.0, 0.0];
         let put = |vector: Vec<f32>, version: u64, blob: &'static str| ShardReq::Vset {
@@ -1241,7 +1241,7 @@ pub(in crate::shard) mod tests {
                 1,
             )
             .unwrap();
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+            shards.vindex_create("idx", 4, 1, 1).await.unwrap();
             for id in 0..16u64 {
                 shards
                     .vset(
@@ -1315,7 +1315,7 @@ pub(in crate::shard) mod tests {
                 1,
             )
             .unwrap();
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+            shards.vindex_create("idx", 4, 1, 1).await.unwrap();
             for id in 0..8u64 {
                 shards
                     .vset(
@@ -1407,7 +1407,7 @@ pub(in crate::shard) mod tests {
                 1,
             )
             .unwrap();
-            shards.vindex_create_scoped(&scoped, 4, 0, 1).await.unwrap();
+            shards.vindex_create_scoped(&scoped, 4, 1, 1).await.unwrap();
             for id in 0..6u64 {
                 shards
                     .vset(
@@ -1460,7 +1460,7 @@ pub(in crate::shard) mod tests {
         let dir = TempDir::new().unwrap();
         {
             let shards = open_one(dir.path()).await;
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+            shards.vindex_create("idx", 4, 1, 1).await.unwrap();
             for id in 0..6u64 {
                 shards
                     .vset(
@@ -1515,7 +1515,7 @@ pub(in crate::shard) mod tests {
         let dir = TempDir::new().unwrap();
         {
             let shards = open_one(dir.path()).await;
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+            shards.vindex_create("idx", 4, 1, 1).await.unwrap();
             for id in 0..4u64 {
                 shards
                     .vset(
@@ -1531,7 +1531,7 @@ pub(in crate::shard) mod tests {
             }
             shards.write_snapshot_and_payload_indexes().await;
             shards.vindex_drop("idx", 0).await.unwrap();
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+            shards.vindex_create("idx", 4, 1, 1).await.unwrap();
             for id in 0..4u64 {
                 shards
                     .vset(
@@ -1570,7 +1570,7 @@ pub(in crate::shard) mod tests {
         let dir = TempDir::new().unwrap();
         {
             let shards = open_one(dir.path()).await;
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+            shards.vindex_create("idx", 4, 1, 1).await.unwrap();
             for id in 0..5u64 {
                 shards
                     .vset(
@@ -1606,7 +1606,7 @@ pub(in crate::shard) mod tests {
     async fn consolidate_keeps_the_payload_index_answering() {
         let dir = TempDir::new().unwrap();
         let shards = open_one(dir.path()).await;
-        shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+        shards.vindex_create("idx", 4, 1, 1).await.unwrap();
         for id in 0..40u64 {
             let tag = if id % 2 == 0 { "p=even" } else { "p=odd" };
             shards
@@ -2269,7 +2269,7 @@ pub(in crate::shard) mod tests {
         {
             let shards = ShardSet::open(&base, 4).unwrap();
             // backend=1 -> disk Vamana.
-            shards.vindex_create("persist", 64, 0, 1).await.unwrap();
+            shards.vindex_create("persist", 64, 1, 1).await.unwrap();
             for id in 0u64..150 {
                 shards
                     .vset("persist", id, tvec(id + 1), 0, None, None)
@@ -2310,7 +2310,7 @@ pub(in crate::shard) mod tests {
     async fn explicit_consolidate_does_not_block_reads() {
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 1).unwrap();
-        shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // disk
+        shards.vindex_create("idx", 64, 1, 1).await.unwrap(); // disk
         // Enough vectors that the rebuild is measurably slower than a search.
         for id in 0u64..4000 {
             shards
@@ -2923,7 +2923,7 @@ pub(in crate::shard) mod tests {
         let base = dir.path().to_owned();
         {
             let shards = ShardSet::open(&base, 2).unwrap();
-            shards.vindex_create("persist", 64, 0, 1).await.unwrap(); // disk
+            shards.vindex_create("persist", 64, 1, 1).await.unwrap(); // disk
             shards
                 .vset(
                     "persist",
@@ -3064,7 +3064,7 @@ pub(in crate::shard) mod tests {
     async fn vmset_bulk_inserts_and_indexes() {
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // f32, disk
+        shards.vindex_create("idx", 64, 1, 1).await.unwrap(); // int8, disk
         let items = vec![
             (1u64, tvec(1), Some(Bytes::from_static(b"user=bob"))),
             (2u64, tvec(2), Some(Bytes::from_static(b"user=alice"))),
@@ -3136,7 +3136,7 @@ pub(in crate::shard) mod tests {
         let base = dir.path().to_owned();
         {
             let shards = ShardSet::open(&base, 2).unwrap();
-            shards.vindex_create("persist", 64, 0, 1).await.unwrap(); // disk
+            shards.vindex_create("persist", 64, 1, 1).await.unwrap(); // disk
             for id in 1u64..=4 {
                 let who: &[u8] = if id % 2 == 0 {
                     b"user=alice"

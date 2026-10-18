@@ -66,10 +66,12 @@ OPTIONS:
     --data-dir <PATH>      Data directory. Default ./data. Env: SKEG_DATA_DIR.
     --mode <MODE>          'rw' (default) or 'serve' (read-only, mmap tier).
                              Env: SKEG_MODE.
-    --tier <KIND>          Quantizer tier (read-write and serve):
+    --tier <KIND>          Compatibility code for legacy indexes without a recorded kind:
                              tq2 (default) | int8 | pq | pq:M:K |
                              turboquant-1 | turboquant-2 | turboquant-4
                              (aliases: tq1, tq2, tq4). Env: SKEG_TIER.
+                             Recorded kinds win; legacy PQ open is refused until a
+                             durable model is qualified. CREATE selects its own kind.
     --speed                Opt-in early-termination in greedy walk
                              (-0.3 to -0.7% recall@10, +40-60% QPS).
                              Also: SKEG_SPEED=1.
@@ -557,7 +559,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Parse a `--tier` value (applies to both read-write and serve modes):
+/// Parse the compatibility code used only when a legacy registry has no kind.
+/// PQ remains parseable for compatibility, but the server refuses an actual
+/// legacy PQ open rather than rebuilding and mislabelling its model.
 /// - `None` (flag absent): `tq2`, the product tier of record
 /// - `int8`: 8-bit symmetric, max recall
 /// - `pq` / `pq:M:K`: Product Quantization (default M=128 K=256)
@@ -712,7 +716,7 @@ async fn print_startup_summary(server: &Server, cfg: &Config) {
         cfg.protocol
     ));
     say(&format!(
-        "data-dir {}: {store}, default tier {tier}",
+        "data-dir {}: {store}, legacy index code {tier}",
         cfg.data_dir
     ));
     say(&next);

@@ -70,6 +70,7 @@
 //! is widened further than that.
 
 mod blobs;
+pub(crate) mod code_policy;
 mod conversion;
 pub(crate) mod provenance;
 #[cfg(test)]
@@ -283,8 +284,8 @@ struct Vindex {
     /// different writes and a shared one would let a payload-only VSET
     /// double-charge the vector delta it never touched.
     payload_memory: Option<crate::memory::MemoryReservation>,
-    /// Effective quantization kind exposed to clients. Disk f32/binary requests
-    /// use the int8 disk fallback, so this records the tier actually in use.
+    /// Quantization kind accepted at creation or resolved from the registry;
+    /// a CREATE never substitutes another representation.
     kind: u8,
     /// Which incarnation of this name the open index is. Minted at
     /// `VINDEX.CREATE`, persisted in the registry, and part of every payload
@@ -5404,8 +5405,9 @@ impl ShardSet {
     /// Open `n_shards` shards. With `read_only`, every shard rejects mutations
     /// (KV and vector) and skips background compaction/snapshots: this serves
     /// an offline-built index at its clean resident footprint. `tier` is the
-    /// tier-1 quantisation rebuilt for each disk VINDEX at open (`Int8` for the
-    /// read-write path; serve mode may pick `Pq` for a smaller footprint).
+    /// compatibility default for legacy registries with no recorded kind. A
+    /// recorded kind takes precedence; legacy PQ is refused until the server
+    /// has a qualified durable model format.
     ///
     /// # Errors
     ///
@@ -6987,7 +6989,7 @@ mod tests {
     async fn a_reshard_writes_the_current_incarnation_and_it_reopens() {
         let dir = tempfile::TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("docs", 4, 0, 1).await.unwrap();
+        shards.vindex_create("docs", 4, 1, 1).await.unwrap();
         for id in 0..64u64 {
             let v = vec![id as f32, 1.0, 2.0, 3.0];
             shards.vset("docs", id, v, 0, None, None).await.unwrap();
@@ -8707,7 +8709,7 @@ mod tests {
                 )
                 .unwrap(),
             );
-            shards.vindex_create("dp", 4, 0, 1).await.unwrap();
+            shards.vindex_create("dp", 4, 1, 1).await.unwrap();
             shards
                 .vset("dp", 1, vec![1.0, 0.0, 0.0, 0.0], 0, None, None)
                 .await
@@ -8815,14 +8817,14 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
         let name = "n".repeat(MAX_VINDEX_NAME);
-        shards.vindex_create(&name, 4, 0, 1).await.unwrap();
+        shards.vindex_create(&name, 4, 1, 1).await.unwrap();
         for id in 0..64u64 {
             shards.vset(&name, id, vec![id as f32, 1.0, 2.0, 3.0], 0, None, None).await.unwrap();
         }
         shards.reshard(&name, 0.5, 4, 0).await.expect("reshard");
         assert!(crate::router::router_path(dir.path(), &name).exists());
         let long = "n".repeat(MAX_VINDEX_NAME + 1);
-        assert!(shards.vindex_create(&long, 4, 0, 1).await.is_err(), "{} bytes created", long.len());
+        assert!(shards.vindex_create(&long, 4, 1, 1).await.is_err(), "{} bytes created", long.len());
         shards.shutdown().await.unwrap();
         for shard in 0..2 {
             assert!(!dir.path().join(format!("shard-{shard}/vindex-{long}")).exists(), "shard {shard}");
@@ -9002,7 +9004,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         {
             let shards = ShardSet::open(dir.path(), 1).unwrap();
-            shards.vindex_create("lg", 64, 0, 1).await.unwrap();
+            shards.vindex_create("lg", 64, 1, 1).await.unwrap();
             shards.vset("lg", 1, tvec(1), 0, None, None).await.unwrap();
             shards.shutdown().await.unwrap();
         }
@@ -9062,7 +9064,7 @@ mod tests {
         // A disk create is what actually triggers a registry write; it also
         // rewrites the WHOLE catalogue, so if the filter above ever slipped,
         // "flatty" would appear here alongside it.
-        shards.vindex_create("disky", 8, 0, 1).await.unwrap();
+        shards.vindex_create("disky", 8, 1, 1).await.unwrap();
         let sdir = dir.path().join("shard-0");
         let names: Vec<String> = read_registry(&sdir)
             .unwrap()
@@ -9082,7 +9084,7 @@ mod tests {
         let base = dir.path().to_owned();
         {
             let shards = ShardSet::open(&base, 1).unwrap();
-            shards.vindex_create("idx", 4, 0, 1).await.unwrap();
+            shards.vindex_create("idx", 4, 1, 1).await.unwrap();
             shards
                 .vset("idx", 7, vec![1.0; 4], 0, None, None)
                 .await
@@ -10727,7 +10729,7 @@ mod tests {
     async fn vmset_indexes_all_payloads() {
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 64, 0, 1).await.unwrap(); // f32, disk
+        shards.vindex_create("idx", 64, 1, 1).await.unwrap(); // int8, disk
         let n: u64 = 4000;
         let items: Vec<_> = (0..n)
             .map(|id| {
@@ -10771,7 +10773,7 @@ mod tests {
     async fn vmset_indexes_all_payloads_at_scale() {
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
-        shards.vindex_create("idx", 16, 0, 1).await.unwrap(); // f32, disk
+        shards.vindex_create("idx", 16, 1, 1).await.unwrap(); // int8, disk
         let n: u64 = 12_000;
         let mut id = 0u64;
         let mut folds = 0u32;

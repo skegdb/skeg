@@ -25,7 +25,7 @@ fn v(i: u64) -> Vec<f32> {
 }
 
 async fn index(s: &ShardSet, name: &str) {
-    s.vindex_create(name, 4, 0, 1).await.unwrap();
+    s.vindex_create(name, 4, 1, 1).await.unwrap();
     for id in 0..40u64 {
         s.vset(name, id, v(id), 0, None, None).await.unwrap();
     }
@@ -254,7 +254,7 @@ async fn a_reply_ready_before_its_turn_is_counted_ready_not_collected() {
     diag_timing::drain();
     let dir = tempfile::tempdir().unwrap();
     let s = Arc::new(ShardSet::open(dir.path(), 2).unwrap());
-    s.vindex_create("turn", 4, 0, 1).await.unwrap();
+    s.vindex_create("turn", 4, 1, 1).await.unwrap();
     for id in 0..40u64 {
         s.vset("turn", id, v(id), 0, None, Some(bytes::Bytes::from(vec![1u8; 8]))).await.unwrap();
     }

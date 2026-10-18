@@ -32,7 +32,7 @@ fn v(id: u64) -> Vec<f32> {
 /// base, 10 more still in the delta.
 async fn made(dir: &Path, shards: usize, name: &str) {
     let s = ShardSet::open(dir, shards).unwrap();
-    s.vindex_create(name, DIM, 0, 1).await.unwrap();
+    s.vindex_create(name, DIM, 1, 1).await.unwrap();
     for id in 0..40u64 {
         s.vset(name, id, v(id), 0, None, Some(Bytes::from(format!("tag={}", id % 3))))
             .await
@@ -717,7 +717,7 @@ async fn a_shard_with_no_registry_and_no_index_opens() {
         let _ = std::fs::remove_file(d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY));
     }
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
-    s.vindex_create("docs", DIM, 0, 1).await.unwrap();
+    s.vindex_create("docs", DIM, 1, 1).await.unwrap();
     s.shutdown().await.unwrap();
 }
 
@@ -777,7 +777,7 @@ async fn a_create_that_fails_its_first_registry_leaves_nothing_unresolved() {
         if dir_stays {
             arm_at(WriteFailpoint::DropDirRemove, "first-docs");
         }
-        assert!(s.vindex_create("first-docs", DIM, 0, 1).await.is_err(), "the commit failed");
+        assert!(s.vindex_create("first-docs", DIM, 1, 1).await.is_err(), "the commit failed");
         if dir_stays {
             disarm_at(WriteFailpoint::DropDirRemove, "first-docs");
         }
@@ -803,10 +803,10 @@ async fn a_create_whose_registry_is_published_but_not_certified_is_undone_on_dis
     use crate::failpoint::{WriteFailpoint, arm_at};
     let d = TempDir::new().unwrap();
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
-    s.vindex_create("keep", DIM, 0, 1).await.unwrap();
+    s.vindex_create("keep", DIM, 1, 1).await.unwrap();
     let shard1 = d.path().join("shard-1");
     arm_at(WriteFailpoint::RegistryDirSync, &shard1.display().to_string());
-    assert!(s.vindex_create("docs", DIM, 0, 1).await.is_err(), "the create reports the failure");
+    assert!(s.vindex_create("docs", DIM, 1, 1).await.is_err(), "the create reports the failure");
     s.shutdown().await.unwrap();
     let s = ShardSet::open(d.path(), SHARDS).unwrap_or_else(|e| panic!("the store no longer opens: {e}"));
     s.shutdown().await.unwrap();
