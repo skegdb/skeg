@@ -928,14 +928,13 @@ fn a_closed_stdout_does_not_stop_the_server() {
     // broken pipe - measured before this test existed: the process died with
     // "failed printing to stdout: Broken pipe" before serving anything. A
     // greeting is not a reason to refuse to serve.
-    let port = {
-        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        held.local_addr().unwrap().port()
-    };
+    // Port 0, the bound one read back: no other test takes it in between.
     let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("listen");
     let child = Command::new(BIN)
-        .args(["--addr", &format!("127.0.0.1:{port}"), "--data-dir"])
+        .args(["--addr", "127.0.0.1:0", "--data-dir"])
         .arg(dir.path())
+        .env("SKEG_LISTEN_FILE", &file)
         .env_remove("RUST_LOG")
         .env("SKEG_SHARDS", "1")
         .stdout(Stdio::piped())
@@ -960,9 +959,11 @@ fn a_closed_stdout_does_not_stop_the_server() {
             guard.child.try_wait().expect("wait").is_none(),
             "the server exited instead of serving with a closed stdout"
         );
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(mut stream) => break resp(&mut stream, &["PING"]),
-            Err(e) => {
+        let bound = std::fs::read_to_string(&file).ok().filter(|t| t.ends_with('\n')).map(|_| listen_file(&file));
+        match bound.map(|(host, port)| TcpStream::connect((host.as_str(), port))) {
+            Some(Ok(mut stream)) => break resp(&mut stream, &["PING"]),
+            None => std::thread::sleep(Duration::from_millis(100)),
+            Some(Err(e)) => {
                 last = Some(e);
                 std::thread::sleep(Duration::from_millis(100));
             }

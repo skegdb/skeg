@@ -490,9 +490,11 @@ async fn decide(
         let first = plan.indexes[..i].iter().all(|p| p.name != ix.name);
         // Every destination index is a disk index: a kind the disk backend
         // does not build is refused here, not by the destination halfway
-        // through the write.
+        // through the write. An index of two kinds is the two-kinds check's
+        // to report, with its shard.
         let kind = ix.kind.unwrap_or(DEFAULT_KIND);
-        if !crate::shard::disk_builds_kind(kind) {
+        let one_kind = plan.indexes.iter().all(|p| p.name != ix.name || p.kind == ix.kind);
+        if one_kind && !crate::shard::disk_builds_kind(kind) {
             unheld = true;
             if first {
                 diagnostics

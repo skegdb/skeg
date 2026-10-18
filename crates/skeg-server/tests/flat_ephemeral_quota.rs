@@ -38,7 +38,7 @@ async fn ephemeral(shards: &ShardSet, name: &str) {
 
 async fn durable(shards: &ShardSet, name: &str) {
     shards
-        .vindex_create_with_persistence(name, DIM as u32, 0, 1, Persistence::Durable)
+        .vindex_create_with_persistence(name, DIM as u32, 1, 1, Persistence::Durable)
         .await
         .expect("create durable");
 }

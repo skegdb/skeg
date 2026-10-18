@@ -1895,7 +1895,10 @@ async fn a_connection_waits_for_the_capacity_another_lets_go_and_is_charged_once
     let before = ingress.held_bytes();
     // Its bytes past what the connection may buffer: refused once they arrive.
     let past = (ingress.per_connection_max() / PARSE_FACTOR) as usize + buffer;
-    let mut refused = holding(addr, 64 << 20, past).await;
+    let mut refused = TcpStream::connect(addr).await.expect("connect");
+    refused.write_all(&dribbled_command_head(64 << 20)).await.unwrap();
+    // The server may refuse and close while these bytes are still going out.
+    let _ = refused.write_all(&vec![b'x'; past]).await;
     let mut out = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), refused.read_to_end(&mut out)).await.expect("the oversized frame was neither refused nor closed");
     assert!(String::from_utf8_lossy(&out).contains("ingress budget"), "the oversized frame was not refused by the budget: {:?}", String::from_utf8_lossy(&out));

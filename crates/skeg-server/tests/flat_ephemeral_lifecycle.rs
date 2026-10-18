@@ -119,7 +119,7 @@ async fn a_restart_keeps_a_durable_index_and_its_files() {
     let dir = tempfile::TempDir::new().unwrap();
     let shards = ShardSet::open(dir.path(), 1).unwrap();
     shards
-        .vindex_create_with_persistence("kept", 4, 0, 1, Persistence::Durable)
+        .vindex_create_with_persistence("kept", 4, 1, 1, Persistence::Durable)
         .await
         .expect("create");
     fill(&shards, "kept", 64).await;
@@ -281,7 +281,7 @@ async fn a_restart_sweeps_only_the_ephemeral_tenants_same_named_scratch() {
         .await
         .expect("create ephemeral flat index");
     shards
-        .vindex_create_scoped_with_l(&durable, 4, 0, 1, Persistence::Durable, None)
+        .vindex_create_scoped_with_l(&durable, 4, 1, 1, Persistence::Durable, None)
         .await
         .expect("create durable disk index");
 
@@ -616,7 +616,7 @@ async fn flat_crash_helper_role() {
         .await
         .expect("create ephemeral");
     shards
-        .vindex_create_with_persistence("kept", 4, 0, 1, Persistence::Durable)
+        .vindex_create_with_persistence("kept", 4, 1, 1, Persistence::Durable)
         .await
         .expect("create durable");
     fill(&shards, "cache", 32).await;
@@ -751,7 +751,7 @@ async fn an_unremovable_scratch_does_not_hold_the_store_closed() {
             .await
             .expect("create ephemeral");
         shards
-            .vindex_create_with_persistence("kept", 4, 0, 1, Persistence::Durable)
+            .vindex_create_with_persistence("kept", 4, 1, 1, Persistence::Durable)
             .await
             .expect("create durable");
         fill(&shards, "cache", 16).await;
