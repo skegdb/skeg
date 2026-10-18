@@ -1,11 +1,13 @@
 //! The final verifier's bridge to the lab's F5 bank: each concrete case
 //! names what the destination should hold (`expected`) and what it holds
-//! (`actual`), as records with explicit shards. The expected side is the
-//! source handed to [`verify`]; the actual side is written into a real
-//! destination of three shards, each record on its own shard, then read
-//! back and checked against the case before `verify` runs. A case the
-//! destination cannot be built for, or one `verify` fails on, stops the run:
-//! the bridge is inconclusive, never a result.
+//! (`actual`), as records with explicit shards. The expected side is written
+//! as the source a conversion reads - its indexes legacy or current, its rows
+//! and their payloads, its records under the anonymous owner's keys - and the
+//! actual side into a real destination of three shards, each record on its
+//! own shard, read back and checked against the case before
+//! [`verify_streamed`] runs against the source. A case either cannot be built
+//! for, or one the verification fails on, stops the run: the bridge is
+//! inconclusive, never a result.
 //!
 //! A fault case cuts the destination's enumeration at the position its
 //! manifest names, by a failpoint; its outcome is the run's, never a verdict.
@@ -60,41 +62,75 @@ fn of<'a>(records: &'a [Value], kind: &'a str) -> impl Iterator<Item = &'a Value
     records.iter().filter(move |r| r["kind"] == kind)
 }
 
-/// The expected side as the source `verify` compares with.
-fn expected_source(expected: &[Value]) -> (SourceContent, BTreeMap<Vec<u8>, Vec<u8>>) {
-    let mut indexes: BTreeMap<String, SourceIndex> = BTreeMap::new();
-    for ix in of(expected, "index") {
-        let name = field(ix, "name").as_str().unwrap().to_owned();
-        indexes.entry(name).or_insert_with(|| SourceIndex {
-            dim: 0,
-            kind: Some(DEFAULT_KIND),
-            rows: BTreeMap::new(),
-            generation: generation(ix).unwrap_or(0),
-            versions: BTreeMap::new(),
-            tombstones: BTreeMap::new(),
-            declared: BTreeMap::new(),
-        });
-    }
-    let mut payloads = BTreeMap::new();
+/// The expected side written under `root` as the source a conversion reads:
+/// each shard's registry naming the indexes the case declares there, a legacy
+/// index's base or a current one's log (each row at its version, its payload
+/// a blob or cleared), each payload under its 0.7 key or the 0.8 blob of its
+/// row's version on the row's shard, and each record under the source key the
+/// anonymous owner's destination key is made from - but the copies of payloads
+/// a GET reaches (`copies`), which are those payloads' own keys.
+async fn write_source(root: &std::path::Path, expected: &[Value], copies: &[Vec<u8>]) {
+    use crate::convert::source072::plan::replay_bridge_tests::current_index;
+    let mut dims: BTreeMap<String, u32> = BTreeMap::new();
     for r in of(expected, "row") {
-        let name = field(r, "name").as_str().unwrap();
-        let ix = indexes.get_mut(name).expect("an expected row of a declared index");
-        let (id, v) = (u64_of(r, "id"), words(r));
-        ix.dim = u32::try_from(v.len()).unwrap();
-        if let Some(version) = field(r, "version").as_u64() {
-            ix.versions.insert(id, version);
-        }
-        ix.rows.insert(id, v);
-        if let Some(p) = payload(r) {
-            payloads.insert((name.to_owned(), id), p);
-        }
+        dims.entry(field(r, "name").as_str().unwrap().to_owned()).or_insert(u32::try_from(words(r).len()).unwrap());
     }
-    for ix in indexes.values_mut().filter(|ix| ix.dim == 0) {
-        ix.dim = 4;
+    let generations: BTreeMap<String, u128> = of(expected, "index").map(|ix| (field(ix, "name").as_str().unwrap().to_owned(), generation(ix).unwrap_or(0))).collect();
+    let mut puts: Vec<Vec<(Vec<u8>, Vec<u8>)>> = vec![Vec::new(); N];
+    for s in 0..N {
+        let dir = root.join(format!("shard-{s}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(skeg_platform::LOCK_FILE), b"").unwrap();
+        let declared: Vec<&str> = of(expected, "index").filter(|ix| shard_of(ix) == s).map(|ix| field(ix, "name").as_str().unwrap()).collect();
+        let mut reg = b"SVI3".to_vec();
+        reg.extend_from_slice(&(declared.len() as u32).to_le_bytes());
+        for name in &declared {
+            let (dim, g) = (dims.get(*name).copied().unwrap_or(4), generations[*name]);
+            reg.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            reg.extend_from_slice(name.as_bytes());
+            reg.extend_from_slice(&dim.to_le_bytes());
+            reg.push(1);
+            reg.extend_from_slice(&g.to_le_bytes());
+            let rows: Vec<&Value> = of(expected, "row").filter(|r| shard_of(r) == s && field(r, "name").as_str() == Some(*name)).collect();
+            let idir = dir.join(format!("vindex-{name}"));
+            if g == 0 {
+                let base: Vec<(u64, Vec<f32>)> = rows.iter().map(|r| (u64_of(r, "id"), words(r).into_iter().map(f32::from_bits).collect())).collect();
+                test_store::legacy_index(&idir, dim, &base);
+                for r in &rows {
+                    if let Some(p) = payload(r) {
+                        puts[s].push((test_store::payload_key(name, u64_of(r, "id")), p));
+                    }
+                }
+            } else {
+                let mut wal = Vec::new();
+                for r in &rows {
+                    let (id, version) = (u64_of(r, "id"), u64_of(r, "version"));
+                    let reference = match payload(r) {
+                        Some(p) => {
+                            puts[s].push((crate::shard::payload_blob_key(0, crate::shard::IndexGeneration::new(g), name, id, version), p));
+                            json!(["blob", version])
+                        }
+                        None => json!("cleared"),
+                    };
+                    wal.push(json!(["insert", id, version, reference, words(r)]));
+                }
+                current_index(&idir, &json!({ "dim": dim, "layers": [[]], "wal": wal }));
+            }
+        }
+        std::fs::write(dir.join("vindexes.registry"), reg).unwrap();
     }
-    let kv: BTreeMap<Vec<u8>, Vec<u8>> =
-        of(expected, "kv").map(|r| (unhex(field(r, "key").as_str().unwrap()), unhex(field(r, "value").as_str().unwrap()))).collect();
-    (SourceContent { indexes, payloads, kv: kv.clone(), routed: Vec::new() }, kv)
+    for r in of(expected, "kv") {
+        let key = unhex(field(r, "key").as_str().unwrap());
+        let (owner, source) = key.split_at(skeg_core::keyspace::OWNER_LEN.min(key.len()));
+        assert!(owner.len() == skeg_core::keyspace::OWNER_LEN && owner.iter().all(|b| *b == 0), "{r}: not the anonymous owner's key");
+        if copies.contains(&source.to_vec()) {
+            continue;
+        }
+        puts[shard_for(source, N)].push((source.to_vec(), unhex(field(r, "value").as_str().unwrap())));
+    }
+    for (s, records) in puts.iter().enumerate() {
+        test_store::put_within(root, s, records, 1 << 20).await;
+    }
 }
 
 /// The actual side written into `s`, each record on its own shard, but for
@@ -205,18 +241,17 @@ async fn write_raw(to: &std::path::Path, actual: &[Value], physical: &[Value]) {
 /// run's: `refusal` for the typed refusal `convert` ends out of budget,
 /// `failed` for any other error. A verdict from a cut enumeration is the
 /// outcome a fault case must never have.
-async fn run_case(case: &Value, physical: &[Value], fault: Option<&Value>) -> &'static str {
+async fn run_case(case: &Value, physical: &[Value], fault: Option<&Value>, copies: &[Vec<u8>]) -> &'static str {
     let id = case["id"].as_str().unwrap();
     assert_eq!(case["failure"].is_null(), fault.is_none(), "{id}: a fault case without its product fault, or the reverse");
     let expected: Vec<Value> = case["expected"].as_array().unwrap().clone();
     let actual: Vec<Value> = case["actual"].as_array().unwrap().clone();
     let src = tempfile::TempDir::new().unwrap();
-    test_store::ensure_logs(src.path(), N).await;
+    write_source(src.path(), &expected, copies).await;
     let out = tempfile::TempDir::new().unwrap();
     let to = out.path().join("converted");
     let locks = lock_source(src.path()).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
-    let (content, kv) = expected_source(&expected);
     // The expected side's placement, from the lab's routing, is the engine's.
     for r in of(&expected, "row") {
         assert_eq!(shard_of(r), shard_for(&u64_of(r, "id").to_le_bytes(), N), "{id}: an expected row the routing puts elsewhere");
@@ -224,8 +259,8 @@ async fn run_case(case: &Value, physical: &[Value], fault: Option<&Value>) -> &'
     for r in of(&expected, "kv") {
         assert_eq!(shard_of(r), shard_for(&unhex(field(r, "key").as_str().unwrap()), N), "{id}: an expected record the routing puts elsewhere");
     }
-    let mut dims: BTreeMap<String, u32> = content.indexes.iter().map(|(n, ix)| (n.clone(), ix.dim)).collect();
-    for r in of(&actual, "row") {
+    let mut dims: BTreeMap<String, u32> = BTreeMap::new();
+    for r in of(&expected, "row").chain(of(&actual, "row")) {
         dims.entry(field(r, "name").as_str().unwrap().to_owned()).or_insert(u32::try_from(words(r).len()).unwrap());
     }
     let raw: Vec<(usize, Vec<u8>)> = physical.iter().map(|op| (shard_of(op), unhex(field(op, "key").as_str().unwrap()))).collect();
@@ -242,7 +277,7 @@ async fn run_case(case: &Value, physical: &[Value], fault: Option<&Value>) -> &'
     if let Some(f) = fault {
         let (fp, key) = (failpoint(field(f, "failpoint").as_str().unwrap()), fault_key(&to, field(f, "position").as_str().unwrap(), &counts));
         let armed = super::verify_fault_tests::Armed::new(fp, key.clone());
-        let r = verify(&dest, N, &content, &kv, &budget).await;
+        let r = verify_streamed(&locks, &dest, N, PrefixedKeys::Undeclared, &budget).await;
         assert!(armed.fired(), "{id}: {fp:?} at {key} never reached");
         drop(armed);
         eprintln!("{id}: {fp:?} at {key}: {r:?}");
@@ -253,7 +288,7 @@ async fn run_case(case: &Value, physical: &[Value], fault: Option<&Value>) -> &'
             Ok(_) => "mismatch",
         };
     }
-    let wrong = verify(&dest, N, &content, &kv, &budget)
+    let wrong = verify_streamed(&locks, &dest, N, PrefixedKeys::Undeclared, &budget)
         .await
         .unwrap_or_else(|e| panic!("{id}: the verifier failed: {e}"));
     eprintln!("{id}: {wrong:?}");
@@ -271,7 +306,10 @@ fn verifier_bridge_cases() {
     for case in cases {
         let physical = manifest["physical"].get(case["id"].as_str().unwrap()).map_or(&[][..], |p| p.as_array().unwrap().as_slice());
         let fault = manifest["faults"].get(case["id"].as_str().unwrap());
-        let outcome = rt.block_on(run_case(case, physical, fault));
+        let copies: Vec<Vec<u8>> = manifest["payload_copies"]
+            .get(case["id"].as_str().unwrap())
+            .map_or(Vec::new(), |c| c.as_array().unwrap().iter().map(|k| unhex(k.as_str().unwrap())[skeg_core::keyspace::OWNER_LEN..].to_vec()).collect());
+        let outcome = rt.block_on(run_case(case, physical, fault, &copies));
         results.push(json!({"id": case["id"], "outcome": outcome}));
     }
     let out = json!({"results": results, "end": {"complete": true, "count": cases.len()}});

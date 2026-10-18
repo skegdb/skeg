@@ -123,7 +123,7 @@ impl Budget {
         Arc::clone(&self.governor)
     }
 
-    #[cfg(test)]
+    /// What the run holds of its cap now.
     pub fn reserved(&self) -> u64 {
         self.governor.reserved_bytes()
     }

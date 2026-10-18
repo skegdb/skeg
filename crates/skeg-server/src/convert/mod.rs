@@ -364,6 +364,7 @@ mod trace;
 pub(crate) mod writer;
 pub(crate) mod fold;
 pub(crate) mod spill;
+pub(crate) mod phase;
 pub(crate) mod diagnostics;
 mod classify;
 pub(crate) mod source072;

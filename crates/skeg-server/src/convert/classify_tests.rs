@@ -302,6 +302,30 @@ async fn a_current_payload_at_a_version_not_live_is_an_orphan() {
     assert!(names(&why, &[&format!("payload of row {id} of fresh at version {}", version + 5), "an orphan blob"]), "{why:?}");
 }
 
+/// CC2 "generation ignored", on the product path, with no second read: a
+/// payload of the row's live version on the row's own shard, at a generation
+/// no index has. The verdict leaves it undecided; a verdict that took it for
+/// the row's payload would be found out by the verification, the run an
+/// error - never VERIFIED.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payload_of_another_generation_on_its_rows_shard_never_verifies() {
+    let (_d, data) = mixed();
+    let (generation, _, versions) = fresh(&data).await;
+    let (&id, &version) = versions.iter().next().unwrap();
+    let other = generation ^ 0x5eed;
+    test_store::put(&data, shard_for(&id.to_le_bytes(), MIXED), &[(v2(0, other, id, version), b"p".to_vec())]).await;
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let out = tempfile::TempDir::new().unwrap();
+    let locks = lock_source(&data).unwrap();
+    let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+    match convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await {
+        Ok(Converted::Incomplete(why)) => {
+            assert!(names(&why.examples, &[&format!("row {id} of fresh for generation {other:#x}"), "which no index of the source has"]), "{why:?}");
+        }
+        other => panic!("not left undecided: {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_current_payload_of_a_generation_no_index_has_is_undecided() {
     let (_d, data) = mixed();
@@ -1205,4 +1229,62 @@ fn an_io_error_in_the_verdict_releases_every_credit() {
     }
     assert_eq!(budget.reserved(), 0, "credit left after the error");
     assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "scratch left after the error");
+}
+
+/// F6-d: the sorts a routed verdict keeps alive together - the classifier's,
+/// the routed copies', a replay's - share one sort's charge, with the
+/// production sorts: the verdict's peak credit stays under two sorts' (three
+/// of them held whole are three).
+#[test]
+fn a_routed_verdict_keeps_its_sorts_within_one_sorts_charge() {
+    assert!(!crate::convert::classify::SMALL_SORTS.load(std::sync::atomic::Ordering::Acquire), "small sorts set in this process: the production charge is not measured");
+    let src = tempfile::TempDir::new().unwrap();
+    routed_rows(src.path(), 2_000, false);
+    let locks = lock_source(src.path()).unwrap();
+    let budget = Budget::new(1 << 30).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let counts = rt.block_on(counted_verdict(&locks, &budget, scratch.path(), PrefixedKeys::Undeclared)).unwrap();
+    assert!(counts.is_ok(), "the routed source is decided whole");
+    drop(counts);
+    let (peak, sort) = (budget.peak(), crate::convert::classify::sort_charge());
+    println!("ROUTED-VERDICT-PEAK peak={peak} sort={sort}");
+    assert!(peak < 2 * sort, "the verdict's credit peaked at {peak}, past two sorts of {sort}");
+    assert_eq!(budget.reserved(), 0);
+}
+
+/// F6-c: the verdict's sorts are admitted as one phase before any of them is
+/// made - refused by that name, not by whichever sort would have run out.
+#[test]
+fn the_verdict_s_sorts_are_refused_as_their_phase_before_any_is_made() {
+    let src = tempfile::TempDir::new().unwrap();
+    routed_rows(src.path(), 2_000, false);
+    let locks = lock_source(src.path()).unwrap();
+    let budget = Budget::new(1 << 20).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let e = match rt.block_on(counted_verdict(&locks, &budget, scratch.path(), PrefixedKeys::Undeclared)) {
+        Err(e) => e,
+        Ok(r) => panic!("decided within a MiB: {:?}", r.map(|_| ()).map_err(|r| r.lines().to_vec())),
+    };
+    let refused = e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()).unwrap_or_else(|| panic!("not a refusal: {e}"));
+    assert!(matches!(refused, Refusal::Exceeds { what, .. } if what == "the verdict's sorts"), "{refused}");
+    assert_eq!(budget.reserved(), 0, "credit left after the refusal");
+}
+
+/// The composition itself, at the byte: every sort alive is counted, so a free
+/// credit one byte short of their sum is refused and their sum is admitted.
+#[test]
+fn the_verdict_s_sorts_are_admitted_at_their_sum_and_refused_a_byte_short() {
+    let share = 5 << 20;
+    for sorts in [2u64, 3] {
+        let total = share * sorts;
+        let fits = Budget::new(total).unwrap();
+        assert!(verdict_sorts_fit(&fits, share, sorts).is_ok(), "{sorts} sorts at their sum");
+        let short = Budget::new(total).unwrap();
+        let _held = short.charge("one byte", 1).unwrap();
+        let e = verdict_sorts_fit(&short, share, sorts).unwrap_err();
+        let refused = e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()).expect("a refusal");
+        assert!(matches!(refused, Refusal::Exceeds { requested, .. } if *requested == total), "{sorts} sorts: {refused}");
+    }
 }

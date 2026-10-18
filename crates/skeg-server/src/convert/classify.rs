@@ -350,7 +350,7 @@ pub(crate) async fn classify(
 ) -> io::Result<()> {
     let n = locks.shard_count();
     let meta = Meta { generations: kept.indexes.iter().map(|(name, ix)| (name.as_str(), ix.generation)).collect(), routed: kept.routed };
-    let mut classifier = Classifier::new(meta, n, super::copy::PrefixedKeys::Undeclared, budget, scratch)?;
+    let mut classifier = Classifier::new(meta, n, super::copy::PrefixedKeys::Undeclared, budget, scratch, sort_charge())?;
     for (name, ix) in kept.indexes {
         if kept.routed.contains(name) {
             continue;
@@ -491,16 +491,17 @@ pub(crate) struct Classifier<'a> {
 }
 
 impl<'a> Classifier<'a> {
-    /// Records sized by the longest index name in `meta`.
+    /// Records sized by the longest index name in `meta`, sorted within
+    /// `sort` bytes.
     ///
     /// # Errors
     /// Budget refusal, or I/O making the scratch.
-    pub(crate) fn new(meta: Meta<'a>, n: usize, prefixed: super::copy::PrefixedKeys, budget: &Budget, scratch: &std::path::Path) -> io::Result<Self> {
+    pub(crate) fn new(meta: Meta<'a>, n: usize, prefixed: super::copy::PrefixedKeys, budget: &Budget, scratch: &std::path::Path, sort: u64) -> io::Result<Self> {
         let longest = meta.generations.keys().map(|name| name.len()).max().unwrap_or(0) as u64;
         let counts = FloorCounts::new(&meta.generations, n, prefixed, budget)?;
         // A fact's key and its longest value.
         let max = 2 + longest + 8 + 1 + 2 + 41;
-        let sorter = Sorter::new(budget, scratch, sort_charge(), max).map_err(spill)?;
+        let sorter = Sorter::new(budget, scratch, sort, max).map_err(spill)?;
         Ok(Self { meta, n, counts, sorter, excluded: BTreeMap::new() })
     }
 

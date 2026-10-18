@@ -155,7 +155,7 @@ async fn an_undeclared_prefixed_key_leaves_no_floor() {
 }
 
 /// A conversion the declaration does not decide is INCOMPLETE before any
-/// floor is asked: the asks are the verdict's and the read's alone.
+/// floor is asked: the asks are the verdict's alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conversion_without_a_declaration_asks_no_floor() {
     let src = tempfile::TempDir::new().unwrap();
@@ -163,7 +163,7 @@ async fn a_conversion_without_a_declaration_asks_no_floor() {
     let locks = lock_source(src.path()).unwrap();
     let read = Budget::new(1 << 30).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
-    drop(read_counted(&locks, &read, scratch.path(), PrefixedKeys::Undeclared).await.unwrap().unwrap());
+    drop(counted_verdict(&locks, &read, scratch.path(), PrefixedKeys::Undeclared).await.unwrap().unwrap());
     let reading = read.asks().seen.load(std::sync::atomic::Ordering::Acquire);
     drop(locks);
     let out = tempfile::TempDir::new().unwrap();
@@ -174,7 +174,7 @@ async fn a_conversion_without_a_declaration_asks_no_floor() {
         Converted::Incomplete(why) => assert!(why.examples.iter().any(|w| w.contains("--declare-prefixed-keys")), "{why:?}"),
         other => panic!("{other:?}"),
     }
-    assert_eq!(budget.asks().seen.load(std::sync::atomic::Ordering::Acquire), reading, "an ask past the read");
+    assert_eq!(budget.asks().seen.load(std::sync::atomic::Ordering::Acquire), reading, "an ask past the verdict");
 }
 
 /// A record shaped like a payload of a live row but on another shard than
@@ -207,7 +207,7 @@ async fn an_excluded_replay_counts_no_row() {
     let scratch = tempfile::TempDir::new().unwrap();
     let routed = std::collections::BTreeSet::new();
     let meta = Meta { generations: [(NAME, 0u128)].into(), routed: &routed };
-    let mut c = Classifier::new(meta, N, PrefixedKeys::Tenant, &budget, scratch.path()).unwrap();
+    let mut c = Classifier::new(meta, N, PrefixedKeys::Tenant, &budget, scratch.path(), crate::convert::classify::sort_charge()).unwrap();
     let on = |id: u64| shard_for(&id.to_le_bytes(), N);
     for id in 0..ROWS {
         c.push_row(NAME, id, on(id), 0, false, None).unwrap();
@@ -501,17 +501,17 @@ fn the_counts_live_within_their_credit_and_leave_none() {
         crate::convert::unrecorded(|| {
             rt.block_on(async {
                 let watch = ProcessWatch::arm(&governor);
-                let e = read_counted(&locks, budget, scratch.path(), PrefixedKeys::Anonymous).await.err();
+                let e = counted_verdict(&locks, budget, scratch.path(), PrefixedKeys::Anonymous).await.err();
                 judged(e, want, watch)
             })
         })
     };
-    // Every ask of the verdict and the read after it refused in turn; the
-    // ask of the counts' own charge found among them.
+    // Every ask of the verdict refused in turn; the ask of the counts' own
+    // charge found among them.
     let asks = {
         let roomy = Budget::new(1 << 30).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
-        drop(rt.block_on(read_counted(&locks, &roomy, scratch.path(), PrefixedKeys::Anonymous)).unwrap().unwrap());
+        drop(rt.block_on(counted_verdict(&locks, &roomy, scratch.path(), PrefixedKeys::Anonymous)).unwrap().unwrap());
         roomy.asks().seen.load(std::sync::atomic::Ordering::Acquire)
     };
     let mut counts_ask = None;
@@ -519,7 +519,7 @@ fn the_counts_live_within_their_credit_and_leave_none() {
         let budget = Budget::new(1 << 30).unwrap();
         budget.asks().refuse.store(k, std::sync::atomic::Ordering::Release);
         let scratch = tempfile::TempDir::new().unwrap();
-        let named = rt.block_on(read_counted(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous)).err().is_some_and(|e| {
+        let named = rt.block_on(counted_verdict(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous)).err().is_some_and(|e| {
             matches!(e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()), Some(Refusal::Exceeds { what, .. }) if what == "the floor's counts")
         });
         if named {
@@ -535,22 +535,21 @@ fn the_counts_live_within_their_credit_and_leave_none() {
     for shift in 10..26 {
         let probe = Budget::new(1 << shift).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
-        if rt.block_on(read_counted(&locks, &probe, scratch.path(), PrefixedKeys::Anonymous)).is_err() {
+        if rt.block_on(counted_verdict(&locks, &probe, scratch.path(), PrefixedKeys::Anonymous)).is_err() {
             let budget = Budget::new(1 << shift).unwrap();
             let (ok, heap, seen) = read(&budget, "refusal");
             println!("FLOOR-WATCH phase=verdict-by-cap cap={} ok={ok} deficit={} after={} heap={heap}", 1u64 << shift, seen.deficit, budget.reserved());
         }
     }
-    // The decided read: the counts held past its content, holding exactly
-    // their buffers' credit, then dropped, the credit going after them.
+    // The decided verdict: the counts held past it, holding exactly their
+    // buffers' credit, then dropped, the credit going after them.
     {
         let budget = Budget::new(1 << 30).unwrap();
         let governor = budget.governor();
         let scratch = tempfile::TempDir::new().unwrap();
-        let (content, counts) = rt.block_on(read_counted(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous)).unwrap().unwrap();
+        let counts = rt.block_on(counted_verdict(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous)).unwrap().unwrap();
         let (ok, heap, seen) = crate::convert::unrecorded(|| {
             let watch = ProcessWatch::arm(&governor);
-            drop(content);
             let ok = budget.reserved() == held_by(&counts) && counts.rows.len() == NAMES && counts.floor().is_some();
             drop(counts);
             let seen = watch.finish();
@@ -573,7 +572,7 @@ fn the_counts_live_within_their_credit_and_leave_none() {
     let (ok, heap, seen) = crate::convert::unrecorded(|| {
         rt.block_on(async {
             let watch = ProcessWatch::arm(&governor);
-            let e = read_counted(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous).await.err();
+            let e = counted_verdict(&locks, &budget, scratch.path(), PrefixedKeys::Anonymous).await.err();
             let asked = budget.asks().seen.load(std::sync::atomic::Ordering::Acquire);
             let specific = e.as_ref().is_some_and(|e| {
                 e.kind() == std::io::ErrorKind::PermissionDenied

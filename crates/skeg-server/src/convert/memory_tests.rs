@@ -309,6 +309,9 @@ const SCALE_ROWS: u64 = 2_000;
 /// Records besides the rows, the same at every scale.
 const SCALE_RECORDS: u64 = 1_000;
 const SCALE_CHILD: &str = "SKEG_TEST_CONVERSION_ROWS";
+/// Set in the child: the writer keeps a copy of every row (the judge's own
+/// counterexample).
+const RETAIN_CHILD: &str = "SKEG_TEST_RETAIN_COPY";
 /// The phases a streamed run traces, each once: the judge compares these at
 /// both scales and nothing else. A slice that removes a phase removes it here.
 const SCALE_PHASES: [&str; 11] = [
@@ -334,6 +337,66 @@ struct Scaled {
     run: std::collections::BTreeMap<String, i64>,
     /// Phase name -> (heap_peak, heap_start).
     phases: std::collections::BTreeMap<String, (i64, i64)>,
+}
+
+/// The reference: the destination the conversion builds, built by the
+/// engine itself - the same eight shards opened as a conversion opens them,
+/// the same records first (the reached 0.7 payload keys among them), then the
+/// index, then its rows with their payloads, as many in flight at once -
+/// from data of its own, no buffer of the converter's. Measured from its
+/// first write to its drain.
+fn engine_build(rows: u64) -> (isize, isize) {
+    use bytes::Bytes;
+    use futures_util::{StreamExt, TryStreamExt, stream};
+    use skeg_core::keyspace::stored;
+    const N: usize = 8;
+    const DIM: u32 = 8;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("built");
+    std::fs::create_dir_all(&to).unwrap();
+    // Marked as a conversion's destination is: opened the way it is opened.
+    std::fs::write(to.join(crate::conversion_marker::CONVERTING), b"").unwrap();
+    let budget = super::budget::Budget::new(1 << 32).unwrap();
+    let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for id in (0..rows).step_by(2) {
+        let key = test_store::payload_key("docs", id);
+        if crate::shard::shard_for(&key, N) == crate::shard::shard_for(&id.to_le_bytes(), N) {
+            records.push((stored(0, &key), vec![id as u8; 64]));
+        }
+    }
+    for i in 0..SCALE_RECORDS {
+        records.push((stored(0, format!("record-{i:08}").as_bytes()), vec![i as u8; 32]));
+    }
+    let before = process_live_bytes();
+    process_reset_peak();
+    rt.block_on(async {
+        let s = crate::shard::ShardSet::open_for_conversion(&to, N, false, budget.governor()).unwrap();
+        let (s, budget) = (&s, &budget);
+        stream::iter(records)
+            .map(|(k, v)| async move {
+                let credit = budget.charge_size("a record in flight", crate::shard::kv_write_bytes(k.len(), v.len())).unwrap();
+                s.set_converted(Bytes::from(k), Bytes::from(v), credit.into_reservation()).await
+            })
+            .buffer_unordered(super::copy::WRITES_IN_FLIGHT)
+            .try_collect::<Vec<()>>()
+            .await
+            .unwrap();
+        s.vindex_create_scoped("docs", DIM, super::copy::DEFAULT_KIND, super::copy::DISK_BACKEND).await.unwrap();
+        stream::iter(0..rows)
+            .map(|id| async move {
+                let vector: Vec<f32> = (0..DIM).map(|k| ((id * 31 + u64::from(k)) % 97) as f32 / 97.0 + 0.01).collect();
+                let payload = (id % 2 == 0).then(|| Bytes::from(vec![id as u8; 64]));
+                let credit = budget.charge_size("a row in flight", crate::shard::row_write_bytes("docs", DIM as usize, payload.as_ref().map(Bytes::len))).unwrap();
+                s.vset_converted("docs", id, vector, 0, None, payload, credit.into_reservation()).await
+            })
+            .buffer_unordered(super::copy::WRITES_IN_FLIGHT)
+            .try_collect::<Vec<()>>()
+            .await
+            .unwrap();
+        s.shutdown().await.unwrap();
+    });
+    (process_peak_bytes() - before, process_live_bytes() - before)
 }
 
 /// In the child: eight shards, one index of width 8, a 64-byte payload on
@@ -374,12 +437,17 @@ fn measure_scale(rows: u64) {
     let out = tempfile::TempDir::new().unwrap();
     let to = out.path().join("converted");
     eprintln!("{SCALE_MEASURED}");
+    let retain = std::env::var_os(RETAIN_CHILD).is_some();
+    super::writer::RETAIN_COPY.store(retain, std::sync::atomic::Ordering::Relaxed);
     let before = process_live_bytes();
     process_reset_peak();
     let report = super::run_with(src.path(), &to, PrefixedKeys::Undeclared, 1 << 32);
     let heap_peak = process_peak_bytes() - before;
     let verified = matches!(report.outcome, super::Outcome::Verified(_));
     drop(report);
+    super::writer::RETAIN_COPY.store(false, std::sync::atomic::Ordering::Relaxed);
+    super::writer::RETAINED.lock().clear();
+    super::writer::RETAINED.lock().shrink_to_fit();
     let heap_after = process_live_bytes() - before;
     // Declared with no auth and no quotas, as an operator activates it.
     let none = crate::conversion_marker::Security { auth: crate::conversion_marker::Declared::None, quotas: crate::conversion_marker::Declared::None };
@@ -391,12 +459,16 @@ fn measure_scale(rows: u64) {
     rt.block_on(s.shutdown()).unwrap();
     drop(s);
     let dest_peak = process_peak_bytes() - before;
-    println!("CONVERSION-SCALE rows={rows} verified={verified} heap_peak={heap_peak} heap_after={heap_after} dest_held={dest_held} dest_peak={dest_peak}");
+    let (ref_peak, ref_after) = engine_build(rows);
+    println!("CONVERSION-SCALE rows={rows} verified={verified} heap_peak={heap_peak} heap_after={heap_after} dest_held={dest_held} dest_peak={dest_peak} ref_peak={ref_peak} ref_after={ref_after}");
 }
 
-fn scaled(rows: u64) -> Scaled {
-    let (succeeded, stdout, stderr) =
-        run_child("only_the_destination_grows_with_the_rows", &[(SCALE_CHILD, rows.to_string()), ("SKEG_CONVERT_TRACE", "1".to_owned())]);
+fn scaled(rows: u64, retain: bool) -> Scaled {
+    let mut env = vec![(SCALE_CHILD, rows.to_string()), ("SKEG_CONVERT_TRACE", "1".to_owned())];
+    if retain {
+        env.push((RETAIN_CHILD, "1".to_owned()));
+    }
+    let (succeeded, stdout, stderr) = run_child("only_the_destination_grows_with_the_rows", &env);
     assert!(succeeded, "{rows} rows: the child failed\n{stdout}\n{stderr}");
     let fields = |l: &str| -> std::collections::BTreeMap<String, String> {
         l.split(' ').filter_map(|f| f.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
@@ -417,31 +489,26 @@ fn scaled(rows: u64) -> Scaled {
     m
 }
 
-/// F6-0, the scale judge: the same store at one and ten times the rows,
-/// nothing else changed. What the destination holds may grow with them; the
-/// run past it may not - no phase's own peak, no heap carried from one phase
-/// into the next, nothing after the drain. The destination's share is
-/// measured apart, by reopening it alone. Small sorts: this is a diagnosis
-/// of copies held, not of the production sizes (R5).
-#[test]
-#[ignore = "F6-0 scale judge, red while the source is read whole: cargo test -p skeg-server --lib convert::memory_tests::only_the_destination_grows_with_the_rows -- --exact --include-ignored --nocapture --test-threads=1"]
-fn only_the_destination_grows_with_the_rows() {
-    if let Ok(rows) = std::env::var(SCALE_CHILD) {
-        measure_scale(rows.parse().unwrap());
-        return;
-    }
+/// The scale judge on a run at one and at ten times the rows: what grows past
+/// the reference - the destination the engine builds of the same content,
+/// measured the same way - is the conversion's. Nothing held after the drain;
+/// no heap carried from one phase into the next; no phase's own peak, nor the
+/// run's, growing past the reference's growth. The published destination
+/// reopened read-only (`dest_peak`), the earlier reference, is reported: it
+/// holds none of what building it costs (delta, flushes, staging, requests in
+/// flight), so it measured another destination.
+fn judged(one: &Scaled, ten: &Scaled) -> Vec<String> {
     const SLACK: i64 = 64 << 10;
-    let (one, ten) = (scaled(SCALE_ROWS), scaled(10 * SCALE_ROWS));
     let grew = |k: &str| ten.run[k] - one.run[k];
-    let dest_peak = grew("dest_peak");
+    let (reference, dest_peak) = (grew("ref_peak"), grew("dest_peak"));
     let mut wrong = Vec::new();
-    for m in [&one, &ten] {
+    for m in [one, ten] {
         if m.run["heap_after"] > SLACK {
             wrong.push(format!("held after the drain: {:?}", m.run));
         }
     }
     let expected: std::collections::BTreeSet<&str> = SCALE_PHASES.into_iter().collect();
-    for m in [&one, &ten] {
+    for m in [one, ten] {
         let traced: std::collections::BTreeSet<&str> = m.phases.keys().map(String::as_str).collect();
         assert_eq!(traced, expected, "the phases traced at {} rows are not the expected ones", m.run["rows"]);
     }
@@ -451,16 +518,42 @@ fn only_the_destination_grows_with_the_rows() {
         // Carried: what was live as the phase began, past the conversion's
         // start. The destination is opened inside a phase (write, verify),
         // never held from one into the next: nothing of it is carried.
-        let carried = (at10 - start(&ten)) - (at - start(&one));
+        let carried = (at10 - start(ten)) - (at - start(one));
         if carried > SLACK {
             wrong.push(format!("{name}: {carried} B more carried into it at ten times"));
         }
-        if peak10 - peak > dest_peak + SLACK {
-            wrong.push(format!("{name}: its own peak {} B higher at ten times (destination {dest_peak})", peak10 - peak));
+        if peak10 - peak > reference + SLACK {
+            wrong.push(format!("{name}: its own peak {} B higher at ten times (reference {reference}, dest_peak {dest_peak})", peak10 - peak));
         }
     }
-    if grew("heap_peak") > dest_peak + SLACK {
-        wrong.push(format!("the run's peak {} B higher at ten times (destination {dest_peak})", grew("heap_peak")));
+    if grew("heap_peak") > reference + SLACK {
+        wrong.push(format!("the run's peak {} B higher at ten times (reference {reference}, dest_peak {dest_peak})", grew("heap_peak")));
     }
+    wrong
+}
+
+/// F6-0, the scale judge: the same store at one and ten times the rows,
+/// nothing else changed. Small sorts: this is a diagnosis of copies held, not
+/// of the production sizes (R5).
+#[test]
+#[ignore = "F6-0 scale judge: cargo test -p skeg-server --lib convert::memory_tests::only_the_destination_grows_with_the_rows -- --exact --include-ignored --nocapture --test-threads=1"]
+fn only_the_destination_grows_with_the_rows() {
+    if let Ok(rows) = std::env::var(SCALE_CHILD) {
+        measure_scale(rows.parse().unwrap());
+        return;
+    }
+    let (one, ten) = (scaled(SCALE_ROWS, false), scaled(10 * SCALE_ROWS, false));
+    let wrong = judged(&one, &ten);
     assert!(wrong.is_empty(), "{}\none {one:?}\nten {ten:?}", wrong.join("\n"));
+}
+
+/// The judge still finds a copy held: the writer keeping every row it hands
+/// on is past the reference's growth.
+#[test]
+#[ignore = "F6-0 scale judge's own counterexample: cargo test -p skeg-server --lib convert::memory_tests::the_scale_judge_finds_a_copy_held -- --exact --include-ignored --nocapture --test-threads=1"]
+fn the_scale_judge_finds_a_copy_held() {
+    let (one, ten) = (scaled(SCALE_ROWS, true), scaled(10 * SCALE_ROWS, true));
+    let wrong = judged(&one, &ten);
+    println!("RETAINED-COPY {}", wrong.join(" | "));
+    assert!(!wrong.is_empty(), "a copy of every row held, and the judge found nothing\none {one:?}\nten {ten:?}");
 }

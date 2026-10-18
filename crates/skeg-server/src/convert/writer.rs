@@ -38,6 +38,14 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The scale judge's own counterexample: on, the writer keeps a copy of
+/// every row it hands on, until the test clears it - the copy held that the
+/// judge must find.
+#[cfg(test)]
+pub(crate) static RETAIN_COPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static RETAINED: parking_lot::Mutex<Vec<Vec<f32>>> = parking_lot::Mutex::new(Vec::new());
+
 use futures_util::StreamExt;
 
 use super::SourceLocks;
@@ -288,6 +296,10 @@ fn produce<'s>(
         };
         files.read(at, &mut row)?;
         let vector: Vec<f32> = row.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        #[cfg(test)]
+        if RETAIN_COPY.load(Ordering::Relaxed) {
+            RETAINED.lock().push(vector.clone());
+        }
         stats.vector_bytes.fetch_add((dim * 4) as u64, Ordering::Relaxed);
         send(Item::Row { id, version, vector, charge, payload })
     })?;
@@ -410,7 +422,11 @@ pub(crate) async fn write_routed(
     }
     let bounds = routed_bounds(name.len(), dim, largest).ok_or_else(|| Refusal::Overflow { what: format!("a copy's record of routed index {name}").into() })?;
     let width = bounds.width;
-    let mut sorter = Sorter::new(budget, scratch, super::classify::sort_charge(), bounds.sorted).map_err(spilled)?;
+    // The copies' sort and each replay's, alive together, share one sort's
+    // charge.
+    let share = super::classify::sort_charge() / 2;
+    let replay = super::source072::plan::ReplayMemory { sort: share, ..super::classify::replay_memory() };
+    let mut sorter = Sorter::new(budget, scratch, share, bounds.sorted).map_err(spilled)?;
     let _record_charge = budget.charge("a routed copy's record", bounds.record as u64)?;
     let mut record: Vec<u8> = Vec::with_capacity(bounds.record);
     for ix in &indexes {
@@ -418,7 +434,7 @@ pub(crate) async fn write_routed(
         stats.source_shards.fetch_add(1, Ordering::Relaxed);
         let mut defects = Vec::new();
         tokio::task::block_in_place(|| {
-            replay_vectors(locks, ix, budget, scratch, super::classify::replay_memory(), &mut defects, |id, replayed| {
+            replay_vectors(locks, ix, budget, scratch, replay, &mut defects, |id, replayed| {
                 let Replayed::Live { bits, .. } = replayed else { return Ok(()) };
                 // The record is sized for the index's width, read off its
                 // first shard: a shard of another width is refused before a

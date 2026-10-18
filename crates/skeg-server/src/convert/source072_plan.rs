@@ -66,6 +66,12 @@ impl Held {
 /// sequence and name in the map, and the map's node.
 const LISTED: usize = 2 * std::mem::size_of::<(u64, OsString)>() + 64;
 
+/// The most run directories a current index lists: the next one is a
+/// defect of the index, named before its marker is looked for. The engine
+/// sets no bound of its own (maintenance merges runs as it goes); this is
+/// the conversion's, past every store it is qualified on.
+pub(crate) const MAX_RUNS_LISTED: usize = 4096;
+
 /// What a decoded registry keeps per entry, besides its name, the vector it
 /// is in growing to twice its length at most.
 const ENTRY_KEPT: usize = 2 * std::mem::size_of::<RegistryEntry>();
@@ -335,24 +341,37 @@ fn plan_index(
         }
         let mut stop: Option<StreamError> = None;
         let mut twice: Option<(OsString, OsString, u64)> = None;
+        let (mut seen, mut too_many) = (0usize, false);
         index_dir
             .for_each_entry(|name, kind| {
                 let Some(seq) = std::str::from_utf8(name).ok().and_then(|n| n.strip_prefix(RUN_PREFIX)).and_then(|n| n.parse::<u64>().ok())
                 else {
                     return Ok(());
                 };
+                // Counted before anything of it is made: past the limit the
+                // listing stops, this entry not probed.
+                if seen == MAX_RUNS_LISTED {
+                    too_many = true;
+                    return Err(io::Error::other("more runs than a conversion lists"));
+                }
+                seen += 1;
+                // Its place in the listing and the path its marker is looked
+                // for at, charged before either is made.
+                let probe = dir.as_os_str().len() + 1 + name.len() + 1 + RUN_OK.len();
+                if let Err(e) = held.grow(LISTED + name.len() + probe) {
+                    stop = Some(e);
+                    return Err(io::Error::other("the plan's credit"));
+                }
                 let os = std::ffi::OsStr::from_bytes(name);
                 let marked = match locks.open(&dir.join(os).join(RUN_OK)) {
                     Ok(_) => true,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => false,
                     Err(e) => return Err(e),
                 };
+                held.shrink(probe);
                 if kind != skeg_platform::Kind::Dir || !marked {
+                    held.shrink(LISTED + name.len());
                     return Ok(());
-                }
-                if let Err(e) = held.grow(LISTED + name.len()) {
-                    stop = Some(e);
-                    return Err(io::Error::other("the plan's credit"));
                 }
                 if let Some(other) = seqs.insert(seq, os.to_os_string()) {
                     twice = Some((other, os.to_os_string(), seq));
@@ -363,10 +382,19 @@ fn plan_index(
             .or_else(|e| match (stop.take(), &twice) {
                 (Some(s), _) => Err(s),
                 (None, Some(_)) => Ok(()),
+                (None, None) if too_many => Ok(()),
                 (None, None) => Err(StreamError::Io(e)),
             })?;
         let listed: usize = seqs.values().map(|n| LISTED + n.len()).sum();
+        // The listing goes before its credit, on every way out.
+        if too_many {
+            drop(seqs);
+            held.shrink(listed);
+            held.defect(defects, defect(dir, None, DefectKind::CurrentLayout, format!("lists more than {MAX_RUNS_LISTED} runs, past what a conversion lists")))?;
+            return Ok(None);
+        }
         if let Some((other, name, seq)) = twice {
+            drop(seqs);
             held.defect(defects, defect(dir, None, DefectKind::CurrentLayout, format!("runs {other:?} and {name:?} are both sequence {seq}")))?;
             held.shrink(listed);
             return Ok(None);

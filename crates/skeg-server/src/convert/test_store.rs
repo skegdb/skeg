@@ -39,26 +39,30 @@ pub(crate) fn write(root: &Path, n_shards: usize, indexes: &[Index<'_>]) {
             reg.extend_from_slice(&ix.dim.to_le_bytes());
             // int8: any dim (tq2 needs one divisible by 4).
             reg.push(1);
-            let rows = &ix.shards[s];
-            let idir = dir.join(format!("vindex-{}", ix.name));
-            std::fs::create_dir_all(&idir).unwrap();
-            let mut g = header(b"GVMN", rows.len() as u32, ix.dim);
-            for (id, _) in rows {
-                g.extend_from_slice(&id.to_le_bytes());
-            }
-            g.resize(g.len() + rows.len() * (4 + 64 * 4), 0);
-            std::fs::write(idir.join("graph.vmn"), g).unwrap();
-            let mut v = header(b"VBIN", rows.len() as u32, ix.dim);
-            for (_, row) in rows {
-                for x in row {
-                    v.extend_from_slice(&x.to_le_bytes());
-                }
-            }
-            std::fs::write(idir.join("vectors.bin"), v).unwrap();
-            std::fs::write(idir.join("delta.log"), b"SKWL\x02").unwrap();
+            legacy_index(&dir.join(format!("vindex-{}", ix.name)), ix.dim, &ix.shards[s]);
         }
         std::fs::write(dir.join("vindexes.registry"), reg).unwrap();
     }
+}
+
+/// A 0.7 index's directory at `idir`: graph ids, vectors and an empty framed
+/// log.
+pub(crate) fn legacy_index(idir: &Path, dim: u32, rows: &[(u64, Vec<f32>)]) {
+    std::fs::create_dir_all(idir).unwrap();
+    let mut g = header(b"GVMN", rows.len() as u32, dim);
+    for (id, _) in rows {
+        g.extend_from_slice(&id.to_le_bytes());
+    }
+    g.resize(g.len() + rows.len() * (4 + 64 * 4), 0);
+    std::fs::write(idir.join("graph.vmn"), g).unwrap();
+    let mut v = header(b"VBIN", rows.len() as u32, dim);
+    for (_, row) in rows {
+        for x in row {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    std::fs::write(idir.join("vectors.bin"), v).unwrap();
+    std::fs::write(idir.join("delta.log"), b"SKWL\x02").unwrap();
 }
 
 /// The router sidecar of the release that routed: `SKRT`, version 1, k, dim,

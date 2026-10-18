@@ -597,3 +597,32 @@ async fn a_row_too_many_against_one_missing_elsewhere_is_named_on_its_shard() {
     let named = format!("docs: {} live rows on shard-{extra}, the source {held}", held + 1);
     assert!(report.examples().iter().any(|w| w.contains(&named)), "row {gone} gone from shard-{on}: {:?}", report.examples());
 }
+
+/// A legacy-sourced index: its generation is the conversion's to choose, but
+/// it chooses one. A shard declaring it under another is caught - on that
+/// shard by the enumeration, and by the files' reader as an index under two.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legacy_index_one_shard_declares_under_another_generation_is_caught() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let d = legacy();
+    let c = converted(&d.path().join("data")).await;
+    let s = open(&c);
+    let first = generation_on(&s, 0, "docs").await;
+    let at = 1;
+    let id = listed(&s, at)
+        .await
+        .into_iter()
+        .find_map(|r| match r {
+            crate::shard::Record::Row { index, id, .. } if index == "docs" => Some(id),
+            _ => None,
+        })
+        .expect("a row of docs on shard-1");
+    let (vector, _) = row(&s, "docs", id).await;
+    regenerate(&s, "docs", at, vector.len(), 1, first + 1).await;
+    assert_eq!(generation_on(&s, at, "docs").await, first + 1, "shard-1 under another generation");
+    s.shutdown().await.unwrap();
+    let report = verified(&c, PrefixedKeys::Undeclared).await.unwrap().into_report();
+    let named = format!("index docs has generation {:#x} on shard-{at}, {first:#x} expected", first + 1);
+    assert!(report.examples().iter().any(|w| w.contains(&named)), "{:?}", report.examples());
+    assert!(report.examples().iter().any(|w| w.contains("index docs reads back under two generations")), "{:?}", report.examples());
+}

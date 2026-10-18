@@ -453,3 +453,38 @@ fn nested_watches_are_refused_and_nested_unrecorded_sections_restore_what_was() 
     });
     assert!(crate::convert::recording());
 }
+
+/// One run past what a conversion lists: the index is a defect that names
+/// the limit, the listing stopped before that run is probed, and nothing the
+/// plan made on the way is outside its credit.
+#[test]
+fn an_index_past_the_runs_a_conversion_lists_is_a_defect_within_the_plan_s_credit() {
+    let d = wide_store(1, 0, plan::MAX_RUNS_LISTED + 1);
+    plan_memory(d.path(), "one run past the limit");
+    let locks = crate::convert::lock_source(d.path()).unwrap();
+    let budget = Budget::new(64 << 20).unwrap();
+    let p = plan::plan_vectors(&locks, &budget).unwrap();
+    assert!(p.indexes.iter().all(|ix| ix.name != "current"), "an index past the limit is not planned");
+    let named = format!("more than {} runs", plan::MAX_RUNS_LISTED);
+    assert!(p.defects.iter().any(|d| d.detail.contains(&named)), "{:?}", p.defects);
+    // At the limit itself the index is planned, every run listed.
+    let d = wide_store(1, 0, plan::MAX_RUNS_LISTED);
+    let locks = crate::convert::lock_source(d.path()).unwrap();
+    let p = plan::plan_vectors(&locks, &budget).unwrap();
+    let current = p.indexes.iter().find(|ix| ix.name == "current").expect("planned at the limit");
+    assert_eq!(current.runs.len(), plan::MAX_RUNS_LISTED);
+}
+
+/// Two runs of one sequence (`run-1` and `run-01`) behind thousands of others:
+/// a defect of the index, and the listing given up before its credit.
+#[test]
+fn two_runs_of_one_sequence_are_a_defect_within_the_plan_s_credit() {
+    let d = wide_store(1, 0, 2_000);
+    let rd = d.path().join("shard-0").join("vindex-current").join("run-01");
+    std::fs::create_dir(&rd).unwrap();
+    std::fs::write(rd.join("run.ok"), b"").unwrap();
+    plan_memory(d.path(), "two runs of one sequence");
+    let locks = crate::convert::lock_source(d.path()).unwrap();
+    let p = plan::plan_vectors(&locks, &Budget::new(64 << 20).unwrap()).unwrap();
+    assert!(p.defects.iter().any(|d| d.detail.contains("are both sequence 1")), "{:?}", p.defects);
+}

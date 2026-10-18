@@ -37,8 +37,8 @@ const BLOB_MARKER: &[u8] = b"\0vp";
 const BLOB_MARKER_V2: &[u8] = b"\0vq";
 /// The tier an index from the older registry, which records none, is
 /// created with: the one this build creates an index with by default.
-const DEFAULT_KIND: u8 = 4;
-const DISK_BACKEND: u8 = 1;
+pub(crate) const DEFAULT_KIND: u8 = 4;
+pub(crate) const DISK_BACKEND: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg(test)]
@@ -531,7 +531,14 @@ async fn decide(
         generations.entry(ix.name.as_str()).or_insert(ix.generation);
     }
     let routed_names: BTreeSet<String> = routers.keys().cloned().collect();
-    let mut classifier = Classifier::new(Meta { generations, routed: &routed_names }, n, prefixed, budget, scratch)?;
+    // The sorts alive together while a replay feeds the verdict - the
+    // classifier's, the routed copies' when an index is routed, the replay's
+    // own - share one sort's charge.
+    let sorts = 2 + u64::from(!routers.is_empty());
+    let share = super::classify::sort_charge() / sorts;
+    let replay = source072::plan::ReplayMemory { sort: share, ..super::classify::replay_memory() };
+    verdict_sorts_fit(budget, share, sorts)?;
+    let mut classifier = Classifier::new(Meta { generations, routed: &routed_names }, n, prefixed, budget, scratch, share)?;
     // Replay every index before deciding any: damage anywhere decides the
     // outcome. A version out of order voids that index on that shard only.
     let mut damage = plan.defects.clone();
@@ -540,7 +547,7 @@ async fn decide(
     // vector held. A shard whose replay is not taken keeps its copies out of
     // every group.
     let mut copies = match routers.keys().map(String::len).max() {
-        Some(longest) => Some(super::spill::Sorter::new(budget, scratch, super::classify::sort_charge(), (2 + longest + 8 + 2 + 16) as u64).map_err(super::classify::spill)?),
+        Some(longest) => Some(super::spill::Sorter::new(budget, scratch, share, (2 + longest + 8 + 2 + 16) as u64).map_err(super::classify::spill)?),
         None => None,
     };
     let mut excluded: BTreeSet<(&str, usize)> = BTreeSet::new();
@@ -552,13 +559,13 @@ async fn decide(
         let mut found = Vec::new();
         if taken && routed {
             let copies = copies.as_mut().expect("made for every routed index");
-            replay_vectors(locks, ix, budget, scratch, super::classify::replay_memory(), &mut found, |id, replayed| match replayed {
+            replay_vectors(locks, ix, budget, scratch, replay, &mut found, |id, replayed| match replayed {
                 Replayed::Live { bits, .. } => copies.push(&copy_key(&ix.name, id, ix.shard), &copy_digest(&ix.name, bits)).map_err(super::classify::spill),
                 Replayed::Tombstone(_) => Ok(()),
             })?;
         } else {
             let on = |id: u64| shard_for(&id.to_le_bytes(), n) == ix.shard;
-            replay_index(locks, ix, budget, scratch, super::classify::replay_memory(), &mut found, |id, decided| {
+            replay_index(locks, ix, budget, scratch, replay, &mut found, |id, decided| {
                 if !taken {
                     return Ok(());
                 }
@@ -1378,7 +1385,7 @@ fn storage(what: &str, e: ShardError, cap: u64) -> io::Error {
 
 /// Writes the destination is sent at once; each shard's inbox is charged
 /// for this many before it is opened.
-const WRITES_IN_FLIGHT: usize = 256;
+pub(crate) const WRITES_IN_FLIGHT: usize = 256;
 // The streamed writers send theirs under the same inbox charge.
 const _: () = assert!(super::kv_stream::IN_FLIGHT <= WRITES_IN_FLIGHT && super::writer::IN_FLIGHT <= WRITES_IN_FLIGHT);
 
@@ -1889,6 +1896,27 @@ pub(crate) async fn carried_by_whole_read(locks: &SourceLocks, budget: &Budget, 
     }))
 }
 
+/// The verdict's sorts, alive together, composed before any is made: the
+/// classifier's and the routed copies' (all but one share), a replay's (one
+/// share), held to what the budget has free. Refused as the phase it is,
+/// not as whichever sort would have run out first.
+fn verdict_sorts_fit(budget: &Budget, share: u64, sorts: u64) -> io::Result<()> {
+    use super::phase::{OWNERS, Owner, PhaseError, bit, phase_total};
+    let what = "the verdict's sorts";
+    let mut bytes = [0u64; OWNERS];
+    bytes[Owner::VerdictSort as usize] = share.checked_mul(sorts - 1).ok_or_else(|| io::Error::other(Refusal::Overflow { what: what.into() }))?;
+    bytes[Owner::ReplaySort as usize] = share;
+    let (cap, reserved) = (budget.cap(), budget.reserved());
+    match phase_total(bytes, bit(Owner::VerdictSort) | bit(Owner::ReplaySort), cap.saturating_sub(reserved)) {
+        Ok(_) => Ok(()),
+        Err(PhaseError::Exceeds) => {
+            let requested = bytes[Owner::VerdictSort as usize] + share;
+            Err(io::Error::other(Refusal::Exceeds { what: what.into(), requested, reserved, cap }))
+        }
+        Err(PhaseError::Overflow | PhaseError::UnknownOwner) => Err(io::Error::other(Refusal::Overflow { what: what.into() })),
+    }
+}
+
 /// The verdict over the source, no row held: what leaves it undecided, or
 /// the counts of what a whole conversion carries.
 ///
@@ -2040,9 +2068,7 @@ mod cc2_bridge_tests;
 #[path = "cc2_routed_bridge_tests.rs"]
 mod cc2_routed_bridge_tests;
 
-// Built again once its cases are written as a source store: it hands the
-// verifier an in-memory source, which the streamed one does not take.
-#[cfg(all(test, any()))]
+#[cfg(test)]
 #[path = "verifier_bridge_tests.rs"]
 mod verifier_bridge_tests;
 

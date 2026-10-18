@@ -21,19 +21,22 @@ fn header(magic: &[u8; 4], n: u32, dim: u32) -> Vec<u8> {
     h
 }
 
-/// A segment of dim 1 in `dir`: each row its id, its bits and its version.
-fn segment(dir: &Path, rows: &[(u64, u64, u32)]) {
+/// A segment of `dim` in `dir`: each row its id, its version and its words.
+fn segment(dir: &Path, dim: u32, rows: &[(u64, u64, Vec<u32>)]) {
     std::fs::create_dir_all(dir).unwrap();
     let n = rows.len() as u32;
-    let mut g = header(b"GVMN", n, 1);
+    let mut g = header(b"GVMN", n, dim);
     for (id, _, _) in rows {
         g.extend_from_slice(&id.to_le_bytes());
     }
     g.resize(g.len() + rows.len() * (4 + 64 * 4), 0);
     std::fs::write(dir.join("graph.vmn"), g).unwrap();
-    let mut v = header(b"VBIN", n, 1);
-    for (_, _, bits) in rows {
-        v.extend_from_slice(&bits.to_le_bytes());
+    let mut v = header(b"VBIN", n, dim);
+    for (_, _, words) in rows {
+        assert_eq!(words.len(), dim as usize, "a row of another dim");
+        for w in words {
+            v.extend_from_slice(&w.to_le_bytes());
+        }
     }
     std::fs::write(dir.join("vectors.bin"), v).unwrap();
     let versions: Vec<u8> = rows.iter().flat_map(|(_, version, _)| version.to_le_bytes()).collect();
@@ -50,31 +53,47 @@ pub(crate) fn write_case(root: &Path, case: &Value) {
     write_case_named(root, NAME, case);
 }
 
-/// [`write_case`] for the index `name`.
+/// A vector: one word for dim 1, or its words.
+fn vector(v: &Value) -> Vec<u32> {
+    match v {
+        Value::Array(words) => words.iter().map(|w| u(w) as u32).collect(),
+        w => vec![u(w) as u32],
+    }
+}
+
+/// [`write_case`] for the index `name`, of the case's `dim` (1 if none),
+/// each vector one word or its words.
 pub(crate) fn write_case_named(root: &Path, name: &str, case: &Value) {
     let shard = root.join("shard-0");
     std::fs::create_dir_all(&shard).unwrap();
     std::fs::write(shard.join(skeg_platform::LOCK_FILE), b"").unwrap();
     let generation = u128::from(u(&case["generation"]));
+    let dim = case.get("dim").map_or(1, |d| u(d) as u32);
     let mut reg = b"SVI3".to_vec();
     reg.extend_from_slice(&1u32.to_le_bytes());
     reg.extend_from_slice(&(name.len() as u16).to_le_bytes());
     reg.extend_from_slice(name.as_bytes());
-    reg.extend_from_slice(&1u32.to_le_bytes());
+    reg.extend_from_slice(&dim.to_le_bytes());
     reg.push(1);
     reg.extend_from_slice(&generation.to_le_bytes());
     std::fs::write(shard.join("vindexes.registry"), reg).unwrap();
-    let index = shard.join(format!("vindex-{name}"));
-    std::fs::create_dir_all(&index).unwrap();
+    current_index(&shard.join(format!("vindex-{name}")), case);
+}
+
+/// A current index's directory at `index`, of the case's `dim` (1 if none):
+/// its slot, base, marked runs and V3 log.
+pub(crate) fn current_index(index: &Path, case: &Value) {
+    let dim = case.get("dim").map_or(1, |d| u(d) as u32);
+    std::fs::create_dir_all(index).unwrap();
     std::fs::write(index.join("CURRENT"), b"1\n").unwrap();
-    let rows = |layer: &Value| -> Vec<(u64, u64, u32)> {
-        layer.as_array().unwrap().iter().map(|r| (u(&r[0]), u(&r[1]), u(&r[2]) as u32)).collect()
+    let rows = |layer: &Value| -> Vec<(u64, u64, Vec<u32>)> {
+        layer.as_array().unwrap().iter().map(|r| (u(&r[0]), u(&r[1]), vector(&r[2]))).collect()
     };
     let layers = case["layers"].as_array().unwrap();
-    segment(&index.join("g1"), &rows(&layers[0]));
+    segment(&index.join("g1"), dim, &rows(&layers[0]));
     for (seq, layer) in layers.iter().enumerate().skip(1) {
         let run = index.join(format!("run-{seq}"));
-        segment(&run, &rows(layer));
+        segment(&run, dim, &rows(layer));
         std::fs::write(run.join("run.ok"), b"").unwrap();
     }
     let mut log = b"SKWL\x03".to_vec();
@@ -94,7 +113,11 @@ pub(crate) fn write_case_named(root: &Path, name: &str, case: &Value) {
                     }
                     other => panic!("a reference not understood: {other}"),
                 }
-                rec.extend_from_slice(&(u(&r[4]) as u32).to_le_bytes());
+                let words = vector(&r[4]);
+                assert_eq!(words.len(), dim as usize, "an insert of another dim");
+                for w in words {
+                    rec.extend_from_slice(&w.to_le_bytes());
+                }
             }
             "delete" => {
                 rec.push(1);

@@ -52,7 +52,7 @@ struct Expected {
     payloads: u64,
     copies: u64,
     /// Shards of the destination that declare it, and the generation a
-    /// legacy one is declared under there.
+    /// legacy one is declared under there: one, the conversion's to choose.
     declared: usize,
     incarnation: Option<u128>,
     /// Rows of it on the destination shard being enumerated.
@@ -82,11 +82,17 @@ const NODE_ENTRIES: usize = 11;
 /// least half full but the root, so at most twice the entries plus one
 /// node; its name; its rows per shard. Per shard, the destination keys and
 /// the source's payload keys.
-fn counts_bytes<'a>(names: impl Iterator<Item = &'a str>, n: usize) -> u64 {
-    let entry = std::mem::size_of::<(String, Expected)>();
-    let (indexes, name_bytes) = names.fold((0usize, 0usize), |(i, b), name| (i + 1, b + name.len()));
-    let held = (2 * indexes + NODE_ENTRIES) * entry + name_bytes + indexes * n * 8 + 2 * n * 8;
-    held as u64
+/// `None` when it overflows: refused before anything is held.
+fn counts_bytes<'a>(names: impl Iterator<Item = &'a str>, n: usize) -> Option<u64> {
+    let entry = std::mem::size_of::<(String, Expected)>() as u64;
+    let (indexes, name_bytes) = names.fold(Some((0u64, 0u64)), |acc, name| {
+        let (i, b) = acc?;
+        Some((i.checked_add(1)?, b.checked_add(name.len() as u64)?))
+    })?;
+    let n = n as u64;
+    let nodes = indexes.checked_mul(2)?.checked_add(NODE_ENTRIES as u64)?.checked_mul(entry)?;
+    let per_index = indexes.checked_mul(n)?.checked_mul(8)?;
+    nodes.checked_add(name_bytes)?.checked_add(per_index)?.checked_add(n.checked_mul(2 * 8)?)
 }
 
 /// The source read otherwise than its verdict decided.
@@ -124,7 +130,7 @@ pub(crate) async fn verify_carried(locks: &SourceLocks, dest: &Destination, n: u
     if let Some(d) = plan.defects.first() {
         return Err(disagree(super::DefectLine(d)));
     }
-    let _counts = budget.charge("the verification's counts", counts_bytes(plan.indexes.iter().map(|ix| ix.name.as_str()), n)).map_err(io::Error::other)?;
+    let _counts = budget.charge_size("the verification's counts", counts_bytes(plan.indexes.iter().map(|ix| ix.name.as_str()), n)).map_err(io::Error::other)?;
     let mut expected = expect(locks, &plan, n)?;
     let (set, credit) = open_destination(dest.path(), n, true, budget).await?;
     let opened = Opened { set, _credit: credit };
@@ -198,7 +204,7 @@ fn expect(locks: &SourceLocks, plan: &VectorPlan, n: usize) -> io::Result<BTreeM
 #[cfg(test)]
 pub(crate) async fn verify_open_streamed(s: &ShardSet, locks: &SourceLocks, scratch: &std::path::Path, n: usize, prefixed: PrefixedKeys, budget: &Budget, wrong: &mut Diagnostics) -> io::Result<()> {
     let plan = plan_vectors(locks, budget).map_err(stream_error)?;
-    let _counts = budget.charge("the verification's counts", counts_bytes(plan.indexes.iter().map(|ix| ix.name.as_str()), n)).map_err(io::Error::other)?;
+    let _counts = budget.charge_size("the verification's counts", counts_bytes(plan.indexes.iter().map(|ix| ix.name.as_str()), n)).map_err(io::Error::other)?;
     let mut expected = expect(locks, &plan, n)?;
     against(s, locks, &plan, &mut expected, n, prefixed, budget, scratch, wrong).await.map(drop)
 }
@@ -210,7 +216,7 @@ pub(crate) async fn verify_open_streamed(s: &ShardSet, locks: &SourceLocks, scra
 pub(crate) fn files_alone(locks: &SourceLocks, dest: &Destination, budget: &Budget, wrong: &mut Diagnostics) -> io::Result<()> {
     let n = locks.shards().len();
     let plan = plan_vectors(locks, budget).map_err(stream_error)?;
-    let _counts = budget.charge("the verification's counts", counts_bytes(plan.indexes.iter().map(|ix| ix.name.as_str()), n)).map_err(io::Error::other)?;
+    let _counts = budget.charge_size("the verification's counts", counts_bytes(plan.indexes.iter().map(|ix| ix.name.as_str()), n)).map_err(io::Error::other)?;
     let expected = expect(locks, &plan, n)?;
     drop(plan);
     files(dest, &expected, budget, wrong)
@@ -384,7 +390,11 @@ async fn routed_rows(
         });
     }
     let bounds = super::super::writer::routed_bounds(name.len(), dim, largest).ok_or_else(|| io::Error::other(format!("a copy's record of routed index {name} overflows")))?;
-    let mut sorter = Sorter::new(budget, scratch, super::super::classify::sort_charge(), bounds.sorted).map_err(super::super::classify::spill)?;
+    // The copies' sort and each replay's, alive together, share one sort's
+    // charge.
+    let share = super::super::classify::sort_charge() / 2;
+    let replay = super::super::source072::plan::ReplayMemory { sort: share, ..super::super::classify::replay_memory() };
+    let mut sorter = Sorter::new(budget, scratch, share, bounds.sorted).map_err(super::super::classify::spill)?;
     let record_charge = budget.charge("a routed copy's record", bounds.record as u64).map_err(io::Error::other)?;
     // A copy's key and its payload's, one at a time.
     let _keys = budget.charge("a routed copy's keys", (2 * name.len() + 64) as u64).map_err(io::Error::other)?;
@@ -393,7 +403,7 @@ async fn routed_rows(
         let kv = SourceKv::open(locks, ix.shard, budget).await.map_err(stream_error)?;
         let mut defects = Vec::new();
         tokio::task::block_in_place(|| {
-            replay_vectors(locks, ix, budget, scratch, super::super::classify::replay_memory(), &mut defects, |id, replayed| {
+            replay_vectors(locks, ix, budget, scratch, replay, &mut defects, |id, replayed| {
                 let Replayed::Live { bits, .. } = replayed else {
                     return Err(disagree(format_args!("a tombstone of {id} of routed index {name}")));
                 };
@@ -593,8 +603,9 @@ async fn enumerate(s: &ShardSet, expected: &mut BTreeMap<String, Expected>, n: u
                         None => differs(wrong, |w| write!(w, "index {name} on shard-{at}, the source has none"))?,
                         Some(e) => {
                             e.declared += 1;
-                            // A current index under the source's; a legacy one
-                            // under the one its first shard declares.
+                            // A current index under the source's; a legacy
+                            // one under the one generation its conversion
+                            // chose, the first shard's.
                             let want = if e.generation != 0 { e.generation } else { *e.incarnation.get_or_insert(generation) };
                             if want != generation {
                                 differs(wrong, |w| write!(w, "index {name} has generation {generation:#x} on shard-{at}, {want:#x} expected"))?;
@@ -646,8 +657,9 @@ async fn enumerate(s: &ShardSet, expected: &mut BTreeMap<String, Expected>, n: u
 }
 
 /// The destination's files read by the independent reader, not the engine:
-/// per index, the generation every shard holds it under, its rows and
-/// tombstones each on the shard its id routes to, as many as the source's.
+/// per index one generation on every shard - a current one's the source's -,
+/// its rows and tombstones on the shard its id routes to, as many as the
+/// source's.
 fn files(dest: &Destination, expected: &BTreeMap<String, Expected>, budget: &Budget, wrong: &mut Diagnostics) -> io::Result<()> {
     use super::super::fold::IdState;
     use super::super::source072::plan::{Decided, replay_index};
@@ -731,6 +743,18 @@ mod tests {
         assert!(!own_payload(b"k", b"k", &expected), "a user's record");
     }
 
+    /// Counts whose size overflows are refused, not wrapped into a small
+    /// charge: the shards or the names past what a count can say.
+    #[test]
+    fn counts_past_what_a_size_can_say_are_refused() {
+        assert_eq!(counts_bytes(["docs"].into_iter(), usize::MAX), None, "shards");
+        assert_eq!(counts_bytes(["docs"; 3].into_iter(), usize::MAX / 8), None, "indexes per shard");
+        assert!(counts_bytes(["docs"].into_iter(), 8).is_some_and(|b| b > 0));
+        let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+        assert!(budget.charge_size("the verification's counts", counts_bytes(["docs"].into_iter(), usize::MAX)).is_err());
+        assert_eq!(budget.reserved(), 0);
+    }
+
     /// The counts, built as the verification builds them - one index at a
     /// time, then the per-shard counts - hold no more than `counts_bytes`
     /// at any allocation: across node boundaries, long names, many indexes.
@@ -740,7 +764,7 @@ mod tests {
             let n = 8;
             let all: Vec<String> = (0..names).map(|i| format!("{i:0len$}")).collect();
             let g = crate::memory::MemoryGovernor::unlimited_for_tests();
-            let credit = g.try_reserve(counts_bytes(all.iter().map(String::as_str), n)).unwrap();
+            let credit = g.try_reserve(counts_bytes(all.iter().map(String::as_str), n).unwrap()).unwrap();
             let mut held = None;
             let excess = crate::counting_allocator::excess_over(&g, || {
                 let mut expected = BTreeMap::new();
@@ -750,7 +774,7 @@ mod tests {
                 held = Some((expected, vec![0u64; n], vec![0u64; n]));
             });
             drop((held, credit));
-            assert_eq!(excess, 0, "{names} names of {len} bytes: {excess} bytes past {}", counts_bytes(all.iter().map(String::as_str), n));
+            assert_eq!(excess, 0, "{names} names of {len} bytes: {excess} bytes past {:?}", counts_bytes(all.iter().map(String::as_str), n));
         }
     }
 }
