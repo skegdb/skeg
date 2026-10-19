@@ -1245,8 +1245,11 @@ fn the_reference_counts_its_records_inside_the_watch() {
 }
 
 /// F6-0, the scale judge: the same store at one and ten times the rows,
-/// nothing else changed. Small sorts: this is a diagnosis of copies held, not
-/// of the production sizes (R5).
+/// nothing else changed, compared with the engine-built reference at the
+/// same states - write held at its checkpoint, verify's reopen at its two -
+/// besides credit, what is carried into each phase and the drain. Free peaks
+/// are reported, not judged. Small sorts: this is a diagnosis of copies held,
+/// not of the production sizes (R5).
 #[test]
 #[ignore = "F6-0 scale judge: cargo test -p skeg-server --lib convert::memory_tests::only_the_destination_grows_with_the_rows -- --exact --include-ignored --nocapture --test-threads=1"]
 fn only_the_destination_grows_with_the_rows() {
