@@ -60,6 +60,9 @@ pub struct PlatformFile {
     /// length. `sync_durable` reads this to pick `fdatasync` over `fsync`
     /// on Linux.
     size_fixed: Arc<AtomicBool>,
+    /// Set by a committer once a sync of this file has failed, whatever came
+    /// after: the file's history holds a write that may not be on disk.
+    sync_failed: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -87,6 +90,18 @@ impl PlatformFile {
         self.id
     }
 
+    /// The open file's device and inode: which file this is, whatever its
+    /// name now names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IO error if the file cannot be stat'ed.
+    pub fn identity(&self) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = self.inner.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+
     /// Create a new file (fails if it already exists) and apply `F_NOCACHE`.
     ///
     /// # Errors
@@ -111,6 +126,7 @@ impl PlatformFile {
             read_count: Arc::new(AtomicU64::new(0)),
             sync_read_count: Arc::new(AtomicU64::new(0)),
             size_fixed: Arc::new(AtomicBool::new(false)),
+            sync_failed: Arc::new(AtomicBool::new(false)),
         };
         pf.apply_nocache()?;
         Ok(pf)
@@ -141,6 +157,7 @@ impl PlatformFile {
             read_count: Arc::new(AtomicU64::new(0)),
             sync_read_count: Arc::new(AtomicU64::new(0)),
             size_fixed: Arc::new(AtomicBool::new(false)),
+            sync_failed: Arc::new(AtomicBool::new(false)),
         };
         pf.apply_nocache()?;
         Ok(pf)
@@ -172,6 +189,7 @@ impl PlatformFile {
             read_count: Arc::new(AtomicU64::new(0)),
             sync_read_count: Arc::new(AtomicU64::new(0)),
             size_fixed: Arc::new(AtomicBool::new(false)),
+            sync_failed: Arc::new(AtomicBool::new(false)),
         };
         pf.apply_nocache()?;
         Ok(pf)
@@ -192,6 +210,7 @@ impl PlatformFile {
             read_count: Arc::new(AtomicU64::new(0)),
             sync_read_count: Arc::new(AtomicU64::new(0)),
             size_fixed: Arc::new(AtomicBool::new(false)),
+            sync_failed: Arc::new(AtomicBool::new(false)),
         };
         pf.apply_nocache()?;
         Ok(pf)
@@ -223,6 +242,17 @@ impl PlatformFile {
     #[must_use]
     pub fn sync_read_count(&self) -> u64 {
         self.sync_read_count.load(Ordering::Relaxed)
+    }
+
+    /// Record that a sync of this file failed. Never cleared.
+    pub fn note_sync_failed(&self) {
+        self.sync_failed.store(true, Ordering::Release);
+    }
+
+    /// Whether a sync of this file has ever failed, through any handle.
+    #[must_use]
+    pub fn sync_failed(&self) -> bool {
+        self.sync_failed.load(Ordering::Acquire)
     }
 
     /// True once [`preallocate`](Self::preallocate) has fixed this handle's

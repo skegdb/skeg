@@ -26,6 +26,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
+# A hot copy's digests: SHA-256 of each object's prefix.
+sha2 = "0.10"
 
 [features]
 commit-phases = []
@@ -38,6 +40,8 @@ failpoints = []
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The hot copy's restore-case driver reads its fixture and writes its observations.
+serde_json = "1"
 tempfile = { workspace = true }
 # The `testing` feature exposes runtime overrides on
 # `skeg-platform::durability` so committer tests can exercise both the

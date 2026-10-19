@@ -310,6 +310,8 @@ struct VLogInner {
     /// Held by a snapshot's file write and by a compaction's removal of the
     /// old snapshot, so the two never interleave.
     snapshot_io: tokio::sync::Mutex<()>,
+    /// The segments hot copies hold, and those a compaction has retired.
+    pins: Arc<Mutex<crate::backup::Pins>>,
     /// Held for reading by every write from the moment it takes a timestamp
     /// to the moment its index entry is published, and for writing by
     /// `write_snapshot` while it captures.
@@ -2023,6 +2025,7 @@ impl VLog {
                 layout_revision: Cell::new(0),
                 retired: Cell::new(0),
                 snapshot_io: tokio::sync::Mutex::new(()),
+                pins: Arc::new(Mutex::new(crate::backup::Pins::new(max_seg_size))),
                 key_stripes: (0..KEY_STRIPES).map(|_| tokio::sync::RwLock::new(())).collect(),
                 #[cfg(test)]
                 stripe_waits: Cell::new(0),
@@ -3541,6 +3544,102 @@ impl VLog {
         Ok(recoverable)
     }
 
+    /// Take a cut for a hot copy: every segment in the inventory but those a
+    /// compaction has retired, named by its file's identity, its prefix the
+    /// bytes of the records published so far, and pinned until the lease is
+    /// closed, expired or dropped. The cut is taken under the publication
+    /// lock with no await, so a write is wholly before it or after it, and so
+    /// is a compaction's decision to retire a segment. The lease is admitted
+    /// against `options` and the owner's [`set_backup_limits`](Self::set_backup_limits)
+    /// in the same step, or nothing is pinned.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupError::LineageFailed`](crate::backup::BackupError::LineageFailed)
+    /// once a cut's barrier has failed in this open;
+    /// [`BackupError::DurabilityFault`](crate::backup::BackupError::DurabilityFault)
+    /// if this one's fails; `InvalidRequest` for options that admit no read
+    /// or no deadline; `Busy` and `RetentionExceeded` past a limit;
+    /// `Deadline` once `begin_deadline` has passed, with nothing kept; an IO
+    /// error if a segment's file cannot be stat'ed.
+    pub async fn begin_backup(&self, options: crate::backup::BackupOptions) -> std::result::Result<crate::backup::BackupLease, crate::backup::BackupError> {
+        if options.max_chunk_bytes == 0 || options.ttl.is_zero() || std::time::Instant::now().checked_add(options.ttl).is_none() {
+            return Err(crate::backup::BackupError::InvalidRequest(format!("{options:?} admits no read or no deadline")));
+        }
+        if self.inner.pins.lock().lineage_failed() {
+            return Err(crate::backup::BackupError::LineageFailed);
+        }
+        let producer = crate::backup::incarnation()?;
+        let capture = match options.begin_deadline {
+            Some(at) => tokio::time::timeout_at(tokio::time::Instant::from_std(at), self.inner.publication.write())
+                .await
+                .map_err(|_| crate::backup::BackupError::Deadline)?,
+            None => self.inner.publication.write().await,
+        };
+        let lease = self.cut(&options, producer)?;
+        drop(capture);
+        #[cfg(test)]
+        if let Some(hook) = backup_tests::BEFORE_BARRIER.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        // Every byte of the cut was handed to a committer before this
+        // barrier. One that fails is never retried into a cut: the lease and
+        // its pins go, and so does every later Begin of this open.
+        if let Err(e) = self.durable_barrier().await {
+            self.inner.pins.lock().fail_lineage();
+            return Err(crate::backup::BackupError::DurabilityFault(e.to_string()));
+        }
+        // The barrier is let finish, then the deadline judged: a lease given
+        // past it would be one the caller has given up on. Dropping it gives
+        // back the cut's pins, its lease slot and its retention.
+        if options.begin_deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+            drop(lease);
+            return Err(crate::backup::BackupError::Deadline);
+        }
+        Ok(lease)
+    }
+
+    /// What every hot copy of this store is allowed together.
+    pub fn set_backup_limits(&self, limits: crate::backup::BackupLimits) {
+        self.inner.pins.lock().set_limits(limits);
+    }
+
+    /// The cut itself, synchronous: inventory, admission and pins in one step.
+    fn cut(&self, options: &crate::backup::BackupOptions, producer: [u8; 16]) -> std::result::Result<crate::backup::BackupLease, crate::backup::BackupError> {
+        let segs = self.inner.read_segments.borrow();
+        let mut pins = self.inner.pins.lock();
+        // A sync that failed anywhere in the store's history ends the lineage,
+        // however it was met: an ordinary write's, a barrier's, this Begin's.
+        if segs.iter().any(|s| s.file.sync_failed()) {
+            pins.fail_lineage();
+        }
+        if pins.lineage_failed() {
+            return Err(crate::backup::BackupError::LineageFailed);
+        }
+        let opening = pins.opening();
+        let mut inventory = Vec::with_capacity(segs.len());
+        for s in segs.iter().filter(|s| !pins.is_retiring(s.id)) {
+            let (dev, ino) = s.file.identity().map_err(crate::backup::BackupError::Io)?;
+            let path = segment_path(std::path::Path::new(""), s.id);
+            inventory.push((s.id, dev, ino, path, s.used.get(), s.file.clone()));
+        }
+        inventory.sort_unstable_by_key(|e| e.0);
+        let files = inventory.iter().map(|e| e.5.clone()).collect();
+        let held = inventory.iter().map(|e| (e.0, (e.1, e.2))).collect();
+        let session = pins.begin(held, options, std::time::Instant::now())?;
+        let inventory = inventory
+            .into_iter()
+            .map(|(segment, dev, ino, path, prefix_len, _)| crate::backup::InventoryEntry {
+                object: crate::backup::ObjectId { opening, session, segment, dev, ino },
+                path,
+                prefix_len,
+            })
+            .collect();
+        drop(pins);
+        let context = crate::backup::manifest::Context { producer, opening, session, durability: crate::backup::effective_class() };
+        Ok(crate::backup::BackupLease::new(context, inventory, files, options.max_chunk_bytes, self.inner.pins.clone()))
+    }
+
     /// Compact `seg_id`: relocate its still-live records into the active
     /// segment, then delete the source file. The active segment is never
     /// compacted.
@@ -3879,6 +3978,17 @@ impl VLog {
         // that omitted them would understate the work by a whole segment.
         tally.wrote(moved_bytes);
 
+        // A hot copy's segment stays: its records are relocated and durable,
+        // so a later pass finds nothing live in it and retires it once no
+        // lease holds it. Decided with no await since the check: a Begin is
+        // before the decision (and pins it) or after it (and leaves it out).
+        if !self.inner.pins.lock().retire(seg_id, file.sync_failed()) {
+            return Ok(CompactionWork {
+                reclaimed_source: false,
+                moved_records: moved,
+            });
+        }
+
         // Unlinked BEFORE it leaves the inventory. An unlink that fails for
         // any reason other than "already gone" leaves the segment exactly as
         // it was - on disk, in the inventory, and so tried again by a later
@@ -3934,6 +4044,7 @@ impl VLog {
             .read_segments
             .borrow_mut()
             .retain(|s| s.id != seg_id);
+        self.inner.pins.lock().retired(seg_id);
         self.inner
             .layout_revision
             .set(self.inner.layout_revision.get() + 1);
@@ -4626,6 +4737,12 @@ mod race_tests;
 #[cfg(test)]
 #[path = "vlog_counter_tests.rs"]
 mod counter_tests;
+#[cfg(test)]
+#[path = "vlog_backup_tests.rs"]
+mod backup_tests;
+#[cfg(test)]
+#[path = "vlog_restore_cases.rs"]
+mod restore_cases;
 
 #[cfg(test)]
 mod tests {

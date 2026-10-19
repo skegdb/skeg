@@ -596,6 +596,9 @@ async fn flush_batch(
                     skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogSyncs);
                     f.sync_data().await
                 };
+                if r.is_err() {
+                    f.note_sync_failed();
+                }
                 clear_dirty_on_success(state, *id, &r);
                 r
             }
@@ -607,6 +610,9 @@ async fn flush_batch(
                     skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogSyncs);
                     f.sync_durable().await
                 };
+                if r.is_err() {
+                    f.note_sync_failed();
+                }
                 clear_dirty_on_success(state, *id, &r);
                 r
             }
@@ -707,6 +713,7 @@ async fn sync_dirty_files(state: &mut HashMap<FileId, FileState>) -> io::Result<
                 }
             }
             Err(e) => {
+                file.note_sync_failed();
                 if first_err.is_none() {
                     first_err = Some(e);
                 }

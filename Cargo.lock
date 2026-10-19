@@ -1608,6 +1608,8 @@ dependencies = [
  "futures-util",
  "parking_lot",
  "proptest",
+ "serde_json",
+ "sha2",
  "skeg-platform",
  "skeg-proto",
  "skeg-telemetry",

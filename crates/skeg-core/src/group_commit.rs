@@ -506,6 +506,9 @@ async fn flush_batch(
                     }
                 }
             };
+            if sync_result.is_err() {
+                file.note_sync_failed();
+            }
             let sync_err = sync_result
                 .as_ref()
                 .err()
@@ -588,7 +591,10 @@ async fn sync_barrier(file: &PlatformFile, fp_key: u64, dirty_bytes: &mut u64) -
             *dirty_bytes = 0;
             Ok(())
         }
-        Err(e) => Err(count_failure(e)),
+        Err(e) => {
+            file.note_sync_failed();
+            Err(count_failure(e))
+        }
     }
 }
 

@@ -2,6 +2,7 @@
 
 //! `skeg-core` - vLog, index, compaction, cache, group commit.
 
+pub mod backup;
 pub mod cache;
 /// Where maintenance spends a poll.
 ///
