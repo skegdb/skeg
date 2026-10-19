@@ -259,3 +259,52 @@ mod tests {
         assert!(guarded(WriteFailpoint::VersionsSidecarWrite).is_ok());
     }
 }
+
+/// A point in a disk index's reopen where a test can look at what the reopen
+/// holds, and hold it there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReopenCheckpoint {
+    /// The delta WAL read whole and decoded; nothing applied yet.
+    WalDecoded,
+    /// The decoded operations applied; the WAL's bytes still held.
+    WalReplayed,
+}
+
+/// What a reopen holds at a [`ReopenCheckpoint`].
+#[derive(Clone, Debug)]
+pub struct AtCheckpoint {
+    pub point: ReopenCheckpoint,
+    pub dir: std::path::PathBuf,
+    pub read_only: bool,
+    /// Bytes of the delta WAL read.
+    pub wal_bytes: usize,
+    /// Operations decoded from it.
+    pub wal_ops: usize,
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+type Observer = std::sync::Arc<dyn Fn(&AtCheckpoint) + Send + Sync>;
+
+#[cfg(any(test, feature = "failpoints"))]
+static OBSERVER: std::sync::Mutex<Option<Observer>> = std::sync::Mutex::new(None);
+
+/// Call `f` at every reopen checkpoint, on the reopening thread, until
+/// [`unobserve`]: what it does there (count, wait) the reopen waits for.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn observe(f: impl Fn(&AtCheckpoint) + Send + Sync + 'static) {
+    *OBSERVER.lock().unwrap() = Some(std::sync::Arc::new(f));
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+pub fn unobserve() {
+    *OBSERVER.lock().unwrap() = None;
+}
+
+/// A reopen reached `at`: the observer, if one is set, sees it.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn checkpoint(at: AtCheckpoint) {
+    let observer = OBSERVER.lock().unwrap().clone();
+    if let Some(f) = observer {
+        f(&at);
+    }
+}

@@ -429,6 +429,9 @@ impl ShardSet {
         if !credit.is_of(&self.inner.memory) {
             return Err(foreign_credit());
         }
+        // A test's hold: the write waits here, its credit with it.
+        #[cfg(test)]
+        hold::wait(name).await;
         let needs = row_write_bytes(name, vector.capacity(), payload.as_ref().map(Bytes::len));
         if let Some(e) = short_credit(credit.bytes(), needs) {
             return Err(e);
@@ -851,4 +854,69 @@ pub(super) async fn on_contents(cx: WorkerCx<'_>) -> ShardResp {
     }
     out.indexes.sort_by(|a, b| a.name.cmp(&b.name));
     ShardResp::Contents(Box::new(out))
+}
+
+/// Converted row writes held by a test, by index name: a held write waits in
+/// [`ShardSet::vset_converted`] with its credit until the test releases it.
+/// Nothing is held for a name not armed.
+#[cfg(test)]
+pub(crate) mod hold {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Held {
+        gate: tokio::sync::Semaphore,
+        waiting: AtomicUsize,
+        /// Writes let through before the hold starts, and those let so far.
+        after: usize,
+        passed: AtomicUsize,
+    }
+
+    static HELD: std::sync::Mutex<Option<HashMap<String, Arc<Held>>>> = std::sync::Mutex::new(None);
+
+    fn get(name: &str) -> Option<Arc<Held>> {
+        HELD.lock().unwrap().as_ref().and_then(|m| m.get(name).cloned())
+    }
+
+    /// Hold every converted row write of `name` from now on.
+    pub(crate) fn arm(name: &str) {
+        arm_after(name, 0);
+    }
+
+    /// Let the next `after` converted row writes of `name` through, then
+    /// hold every one after them.
+    pub(crate) fn arm_after(name: &str, after: usize) {
+        let held = Arc::new(Held { gate: tokio::sync::Semaphore::new(0), waiting: AtomicUsize::new(0), after, passed: AtomicUsize::new(0) });
+        HELD.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_owned(), held);
+    }
+
+    /// Writes of `name` let through before the hold.
+    pub(crate) fn passed(name: &str) -> usize {
+        get(name).map_or(0, |h| h.passed.load(Ordering::Acquire))
+    }
+
+    /// Writes of `name` waiting now.
+    pub(crate) fn waiting(name: &str) -> usize {
+        get(name).map_or(0, |h| h.waiting.load(Ordering::Acquire))
+    }
+
+    /// Let every write of `name`, waiting or to come, through.
+    pub(crate) fn release(name: &str) {
+        if let Some(h) = HELD.lock().unwrap().as_mut().and_then(|m| m.remove(name)) {
+            h.gate.close();
+        }
+    }
+
+    pub(crate) async fn wait(name: &str) {
+        if let Some(h) = get(name) {
+            if h.passed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| (p < h.after).then_some(p + 1)).is_ok() {
+                return;
+            }
+            h.waiting.fetch_add(1, Ordering::AcqRel);
+            // Closed on release: the acquire returns an error, the write goes on.
+            let _ = h.gate.acquire().await;
+            h.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }

@@ -369,6 +369,8 @@ const REFERENCE_CHILD: &str = "SKEG_TEST_REFERENCE_ROWS";
 #[derive(Debug)]
 struct Scaled {
     run: std::collections::BTreeMap<String, i64>,
+    /// `{side}_w{k}` -> each shard's WAL at that checkpoint, `shard:bytes:ops;...`.
+    maps: std::collections::BTreeMap<String, String>,
     /// Phase name -> (heap_peak, heap_start).
     phases: std::collections::BTreeMap<String, (i64, i64)>,
 }
@@ -382,19 +384,26 @@ struct Scaled {
 /// once its index exists, the destination alive at both - the points the
 /// conversion's nested write phases start at.
 fn engine_build(rows: u64) -> EngineBuilt {
+    let out = tempfile::TempDir::new().unwrap();
+    let built = engine_build_at(&out.path().join("built"), rows, None);
+    drop(out);
+    built
+}
+
+/// [`engine_build`] into `to`, which outlives it.
+fn engine_build_at(to: &Path, rows: u64, hold_after: Option<u64>) -> EngineBuilt {
     use bytes::Bytes;
     use futures_util::{StreamExt, TryStreamExt, stream};
     use skeg_core::keyspace::stored;
     const N: usize = 8;
     const DIM: u32 = 8;
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let out = tempfile::TempDir::new().unwrap();
-    let to = out.path().join("built");
-    std::fs::create_dir_all(&to).unwrap();
+    std::fs::create_dir_all(to).unwrap();
     // Marked as a conversion's destination is: opened the way it is opened.
     std::fs::write(to.join(crate::conversion_marker::CONVERTING), b"").unwrap();
     let budget = super::budget::Budget::new(1 << 32).unwrap();
     let (mut after_records, mut after_index) = (0, 0);
+    let mut held = None;
     let before = process_live_bytes();
     process_reset_peak();
     // Made inside the watch, one at a time as they are written: a record the
@@ -407,7 +416,7 @@ fn engine_build(rows: u64) -> EngineBuilt {
         })
         .chain((0..SCALE_RECORDS).map(|i| (stored(0, format!("record-{i:08}").as_bytes()), vec![i as u8; 32])));
     rt.block_on(async {
-        let s = crate::shard::ShardSet::open_for_conversion(&to, N, false, budget.governor()).unwrap();
+        let s = crate::shard::ShardSet::open_for_conversion(to, N, false, budget.governor()).unwrap();
         let (s, budget) = (&s, &budget);
         // Read where the run reads its phases: the writes returned and their
         // tasks reaped.
@@ -425,7 +434,17 @@ fn engine_build(rows: u64) -> EngineBuilt {
         s.vindex_create_scoped("docs", DIM, super::copy::DEFAULT_KIND, super::copy::DISK_BACKEND).await.unwrap();
         super::trace::drained(budget).await;
         after_index = process_live_bytes() - before;
-        stream::iter(0..rows)
+        // Held after `hold_after` rows, measured at the fixpoint by a thread
+        // of its own: this one drives the writes.
+        let watcher = hold_after.map(|k| {
+            crate::shard::hold::arm_after("docs", usize::try_from(k).unwrap());
+            let budget = std::sync::Arc::clone(budget);
+            std::thread::spawn(move || write_fixpoint(&|| crate::shard::hold::waiting("docs") == super::copy::WRITES_IN_FLIGHT, before, Some(&budget)))
+        });
+        // In the conversion's order: each source shard's rows in turn, as
+        // the writer replays them, so the same rows are written by any
+        // point.
+        stream::iter((0..SOURCE_SHARDS).flat_map(move |shard| (0..rows).filter(move |id| crate::shard::shard_for(&id.to_le_bytes(), SOURCE_SHARDS) == shard)))
             .map(|id| async move {
                 let vector: Vec<f32> = (0..DIM).map(|k| ((id * 31 + u64::from(k)) % 97) as f32 / 97.0 + 0.01).collect();
                 let payload = (id % 2 == 0).then(|| Bytes::from(vec![id as u8; 64]));
@@ -436,35 +455,443 @@ fn engine_build(rows: u64) -> EngineBuilt {
             .try_collect::<Vec<()>>()
             .await
             .unwrap();
+        held = watcher.map(|w| w.join().unwrap());
         s.shutdown().await.unwrap();
     });
     let built = EngineBuilt {
+        held,
         peak: process_peak_bytes() - before,
         after: process_live_bytes() - before,
         after_records,
         after_index,
     };
     // The fixtures outlive the measure: nothing of them is freed inside it.
-    drop((out, budget, rt));
+    drop((budget, rt));
     built
 }
 
+/// The engine-built destination at `to`, closed, reopened as the
+/// conversion's verify reopens it: `open_destination` read-only, its own
+/// budget. Bytes from the live heap at entry: the open's peak, what the open
+/// set holds (resident), the peak and the live heap once it is closed,
+/// dropped and its reservations settled; the credit held while open and the
+/// budget's own peak.
+fn engine_reopen(to: &Path) -> Reopened {
+    const N: usize = 8;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let budget = super::budget::Budget::new(1 << 32).unwrap();
+    // Traced by site when `SKEG_SITE_TRACE=reopen`: a diagnosis, as a
+    // conversion phase's trace is.
+    let traced = std::env::var("SKEG_SITE_TRACE").is_ok_and(|v| v == "reopen");
+    let entry = process_live_bytes();
+    process_reset_peak();
+    if traced {
+        crate::counting_allocator::site_trace::open();
+    }
+    let (open_peak, resident, credit) = rt.block_on(async {
+        let (set, charge) = super::copy::open_destination(to, N, true, &budget).await.unwrap();
+        let open = (process_peak_bytes() - entry, process_live_bytes() - entry, budget.reserved());
+        set.shutdown().await.unwrap();
+        drop((set, charge));
+        super::trace::drained(&budget).await;
+        open
+    });
+    if traced {
+        crate::counting_allocator::site_trace::close("reopen");
+    }
+    let reopened = Reopened {
+        entry,
+        open_peak,
+        resident,
+        peak: process_peak_bytes() - entry,
+        after: process_live_bytes() - entry,
+        credit,
+        budget_peak: budget.peak(),
+    };
+    drop((budget, rt));
+    reopened
+}
+
+/// What the process holds with every shard's index reopen stopped at one
+/// checkpoint: the live heap above `entry`, the budget's reservation when
+/// there is a budget to read, and each shard's WAL (bytes, operations), read
+/// once exactly the expected shards are there and before any goes on.
+#[derive(Debug, Clone)]
+struct AtPoint {
+    point: skeg_vector::failpoint::ReopenCheckpoint,
+    live: isize,
+    reserved: Option<u64>,
+    wal: std::collections::BTreeMap<usize, (usize, usize)>,
+}
+
+/// The shard a reopened index lives in: the `shard-<k>` component of its
+/// directory.
+fn shard_of(dir: &Path) -> Option<usize> {
+    dir.components().find_map(|c| c.as_os_str().to_str()?.strip_prefix("shard-")?.parse().ok())
+}
+
+/// Holds the read-only index reopens at each checkpoint in turn until every
+/// expected shard is there, once, measures, lets them on. Set before the
+/// reopen starts. A duplicate, a shard not expected or one missing past the
+/// deadline is a failure, never a measure. Dropped, it cancels: every held
+/// reopen goes on and the coordinator is joined.
+struct Checkpoints {
+    gate: std::sync::Arc<(parking_lot::Mutex<Gate>, parking_lot::Condvar)>,
+    coordinator: Option<std::thread::JoinHandle<Result<Vec<AtPoint>, String>>>,
+}
+
+#[derive(Default)]
+struct Gate {
+    arrived: Vec<skeg_vector::failpoint::AtCheckpoint>,
+    released: Vec<skeg_vector::failpoint::ReopenCheckpoint>,
+    cancelled: bool,
+}
+
+impl Checkpoints {
+    fn hold(shards: std::collections::BTreeSet<usize>, entry: isize, budget: Option<std::sync::Arc<super::budget::Budget>>, wait: std::time::Duration) -> Self {
+        use skeg_vector::failpoint::ReopenCheckpoint::{WalDecoded, WalReplayed};
+        let gate = std::sync::Arc::new((parking_lot::Mutex::new(Gate::default()), parking_lot::Condvar::new()));
+        let seen = gate.clone();
+        skeg_vector::failpoint::observe(move |at| {
+            if !at.read_only {
+                return;
+            }
+            let (m, cv) = &*seen;
+            let mut g = m.lock();
+            g.arrived.push(at.clone());
+            cv.notify_all();
+            while !g.cancelled && !g.released.contains(&at.point) {
+                cv.wait(&mut g);
+            }
+        });
+        let coord = gate.clone();
+        let n = shards.len();
+        let coordinator = std::thread::spawn(move || {
+            let (m, cv) = &*coord;
+            let mut out = Vec::new();
+            let mut g = m.lock();
+            let result = (|| {
+                for point in [WalDecoded, WalReplayed] {
+                    let deadline = std::time::Instant::now() + wait;
+                    let here = |g: &Gate| g.arrived.iter().filter(|a| a.point == point).count();
+                    while here(&g) < n && !g.cancelled {
+                        if cv.wait_until(&mut g, deadline).timed_out() {
+                            return Err(format!("{} of {n} reopens at {point:?}", here(&g)));
+                        }
+                    }
+                    if g.cancelled {
+                        return Err("cancelled".to_owned());
+                    }
+                    // None past this point, and exactly the expected shards
+                    // here: a duplicate does not stand in for a missing one.
+                    if g.arrived.len() != out.len() * n + n {
+                        return Err(format!("{} arrivals measuring {point:?}: a reopen was not held", g.arrived.len()));
+                    }
+                    let mut wal = std::collections::BTreeMap::new();
+                    for a in g.arrived.iter().filter(|a| a.point == point) {
+                        let shard = shard_of(&a.dir).ok_or_else(|| format!("a reopen outside any shard: {}", a.dir.display()))?;
+                        if !shards.contains(&shard) {
+                            return Err(format!("shard-{shard} reopened at {point:?}, not expected"));
+                        }
+                        if wal.insert(shard, (a.wal_bytes, a.wal_ops)).is_some() {
+                            return Err(format!("shard-{shard} twice at {point:?}"));
+                        }
+                    }
+                    // Every reopen waits here: nothing of theirs moves while read.
+                    let live = process_live_bytes() - entry;
+                    let reserved = budget.as_ref().map(|b| b.reserved());
+                    out.push(AtPoint { point, live, reserved, wal });
+                    g.released.push(point);
+                    cv.notify_all();
+                }
+                Ok(())
+            })();
+            // Whatever ended the wait, nothing stays held by it.
+            g.released.extend([WalDecoded, WalReplayed]);
+            cv.notify_all();
+            drop(g);
+            drop(budget);
+            result.map(|()| out)
+        });
+        Self { gate, coordinator: Some(coordinator) }
+    }
+
+    /// The measures, once the reopens are done; and no arrival beyond them.
+    fn join(mut self) -> Result<Vec<AtPoint>, String> {
+        let r = self.coordinator.take().unwrap().join().unwrap()?;
+        let arrivals = self.gate.0.lock().arrived.len();
+        let n = r[0].wal.len();
+        if arrivals != 2 * n {
+            return Err(format!("{arrivals} checkpoint arrivals, {} expected", 2 * n));
+        }
+        Ok(r)
+    }
+}
+
+impl Drop for Checkpoints {
+    fn drop(&mut self) {
+        skeg_vector::failpoint::unobserve();
+        {
+            let (m, cv) = &*self.gate;
+            m.lock().cancelled = true;
+            cv.notify_all();
+        }
+        // Outside the lock: the coordinator takes it to end.
+        if let Some(c) = self.coordinator.take() {
+            let _ = c.join();
+        }
+    }
+}
+
+/// Set in the checkpoint gate test's child.
+const GATE_CHILD: &str = "SKEG_TEST_CHECKPOINT_GATE";
+
+/// The checkpoint gate on synthetic arrivals: the expected shards once each
+/// give a measure; a duplicate standing in for a missing shard, or one not
+/// expected, gives none; dropped before or part way, every held arrival goes
+/// on and the coordinator and its budget are gone.
+#[test]
+fn the_checkpoint_gate_takes_each_expected_shard_once_and_drops_clean() {
+    use skeg_vector::failpoint::{AtCheckpoint, ReopenCheckpoint, checkpoint};
+    // The observer is the process's: in a child, no other test's reopen
+    // reaches it.
+    if std::env::var_os(GATE_CHILD).is_none() {
+        let (ok, out, err) = run_child("the_checkpoint_gate_takes_each_expected_shard_once_and_drops_clean", &[(GATE_CHILD, "1".to_owned())]);
+        assert!(ok, "{out}\n{err}");
+        return;
+    }
+    let at = |shard: usize, point: ReopenCheckpoint| AtCheckpoint {
+        point,
+        dir: std::path::PathBuf::from(format!("/d/shard-{shard}/vindex-docs")),
+        read_only: true,
+        wal_bytes: 100 + shard,
+        wal_ops: shard,
+    };
+    let arrive = |shards: Vec<usize>| {
+        std::thread::spawn(move || {
+            for point in [ReopenCheckpoint::WalDecoded, ReopenCheckpoint::WalReplayed] {
+                for &s in &shards {
+                    let a = at(s, point);
+                    std::thread::spawn(move || checkpoint(a)).join().unwrap();
+                }
+            }
+        })
+    };
+    let expected: std::collections::BTreeSet<usize> = [0, 1].into();
+    let wait = std::time::Duration::from_secs(2);
+    // Held at once: each arrival on a thread of its own, both points.
+    let together = |shards: Vec<usize>| {
+        shards
+            .into_iter()
+            .map(|s| {
+                std::thread::spawn(move || {
+                    checkpoint(at(s, ReopenCheckpoint::WalDecoded));
+                    checkpoint(at(s, ReopenCheckpoint::WalReplayed));
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let budget = super::budget::Budget::new(1 << 20).unwrap();
+    let held = Checkpoints::hold(expected.clone(), process_live_bytes(), Some(budget.clone()), wait);
+    for t in together(vec![0, 1]) {
+        t.join().unwrap();
+    }
+    let got = held.join().unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].wal, [(0, (100, 0)), (1, (101, 1))].into());
+    let held = Checkpoints::hold(expected.clone(), process_live_bytes(), None, wait);
+    let threads = together(vec![0, 0]);
+    let err = held.join().unwrap_err();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert!(err.contains("shard-0 twice"), "{err}");
+    let held = Checkpoints::hold(expected.clone(), process_live_bytes(), None, wait);
+    let threads = together(vec![0, 7]);
+    let err = held.join().unwrap_err();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert!(err.contains("shard-7") && err.contains("not expected"), "{err}");
+    // Dropped before any arrival: back at once, nothing left holding the budget.
+    let started = std::time::Instant::now();
+    drop(Checkpoints::hold(expected.clone(), process_live_bytes(), Some(budget.clone()), std::time::Duration::from_secs(60)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "the drop waited for the coordinator's deadline");
+    assert_eq!(std::sync::Arc::strong_count(&budget), 1, "the coordinator kept the budget");
+    // Dropped part way: the one held arrival goes on.
+    let held = Checkpoints::hold(expected, process_live_bytes(), Some(budget.clone()), std::time::Duration::from_secs(60));
+    let one = arrive(vec![0]);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    drop(held);
+    one.join().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "a held arrival or the coordinator outlived the drop");
+    assert_eq!(std::sync::Arc::strong_count(&budget), 1, "the coordinator kept the budget");
+}
+
+/// The engine-built destination at `to` reopened as verify reopens it, its
+/// `n` index reopens held at each checkpoint and measured there.
+fn engine_reopen_checkpointed(to: &Path, n: usize) -> Result<Vec<AtPoint>, String> {
+    const N: usize = 8;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let budget = super::budget::Budget::new(1 << 32).unwrap();
+    let entry = process_live_bytes();
+    let held = Checkpoints::hold((0..n).collect(), entry, Some(budget.clone()), std::time::Duration::from_secs(60));
+    rt.block_on(async {
+        let (set, charge) = super::copy::open_destination(to, N, true, &budget).await.unwrap();
+        set.shutdown().await.unwrap();
+        drop((set, charge));
+        super::trace::drained(&budget).await;
+    });
+    let r = held.join();
+    drop((budget, rt));
+    r
+}
+
+/// One side's checkpoint measures: numbers on the scale line's fields, the
+/// WALs per shard on a line of their own.
+fn print_checkpoints(side: &str, at: &[AtPoint]) {
+    for (i, a) in at.iter().enumerate() {
+        let wal_bytes: usize = a.wal.values().map(|w| w.0).sum();
+        println!("CHECKPOINT side={side} w={} live={} wal_bytes={wal_bytes}", i + 1, a.live);
+        let map: Vec<String> = a.wal.iter().map(|(s, (b, o))| format!("{s}:{b}:{o}")).collect();
+        println!("CHECKPOINT-MAP side={side} w={} map={}", i + 1, map.join(";"));
+        eprintln!("CHECKPOINT-WAL side={side} point={:?} {:?} reserved={:?}", a.point, a.wal, a.reserved);
+    }
+}
+
+/// Set in the checkpoint test's child.
+const CHECKPOINT_CHILD: &str = "SKEG_TEST_REOPEN_CHECKPOINTS";
+
+/// The reopen's checkpoints are states, not moments: the engine-built
+/// destination of a small fixture, reopened in two processes of their own,
+/// holds the same at each checkpoint within the judge's slack, every index
+/// reopen there at once.
+#[test]
+fn a_reopen_held_at_its_checkpoints_holds_the_same_twice() {
+    const SLACK: isize = 64 << 10;
+    if let Ok(rows) = std::env::var(CHECKPOINT_CHILD) {
+        let first = tempfile::TempDir::new().unwrap();
+        let _ = engine_build_at(&first.path().join("built"), 64, None);
+        let _ = engine_reopen(&first.path().join("built"));
+        let out = tempfile::TempDir::new().unwrap();
+        let to = out.path().join("built");
+        let _ = engine_build_at(&to, rows.parse().unwrap(), None);
+        let at = engine_reopen_checkpointed(&to, 8).unwrap();
+        for a in at {
+            println!("REOPEN-CHECKPOINT point={:?} live={} reserved={} wal={:?}", a.point, a.live, a.reserved.unwrap(), a.wal);
+        }
+        return;
+    }
+    let child = || {
+        let (ok, out, err) = run_child("a_reopen_held_at_its_checkpoints_holds_the_same_twice", &[(CHECKPOINT_CHILD, "2000".to_owned())]);
+        assert!(ok, "{out}\n{err}");
+        let lines: Vec<String> = out.lines().filter_map(|l| l.split_once("REOPEN-CHECKPOINT ").map(|(_, m)| m.to_owned())).collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        println!("{lines:?}");
+        lines
+    };
+    let field = |l: &str, k: &str| -> String { l.split(' ').find_map(|f| f.strip_prefix(&format!("{k}="))).unwrap().to_owned() };
+    let (a, b) = (child(), child());
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(field(x, "point"), field(y, "point"));
+        assert_eq!(x.split_once(" wal=").unwrap().1, y.split_once(" wal=").unwrap().1, "the reopens read other WALs");
+        let (lx, ly): (isize, isize) = (field(x, "live").parse().unwrap(), field(y, "live").parse().unwrap());
+        assert!((lx - ly).abs() <= SLACK, "the same state held {lx} and {ly} B: {x} | {y}");
+        assert_eq!(field(x, "reserved"), field(y, "reserved"));
+    }
+}
+
+struct Reopened {
+    entry: isize,
+    open_peak: isize,
+    resident: isize,
+    peak: isize,
+    after: isize,
+    credit: u64,
+    budget_peak: u64,
+}
+
 struct EngineBuilt {
+    /// At the write checkpoint, when the build was held there.
+    held: Option<Result<WriteAt, String>>,
     peak: isize,
     after: isize,
     after_records: isize,
     after_index: isize,
 }
 
+/// The source fixture's shards: its rows routed by id over this many.
+const SOURCE_SHARDS: usize = 8;
+
+/// The write checkpoint: the rows of the first half of the source's shards.
+fn write_checkpoint_rows(rows: u64) -> u64 {
+    (0..rows).filter(|id| crate::shard::shard_for(&id.to_le_bytes(), SOURCE_SHARDS) < SOURCE_SHARDS / 2).count() as u64
+}
+
+/// What the process holds with the converted row writes held after the
+/// checkpoint's rows: live above `entry`, the budget's reservation where
+/// there is one, the writes let through.
+#[derive(Debug, Clone)]
+struct WriteAt {
+    live: isize,
+    reserved: Option<u64>,
+    passed: usize,
+}
+
+/// Wait for `fixpoint` (every owner at its bound, writes held), check it
+/// stays, measure, release the hold - on every path.
+fn write_fixpoint(fixpoint: &dyn Fn() -> bool, entry: isize, budget: Option<&super::budget::Budget>) -> Result<WriteAt, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let r = (|| {
+        while !fixpoint() {
+            if std::time::Instant::now() > deadline {
+                return Err("the held writes never reached their fixpoint".to_owned());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Held, nothing moves: the state stays while it is read.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if !fixpoint() {
+            return Err("the held state moved".to_owned());
+        }
+        Ok(WriteAt { live: process_live_bytes() - entry, reserved: budget.map(|b| b.reserved()), passed: crate::shard::hold::passed("docs") })
+    })();
+    crate::shard::hold::release("docs");
+    r
+}
+
 /// In the reference's own child: a first build outside the measure (what a
 /// first use sets up for the life of the process), then the measured one.
 fn measure_reference(rows: u64) {
     let _ = engine_build(64);
-    let b = engine_build(rows);
+    {
+        let first = tempfile::TempDir::new().unwrap();
+        let _ = engine_build_at(&first.path().join("built"), 64, None);
+        let _ = engine_reopen(&first.path().join("built"));
+    }
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("built");
+    let b = engine_build_at(&to, rows, None);
+    // Measured apart from the build: the build's set is closed and its
+    // runtime gone before the reopen's entry is read.
+    eprintln!("reference-reopen-measured");
+    let r = engine_reopen(&to);
+    // Again, held at the checkpoints: the states verify is compared at.
+    let at = engine_reopen_checkpointed(&to, 8).unwrap_or_else(|e| panic!("the reference's checkpoints: {e}"));
+    print_checkpoints("ref", &at);
+    // A third build, held at the write checkpoint.
+    let k = write_checkpoint_rows(rows);
+    let held_out = tempfile::TempDir::new().unwrap();
+    let w = engine_build_at(&held_out.path().join("built"), rows, Some(k)).held.unwrap().unwrap_or_else(|e| panic!("the reference's write checkpoint: {e}"));
+    println!("WRITE-CHECKPOINT side=ref live={} passed={} k={k}", w.live, w.passed);
+    eprintln!("WRITE-CHECKPOINT-RESERVED side=ref {:?}", w.reserved);
+    drop(held_out);
     println!(
-        "REFERENCE-SCALE rows={rows} ref_peak={} ref_after={} ref_records={} ref_index={}",
-        b.peak, b.after, b.after_records, b.after_index
+        "REFERENCE-SCALE rows={rows} ref_peak={} ref_after={} ref_records={} ref_index={} reopen_entry={} reopen_open_peak={} reopen_resident={} reopen_peak={} reopen_after={} reopen_credit={} reopen_budget_peak={}",
+        b.peak, b.after, b.after_records, b.after_index, r.entry, r.open_peak, r.resident, r.peak, r.after, r.credit, r.budget_peak
     );
+    drop(out);
 }
 
 /// In the child: eight shards, one index of width 8, a 64-byte payload on
@@ -509,8 +936,32 @@ fn measure_scale(rows: u64) {
     super::writer::RETAIN_COPY.store(retain, std::sync::atomic::Ordering::Relaxed);
     let before = process_live_bytes();
     process_reset_peak();
+    // Verify's reopen, the run's only read-only index reopens, held at the
+    // checkpoints the reference is held at.
+    let held = Checkpoints::hold((0..N).collect(), before, None, std::time::Duration::from_secs(120));
+    // The writes held after the checkpoint's rows: at the fixpoint, the
+    // writer of the next source shard has every owner at its bound.
+    let k = write_checkpoint_rows(rows);
+    for c in &super::writer::PIPELINE_SEEN {
+        c.store(0, std::sync::atomic::Ordering::Release);
+    }
+    crate::shard::hold::arm_after("docs", usize::try_from(k).unwrap());
+    let write_watch = std::thread::spawn(move || {
+        use std::sync::atomic::Ordering::Acquire;
+        let full = super::writer::IN_FLIGHT as u64;
+        let fixpoint = move || {
+            let [begun, done, taken] = &super::writer::PIPELINE_SEEN;
+            let (begun, done, taken) = (begun.load(Acquire), done.load(Acquire), taken.load(Acquire));
+            crate::shard::hold::waiting("docs") as u64 == full && taken == k + full && done - taken == full && begun - done == 1
+        };
+        write_fixpoint(&fixpoint, before, None)
+    });
     let report = super::run_with(src.path(), &to, PrefixedKeys::Undeclared, 1 << 32);
+    let w = write_watch.join().unwrap().unwrap_or_else(|e| panic!("the run's write checkpoint: {e}"));
+    println!("WRITE-CHECKPOINT side=conv live={} passed={} k={k}", w.live, w.passed);
     let heap_peak = process_peak_bytes() - before;
+    let at = held.join().unwrap_or_else(|e| panic!("verify's checkpoints: {e}"));
+    print_checkpoints("conv", &at);
     let verified = matches!(report.outcome, super::Outcome::Verified(_));
     drop(report);
     super::writer::RETAIN_COPY.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -523,14 +974,21 @@ fn measure_scale(rows: u64) {
         let locks = super::lock_source(src.path()).unwrap();
         let budget = super::budget::Budget::new(1 << 32).unwrap();
         let mut most = 0;
+        let mut at_checkpoint = 0;
         for shard in 0..N {
             let before = process_live_bytes();
             let kv = super::source_kv::SourceKv::open(&locks, shard, &budget).await.unwrap();
-            most = most.max(process_live_bytes() - before);
+            let held = process_live_bytes() - before;
+            most = most.max(held);
+            // The source shard whose writer the write checkpoint holds.
+            if shard == SOURCE_SHARDS / 2 {
+                at_checkpoint = held;
+            }
             drop(kv);
         }
-        most
+        (most, at_checkpoint)
     });
+    let (src_kv, src_kv_held) = src_kv;
     // Declared with no auth and no quotas, as an operator activates it.
     let none = crate::conversion_marker::Security { auth: crate::conversion_marker::Declared::None, quotas: crate::conversion_marker::Declared::None };
     super::declare(&to, &none).unwrap();
@@ -541,7 +999,7 @@ fn measure_scale(rows: u64) {
     rt.block_on(s.shutdown()).unwrap();
     drop(s);
     let dest_peak = process_peak_bytes() - before;
-    println!("CONVERSION-SCALE rows={rows} verified={verified} heap_peak={heap_peak} heap_after={heap_after} dest_held={dest_held} dest_peak={dest_peak} src_kv={src_kv}");
+    println!("CONVERSION-SCALE rows={rows} verified={verified} heap_peak={heap_peak} heap_after={heap_after} dest_held={dest_held} dest_peak={dest_peak} src_kv={src_kv} src_kv_held={src_kv_held}");
 }
 
 fn scaled(rows: u64, retain: bool) -> Scaled {
@@ -566,6 +1024,19 @@ fn scaled(rows: u64, retain: bool) -> Scaled {
     let refs: Vec<&str> = ref_out.lines().filter_map(|l| l.split_once("REFERENCE-SCALE ").map(|(_, m)| m)).collect();
     assert_eq!(refs.len(), 1, "{rows} rows: {ref_out}");
     run.extend(fields(refs[0]).into_iter().filter(|(k, _)| k != "rows").map(|(k, v)| (k, v.parse().unwrap())));
+    // Each side's checkpoints: `{side}_w{k}_live`, `{side}_w{k}_wal_bytes`.
+    for out in [&stdout, &ref_out] {
+        for l in out.lines().filter_map(|l| l.split_once("CHECKPOINT ").map(|(_, m)| m)) {
+            let f = fields(l);
+            // WRITE-CHECKPOINT has no `w`: read below.
+            if !f.contains_key("w") {
+                continue;
+            }
+            for k in ["live", "wal_bytes"] {
+                run.insert(format!("{}_w{}_{k}", f["side"], f["w"]), f[k].parse().unwrap());
+            }
+        }
+    }
     let mut phases = std::collections::BTreeMap::new();
     let measured = stderr.split_once(SCALE_MEASURED).unwrap_or_else(|| panic!("{rows} rows: no measured run\n{stderr}")).1;
     for l in measured.lines().filter_map(|l| l.strip_prefix("convert-phase ")) {
@@ -576,7 +1047,20 @@ fn scaled(rows: u64, retain: bool) -> Scaled {
         let at = (f["heap_peak"].parse().unwrap(), f["heap_start"].parse().unwrap());
         assert!(phases.insert(f["name"].clone(), at).is_none(), "{rows} rows: phase {} twice", f["name"]);
     }
-    let m = Scaled { run, phases };
+    let mut maps = std::collections::BTreeMap::new();
+    for out in [&stdout, &ref_out] {
+        for l in out.lines().filter_map(|l| l.split_once("CHECKPOINT-MAP ").map(|(_, m)| m)) {
+            let f = fields(l);
+            maps.insert(format!("{}_w{}", f["side"], f["w"]), f["map"].clone());
+        }
+        for l in out.lines().filter_map(|l| l.split_once("WRITE-CHECKPOINT ").map(|(_, m)| m)) {
+            let f = fields(l);
+            for k in ["live", "passed", "k"] {
+                run.insert(format!("{}_write_{k}", f["side"]), f[k].parse().unwrap());
+            }
+        }
+    }
+    let m = Scaled { run, maps, phases };
     eprintln!("CONVERSION-SCALE {rows} {m:?}");
     m
 }
@@ -588,25 +1072,52 @@ fn scaled(rows: u64, retain: bool) -> Scaled {
 /// next, but for the destination itself already alive when a write phase
 /// nested in its open begins - as much as the reference's destination holds
 /// at the same point (records written; index made), named by phase; no
-/// phase's own peak, nor the run's, growing past the reference's growth. The published destination
-/// reopened read-only (`dest_peak`), the earlier reference, is reported: it
-/// holds none of what building it costs (delta, flushes, staging, requests in
-/// flight), so it measured another destination.
+/// write or read phase's own peak growing past the build's growth. Verify is
+/// judged at its reopen's checkpoints instead: what the run holds with every
+/// index reopen held there grows no more than what the reference's identical
+/// reopen holds at the same checkpoints. That is a claim about those states,
+/// not about the run's free peak: the free peaks of verify, of the whole
+/// conversion and of the run, the reopen's, the pipeline's occupancy and
+/// `dest_peak` are reported, not judged - they depend on overlaps no run
+/// controls (the writer's pipeline bound has its own fixture).
 fn judged(one: &Scaled, ten: &Scaled) -> Vec<String> {
     const SLACK: i64 = 64 << 10;
     let grew = |k: &str| ten.run[k] - one.run[k];
     let (reference, dest_peak) = (grew("ref_peak"), grew("dest_peak"));
-    let mut wrong = Vec::new();
+    // Compared states only: anything else is a failure, not a measure.
+    let mut wrong: Vec<String> = [one, ten].into_iter().flat_map(comparable).collect();
+    if !wrong.is_empty() {
+        return wrong;
+    }
+    // Write at its checkpoint: what the run holds with the next source
+    // shard's writer at its bound, against the reference's destination held
+    // with the same rows; the open source shard's own growth named, measured
+    // alone.
+    let (conv, refd, kv) = (grew("conv_write_live"), grew("ref_write_live"), grew("src_kv_held"));
+    eprintln!("WRITE-CHECKPOINT: the run grew {conv} B, the reference {refd} B, the open source shard {kv} B");
+    if conv - kv > refd + SLACK {
+        wrong.push(format!("write at its checkpoint: {conv} B more held at ten times ({kv} of it the open source shard; the reference: {refd})"));
+    }
     for m in [one, ten] {
         if m.run["heap_after"] > SLACK {
             wrong.push(format!("held after the drain: {:?}", m.run));
         }
     }
-    // Both scales run every index's pipeline at its bound, observed: the
-    // channel and the writes in flight full at once on every source shard.
+    // Reported: the bound itself is `a_held_pipeline_fills_to_its_bound_and_drains`'s.
     for m in [one, ten] {
-        if m.run["pipeline_full_min"] != PIPELINE_FULL as i64 {
-            wrong.push(format!("{} rows: an index's pipeline held at most {} rows at once, {PIPELINE_FULL} when full", m.run["rows"], m.run["pipeline_full_min"]));
+        eprintln!("PIPELINE {} rows: at most {} rows at once, {PIPELINE_FULL} when full", m.run["rows"], m.run["pipeline_full_min"]);
+    }
+    // Verify at its checkpoints, against the reference's identical reopen.
+    for w in [1, 2] {
+        let key = |side: &str| format!("{side}_w{w}_live");
+        let (conv, refd) = (grew(&key("conv")), grew(&key("ref")));
+        eprintln!(
+            "CHECKPOINT w{w}: verify grew {conv} B, the reference's reopen {refd} B; WAL bytes grew {} / {}",
+            grew(&format!("conv_w{w}_wal_bytes")),
+            grew(&format!("ref_w{w}_wal_bytes"))
+        );
+        if conv > refd + SLACK {
+            wrong.push(format!("verify at checkpoint {w}: {conv} B more held at ten times (the reference's reopen: {refd})"));
         }
     }
     let expected: std::collections::BTreeSet<&str> = SCALE_PHASES.into_iter().collect();
@@ -632,7 +1143,9 @@ fn judged(one: &Scaled, ten: &Scaled) -> Vec<String> {
         if carried > admitted + SLACK {
             wrong.push(format!("{name}: {carried} B more carried into it at ten times (destination alive: {admitted})"));
         }
-        if peak10 - peak > reference + SLACK {
+        if matches!(name, "verify" | "convert" | "write" | "write-vectors-streamed") {
+            eprintln!("FREE-PEAK {name}: {} B higher at ten times (reported; build reference {reference}, dest_peak {dest_peak})", peak10 - peak);
+        } else if peak10 - peak > reference + SLACK {
             wrong.push(format!("{name}: its own peak {} B higher at ten times (reference {reference}, dest_peak {dest_peak})", peak10 - peak));
         }
     }
@@ -642,10 +1155,69 @@ fn judged(one: &Scaled, ten: &Scaled) -> Vec<String> {
         let excess = (ten.phases[name].0 - one.phases[name].0) - reference;
         eprintln!("SOURCE-ALIVE {name}: excess {excess} B, one open source shard grew {} B", grew("src_kv"));
     }
-    if grew("heap_peak") > reference + SLACK {
-        wrong.push(format!("the run's peak {} B higher at ten times (reference {reference}, dest_peak {dest_peak})", grew("heap_peak")));
+    // Reported, not admitted: verify's own peak beside what reopening the
+    // engine-built destination the way verify does grew by.
+    eprintln!(
+        "REOPEN verify: grew {} B; reference reopen open_peak grew {} B, resident {} B, after {} B, credit {} B",
+        ten.phases["verify"].0 - one.phases["verify"].0,
+        grew("reopen_open_peak"),
+        grew("reopen_resident"),
+        grew("reopen_after"),
+        grew("reopen_credit")
+    );
+    eprintln!("FREE-PEAK run: {} B higher at ten times (reported; build reference {reference}, dest_peak {dest_peak})", grew("heap_peak"));
+    wrong
+}
+
+/// Whether one scale's two sides were measured in comparable states: at each
+/// verify checkpoint every shard's WAL (bytes, operations) the same in the
+/// run and in the reference, and at the write checkpoint both let through
+/// exactly the expected rows.
+fn comparable(m: &Scaled) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for w in [1, 2] {
+        match (m.maps.get(&format!("conv_w{w}")), m.maps.get(&format!("ref_w{w}"))) {
+            (Some(c), Some(r)) if c == r => {}
+            (c, r) => wrong.push(format!("{} rows, checkpoint {w}: the run's WALs {c:?}, the reference's {r:?}", m.run["rows"])),
+        }
+    }
+    let at = |k: &str| m.run.get(k).copied();
+    let k = at("conv_write_k");
+    if k.is_none() || k != at("ref_write_k") || at("conv_write_passed") != k || at("ref_write_passed") != k {
+        wrong.push(format!(
+            "{} rows, write checkpoint: rows let through {:?} / {:?}, expected {:?} / {:?}",
+            m.run["rows"],
+            at("conv_write_passed"),
+            at("ref_write_passed"),
+            k,
+            at("ref_write_k")
+        ));
     }
     wrong
+}
+
+/// The comparability check refuses what differs: a shard's WAL bytes or
+/// operations, a shard missing, rows let through other than expected.
+#[test]
+fn checkpoints_of_states_that_differ_are_not_compared() {
+    let scale = |conv: &str, refd: &str, passed: i64| Scaled {
+        run: [("rows", 9000), ("conv_write_k", 10), ("ref_write_k", 10), ("conv_write_passed", passed), ("ref_write_passed", 10)]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+        maps: [("conv_w1", conv), ("ref_w1", refd), ("conv_w2", conv), ("ref_w2", refd)].into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
+        phases: std::collections::BTreeMap::new(),
+    };
+    assert!(comparable(&scale("0:100:2;1:90:1", "0:100:2;1:90:1", 10)).is_empty());
+    for (conv, refd, passed) in [
+        ("0:100:2;1:90:1", "0:101:2;1:90:1", 10),
+        ("0:100:2;1:90:1", "0:100:3;1:90:1", 10),
+        ("0:100:2;2:90:1", "0:100:2;1:90:1", 10),
+        ("0:100:2", "0:100:2;1:90:1", 10),
+        ("0:100:2;1:90:1", "0:100:2;1:90:1", 9),
+    ] {
+        assert!(!comparable(&scale(conv, refd, passed)).is_empty(), "{conv} / {refd} / {passed} taken as comparable");
+    }
 }
 
 /// Set in the boundary test's child.

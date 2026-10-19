@@ -3313,6 +3313,14 @@ impl DiskVamanaIndex {
         };
         let (wal_format, wal_ops) = decode_wal(&wal, dim)?;
         let wal_records = wal_ops.len();
+        #[cfg(any(test, feature = "failpoints"))]
+        crate::failpoint::checkpoint(crate::failpoint::AtCheckpoint {
+            point: crate::failpoint::ReopenCheckpoint::WalDecoded,
+            dir: dir.to_path_buf(),
+            read_only,
+            wal_bytes: wal.len(),
+            wal_ops: wal_records,
+        });
         let delta_log = if read_only {
             std::fs::OpenOptions::new().read(true).open(&log_path)?
         } else {
@@ -3358,6 +3366,14 @@ impl DiskVamanaIndex {
             attr: None,
         };
         index.replay_wal_ops(wal_ops);
+        #[cfg(any(test, feature = "failpoints"))]
+        crate::failpoint::checkpoint(crate::failpoint::AtCheckpoint {
+            point: crate::failpoint::ReopenCheckpoint::WalReplayed,
+            dir: dir.to_path_buf(),
+            read_only,
+            wal_bytes: wal.len(),
+            wal_ops: wal_records,
+        });
         index.load_attr();
         index.load_ivf(); // rebuilds the zone-map if attr is present
         Ok(index)

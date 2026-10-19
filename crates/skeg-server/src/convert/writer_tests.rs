@@ -731,3 +731,140 @@ fn routed_bounds_refuse_what_does_not_fit_and_fit_only_the_width() {
     assert_eq!(routed_bounds(1, usize::MAX / 4, 0), None);
     assert_eq!(routed_bounds(1, 0, u64::MAX), None);
 }
+
+/// Set in the producer test's child: small sorts are the process's.
+const PRODUCER_CHILD: &str = "SKEG_TEST_PRODUCER_REPLAY";
+
+/// The producer's replay takes the replay memory the run selects: with the
+/// test's small sorts, an index of a few thousand rows spills its replay sort
+/// on the producer's own thread. In production that memory is `REPLAY`,
+/// unchanged.
+#[test]
+fn the_producer_replays_with_the_selected_memory() {
+    assert_eq!((REPLAY.sort, REPLAY.window), (16 << 20, 256 << 10), "the production replay changed");
+    if std::env::var_os(PRODUCER_CHILD).is_some() {
+        producer_spills_in_this_process();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["convert::writer::tests::the_producer_replays_with_the_selected_memory", "--exact", "--nocapture", "--test-threads=1"])
+        .env(PRODUCER_CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let spilled: u64 = stdout
+        .lines()
+        .find_map(|l| l.split_once("PRODUCER-REPLAY spilled=").map(|(_, n)| n))
+        .unwrap_or_else(|| panic!("no measure from the child: {stdout}"))
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(spilled > 0, "the producer's replay sort never spilled under small sorts: it did not take the selected memory");
+}
+
+/// In the child: one shard, one index of 4000 rows, the producer run on this
+/// thread against a consumer that drops every row.
+fn producer_spills_in_this_process() {
+    use std::sync::atomic::Ordering;
+    super::super::classify::SMALL_SORTS.store(true, Ordering::Release);
+    let name = "producer-replay-memory";
+    let src = tempfile::TempDir::new().unwrap();
+    let rows = vec![(0..4000u64).map(|i| (i, vec![i as f32, 1.0])).collect()];
+    crate::convert::test_store::write(src.path(), 1, &[crate::convert::test_store::Index { name, dim: 2, shards: rows }]);
+    tokio::runtime::Runtime::new().unwrap().block_on(crate::convert::test_store::ensure_logs(src.path(), 1));
+    let locks = crate::convert::lock_source(src.path()).unwrap();
+    let budget = Budget::new(64 << 20).unwrap();
+    let plan = super::super::source072::plan::plan_vectors(&locks, &budget).unwrap();
+    let ix = &plan.indexes[0];
+    let tenant = super::super::copy::index_tenant(&ix.name).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let stats = WriterStats::default();
+    let pipeline = Pipeline::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Item<'_>>(IN_FLIGHT);
+    let before = super::super::spill::events().0;
+    let produced = std::thread::scope(|scope| {
+        scope.spawn(move || while rx.blocking_recv().is_some() {});
+        produce(&locks, ix, tenant, ix.dim as usize, &budget, scratch.path(), &stats, &pipeline, tx)
+    });
+    assert!(produced.is_ok(), "{produced:?}");
+    println!("PRODUCER-REPLAY spilled={}", super::super::spill::events().0 - before);
+}
+
+/// One index's pipeline with the destination's writes held: every owner
+/// reaches its bound at once and stays there - `IN_FLIGHT` writes in the
+/// consumer, `IN_FLIGHT` rows in the channel, and the one row the producer
+/// has built and is sending - each with its credit; released, all of it
+/// drains and the credit comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_pipeline_fills_to_its_bound_and_drains() {
+    use crate::shard::hold;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Acquire;
+    let name = "pipeline-held-full";
+    let rows = 4 * IN_FLIGHT as u64;
+    let src = tempfile::TempDir::new().unwrap();
+    let shard_rows = vec![(0..rows).map(|i| (i, vec![i as f32, 1.0])).collect()];
+    crate::convert::test_store::write(src.path(), 1, &[crate::convert::test_store::Index { name, dim: 2, shards: shard_rows }]);
+    crate::convert::test_store::ensure_logs(src.path(), 1).await;
+    let locks = crate::convert::lock_source(src.path()).unwrap();
+    let plan = super::super::source072::plan::plan_vectors(&locks, &Budget::new(64 << 20).unwrap()).unwrap();
+    let ix = &plan.indexes[0];
+    let out = tempfile::TempDir::new().unwrap();
+    let dest = out.path().join("converted");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+    let budget = Budget::new(1 << 30).unwrap();
+    let s = ShardSet::open_for_conversion(&dest, 1, false, budget.governor()).unwrap();
+    s.vindex_create_scoped(&ix.name, ix.dim, ix.kind.unwrap_or(4), 1).await.unwrap();
+    let kv = super::super::source_kv::SourceKv::open(&locks, 0, &budget).await.unwrap();
+    let stats = Arc::new(WriterStats::default());
+    hold::arm(&ix.name);
+    // Released however the test ends: nothing stays held for another.
+    struct Release(String);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            hold::release(&self.0);
+        }
+    }
+    let release = Release(ix.name.clone());
+    let watcher = {
+        let (stats, budget, name) = (stats.clone(), budget.clone(), ix.name.clone());
+        std::thread::spawn(move || {
+            // (consumer's held writes, rows taken, in the channel, the producer's own)
+            let state = || {
+                let (begun, done, taken) = (stats.sends_begun.load(Acquire), stats.sends_done.load(Acquire), stats.taken.load(Acquire));
+                (hold::waiting(&name) as u64, taken, done - taken, begun - done)
+            };
+            let full = (IN_FLIGHT as u64, IN_FLIGHT as u64, IN_FLIGHT as u64, 1);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let seen = loop {
+                let now = state();
+                if now == full || std::time::Instant::now() > deadline {
+                    break now;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            // Held, nothing can move: the state is a fixpoint, not a moment.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let after = state();
+            let reserved = budget.reserved();
+            hold::release(&name);
+            (seen, after, reserved)
+        })
+    };
+    let scratch = tempfile::TempDir::new().unwrap();
+    let written = write_index(&s, &locks, ix, &kv, &budget, scratch.path(), &stats).await;
+    drop(release);
+    let (seen, after, reserved) = watcher.join().unwrap();
+    let full = (IN_FLIGHT as u64, IN_FLIGHT as u64, IN_FLIGHT as u64, 1);
+    assert_eq!(seen, full, "(held writes, taken, in the channel, the producer's) never reached the pipeline's bound");
+    assert_eq!(after, full, "the held pipeline moved");
+    let row = crate::shard::row_write_bytes(&ix.name, 2, None).unwrap() + crate::shard::blob_key_bytes(&ix.name).unwrap();
+    assert!(reserved >= (2 * IN_FLIGHT as u64 + 1) * row, "held full, the budget had {reserved} reserved, short of every owner's row ({row} each)");
+    assert!(written.is_ok(), "{written:?}");
+    assert_eq!(stats.rows.load(Acquire), rows);
+    drop(kv);
+    s.shutdown().await.unwrap();
+    assert_eq!(budget.reserved(), 0, "credit outlived the drained pipeline");
+}

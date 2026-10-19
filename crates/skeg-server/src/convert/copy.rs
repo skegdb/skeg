@@ -1576,7 +1576,7 @@ struct Opened {
 /// resident part, dropped after the set closes. Each shard's disk indexes
 /// are admitted the same way, from their files, before they load: the
 /// shards hold those promises as their indexes' own.
-async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, budget: &Budget) -> io::Result<(ShardSet, super::budget::Charge)> {
+pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, budget: &Budget) -> io::Result<(ShardSet, super::budget::Charge)> {
     use super::source_kv::MEASURING_FIXED;
     // Named by the open's purpose: a refusal says which one ran short.
     let (measured_for, opened_for, indexes_for) = if read_only {

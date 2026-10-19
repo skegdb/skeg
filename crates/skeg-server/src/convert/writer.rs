@@ -107,6 +107,11 @@ pub(crate) fn engine_refusal(what: &str, rejected: &crate::memory::MemoryRejecte
     }
 }
 
+/// The process's writers' sends begun and returned and rows taken, for a
+/// test that cannot reach a run's [`WriterStats`]: reset by the test.
+#[cfg(test)]
+pub(crate) static PIPELINE_SEEN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
 /// What a writer did, in totals: read by the run's trace.
 #[derive(Debug, Default)]
 pub(crate) struct WriterStats {
@@ -133,6 +138,14 @@ pub(crate) struct WriterStats {
     /// - in the channel and in writes in flight - read at the producer's
     /// sends; the least of these over the indexes written. 0 before any.
     pub pipeline_full_min: AtomicU64,
+    /// A test's view of the pipeline: sends begun and returned by the
+    /// producer, rows the consumer took from the channel.
+    #[cfg(test)]
+    pub sends_begun: AtomicU64,
+    #[cfg(test)]
+    pub sends_done: AtomicU64,
+    #[cfg(test)]
+    pub taken: AtomicU64,
 }
 
 impl WriterStats {
@@ -286,7 +299,17 @@ fn produce<'s>(
         let held = || tx.max_capacity() - tx.capacity() + pipeline.writes.load(Ordering::Acquire);
         pipeline.peak.fetch_max(held(), Ordering::AcqRel);
         let t = std::time::Instant::now();
+        #[cfg(test)]
+        {
+            stats.sends_begun.fetch_add(1, Ordering::AcqRel);
+            PIPELINE_SEEN[0].fetch_add(1, Ordering::AcqRel);
+        }
         let r = tx.blocking_send(item).map_err(|_| closed());
+        #[cfg(test)]
+        {
+            stats.sends_done.fetch_add(1, Ordering::AcqRel);
+            PIPELINE_SEEN[1].fetch_add(1, Ordering::AcqRel);
+        }
         stats.producer_wait_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         pipeline.peak.fetch_max(held(), Ordering::AcqRel);
         r
@@ -299,7 +322,7 @@ fn produce<'s>(
     let width = dim.checked_mul(4).ok_or_else(|| io::Error::other("a row too wide"))?;
     let _row_charge = budget.charge("the replay's row buffer", width as u64)?;
     let mut row = vec![0u8; width];
-    replay_index(locks, ix, budget, scratch, REPLAY, &mut defects, |id, decided| {
+    replay_index(locks, ix, budget, scratch, super::classify::replay_memory(), &mut defects, |id, decided| {
         // Where the row is, its version, and whether its payload is looked
         // for: nothing allocated yet.
         let (at, version, look) = match decided {
@@ -354,6 +377,11 @@ async fn consume(
         let t = std::time::Instant::now();
         let item = rx.recv().await;
         stats.consumer_wait_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        #[cfg(test)]
+        if item.is_some() {
+            stats.taken.fetch_add(1, Ordering::AcqRel);
+            PIPELINE_SEEN[2].fetch_add(1, Ordering::AcqRel);
+        }
         item.map(|i| (i, rx))
     });
     let writes = items

@@ -79,6 +79,8 @@ mod provenance_tests;
 mod conversion_tests;
 #[cfg(test)]
 pub(crate) use conversion::ShardContents;
+#[cfg(test)]
+pub(crate) use conversion::hold;
 pub(crate) use conversion::{Cursor, Next, Record, blob_key_bytes, payload_blob_of, kv_write_bytes, request_bytes, row_write_bytes, tombstone_write_bytes, window_bytes};
 use std::collections::BTreeMap;
 
