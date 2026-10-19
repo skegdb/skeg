@@ -242,17 +242,20 @@ fn the_default_address_follows_the_protocol() {
         log.contains("127.0.0.1:6380"),
         "SKEG_RESP3_ADDR is still honoured under RESP3; it printed:\n{log}"
     );
+    // Two environment names for the address are one opinion: agreeing they
+    // are that address, disagreeing they are refused, naming both.
     let log = serve_log_env(
         &[],
         &[
-            ("SKEG_RESP3_ADDR", "127.0.0.1:6380"),
+            ("SKEG_RESP3_ADDR", "127.0.0.1:6381"),
             ("SKEG_ADDR", "127.0.0.1:6381"),
         ],
     );
     assert!(
         log.contains("127.0.0.1:6381"),
-        "SKEG_ADDR wins over SKEG_RESP3_ADDR; it printed:\n{log}"
+        "SKEG_ADDR and SKEG_RESP3_ADDR agreeing; it printed:\n{log}"
     );
+    refused(&[], &[("SKEG_RESP3_ADDR", "127.0.0.1:6380"), ("SKEG_ADDR", "127.0.0.1:6381")], &["SKEG_ADDR", "SKEG_RESP3_ADDR"]);
     let (ok, help) = run(&["--help"]);
     assert!(ok);
     assert!(
@@ -354,7 +357,8 @@ fn a_metrics_port_that_cannot_bind_stops_the_server() {
 /// a socket: serve mode over an empty directory would otherwise log
 /// "serve mode" and then refuse the layout, so that line is the tell.
 fn refused(args: &[&str], env: &[(&str, &str)], names: &[&str]) {
-    let (ok, log) = run_env(&[&["--mode", "serve"], args].concat(), env);
+    let mode: &[&str] = if args.contains(&"--mode") { &[] } else { &["--mode", "serve"] };
+    let (ok, log) = run_env(&[mode, args].concat(), env);
     assert!(
         !ok,
         "{args:?} {env:?} must exit non-zero; it printed:\n{log}"

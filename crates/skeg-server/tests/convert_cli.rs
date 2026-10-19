@@ -191,3 +191,20 @@ fn summarized(n: usize) {
     assert!(err.contains(&format!("\n... and {} more not decided\n", n - 20)), "{err}");
     assert!(err.contains(&format!("\ndamage in the indexes: {n}\n")), "{err}");
 }
+
+/// A build without the tenant adapter cannot read an authentication file,
+/// so it cannot certify one: the declaration is refused and nothing changes.
+#[cfg(not(feature = "tenant-auth"))]
+#[test]
+fn without_tenant_auth_an_authentication_file_cannot_be_declared() {
+    let d = tempfile::TempDir::new().unwrap();
+    converted(d.path());
+    let auth = d.path().join("auth.kdb");
+    std::fs::write(&auth, b"any").unwrap();
+    let before = std::fs::read(d.path().join("CONVERTED")).unwrap();
+    let o = declare(d.path(), auth.to_str().unwrap(), "none");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("no tenant-auth support") && err.contains("unchanged"), "{err}");
+    assert_eq!(std::fs::read(d.path().join("CONVERTED")).unwrap(), before);
+}

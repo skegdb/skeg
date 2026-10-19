@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/skeg-proto",
+    "crates/skeg-config",
     "crates/skeg-core",
     "crates/skeg-simd",
     "crates/skeg-platform",

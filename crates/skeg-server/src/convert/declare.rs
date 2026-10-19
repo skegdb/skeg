@@ -107,6 +107,7 @@ pub fn declare(to: &Path, wanted: &Security) -> Result<DeclareOutcome, DeclareEr
 
 /// The declarations, and every file they name, as the server would read
 /// them - before anything is written.
+#[cfg_attr(not(feature = "tenant-auth"), allow(unused_mut))]
 fn check_declarations(wanted: &Security) -> io::Result<Vec<CheckedFile>> {
     let refuse = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
     for (what, d) in [("authentication", &wanted.auth), ("quotas", &wanted.quotas)] {
@@ -123,6 +124,14 @@ fn check_declarations(wanted: &Security) -> io::Result<Vec<CheckedFile>> {
                 q.display()
             )));
         }
+        #[cfg(not(feature = "tenant-auth"))]
+        (Declared::External(a), _) => {
+            return Err(refuse(format!(
+                "authentication declared in {}: this build has no tenant-auth support to read it",
+                a.display()
+            )));
+        }
+        #[cfg(feature = "tenant-auth")]
         (Declared::External(a), quotas) => {
             files.push(check_file("authentication", a, &|p, f| {
                 skeg_tenant::AuthStore::read_open(p, f)
@@ -153,12 +162,14 @@ fn check_declarations(wanted: &Security) -> io::Result<Vec<CheckedFile>> {
 
 /// The server's decoding of a declared file, through a descriptor already
 /// opened and checked.
+#[cfg(feature = "tenant-auth")]
 type Parser<'a> = &'a dyn Fn(&Path, &mut std::fs::File) -> io::Result<()>;
 
 /// One declared file: a path the manifest can hold, a regular file opened
 /// without following a link or blocking on a FIFO, parsed by the server's
 /// own parser through that descriptor, and still the file the path names
 /// once read. A replacement is never opened.
+#[cfg(feature = "tenant-auth")]
 fn check_file(what: &'static str, path: &Path, parse: Parser<'_>) -> io::Result<CheckedFile> {
     use std::os::unix::fs::MetadataExt;
     let refuse = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, format!("{what}: {msg}"));

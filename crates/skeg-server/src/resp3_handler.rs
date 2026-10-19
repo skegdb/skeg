@@ -1664,7 +1664,7 @@ fn resolve_persistence(
 /// Wire byte for tq2, the default tier (recall ~1.0, sub-int8 RAM). Used when
 /// `SKEG.VINDEX.CREATE` is called without an explicit kind. Mirrors
 /// `parse_kind_arg`'s `"tq2" => 4`.
-const DEFAULT_KIND_TQ2: u8 = 4;
+pub(crate) const DEFAULT_KIND_TQ2: u8 = 4;
 
 /// What a `SKEG.VINDEX.CREATE` asks for, whichever form it was written in.
 struct VindexCreateSpec {

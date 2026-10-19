@@ -21,6 +21,9 @@ name = "skeg"
 path = "src/main.rs"
 
 [dependencies]
+# The configuration file (`--config`), read and validated before any default.
+skeg-config = { path = "../skeg-config" }
+serde_json = "1"
 # The authenticated multi-tenant profile of the `skeg` binary. Optional so an
 # embedder that only wants the engine does not pull argon2 and friends; on
 # by default because the shipped binary offers both profiles.
@@ -104,7 +107,11 @@ skeg-platform = { path = "../skeg-platform", version = "0.1.6", features = ["tes
 # not only for its own tests. Confined to the test profile - a release build
 # resolves without this entry - but it is why `fp!` has to be correct when
 # enabled, not merely absent when not.
-skeg-server = { path = ".", features = ["failpoints"] }
+#
+# `default-features = false`: the tests take the package's own features, so
+# `cargo test --no-default-features` tests a build without the exporter and
+# the tenant adapter instead of turning them back on through this entry.
+skeg-server = { path = ".", default-features = false, features = ["failpoints"] }
 
 [[bench]]
 name = "tracing_overhead"

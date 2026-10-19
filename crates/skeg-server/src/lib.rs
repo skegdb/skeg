@@ -766,6 +766,9 @@ fn tune_socket(stream: &TcpStream) {
 }
 
 #[cfg(test)]
+mod config_snapshot_tests;
+
+#[cfg(test)]
 mod configuration_tests {
     use super::{DEFAULT_MAX_CONNECTIONS, bounded_max_connections, valid_max_connections};
 

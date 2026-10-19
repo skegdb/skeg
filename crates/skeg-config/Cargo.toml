@@ -1,0 +1,23 @@
+[package]
+name = "skeg-config"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1"
+serde = "1"
+# fstat-time permission policy: the process's ids and a non-blocking open.
+libc = "0.2"
+toml = "=0.9.12"
+yaml-rust2 = { version = "=0.10.4", default-features = false }
+http = "1"
+
+[[bin]]
+name = "skeg-config-check"
+path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -55,15 +55,25 @@ skeg ",
 
 USAGE:
     skeg [OPTIONS]
+    skeg config <check|show> ...   the configuration, resolved offline (skeg config --help)
 
 OPTIONS:
+    --config <FILE>        A .yaml/.yml/.toml configuration file, below flags and
+                             the environment. Env: SKEG_CONFIG. Every Env name
+                             below also has its schema form, e.g.
+                             SKEG_SERVER__ADDR; two names that disagree, or a
+                             value flag given twice, refuse the start.
     --protocol <WIRE>      'resp3' (default; Redis-compatible, use redis-cli,
                              redis-py, etc.) or 'native' (the binary wire).
                              Env: SKEG_PROTOCOL.
-    --addr <HOST:PORT>     Listen address. Default 127.0.0.1:6379 under resp3,
+    --addr <IP:PORT>       Listen address, numeric (IPv6 as [addr]:port); no name
+                             is resolved. Default 127.0.0.1:6379 under resp3,
                              127.0.0.1:7379 under native. Env: SKEG_ADDR
                              (SKEG_RESP3_ADDR is still read under resp3).
     --data-dir <PATH>      Data directory. Default ./data. Env: SKEG_DATA_DIR.
+                             Resolved first, made absolute; then its
+                             skeg.auto.json (mode 0600) sits between the
+                             --config file and the environment.
     --mode <MODE>          'rw' (default) or 'serve' (read-only, mmap tier).
                              Env: SKEG_MODE.
     --tier <KIND>          Compatibility code for legacy indexes without a recorded kind:
@@ -166,6 +176,13 @@ fn spawn_metrics_exporter(port: u16) -> Result<(), String> {
         let (bound, _handle) = skeg_telemetry::http::spawn(addr)
             .map_err(|e| format!("--metrics-port {port}: the exporter cannot bind {addr}: {e}"))?;
         tracing::info!("--metrics-port {port}: Prometheus exporter on http://{bound}/metrics");
+        // Said whatever RUST_LOG is: a requested port 0 is found here. A
+        // reader that went away does not stop the server, as for the startup
+        // summary.
+        {
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout().lock(), "skeg metrics on http://{bound}/metrics");
+        }
         Ok(())
     }
     #[cfg(not(feature = "metrics-http"))]
@@ -404,6 +421,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(convert_main(&raw[1..]));
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Offline too, and before the server's help: `skeg config check -h` is
+    // the config help.
+    if args.first().is_some_and(|a| a == "config") {
+        std::process::exit(config_main(&args[1..]));
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{}", HELP);
         return Ok(());
@@ -422,26 +444,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
-    #[cfg(not(feature = "tenant-auth"))]
-    if cfg.tenant_auth.is_some() || cfg.tenant_strict || cfg.admin_tenant.is_some() {
-        // Never degrade to single-tenant in silence: a build without the
-        // adapter cannot serve the profile these flags ask for.
-        eprintln!(
-            "this build has no tenant-auth support: --tenant-auth / --tenant-strict / \
-             --admin-tenant are not available. Rebuild with the `tenant-auth` feature."
-        );
+    tracing::info!(
+        "data_dir {} ({}){}{}",
+        cfg.data_dir,
+        cfg.data_dir_source,
+        cfg.data_dir_shadows.as_deref().map(|s| format!(" shadows {s}")).unwrap_or_default(),
+        cfg.auto_revision.map(|r| format!(", auto file revision {r}")).unwrap_or_default()
+    );
+    if let Err(msg) = unsupported_by_this_build(&cfg) {
+        eprintln!("{msg}");
         std::process::exit(1);
     }
     // Tenant flags on the native wire are refused in Config::parse, before
     // any bind, and again in the library for consumers that drive it
     // directly. A deployment whose authentication depends on which flag was
     // typed is the failure release_surface.rs describes.
-    // Only `--tenant-auth --tenant-strict` makes a bind authenticated: lenient
-    // mode maps an anonymous HELLO to tenant ZERO, which is the same
-    // unauthenticated engine the single profile serves.
-    if cfg.tenant_auth.is_none() || !cfg.tenant_strict {
-        match skeg_server::check_unauthenticated_bind(&cfg.addr, cfg.allow_unauthenticated_network)
-        {
+    {
+        match exposure(&cfg) {
             Ok(true) => {
                 tracing::warn!(
                     "--allow-unauthenticated-network: {} is reachable over the network with no \
@@ -762,6 +781,57 @@ fn env_bool(name: &str) -> Result<bool, String> {
     }
 }
 
+/// The environment's opinion on the schema's `key`: its canonical name,
+/// `SKEG_<SECTION>__<KEY>`, then the `legacy` names it replaces. Each one
+/// set is parsed, `None` from `parse` being no opinion; two that disagree
+/// once parsed are refused, naming both, rather than one taken over the
+/// other.
+// ponytail: an agreeing legacy name is taken without the design's WARN; no
+// logger is up while the configuration is resolved.
+fn env_layer<T: PartialEq>(
+    key: &str,
+    legacy: &[&str],
+    parse: impl Fn(&str, String) -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
+    Ok(env_layer_named(key, legacy, parse)?.map(|(_, v)| v))
+}
+
+/// [`env_layer`], with the name the value was read under.
+fn env_layer_named<T: PartialEq>(
+    key: &str,
+    legacy: &[&str],
+    parse: impl Fn(&str, String) -> Result<Option<T>, String>,
+) -> Result<Option<(String, T)>, String> {
+    let canonical = format!("SKEG_{}", key.to_ascii_uppercase().replace('.', "__"));
+    let mut seen: Option<(&str, T)> = None;
+    for name in std::iter::once(canonical.as_str()).chain(legacy.iter().copied()) {
+        let Some(raw) = env_str(name)? else { continue };
+        let Some(value) = parse(name, raw)? else { continue };
+        match &seen {
+            Some((first, held)) if *held != value => {
+                return Err(format!("{first} and {name} disagree: set one of them"));
+            }
+            Some(_) => {}
+            None => seen = Some((name, value)),
+        }
+    }
+    Ok(seen.map(|(n, v)| (n.to_owned(), v)))
+}
+
+/// [`env_bool`]'s spellings for one value: empty is no opinion.
+fn parse_env_bool(name: &str, v: String) -> Result<Option<bool>, String> {
+    match v.as_str() {
+        "" => Ok(None),
+        "0" | "false" | "off" | "no" => Ok(Some(false)),
+        "1" | "true" | "on" | "yes" => Ok(Some(true)),
+        other => Err(format!("{name}={other}: expected 1/true/on/yes or 0/false/off/no")),
+    }
+}
+
+fn parse_env<T: std::str::FromStr>(name: &str, v: String) -> Result<Option<T>, String> {
+    v.parse().map(Some).map_err(|_| format!("{name}={v}: not a valid value"))
+}
+
 /// A parsed environment variable: absent is `None`; present must parse.
 fn env_parsed<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
     match env_str(name)? {
@@ -808,7 +878,17 @@ impl std::str::FromStr for Protocol {
 struct Config {
     protocol: Protocol,
     addr: String,
+    /// Absolute: resolved once against the working directory.
     data_dir: String,
+    /// The layer `data_dir` came from, and the next one it shadows.
+    data_dir_source: &'static str,
+    data_dir_shadows: Option<String>,
+    /// The auto file's revision, when there is one.
+    auto_revision: Option<u64>,
+    /// Where each applied setting's value came from: `skeg config show`.
+    origins: Vec<Origin>,
+    /// The listener resolver's answer, with every layer it set aside.
+    listeners: Option<skeg_config::listeners::ListenerRequests>,
     serve: bool,
     /// Tier-1 quantisation, applied in both read-write and serve modes.
     tier: QuantKind,
@@ -862,8 +942,14 @@ struct Config {
 /// What the command line said, and nothing else: every flag validated, no
 /// default filled in. The environment is consulted afterwards, field by
 /// field, only where the flag is absent.
-#[derive(Default)]
+/// The server's options that take a value.
+const VALUE_FLAGS: &[&str] = &[
+    "--config", "--protocol", "--addr", "--data-dir", "--mode", "--tier", "--workers", "--metrics-port", "--tenant-auth", "--admin-tenant", "--admin-channel",
+];
+
+#[derive(Default, Clone)]
 struct Cli {
+    config: Option<String>,
     protocol: Option<Protocol>,
     addr: Option<String>,
     data_dir: Option<String>,
@@ -884,22 +970,23 @@ struct Cli {
 impl Cli {
     fn parse(args: &[String]) -> Result<Cli, String> {
         let mut cli = Cli::default();
+        let mut given = std::collections::HashSet::new();
         let mut i = 0;
         while i < args.len() {
             let flag = args[i].as_str();
             match flag {
                 // Value options: the value is the next argument and must
                 // not be a flag itself.
-                "--protocol" | "--addr" | "--data-dir" | "--mode" | "--tier" | "--workers"
-                | "--metrics-port" | "--tenant-auth" | "--admin-tenant" | "--admin-channel" => {
+                flag if VALUE_FLAGS.contains(&flag) => {
                     let value = value_of(args, i)?;
+                    // Neither of two values is the operator's: refused, not
+                    // the last one taken.
+                    if !given.insert(flag) {
+                        return Err(format!("{flag} given twice: pass it once"));
+                    }
                     match flag {
-                        "--protocol" => {
-                            if cli.protocol.is_some() {
-                                return Err("--protocol given twice: pass it once".to_owned());
-                            }
-                            cli.protocol = Some(value.parse()?);
-                        }
+                        "--config" => cli.config = Some(value.to_owned()),
+                        "--protocol" => cli.protocol = Some(value.parse()?),
                         "--addr" => cli.addr = Some(value.to_owned()),
                         "--data-dir" => cli.data_dir = Some(value.to_owned()),
                         "--mode" => {
@@ -980,63 +1067,122 @@ impl Config {
     /// lenient, `--metrics-port nope` ran with no exporter, and `--addr`
     /// with no value swallowed the next flag. None of that is a default.
     fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
+        Self::resolve(args, false)
+    }
+
+    /// [`parse`](Self::parse), the one resolution the server and `skeg config`
+    /// share. `no_config` leaves `SKEG_CONFIG` unread, as `config check
+    /// --no-config` asks.
+    fn resolve(args: impl Iterator<Item = String>, no_config: bool) -> Result<Config, String> {
         let args: Vec<String> = args.collect();
         let cli = Cli::parse(&args)?;
-
-        let protocol = match cli.protocol {
-            Some(p) => p,
-            None => match env_str("SKEG_PROTOCOL")? {
-                Some(v) => v.parse()?,
-                None => Protocol::Resp3,
+        let given = cli.clone();
+        if no_config && cli.config.is_some() {
+            return Err("--no-config and --config: pass one".to_owned());
+        }
+        let file = match cli.config.clone() {
+            Some(path) => FileLayer::load(&path, "--config")?,
+            None if no_config => FileLayer::default(),
+            None => match env_str("SKEG_CONFIG")? {
+                Some(path) => FileLayer::load(&path, "SKEG_CONFIG")?,
+                None => FileLayer::default(),
             },
         };
-        // Resolved in precedence order and never ahead of it: a value only a
-        // lower precedence would use is not read at all, so a variable the
-        // command line replaces cannot refuse the start. `SKEG_RESP3_ADDR` is
-        // the last resort under RESP3 and is not consulted under native.
-        let addr = match cli.addr {
-            Some(addr) => addr,
-            None => match env_str("SKEG_ADDR")? {
-                Some(addr) => addr,
-                None => match protocol {
-                    Protocol::Resp3 => {
-                        env_str("SKEG_RESP3_ADDR")?.unwrap_or_else(|| "127.0.0.1:6379".to_owned())
-                    }
-                    Protocol::Native => "127.0.0.1:7379".to_owned(),
+        let file_alone = file.clone();
+
+        // `data_dir` alone, first: the auto file lives in it, so it has no
+        // say. The value is chosen as every other field is, a lower layer
+        // read only when no higher one has an opinion, so a variable a flag
+        // replaces cannot refuse the start; it is made absolute once. What it
+        // shadows is a diagnostic only, read without failing.
+        let (raw, data_dir_source) = match cli.data_dir.clone() {
+            Some(d) => (d, "flag"),
+            None => match env_layer("server.data_dir", &["SKEG_DATA_DIR"], |_, v| Ok(Some(v)))? {
+                Some(d) => (d, "env"),
+                None => match file.str("server.data_dir") {
+                    Some(d) => (d, "file"),
+                    None => ("./data".to_owned(), "default"),
                 },
             },
         };
-        let data_dir = match cli.data_dir {
-            Some(dir) => dir,
-            None => env_str("SKEG_DATA_DIR")?.unwrap_or_else(|| "./data".to_owned()),
+        let data_dir = std::path::absolute(&raw)
+            .map_err(|e| format!("data_dir {raw}: {e}"))?
+            .into_os_string()
+            .into_string()
+            .map_err(|p| format!("data_dir {}: not valid UTF-8", p.to_string_lossy()))?;
+        let env_shadow = || {
+            ["SKEG_SERVER__DATA_DIR", "SKEG_DATA_DIR"]
+                .iter()
+                .find_map(std::env::var_os)
+                .map(|v| format!("{:?} (env)", v))
         };
+        let data_dir_shadows = match data_dir_source {
+            "flag" => env_shadow().or_else(|| file.str("server.data_dir").map(|d| format!("{d:?} (file)"))),
+            "env" => file.str("server.data_dir").map(|d| format!("{d:?} (file)")),
+            _ => None,
+        };
+        // The one auto file of that directory, between the user file and
+        // the environment.
+        let (auto_settings, auto_revision) = auto_layer(std::path::Path::new(&data_dir))?;
+        let auto_alone = auto_settings.clone();
+        let file = file.under(auto_settings);
+
+        // Protocol, address and metrics port through the one listener
+        // resolver: protocol first, the default address derived from it
+        // only when no layer names one, an explicit address never rewritten.
+        let listeners = listener_requests(&cli, &file_alone, &auto_alone)?;
+        let protocol = match listeners.protocol.effective.value {
+            skeg_config::listeners::Protocol::Resp3 => Protocol::Resp3,
+            skeg_config::listeners::Protocol::Native => Protocol::Native,
+        };
+        let addr = listeners.address.effective.value.to_string();
+        let text = |_: &str, v: String| Ok(Some(v));
         let tenant_auth = match cli.tenant_auth {
             Some(path) => Some(path),
-            None => env_str("SKEG_TENANT_AUTH")?,
+            None => env_layer("auth.tenant_auth", &["SKEG_TENANT_AUTH"], text)?.or_else(|| file.str("auth.tenant_auth")),
         };
         let admin_tenant = match cli.admin_tenant {
             Some(name) => Some(name),
-            None => env_str("SKEG_ADMIN_TENANT")?,
+            None => env_layer("auth.admin_tenant", &["SKEG_ADMIN_TENANT"], text)?.or_else(|| file.str("auth.admin_tenant")),
         };
         let admin_channel = match cli.admin_channel {
             Some(channel) => Some(channel),
-            None => match env_str("SKEG_ADMIN_CHANNEL")? {
-                Some(v) => Some(v.parse().map_err(|why| format!("SKEG_ADMIN_CHANNEL: {why}"))?),
-                None => None,
+            None => match env_layer("auth.admin_channel", &["SKEG_ADMIN_CHANNEL"], |name, v| v.parse().map(Some).map_err(|why| format!("{name}: {why}")))? {
+                Some(c) => Some(c),
+                None => match file.str("auth.admin_channel") {
+                    Some(v) => Some(v.parse().map_err(|why| format!("auth.admin_channel: {why}"))?),
+                    None => None,
+                },
             },
         };
-        let flag_or_env_bool = |flag: bool, name: &str| -> Result<bool, String> {
-            if flag { Ok(true) } else { env_bool(name) }
+        // A flag can only say true; an environment variable that is set says
+        // either; only then does the file, whose false is as explicit.
+        let flag_env_or_file = |flag: bool, name: &str, key: &str| -> Result<bool, String> {
+            if flag {
+                return Ok(true);
+            }
+            if let Some(v) = env_layer(key, &[name], parse_env_bool)? {
+                return Ok(v);
+            }
+            Ok(file.bool(key).unwrap_or(false))
         };
         let cfg = Config {
             protocol,
             addr,
             data_dir,
+            data_dir_source,
+            data_dir_shadows,
+            auto_revision,
+            origins: Vec::new(),
+            listeners: None,
             serve: match cli.serve {
                 Some(v) => v,
-                None => match env_str("SKEG_MODE")? {
-                    Some(v) => parse_mode(&v).map_err(|why| format!("SKEG_MODE={v}: {why}"))?,
-                    None => false,
+                None => match env_layer("server.mode", &["SKEG_MODE"], |name, v| parse_mode(&v).map(Some).map_err(|why| format!("{name}={v}: {why}")))? {
+                    Some(v) => v,
+                    None => match file.str("server.mode") {
+                        Some(v) => parse_mode(&v).map_err(|why| format!("server.mode: {why}"))?,
+                        None => false,
+                    },
                 },
             },
             // The documented default, the same one `--tier` with no value
@@ -1050,23 +1196,23 @@ impl Config {
                     None => parse_tier(None)?,
                 },
             },
-            speed: flag_or_env_bool(cli.speed, "SKEG_SPEED")?,
+            speed: flag_env_or_file(cli.speed, "SKEG_SPEED", "search.speed")?,
             workers: match cli.workers {
                 Some(n) => n,
-                None => env_parsed("SKEG_WORKERS")?.unwrap_or(0),
+                None => match env_layer("server.workers", &["SKEG_WORKERS"], parse_env)? {
+                    Some(n) => n,
+                    None => file.uint("server.workers").map_or(Ok(0), usize::try_from).map_err(|_| "server.workers: too large".to_owned())?,
+                },
             },
-            tier_mmap: flag_or_env_bool(cli.tier_mmap, "SKEG_TIER_MMAP")?,
-            graph_mmap: flag_or_env_bool(cli.graph_mmap, "SKEG_GRAPH_MMAP")?,
-            metrics_port: match cli.metrics_port {
-                Some(p) => Some(p),
-                None => env_parsed("SKEG_METRICS_PORT")?,
-            },
-            allow_unauthenticated_network: flag_or_env_bool(
-                cli.allow_unauthenticated_network,
-                "SKEG_ALLOW_UNAUTHENTICATED_NETWORK",
-            )?,
+            tier_mmap: flag_env_or_file(cli.tier_mmap, "SKEG_TIER_MMAP", "storage.tier_mmap")?,
+            graph_mmap: flag_env_or_file(cli.graph_mmap, "SKEG_GRAPH_MMAP", "storage.graph_mmap")?,
+            metrics_port: listeners.metrics_port.effective.value,
+            // Not a file setting: a bind policy override stays on the command
+            // line or in the environment of the process that takes the risk.
+            allow_unauthenticated_network: cli.allow_unauthenticated_network
+                || env_bool("SKEG_ALLOW_UNAUTHENTICATED_NETWORK")?,
             tenant_auth,
-            tenant_strict: flag_or_env_bool(cli.tenant_strict, "SKEG_TENANT_STRICT")?,
+            tenant_strict: flag_env_or_file(cli.tenant_strict, "SKEG_TENANT_STRICT", "auth.tenant_strict")?,
             admin_tenant,
             admin_channel,
             shards: match env_parsed::<usize>("SKEG_SHARDS")? {
@@ -1126,8 +1272,543 @@ impl Config {
                 return Err("--admin-tenant needs --tenant-auth <auth.kdb>".to_owned());
             }
         }
+        let mut cfg = cfg;
+        let auto_label = cfg.auto_revision.map(|r| format!("auto:{}#rev{r}", std::path::Path::new(&cfg.data_dir).join(AUTO_FILE).display()));
+        cfg.listeners = Some(listeners);
+        cfg.origins = origins(&cfg, &given, &file_alone, &auto_alone, auto_label.as_deref());
         Ok(cfg)
     }
+}
+
+/// The settings a configuration file gives, by schema path: validated by
+/// `skeg-config`, and only the ones the file holds. The file is the lowest
+/// layer above the defaults: a flag or an environment variable replaces it.
+#[derive(Default, Clone)]
+struct FileLayer {
+    settings: serde_json::Map<String, serde_json::Value>,
+    /// The file it was read from.
+    path: Option<String>,
+}
+
+/// The file's settings this build applies. A file that holds any other one,
+/// designed in the schema but not yet applied here, is refused rather than
+/// ignored or applied process-wide in place of a per-index scope.
+const FILE_APPLIED: &[&str] = &[
+    "server.protocol",
+    "server.addr",
+    "server.data_dir",
+    "server.mode",
+    "server.workers",
+    "auth.tenant_auth",
+    "auth.tenant_strict",
+    "auth.admin_tenant",
+    "auth.admin_channel",
+    "storage.tier_mmap",
+    "storage.graph_mmap",
+    "search.speed",
+    "observability.metrics_port",
+];
+
+impl FileLayer {
+    fn load(path: &str, whence: &str) -> Result<Self, String> {
+        let checked = skeg_config::checker::check_file(std::path::Path::new(path))
+            .map_err(|e| format!("{whence} {path}: {e}"))?;
+        for section in checked["given"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
+            if section == "index_defaults" || section == "templates" {
+                return Err(format!(
+                    "{whence} {path}: {section} is not applied by this build: an index's settings \
+                     are chosen at its CREATE"
+                ));
+            }
+        }
+        // The checker's process map holds every setting, defaults included;
+        // its sources say which the file gave.
+        let given = |key: &String| checked["sources"][key.as_str()] == "file";
+        let settings: serde_json::Map<_, _> = checked["process"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| given(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Some(key) = settings.keys().find(|k| !FILE_APPLIED.contains(&k.as_str())) {
+            return Err(format!("{whence} {path}: {key} is not applied by this build"));
+        }
+        Ok(Self { settings, path: Some(path.to_owned()) })
+    }
+
+    fn str(&self, key: &str) -> Option<String> {
+        self.settings.get(key).and_then(serde_json::Value::as_str).map(str::to_owned)
+    }
+
+    /// This layer with `auto`'s settings over it.
+    fn under(mut self, auto: serde_json::Map<String, serde_json::Value>) -> Self {
+        self.settings.extend(auto);
+        self
+    }
+
+    fn bool(&self, key: &str) -> Option<bool> {
+        self.settings.get(key).and_then(serde_json::Value::as_bool)
+    }
+
+    fn uint(&self, key: &str) -> Option<u64> {
+        self.settings.get(key).and_then(serde_json::Value::as_u64)
+    }
+}
+
+/// A typed opinion and where it was read.
+type Opinion<T> = Option<(String, T)>;
+
+/// One setting's layers, highest first. Below a layer with an opinion a
+/// layer is read as a diagnostic only: one that does not parse is left out
+/// rather than refuse the start. Where it is the value, its refusal holds.
+fn layered<T>(
+    flag: Opinion<T>,
+    env: impl FnOnce() -> Result<Opinion<T>, String>,
+    auto: impl FnOnce() -> Result<Opinion<T>, String>,
+    file: impl FnOnce() -> Result<Opinion<T>, String>,
+) -> Result<skeg_config::layers::Layers<T>, String> {
+    use skeg_config::layers::{Candidate, Layers};
+    let mut decided = flag.is_some();
+    let mut read = |r: Result<Opinion<T>, String>| -> Result<Option<Candidate<T>>, String> {
+        match r {
+            Ok(o) => {
+                decided |= o.is_some();
+                Ok(o.map(|(location, value)| Candidate { value, location: Some(location) }))
+            }
+            Err(_) if decided => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    let command_line = flag.map(|(location, value)| Candidate { value, location: Some(location) });
+    let environment = read(env())?;
+    let automatic = read(auto())?;
+    let file = read(file())?;
+    Ok(Layers { file, automatic, environment, command_line })
+}
+
+/// An address as every layer must give it: a numeric socket address,
+/// `IP:PORT` with the port in 0..=65535 and IPv6 in brackets. No name is
+/// resolved, so no DNS is asked.
+fn socket(source: &str, raw: &str) -> Result<std::net::SocketAddr, String> {
+    raw.parse().map_err(|_| format!("{source} {raw}: expected IP:port, with port 0..=65535; IPv6 uses [address]:port"))
+}
+
+/// The protocol, address and metrics port the server listens on, from the
+/// command line, the environment, the auto file and the user file.
+fn listener_requests(
+    cli: &Cli,
+    file: &FileLayer,
+    auto: &serde_json::Map<String, serde_json::Value>,
+) -> Result<skeg_config::listeners::ListenerRequests, String> {
+    use skeg_config::listeners::{ListenerDefaults, ListenerLayers, Protocol as P, resolve_listeners};
+    let to_p = |p: Protocol| match p {
+        Protocol::Resp3 => P::Resp3,
+        Protocol::Native => P::Native,
+    };
+    let file_at = |key: &str| file.settings.get(key).map(|v| (format!("file:{}", file.path.as_deref().unwrap_or("")), v.clone()));
+    let auto_at = |key: &str| auto.get(key).map(|v| ("auto".to_owned(), v.clone()));
+    let protocol_of = |(at, v): (String, serde_json::Value)| -> Result<(String, P), String> {
+        let p: Protocol = v.as_str().ok_or_else(|| format!("{at} server.protocol: expected a string"))?.parse()?;
+        Ok((at, to_p(p)))
+    };
+    let protocol = layered(
+        cli.protocol.map(|p| ("flag:--protocol".to_owned(), to_p(p))),
+        || Ok(env_layer_named("server.protocol", &["SKEG_PROTOCOL"], |_, v| v.parse::<Protocol>().map(Some))?.map(|(n, p)| (format!("env:{n}"), to_p(p)))),
+        || auto_at("server.protocol").map(protocol_of).transpose(),
+        || file_at("server.protocol").map(protocol_of).transpose(),
+    )?;
+    let defaults = ListenerDefaults {
+        protocol: P::Resp3,
+        resp3: "127.0.0.1:6379".parse().expect("a socket address"),
+        native: "127.0.0.1:7379".parse().expect("a socket address"),
+    };
+    // The RESP-only name for the address is read under RESP3 alone, so the
+    // protocol is settled before the address's layers are read.
+    let resolved_protocol = skeg_config::layers::resolve(defaults.protocol, protocol.clone(), true).map_err(|e| format!("server.protocol: {e:?}"))?.effective.value;
+    let addr_names: &[&str] = match resolved_protocol {
+        P::Resp3 => &["SKEG_ADDR", "SKEG_RESP3_ADDR"],
+        P::Native => &["SKEG_ADDR"],
+    };
+    let address = layered(
+        cli.addr.as_deref().map(|a| socket("--addr", a).map(|s| ("flag:--addr".to_owned(), s))).transpose()?,
+        || Ok(env_layer_named("server.addr", addr_names, |name, v| socket(name, &v).map(Some))?.map(|(n, s)| (format!("env:{n}"), s))),
+        // Never from the auto file: auto_layer refuses it there.
+        || Ok(None),
+        || file_at("server.addr").map(|(at, v)| socket(&at, v.as_str().unwrap_or_default()).map(|s| (at, s))).transpose(),
+    )?;
+    let port_of = |(at, v): (String, serde_json::Value)| -> Result<(String, u16), String> {
+        let p = v.as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| format!("{at} observability.metrics_port: not a port"))?;
+        Ok((at, p))
+    };
+    let metrics_port = layered(
+        cli.metrics_port.map(|p| ("flag:--metrics-port".to_owned(), p)),
+        || Ok(env_layer_named("observability.metrics_port", &["SKEG_METRICS_PORT"], parse_env)?.map(|(n, p)| (format!("env:{n}"), p))),
+        || auto_at("observability.metrics_port").map(port_of).transpose(),
+        || file_at("observability.metrics_port").map(port_of).transpose(),
+    )?;
+    resolve_listeners(defaults, ListenerLayers { protocol, address, metrics_port }).map_err(|e| format!("listeners: {e:?}"))
+}
+
+/// What this build cannot serve, refused before any bind by the server and by
+/// `config check` alike: a build never degrades in silence, to single-tenant
+/// or to a server without the alarms it was asked for.
+fn unsupported_by_this_build(cfg: &Config) -> Result<(), String> {
+    #[cfg(not(feature = "tenant-auth"))]
+    if cfg.tenant_auth.is_some() || cfg.tenant_strict || cfg.admin_tenant.is_some() {
+        return Err("this build has no tenant-auth support: --tenant-auth / --tenant-strict / \
+                    --admin-tenant are not available. Rebuild with the `tenant-auth` feature."
+            .to_owned());
+    }
+    #[cfg(not(feature = "metrics-http"))]
+    if let Some(port) = cfg.metrics_port {
+        return Err(format!(
+            "--metrics-port {port}: this build has no `metrics-http` feature; rebuild with it, \
+             or drop the flag and read STATS over RESP3"
+        ));
+    }
+    let _ = cfg;
+    Ok(())
+}
+
+/// Whether binding `cfg.addr` exposes an unauthenticated server: the same
+/// decision for the server, which then exits 1, and `config check`. No name
+/// is resolved: the address is numeric.
+fn exposure(cfg: &Config) -> Result<bool, String> {
+    // Only `--tenant-auth --tenant-strict` makes a bind authenticated:
+    // lenient mode maps an anonymous HELLO to tenant ZERO, which is the same
+    // unauthenticated engine the single profile serves.
+    if cfg.tenant_auth.is_none() || !cfg.tenant_strict {
+        return skeg_server::check_unauthenticated_bind(&cfg.addr, cfg.allow_unauthenticated_network);
+    }
+    Ok(false)
+}
+
+/// One applied setting: its effective value and every layer that has an
+/// opinion on it, highest first, each with its raw value. The first is where
+/// the value came from; none means the default.
+#[derive(Debug, Clone)]
+struct Origin {
+    key: &'static str,
+    value: serde_json::Value,
+    chain: Vec<(String, String)>,
+}
+
+impl Origin {
+    fn source(&self) -> &str {
+        self.chain.first().map_or("default", |(s, _)| s.as_str())
+    }
+}
+
+/// The layers' opinions on every applied setting, read as a diagnostic:
+/// nothing here can refuse what the resolution accepted.
+fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<String, serde_json::Value>, auto_label: Option<&str>) -> Vec<Origin> {
+    use serde_json::{Value, json};
+    let opt = |v: &Option<String>| v.clone().map_or(Value::Null, Value::from);
+    let channel = |c: Option<skeg_server::AdminChannel>| match c {
+        Some(skeg_server::AdminChannel::None) => json!("none"),
+        Some(skeg_server::AdminChannel::Loopback) => json!("loopback"),
+        None => Value::Null,
+    };
+    let yes = |b: bool| b.then(|| "true".to_owned());
+    // key, flag, the flag's raw value, legacy env names, boolean, effective
+    type Row<'a> = (&'static str, &'a str, Option<String>, &'a [&'a str], bool, Value);
+    let addr_legacy: &[&str] = match cfg.protocol {
+        Protocol::Resp3 => &["SKEG_ADDR", "SKEG_RESP3_ADDR"],
+        Protocol::Native => &["SKEG_ADDR"],
+    };
+    let rows: Vec<Row> = vec![
+        ("server.protocol", "--protocol", cli.protocol.map(|p| p.to_string()), &["SKEG_PROTOCOL"], false, json!(cfg.protocol.to_string())),
+        ("server.addr", "--addr", cli.addr.clone(), addr_legacy, false, json!(cfg.addr)),
+        ("server.data_dir", "--data-dir", cli.data_dir.clone(), &["SKEG_DATA_DIR"], false, json!(cfg.data_dir)),
+        ("server.mode", "--mode", cli.serve.map(|s| if s { "serve" } else { "rw" }.to_owned()), &["SKEG_MODE"], false, json!(if cfg.serve { "serve" } else { "rw" })),
+        ("server.workers", "--workers", cli.workers.map(|w| w.to_string()), &["SKEG_WORKERS"], false, json!(cfg.workers)),
+        ("auth.tenant_auth", "--tenant-auth", cli.tenant_auth.clone(), &["SKEG_TENANT_AUTH"], false, opt(&cfg.tenant_auth)),
+        ("auth.tenant_strict", "--tenant-strict", yes(cli.tenant_strict), &["SKEG_TENANT_STRICT"], true, json!(cfg.tenant_strict)),
+        ("auth.admin_tenant", "--admin-tenant", cli.admin_tenant.clone(), &["SKEG_ADMIN_TENANT"], false, opt(&cfg.admin_tenant)),
+        ("auth.admin_channel", "--admin-channel", cli.admin_channel.map(|c| channel(Some(c)).as_str().unwrap_or_default().to_owned()), &["SKEG_ADMIN_CHANNEL"], false, channel(cfg.admin_channel)),
+        ("storage.tier_mmap", "--tier-mmap", yes(cli.tier_mmap), &["SKEG_TIER_MMAP"], true, json!(cfg.tier_mmap)),
+        ("storage.graph_mmap", "--graph-mmap", yes(cli.graph_mmap), &["SKEG_GRAPH_MMAP"], true, json!(cfg.graph_mmap)),
+        ("search.speed", "--speed", yes(cli.speed), &["SKEG_SPEED"], true, json!(cfg.speed)),
+        ("observability.metrics_port", "--metrics-port", cli.metrics_port.map(|p| p.to_string()), &["SKEG_METRICS_PORT"], false, cfg.metrics_port.map_or(Value::Null, Value::from)),
+    ];
+    rows.into_iter()
+        .map(|(key, flag, flag_raw, legacy, boolean, value)| {
+            let mut chain = Vec::new();
+            if let Some(raw) = flag_raw {
+                chain.push((format!("flag:{flag}"), raw));
+            }
+            let canonical = format!("SKEG_{}", key.to_ascii_uppercase().replace('.', "__"));
+            for name in std::iter::once(canonical.as_str()).chain(legacy.iter().copied()) {
+                if let Some(raw) = std::env::var_os(name).filter(|v| !(boolean && v.is_empty())) {
+                    chain.push((format!("env:{name}"), raw.to_string_lossy().into_owned()));
+                }
+            }
+            // The auto file has no say on data_dir.
+            if key != "server.data_dir"
+                && let (Some(label), Some(v)) = (auto_label, auto.get(key))
+            {
+                chain.push((label.to_owned(), v.to_string()));
+            }
+            if let (Some(path), Some(v)) = (&file.path, file.settings.get(key)) {
+                chain.push((format!("file:{path}"), v.to_string()));
+            }
+            // The build's default is the last opinion under every other; a
+            // setting no layer names takes it as its value, with no chain.
+            let default = skeg_config::schema::SETTINGS.iter().find(|s| s.path == key).map_or("null", |s| s.default);
+            let value = if value.is_null() { serde_json::from_str(default).unwrap_or(Value::Null) } else { value };
+            if !chain.is_empty() {
+                chain.push(("default".to_owned(), default.to_owned()));
+            }
+            Origin { key, value, chain }
+        })
+        .map(|o| match (&cfg.listeners, o.key) {
+            (Some(l), "server.protocol") => listener_origin(o, &l.protocol, |p| format!("{p:?}").to_ascii_lowercase(), auto_label),
+            (Some(l), "server.addr") => listener_origin(o, &l.address, |a| a.to_string(), auto_label),
+            (Some(l), "observability.metrics_port") => listener_origin(o, &l.metrics_port, |p| p.map_or("null".to_owned(), |p| p.to_string()), auto_label),
+            _ => o,
+        })
+        .collect()
+}
+
+/// A listener setting's chain as its resolver gave it: the effective
+/// opinion, then every one it set aside, highest first, down to the build's
+/// default.
+fn listener_origin<T>(o: Origin, r: &skeg_config::layers::Resolved<T>, raw: impl Fn(&T) -> String, auto_label: Option<&str>) -> Origin {
+    use skeg_config::layers::{Layer, Sourced};
+    let label = |s: &Sourced<T>| match (s.origin.layer, s.origin.location.as_deref()) {
+        (Layer::BuiltIn, _) => "default".to_owned(),
+        (Layer::Automatic, _) => auto_label.unwrap_or("auto").to_owned(),
+        (_, Some(at)) => at.to_owned(),
+        (_, None) => format!("{:?}", s.origin.layer),
+    };
+    let mut chain = Vec::new();
+    if r.effective.origin.layer != Layer::BuiltIn {
+        chain.push((label(&r.effective), raw(&r.effective.value)));
+        let mut lower: Vec<_> = r.shadowed.iter().collect();
+        lower.reverse();
+        chain.extend(lower.into_iter().map(|s| (label(s), raw(&s.value))));
+    }
+    Origin { chain, ..o }
+}
+
+const CONFIG_HELP: &str = "\
+skeg config: the server's configuration, resolved as the server would resolve
+it, offline and read-only: no store opened, no socket, nothing written.
+
+USAGE:
+    skeg config check [--config P | --no-config] [server options] [--format text|json]
+    skeg config show  [--config P | --no-config] [server options] [--format text|json]
+                      [--sources] [key ...]
+
+check   0 valid, 2 invalid; prints the resolved data_dir, its source and the
+        auto file's revision.
+show    0, 2; every applied setting with its value, its source and the value
+        it shadows (--sources: every layer that has an opinion). Keys name
+        settings, e.g. server.workers.
+
+Server options are those of `skeg --help`; the environment is read as the
+server reads it. --strict, --require-portable and --format yaml|toml are not
+supported by this build.
+";
+
+/// `skeg config <check|show>`: exit code.
+fn config_main(args: &[String]) -> i32 {
+    let unsupported = |what: &str| {
+        eprintln!("skeg config: {what} is not supported by this build");
+        2
+    };
+    let sub = match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            print!("{CONFIG_HELP}");
+            return 0;
+        }
+        Some(s @ ("check" | "show")) => s,
+        Some(other) => {
+            eprintln!("skeg config: unknown subcommand {other}: check or show");
+            return 2;
+        }
+        None => {
+            eprintln!("skeg config: a subcommand is needed: check or show (see skeg config --help)");
+            return 2;
+        }
+    };
+    let (mut json, mut no_config, mut sources) = (false, false, false);
+    let (mut server, mut keys) = (Vec::new(), Vec::new());
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => {
+                print!("{CONFIG_HELP}");
+                return 0;
+            }
+            "--format" => {
+                match args.get(i + 1).map(String::as_str) {
+                    Some("text") => json = false,
+                    Some("json") => json = true,
+                    Some(f @ ("yaml" | "toml")) => return unsupported(&format!("--format {f}")),
+                    other => {
+                        eprintln!("skeg config: --format {}: text or json", other.unwrap_or(""));
+                        return 2;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            "--strict" | "--require-portable" => return unsupported(a),
+            "--no-config" => no_config = true,
+            "--sources" if sub == "show" => sources = true,
+            flag if VALUE_FLAGS.contains(&flag) => {
+                server.push(a.to_owned());
+                if let Some(v) = args.get(i + 1) {
+                    server.push(v.clone());
+                }
+                i += 2;
+                continue;
+            }
+            flag if flag.starts_with('-') => server.push(a.to_owned()),
+            key if sub == "show" => keys.push(key.to_owned()),
+            other => {
+                eprintln!("skeg config check: unexpected argument {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let cfg = match Config::resolve(server.into_iter(), no_config) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            if json {
+                println!("{}", serde_json::json!({ "valid": false, "error": msg }));
+            } else {
+                eprintln!("{msg}");
+            }
+            return 2;
+        }
+    };
+    let data_dir = cfg.origins.iter().find(|o| o.key == "server.data_dir").expect("data_dir is applied");
+    if sub == "check" {
+        // The server's own refusals before a bind: what this build cannot
+        // serve, then the exposure of a numeric address; no port is tried.
+        if let Err(msg) = unsupported_by_this_build(&cfg).and_then(|()| exposure(&cfg).map(drop)) {
+            if json {
+                println!("{}", serde_json::json!({ "valid": false, "error": msg }));
+            } else {
+                eprintln!("{msg}");
+            }
+            return 2;
+        }
+        if json {
+            println!("{}", serde_json::json!({ "valid": true, "data_dir": cfg.data_dir, "source": data_dir.source(), "auto_revision": cfg.auto_revision }));
+        } else {
+            println!("valid");
+            println!("data_dir {} ({})", cfg.data_dir, data_dir.source());
+            if let Some(r) = cfg.auto_revision {
+                println!("auto file revision {r}");
+            }
+        }
+        return 0;
+    }
+    if let Some(unknown) = keys.iter().find(|k| !cfg.origins.iter().any(|o| o.key == k.as_str())) {
+        eprintln!("skeg config show: {unknown} is not a setting this build applies");
+        return 2;
+    }
+    let shown: Vec<&Origin> = cfg.origins.iter().filter(|o| keys.is_empty() || keys.iter().any(|k| k == o.key)).collect();
+    if json {
+        let settings: serde_json::Map<String, serde_json::Value> = shown
+            .iter()
+            .map(|o| {
+                let shadows: Vec<_> = o.chain.iter().skip(1).map(|(s, r)| serde_json::json!({ "source": s, "raw": r })).collect();
+                (o.key.to_owned(), serde_json::json!({ "value": o.value, "source": o.source(), "shadows": shadows }))
+            })
+            .collect();
+        println!("{}", serde_json::json!({ "data_dir": cfg.data_dir, "auto_revision": cfg.auto_revision, "settings": settings }));
+    } else {
+        for o in shown {
+            println!("{} = {} ({})", o.key, o.value, o.source());
+            let lower = o.chain.iter().skip(1);
+            for (s, r) in lower.take(if sources { usize::MAX } else { 1 }) {
+                println!("    shadows {r} ({s})");
+            }
+        }
+    }
+    0
+}
+
+/// The auto file, in the resolved data directory.
+const AUTO_FILE: &str = "skeg.auto.json";
+/// Settings an auto file may hold in this build: static, not security, and
+/// applied here. `SET ... AT RESTART` is what writes them.
+const AUTO_APPLIED: &[&str] = &[
+    "server.protocol",
+    "server.mode",
+    "server.workers",
+    "storage.tier_mmap",
+    "storage.graph_mmap",
+    "search.speed",
+    "observability.metrics_port",
+];
+/// Never from the auto file: who listens, where the store is, who is admin.
+const SECURITY: &[&str] = &[
+    "server.addr",
+    "server.data_dir",
+    "auth.tenant_auth",
+    "auth.tenant_strict",
+    "auth.admin_tenant",
+    "auth.admin_channel",
+];
+
+/// `<data_dir>/skeg.auto.json`'s settings and revision: none when the
+/// directory or the file is absent (a leftover `.tmp` is never read). The
+/// file must be opened beneath the directory without a link, be the process
+/// user's own with mode exactly 0600, be JSON within the loader's limits with
+/// no key twice and exactly the auto file's fields, and hold only settings in
+/// [`AUTO_APPLIED`]; anything else refuses the start, naming the file. Any
+/// JSON of that shape is read: canonical bytes are the writer's to produce.
+fn auto_layer(data_dir: &std::path::Path) -> Result<(serde_json::Map<String, serde_json::Value>, Option<u64>), String> {
+    let path = data_dir.join(AUTO_FILE);
+    let at = |why: String| format!("auto file {}: {why}", path.display());
+    let file = match skeg_platform::Dir::open(data_dir).and_then(|d| d.open_beneath(std::path::Path::new(AUTO_FILE))) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((serde_json::Map::new(), None)),
+        Err(e) => return Err(at(format!("cannot open it without following a link: {e}"))),
+    };
+    let bytes = skeg_config::files::read_checked(file, skeg_config::files::auto_file_policy).map_err(at)?;
+    let doc = skeg_config::json::decode(&bytes).map_err(|e| at(format!("not JSON within the loader's limits: {e}")))?;
+    let root = doc.as_object().ok_or_else(|| at("not a JSON object".into()))?;
+    const FIELDS: [&str; 6] = ["_note", "format", "meta", "revision", "settings", "version"];
+    if let Some(extra) = root.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(at(format!("unknown field {extra}")));
+    }
+    if root.get("format").and_then(serde_json::Value::as_str) != Some("skeg-auto") {
+        return Err(at("format: expected \"skeg-auto\"".into()));
+    }
+    if root.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err(at("version: expected 1".into()));
+    }
+    let revision = root.get("revision").and_then(serde_json::Value::as_u64).ok_or_else(|| at("revision: expected an unsigned integer".into()))?;
+    if !root.get("meta").is_some_and(serde_json::Value::is_object) || !root.get("_note").is_some_and(serde_json::Value::is_string) {
+        return Err(at("meta and _note are required".into()));
+    }
+    let settings = root.get("settings").and_then(serde_json::Value::as_object).ok_or_else(|| at("settings: expected an object".into()))?;
+    let mut nested = serde_json::json!({ "version": 1 });
+    for (key, value) in settings {
+        if SECURITY.contains(&key.as_str()) {
+            return Err(at(format!("{key} is a security setting, never taken from the auto file")));
+        }
+        if !AUTO_APPLIED.contains(&key.as_str()) {
+            return Err(at(format!("{key} is not a setting the auto file may hold in this build")));
+        }
+        let mut node = &mut nested;
+        let parts: Vec<&str> = key.split('.').collect();
+        for p in &parts[..parts.len() - 1] {
+            node = node.as_object_mut().expect("built as objects").entry(*p).or_insert_with(|| serde_json::json!({}));
+        }
+        node.as_object_mut().expect("built as objects").insert(parts[parts.len() - 1].to_owned(), value.clone());
+    }
+    skeg_config::schema::validate_process(&nested).map_err(at)?;
+    Ok((settings.clone(), Some(revision)))
 }
 
 /// The value of the option at `i`: the next argument, which must exist and
