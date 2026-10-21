@@ -51,8 +51,8 @@ pub use rotation::{bucketize_x8_neon, flip_signs_neon, fwht_f32_neon};
 
 pub mod distance;
 pub use distance::{
-    cosine_f32, cosine_f32_scalar, dot_f32, dot_f32_scalar, dot_int8, dot_int8_scalar,
-    hamming_binary, hamming_binary_scalar,
+    cosine_f32, cosine_f32_normed, cosine_f32_normed_scalar, cosine_f32_scalar, dot_f32, dot_f32_scalar, dot_int8,
+    dot_int8_scalar, hamming_binary, hamming_binary_scalar, norm_f32, norm_f32_scalar,
 };
 #[cfg(target_arch = "x86_64")]
 pub use distance::{cosine_f32_avx2, dot_f32_avx2, dot_int8_avx2, hamming_binary_avx2};

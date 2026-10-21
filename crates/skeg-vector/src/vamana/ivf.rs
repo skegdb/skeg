@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use crate::ivf_router::IvfRouter;
 
 use super::format::{ATTR_FILE, BASE_ID_FILE, IVF_FILE};
-use super::{DiskVamanaIndex, FinishOutcome, FinishResult, IvfBuilt, IvfJob, Segment};
+use smallvec::SmallVec;
+
+use super::{DiskVamanaIndex, FinishOutcome, FinishResult, IvfBuilt, IvfJob, Segment, VecId};
 
 /// What an open did with the persisted router, and why it refused one.
 ///
@@ -192,6 +194,52 @@ pub(super) fn base_file_id(f: &std::fs::File) -> io::Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
+/// The seeds of `cache`, rows of the base whose ids are `ids` at `epoch`, as
+/// ids: each filled slot's index, sketch and the ids of its rows. A cache of
+/// another epoch has none.
+pub(super) fn entry_seed_ids(
+    cache: &super::EntrySlotCache,
+    ids: &[u64],
+    epoch: u64,
+) -> Vec<(usize, u16, SmallVec<[u64; 8]>)> {
+    if cache.epoch != epoch {
+        return Vec::new();
+    }
+    cache
+        .slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| {
+            let (sketch, rows) = slot.as_ref()?;
+            Some((i, *sketch, rows.iter().filter_map(|&r| ids.get(r as usize).copied()).collect()))
+        })
+        .collect()
+}
+
+/// `cache` made the cache of `new` at `epoch`, holding `seeds` (from
+/// `entry_seed_ids`): each id looked up in `new`, an id it no longer holds or
+/// a `deleted` one dropped, a slot left with none empty.
+pub(super) fn place_entry_seeds(
+    cache: &mut super::EntrySlotCache,
+    seeds: Vec<(usize, u16, SmallVec<[u64; 8]>)>,
+    new: &Segment,
+    deleted: impl Fn(u64) -> bool,
+    epoch: u64,
+) {
+    cache.slots.iter_mut().for_each(|s| *s = None);
+    for (i, sketch, ids) in seeds {
+        let rows: SmallVec<[VecId; 8]> = ids
+            .into_iter()
+            .filter(|&id| !deleted(id))
+            .filter_map(|id| new.id_to_main_row.get(&id).copied())
+            .collect();
+        if !rows.is_empty() {
+            cache.slots[i] = Some((sketch, rows));
+        }
+    }
+    cache.epoch = epoch;
+}
+
 impl DiskVamanaIndex {
     /// True if this index is large enough to benefit from a routed filtered
     /// search (below it, an exact scan of the match set is already cheap). Used
@@ -346,9 +394,20 @@ impl DiskVamanaIndex {
     /// of having to remember it. `a_base_swap_always_invalidates_what_indexes_it`
     /// is the sentinel that says so.
     pub(super) fn adopt_base(&mut self, base: Segment) {
+        // The entry cache carries over, its rows the old base's: each seed's
+        // id looked up in the new base, an id it no longer holds or a deleted
+        // one dropped, a slot left with none emptied; then it is the new
+        // epoch's. A seed changes where the walk starts and so, with the beam
+        // bounded, what it returns: a carried seed is a live row of the new
+        // base, never a stale one.
+        let epoch = self.base_epoch + 1;
+        if let Some(cache) = &self.entry_cache {
+            let mut cache = cache.lock().expect("entry cache poisoned");
+            let seeds = entry_seed_ids(&cache, &self.base.ids, self.base_epoch);
+            place_entry_seeds(&mut cache, seeds, &base, |id| self.tombstones.contains_key(&id), epoch);
+        }
+        self.base_epoch = epoch;
         self.base = base;
-        // Its rows are the old base's: a new base starts with a new cache.
-        self.entry_cache = super::new_entry_cache();
         self.ivf = None;
         self.attr = None;
         // Invalidating what describes the old base is half of it: a rebuild

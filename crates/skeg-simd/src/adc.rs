@@ -820,7 +820,7 @@ pub unsafe fn tq2_adc_i8_avx512(
 ///
 /// # Panics
 ///
-/// Panics if `code.len() != dim / 4` or `q_i8.len() != dim`.
+/// Panics if `dim % 4 != 0`, `code.len() != dim / 4` or `q_i8.len() != dim`.
 #[must_use]
 pub fn tq2_adc_qi8(code: &[u8], centroids_i8: &[i8; 16], q_i8: &[i8], dim: usize) -> i32 {
     adc_qi8::<2>(code, centroids_i8, q_i8, dim)
@@ -831,7 +831,7 @@ pub fn tq2_adc_qi8(code: &[u8], centroids_i8: &[i8; 16], q_i8: &[i8], dim: usize
 ///
 /// # Panics
 ///
-/// Panics if `code.len() != dim / 2` or `q_i8.len() != dim`.
+/// Panics if `dim` is odd, `code.len() != dim / 2` or `q_i8.len() != dim`.
 #[must_use]
 pub fn tq4_adc_qi8(code: &[u8], centroids_i8: &[i8; 16], q_i8: &[i8], dim: usize) -> i32 {
     adc_qi8::<4>(code, centroids_i8, q_i8, dim)
@@ -843,6 +843,7 @@ fn adc_qi8<const BITS: usize>(
     q_i8: &[i8],
     dim: usize,
 ) -> i32 {
+    assert!(dim * BITS % 8 == 0, "layout: dim {dim} does not pack into {BITS}-bit codes");
     assert_eq!(code.len(), dim * BITS / 8, "code length");
     assert_eq!(q_i8.len(), dim, "query length");
     #[cfg(target_arch = "aarch64")]
@@ -899,10 +900,11 @@ unsafe fn adc_qi8_sdot<const BITS: usize>(
     assert_eq!(code.len(), dim * BITS / 8, "code length");
     assert_eq!(q_i8.len(), dim, "query length");
     let block = dim - (dim % 64);
-    // SAFETY: every load covers lanes inside the asserted lengths; `vqtbl1q_s8`
-    // is total (2-bit indices cannot exceed 3); the asm is a register-only
-    // `sdot`, no memory, no stack.
-    let mut sum = unsafe {
+    // SAFETY: every load covers lanes inside the asserted lengths (a 16-wide
+    // block starts at a multiple of 16 and ends at or before `dim`);
+    // `vqtbl1q_s8` is total (2-bit indices cannot exceed 3); the asm is a
+    // register-only `sdot`, no memory, no stack.
+    let (mut sum, rest) = unsafe {
         let lut = vld1q_s8(centroids_i8.as_ptr());
         let mut acc = [vdupq_n_s32(0); 4];
         let mut base = 0;
@@ -924,12 +926,29 @@ unsafe fn adc_qi8_sdot<const BITS: usize>(
             }
             base += 64;
         }
-        vaddvq_s32(vaddq_s32(
+        // The tail in 16-coordinate blocks, one `sdot` each; under 16, scalar.
+        while base + 16 <= dim {
+            let idx = unpack_indices_neon::<BITS>(code, base);
+            let picked: int8x16_t = vqtbl1q_s8(lut, idx);
+            let q: int8x16_t = vld1q_s8(q_i8.as_ptr().add(base));
+            let mut a: int32x4_t = acc[0];
+            asm!(
+                "sdot {a:v}.4s, {p:v}.16b, {q:v}.16b",
+                a = inout(vreg) a,
+                p = in(vreg) picked,
+                q = in(vreg) q,
+                options(pure, nomem, nostack)
+            );
+            acc[0] = a;
+            base += 16;
+        }
+        let sum = vaddvq_s32(vaddq_s32(
             vaddq_s32(acc[0], acc[1]),
             vaddq_s32(acc[2], acc[3]),
-        ))
+        ));
+        (sum, base)
     };
-    for i in block..dim {
+    for i in rest..dim {
         sum += i32::from(q_i8[i]) * i32::from(centroids_i8[code_index::<BITS>(code, i)]);
     }
     sum
@@ -958,9 +977,10 @@ pub fn tq1_masked_sum_scalar(code: &[u8], q_rot: &[f32], dim: usize) -> f32 {
 ///
 /// # Panics
 ///
-/// Panics if `code.len() != dim / 8` or `q_i8.len() != dim`.
+/// Panics if `dim % 8 != 0`, `code.len() != dim / 8` or `q_i8.len() != dim`.
 #[must_use]
 pub fn tq1_masked_dot_qi8(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
+    assert!(dim % 8 == 0, "layout: dim {dim} does not pack into 1-bit codes");
     assert_eq!(code.len(), dim / 8, "code length");
     assert_eq!(q_i8.len(), dim, "query length");
     #[cfg(target_arch = "aarch64")]
@@ -1006,9 +1026,9 @@ unsafe fn tq1_masked_dot_qi8_sdot(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
     assert_eq!(q_i8.len(), dim, "query length");
     let block = dim - (dim % 64);
     // SAFETY: the byte-pair table indexes select code bytes 2b and 2b+1 which
-    // exist for every 16-dim group inside `block <= dim`; q loads cover
+    // exist for every 16-dim group ending at or before `dim`; q loads cover
     // `[at, at+16) <= dim`. Reads only; the asm is a register-only sdot.
-    let mut sum = unsafe {
+    let (mut sum, rest) = unsafe {
         // For 16 dims we need code bytes [2g, 2g+1] broadcast 8 lanes each.
         // Load 8 code bytes (64 dims) once, then TBL-broadcast per group.
         let sel: int8x16_t =
@@ -1042,12 +1062,37 @@ unsafe fn tq1_masked_dot_qi8_sdot(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
             }
             base += 64;
         }
-        vaddvq_s32(vaddq_s32(
+        // The tail in 16-coordinate blocks (code bytes `base/8` and the next),
+        // one `sdot` each; under 16, scalar.
+        while base + 16 <= dim {
+            let b0 = i8::from_ne_bytes([code[base / 8]]);
+            let b1 = i8::from_ne_bytes([code[base / 8 + 1]]);
+            let idx: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+            let pair: int8x16_t = {
+                let two = [b0, b1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                let v = vld1q_s8(two.as_ptr());
+                vreinterpretq_s8_u8(vqtbl1q_u8(vreinterpretq_u8_s8(v), vld1q_u8(idx.as_ptr())))
+            };
+            let bits01 = vandq_s8(vreinterpretq_s8_u8(vtstq_s8(pair, sel)), one);
+            let q: int8x16_t = vld1q_s8(q_i8.as_ptr().add(base));
+            let mut a: int32x4_t = acc[0];
+            asm!(
+                "sdot {a:v}.4s, {m:v}.16b, {q:v}.16b",
+                a = inout(vreg) a,
+                m = in(vreg) bits01,
+                q = in(vreg) q,
+                options(pure, nomem, nostack)
+            );
+            acc[0] = a;
+            base += 16;
+        }
+        let sum = vaddvq_s32(vaddq_s32(
             vaddq_s32(acc[0], acc[1]),
             vaddq_s32(acc[2], acc[3]),
-        ))
+        ));
+        (sum, base)
     };
-    for i in block..dim {
+    for i in rest..dim {
         if (code[i / 8] >> (i % 8)) & 1 == 1 {
             sum += i32::from(q_i8[i]);
         }
@@ -1278,6 +1323,107 @@ pub fn quantise_centroids_i8<const N: usize>(centroids: &[f32; N]) -> ([i8; N], 
 #[cfg(test)]
 mod qi8_tests {
     use super::*;
+
+    /// Pseudo-random bytes, deterministic.
+    fn bytes(seed: u64) -> impl FnMut() -> u8 {
+        let mut state = seed;
+        move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        }
+    }
+
+    /// The dims the plan names (1, 63, 100, 104, 1020) and the tails past a
+    /// 64-wide block (16, 32, 48 and under 16), each where the code's packing
+    /// can hold it: the SDOT kernels against their scalar references, bit for
+    /// bit. A dim the packing cannot hold is refused, not scored.
+    #[test]
+    fn sdot_tails_match_scalar_bit_for_bit() {
+        let named = [1usize, 63, 100, 104, 1020];
+        let tails = [64 + 16, 64 + 32, 64 + 48, 64 + 48 + 8, 128 + 56];
+        let centroids: [i8; 16] = std::array::from_fn(|i| (i as i8 - 8) * 15);
+        let mut next = bytes(0x13198a2e03707344);
+        for dim in named.iter().chain(&tails).copied().chain([2, 4, 8, 60, 62, 1016]) {
+            let q: Vec<i8> = (0..dim).map(|_| next() as i8).collect();
+            if dim % 4 == 0 {
+                let code: Vec<u8> = (0..dim / 4).map(|_| next()).collect();
+                assert_eq!(tq2_adc_qi8(&code, &centroids, &q, dim), tq2_adc_qi8_scalar(&code, &centroids, &q, dim), "tq2 dim {dim}");
+            }
+            if dim % 2 == 0 {
+                let code: Vec<u8> = (0..dim / 2).map(|_| next()).collect();
+                assert_eq!(tq4_adc_qi8(&code, &centroids, &q, dim), adc_qi8_scalar::<4>(&code, &centroids, &q, dim), "tq4 dim {dim}");
+            }
+            if dim % 8 == 0 {
+                let code: Vec<u8> = (0..dim / 8).map(|_| next()).collect();
+                assert_eq!(tq1_masked_dot_qi8(&code, &q, dim), tq1_masked_dot_qi8_scalar(&code, &q, dim), "tq1 dim {dim}");
+            }
+        }
+    }
+
+    /// A dim a codec cannot pack is refused as a layout, before any length:
+    /// the code is given the length the dim rounds down to, which passes a
+    /// length check alone. A wrong length on a dim that packs is the length's.
+    #[test]
+    fn sdot_kernels_refuse_a_dim_their_codec_cannot_pack() {
+        let centroids = [0i8; 16];
+        let panic_of = |f: &dyn Fn() -> i32| -> String {
+            let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("scored");
+            p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned())).unwrap_or_default()
+        };
+        for dim in [1usize, 63, 100, 104, 1020, 2, 4, 62] {
+            let q = vec![1i8; dim];
+            let kernels: [(usize, &dyn Fn(&[u8]) -> i32); 3] = [
+                (1, &|c| tq1_masked_dot_qi8(c, &q, dim)),
+                (2, &|c| tq2_adc_qi8(c, &centroids, &q, dim)),
+                (4, &|c| tq4_adc_qi8(c, &centroids, &q, dim)),
+            ];
+            for (bits, kernel) in kernels {
+                let code = vec![0u8; dim * bits / 8];
+                if dim * bits % 8 != 0 {
+                    let msg = panic_of(&|| kernel(&code));
+                    assert!(msg.starts_with("layout"), "tq{bits} dim {dim}: {msg:?}");
+                } else {
+                    let short = &code[..code.len() - 1];
+                    let msg = panic_of(&|| kernel(short));
+                    assert!(msg.contains("code length"), "tq{bits} dim {dim}: {msg:?}");
+                }
+            }
+        }
+    }
+
+    /// Nanoseconds per call of the SDOT kernels on dims with a tail, for the
+    /// A/B of the tail's blocking. Ignored without `SKEG_B4_RESULT`.
+    #[test]
+    #[ignore = "measurement: needs SKEG_B4_RESULT"]
+    fn sdot_tail_cost() {
+        let out = std::env::var("SKEG_B4_RESULT").expect("SKEG_B4_RESULT");
+        let centroids: [i8; 16] = std::array::from_fn(|i| (i as i8 - 8) * 15);
+        let mut next = bytes(0xa4093822299f31d0);
+        let mut rows = Vec::new();
+        for dim in [100usize, 104, 1020, 112, 1016] {
+            let q: Vec<i8> = (0..dim).map(|_| next() as i8).collect();
+            let tq2: Vec<u8> = (0..dim / 4).map(|_| next()).collect();
+            let tq4: Vec<u8> = (0..dim / 2).map(|_| next()).collect();
+            let tq1: Vec<u8> = (0..dim / 8).map(|_| next()).collect();
+            let time = |f: &dyn Fn() -> i32| {
+                let reps = 200_000u32;
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    let t = std::time::Instant::now();
+                    for _ in 0..reps {
+                        std::hint::black_box(f());
+                    }
+                    best = best.min(t.elapsed().as_nanos() as f64 / f64::from(reps));
+                }
+                best
+            };
+            let a = time(&|| tq2_adc_qi8(std::hint::black_box(&tq2), &centroids, &q, dim));
+            let b = time(&|| tq4_adc_qi8(std::hint::black_box(&tq4), &centroids, &q, dim));
+            let c = if dim % 8 == 0 { time(&|| tq1_masked_dot_qi8(std::hint::black_box(&tq1), &q, dim)) } else { f64::NAN };
+            rows.push(format!("{{\"dim\": {dim}, \"tq2_ns\": {a:.2}, \"tq4_ns\": {b:.2}, \"tq1_ns\": {}}}", if c.is_nan() { "null".to_owned() } else { format!("{c:.2}") }));
+        }
+        std::fs::write(out, format!("[{}]\n", rows.join(",\n"))).unwrap();
+    }
 
     #[test]
     fn tq2_qi8_sdot_matches_scalar_on_random_and_ragged_dims() {

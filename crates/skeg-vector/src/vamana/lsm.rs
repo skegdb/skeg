@@ -475,9 +475,20 @@ impl DiskVamanaIndex {
         // reopen, or their protection would end with this object.
         let retiring = std::mem::take(&mut self.retiring);
         let base_uncertified = self.base_uncertified;
+        // The entry cache too, carried as `adopt_base` carries it: the reopen
+        // would start it empty.
+        // Only the seeds' ids are kept across it, not the old base's.
+        let carried = self.entry_cache.take().map(|c| c.into_inner().expect("entry cache poisoned"));
+        let old_epoch = self.base_epoch;
+        let seeds = carried.as_ref().map(|c| super::ivf::entry_seed_ids(c, &self.base.ids, old_epoch));
         *self = DiskVamanaIndex::open_with_tier(&dir, tier)?;
         self.retiring = retiring;
         self.base_uncertified = base_uncertified;
+        self.base_epoch = old_epoch + 1;
+        if let (Some(mut cache), Some(seeds), Some(slot)) = (carried, seeds, &self.entry_cache) {
+            super::ivf::place_entry_seeds(&mut cache, seeds, &self.base, |id| self.tombstones.contains_key(&id), old_epoch + 1);
+            *slot.lock().expect("entry cache poisoned") = cache;
+        }
         // The reopen served every marked run again, pending ones included.
         // They are folded into the base just adopted and stay on disk only
         // for a crash that falls back to the old base. Served as well, they

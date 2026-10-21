@@ -610,6 +610,230 @@ pub unsafe fn dot_int8_avx512(a: &[i8], b: &[i8]) -> i32 {
     sum
 }
 
+/// `sqrt` of the sum of squares of `a`, accumulated exactly as [`cosine_f32`]
+/// accumulates its first operand's: with [`cosine_f32_normed`] it gives the
+/// same bits as `cosine_f32(a, b)` without summing `a`'s squares again for
+/// every `b` - a query reranked against many rows.
+#[must_use]
+pub fn norm_f32(a: &[f32]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        norm_f32_neon(a)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: both target features were checked immediately above.
+            return unsafe { norm_f32_avx2(a) };
+        }
+        norm_f32_scalar(a)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        norm_f32_scalar(a)
+    }
+}
+
+/// [`cosine_f32`]`(a, b)`, `a`'s norm given as [`norm_f32`]`(a)`: the same
+/// bits.
+///
+/// # Panics
+///
+/// Panics if `a.len() != b.len()`.
+#[must_use]
+pub fn cosine_f32_normed(a: &[f32], a_norm: f32, b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "dimension mismatch");
+    #[cfg(target_arch = "aarch64")]
+    {
+        cosine_f32_normed_neon(a, a_norm, b)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: both target features were checked immediately above.
+            return unsafe { cosine_f32_normed_avx2(a, a_norm, b) };
+        }
+        cosine_f32_normed_scalar(a, a_norm, b)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        cosine_f32_normed_scalar(a, a_norm, b)
+    }
+}
+
+/// Scalar reference of [`norm_f32`], [`cosine_f32_scalar`]'s order.
+#[must_use]
+pub fn norm_f32_scalar(a: &[f32]) -> f32 {
+    let mut na = 0.0f32;
+    for x in a {
+        na += x * x;
+    }
+    na.sqrt()
+}
+
+/// Scalar reference of [`cosine_f32_normed`], [`cosine_f32_scalar`]'s order.
+#[must_use]
+pub fn cosine_f32_normed_scalar(a: &[f32], a_norm: f32, b: &[f32]) -> f32 {
+    let mut dot = 0.0f32;
+    let mut nb = 0.0f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        nb += y * y;
+    }
+    let denom = a_norm * nb.sqrt();
+    if denom == 0.0 { 0.0 } else { dot / denom }
+}
+
+/// [`norm_f32`], NEON: [`cosine_f32_neon`]'s blocks, accumulators and tail.
+#[cfg(target_arch = "aarch64")]
+#[must_use]
+pub fn norm_f32_neon(a: &[f32]) -> f32 {
+    use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
+    let n = a.len();
+    let block = n - (n % 16);
+    let mut i = 0;
+    // SAFETY: each load reads 4 f32 at `i + k*4 < block <= n`. Reads only.
+    let mut sna = unsafe {
+        let mut na = [vdupq_n_f32(0.0); 4];
+        while i < block {
+            for (k, na_k) in na.iter_mut().enumerate() {
+                let va = vld1q_f32(a.as_ptr().add(i + k * 4));
+                *na_k = vfmaq_f32(*na_k, va, va);
+            }
+            i += 16;
+        }
+        vaddvq_f32(vaddq_f32(vaddq_f32(na[0], na[1]), vaddq_f32(na[2], na[3])))
+    };
+    for x in &a[i..] {
+        sna += x * x;
+    }
+    sna.sqrt()
+}
+
+/// [`cosine_f32_normed`], NEON: [`cosine_f32_neon`] without the first
+/// operand's squares.
+#[cfg(target_arch = "aarch64")]
+#[must_use]
+pub fn cosine_f32_normed_neon(a: &[f32], a_norm: f32, b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "dimension mismatch");
+    use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
+    let n = a.len();
+    let block = n - (n % 16);
+    let mut i = 0;
+    // SAFETY: each load reads 4 f32 at `i + k*4 < block <= n` from slices of
+    // equal length. Reads only.
+    let (mut sdot, mut snb) = unsafe {
+        let mut dot = [vdupq_n_f32(0.0); 4];
+        let mut nb = [vdupq_n_f32(0.0); 4];
+        while i < block {
+            for k in 0..4 {
+                let va = vld1q_f32(a.as_ptr().add(i + k * 4));
+                let vb = vld1q_f32(b.as_ptr().add(i + k * 4));
+                dot[k] = vfmaq_f32(dot[k], va, vb);
+                nb[k] = vfmaq_f32(nb[k], vb, vb);
+            }
+            i += 16;
+        }
+        let dot = vaddq_f32(vaddq_f32(dot[0], dot[1]), vaddq_f32(dot[2], dot[3]));
+        let nb = vaddq_f32(vaddq_f32(nb[0], nb[1]), vaddq_f32(nb[2], nb[3]));
+        (vaddvq_f32(dot), vaddvq_f32(nb))
+    };
+    for i in i..n {
+        sdot += a[i] * b[i];
+        snb += b[i] * b[i];
+    }
+    let denom = a_norm * snb.sqrt();
+    if denom == 0.0 { 0.0 } else { sdot / denom }
+}
+
+/// [`norm_f32`], AVX2 plus FMA: [`cosine_f32_avx2`]'s blocks and reduction.
+///
+/// # Safety
+///
+/// The current CPU must support AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,sse3")]
+#[must_use]
+pub unsafe fn norm_f32_avx2(a: &[f32]) -> f32 {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps, _mm256_add_ps,
+        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_setzero_ps,
+    };
+    let n = a.len();
+    let block = n - (n % 32);
+    let mut i = 0;
+    // SAFETY: the caller selected AVX2 and FMA; each load reads 8 f32 at
+    // `i + k*8 < block <= n`. Reads only.
+    let mut sna = unsafe {
+        let mut na = [_mm256_setzero_ps(); 4];
+        while i < block {
+            for (k, na_k) in na.iter_mut().enumerate() {
+                let va = _mm256_loadu_ps(a.as_ptr().add(i + k * 8));
+                *na_k = _mm256_fmadd_ps(va, va, *na_k);
+            }
+            i += 32;
+        }
+        let sum = _mm256_add_ps(_mm256_add_ps(na[0], na[1]), _mm256_add_ps(na[2], na[3]));
+        let sum = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+        let sum = _mm_add_ps(sum, _mm_movehdup_ps(sum));
+        _mm_cvtss_f32(_mm_add_ss(sum, _mm_movehl_ps(sum, sum)))
+    };
+    for x in &a[i..] {
+        sna += x * x;
+    }
+    sna.sqrt()
+}
+
+/// [`cosine_f32_normed`], AVX2 plus FMA: [`cosine_f32_avx2`] without the
+/// first operand's squares.
+///
+/// # Safety
+///
+/// The current CPU must support AVX2 and FMA, and both slices must have the
+/// same length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,sse3")]
+#[must_use]
+pub unsafe fn cosine_f32_normed_avx2(a: &[f32], a_norm: f32, b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "dimension mismatch");
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps, _mm256_add_ps,
+        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_setzero_ps,
+    };
+    let n = a.len();
+    let block = n - (n % 32);
+    let mut i = 0;
+    // SAFETY: as `cosine_f32_avx2`.
+    let (mut sdot, mut snb) = unsafe {
+        let mut dot = [_mm256_setzero_ps(); 4];
+        let mut nb = [_mm256_setzero_ps(); 4];
+        while i < block {
+            for k in 0..4 {
+                let va = _mm256_loadu_ps(a.as_ptr().add(i + k * 8));
+                let vb = _mm256_loadu_ps(b.as_ptr().add(i + k * 8));
+                dot[k] = _mm256_fmadd_ps(va, vb, dot[k]);
+                nb[k] = _mm256_fmadd_ps(vb, vb, nb[k]);
+            }
+            i += 32;
+        }
+        let reduce = |acc: [std::arch::x86_64::__m256; 4]| {
+            let sum = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+            let sum = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+            let sum = _mm_add_ps(sum, _mm_movehdup_ps(sum));
+            _mm_cvtss_f32(_mm_add_ss(sum, _mm_movehl_ps(sum, sum)))
+        };
+        (reduce(dot), reduce(nb))
+    };
+    for i in i..n {
+        sdot += a[i] * b[i];
+        snb += b[i] * b[i];
+    }
+    let denom = a_norm * snb.sqrt();
+    if denom == 0.0 { 0.0 } else { sdot / denom }
+}
+
 /// Cosine similarity of two f32 slices. Result in `[-1.0, 1.0]`.
 ///
 /// # Panics
@@ -1184,5 +1408,73 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod normed_tests {
+    use super::*;
+
+    fn rows(seed: u64, n: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// The query's norm taken once gives the same bits as the cosine that
+    /// sums it per row: on every kernel this target has, on dims with and
+    /// without a tail, a zero query and a zero row.
+    #[test]
+    fn a_normed_cosine_is_the_cosine_bit_for_bit() {
+        for dim in [1usize, 3, 15, 16, 17, 31, 32, 33, 63, 100, 104, 384, 768, 1020, 1536] {
+            let q = rows(dim as u64, dim);
+            for r in 0..8u64 {
+                let b = rows(1000 + r * 7 + dim as u64, dim);
+                assert_eq!(cosine_f32_normed(&q, norm_f32(&q), &b).to_bits(), cosine_f32(&q, &b).to_bits(), "dim {dim}");
+                assert_eq!(
+                    cosine_f32_normed_scalar(&q, norm_f32_scalar(&q), &b).to_bits(),
+                    cosine_f32_scalar(&q, &b).to_bits(),
+                    "scalar dim {dim}"
+                );
+            }
+            let zero = vec![0.0f32; dim];
+            assert_eq!(cosine_f32_normed(&zero, norm_f32(&zero), &q).to_bits(), cosine_f32(&zero, &q).to_bits());
+            assert_eq!(cosine_f32_normed(&q, norm_f32(&q), &zero).to_bits(), cosine_f32(&q, &zero).to_bits());
+        }
+    }
+
+    /// Nanoseconds per rerank of 80 rows, the cosine against the normed one,
+    /// for the A/B. Ignored without `SKEG_B5_RESULT`.
+    #[test]
+    #[ignore = "measurement: needs SKEG_B5_RESULT"]
+    fn rerank_cost() {
+        let out = std::env::var("SKEG_B5_RESULT").expect("SKEG_B5_RESULT");
+        let mut lines = Vec::new();
+        for dim in [384usize, 768, 1024, 1536] {
+            let q = rows(7, dim);
+            let rs: Vec<Vec<f32>> = (0..80u64).map(|r| rows(100 + r, dim)).collect();
+            let time = |f: &dyn Fn() -> f32| {
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    let t = std::time::Instant::now();
+                    for _ in 0..2_000 {
+                        std::hint::black_box(f());
+                    }
+                    best = best.min(t.elapsed().as_nanos() as f64 / 2_000.0);
+                }
+                best
+            };
+            let old = time(&|| rs.iter().map(|b| cosine_f32(std::hint::black_box(&q), b)).sum());
+            let new = time(&|| {
+                let qn = norm_f32(std::hint::black_box(&q));
+                rs.iter().map(|b| cosine_f32_normed(&q, qn, b)).sum()
+            });
+            lines.push(format!("{{\"dim\": {dim}, \"cosine_ns\": {old:.1}, \"normed_ns\": {new:.1}, \"ratio\": {:.3}}}", new / old));
+        }
+        std::fs::write(out, format!("[{}]\n", lines.join(",\n"))).unwrap();
     }
 }

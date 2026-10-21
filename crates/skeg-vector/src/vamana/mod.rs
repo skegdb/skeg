@@ -1094,6 +1094,9 @@ enum BaseId {
 /// Direct-mapped sketch -> seed-rows cache, 4096 slots, overwrite eviction.
 struct EntrySlotCache {
     slots: Vec<Option<(u16, SmallVec<[VecId; 8]>)>>,
+    /// The base epoch the rows are rows of: read under any other, the cache
+    /// is empty.
+    epoch: u64,
 }
 
 impl EntrySlotCache {
@@ -1105,6 +1108,7 @@ impl EntrySlotCache {
     fn new() -> EntrySlotCache {
         EntrySlotCache {
             slots: vec![None; Self::SLOTS],
+            epoch: 0,
         }
     }
 
@@ -1117,14 +1121,21 @@ impl EntrySlotCache {
         (self.slots.len() * std::mem::size_of::<Option<(u16, SmallVec<[VecId; 8]>)>>()) as u64
     }
 
-    fn get(&self, sketch: u16) -> Option<SmallVec<[VecId; 8]>> {
+    fn get(&self, sketch: u16, epoch: u64) -> Option<SmallVec<[VecId; 8]>> {
+        if epoch != self.epoch {
+            return None;
+        }
         match &self.slots[sketch as usize % self.slots.len()] {
             Some((s, rows)) if *s == sketch => Some(rows.clone()),
             _ => None,
         }
     }
 
-    fn put(&mut self, sketch: u16, rows: SmallVec<[VecId; 8]>) {
+    fn put(&mut self, sketch: u16, rows: SmallVec<[VecId; 8]>, epoch: u64) {
+        if epoch != self.epoch {
+            self.slots.iter_mut().for_each(|s| *s = None);
+            self.epoch = epoch;
+        }
         let n = self.slots.len();
         self.slots[sketch as usize % n] = Some((sketch, rows));
     }
@@ -2818,11 +2829,16 @@ pub struct DiskVamanaIndex {
     base: Segment,
     /// Semantic entry cache of the base: query sketch -> the base rows where
     /// similar queries landed, used as extra walk seeds so a repeated or
-    /// similar query starts near its answer instead of at the medoid. Extra
-    /// seeds only ADD candidates, so recall cannot drop. The base's alone - no
-    /// run is seeded from it - and made new with each base, so a fold can
-    /// never leave a stale row behind. `None` under `SKEG_ENTRY_CACHE=0`.
+    /// similar query starts near its answer instead of at the medoid. A seed
+    /// moves where the walk starts, and with the beam bounded that can change
+    /// what a search returns, for better or worse. The base's alone - no run
+    /// is seeded from it - and carried by id to each new base, a deleted or
+    /// dropped id left behind, so a fold never leaves a stale row in it.
+    /// `None` under `SKEG_ENTRY_CACHE=0`.
     entry_cache: Option<std::sync::Mutex<EntrySlotCache>>,
+    /// Bumped by every base installed: the entry cache's rows are rows of the
+    /// base of its epoch only.
+    base_epoch: u64,
     /// Additional immutable LSM runs, searched alongside `base`. Streaming
     /// writes flush from the delta into runs; `consolidate` folds them back.
     runs: Vec<Segment>,
@@ -3355,6 +3371,7 @@ impl DiskVamanaIndex {
             l_search,
             base,
             entry_cache: new_entry_cache(),
+            base_epoch: 0,
             runs,
             run_dirs: run_seqs,
             tier,

@@ -414,7 +414,7 @@ impl DiskVamanaIndex {
             if seg_idx == 0
                 && let Some(cache) = &self.entry_cache
             {
-                match cache.lock().expect("entry cache poisoned").get(sketch) {
+                match cache.lock().expect("entry cache poisoned").get(sketch, self.base_epoch) {
                     Some(rows) => {
                         stats.entry_cache = EntryCache::Hit;
                         seed_rows.extend(rows.iter().copied().filter(|&r| r < seg.main_n));
@@ -534,6 +534,8 @@ impl DiskVamanaIndex {
         // Global re-rank: best-by-proxy first across every segment, bounded disk
         // reads, dedup by id (a later segment can re-surface the same id).
         all_cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        // The query's norm once, not per row: the same bits (`cosine_f32_normed`).
+        let q_norm = skeg_simd::norm_f32(query);
         let rerank_span = tracing::info_span!(
             "vsearch.rerank",
             candidates = all_cand.len(),
@@ -651,7 +653,7 @@ impl DiskVamanaIndex {
             }
             let v = self.read_vector(seg, row)?;
             disk_reads += 1;
-            let c = cosine_f32(query, &v);
+            let c = skeg_simd::cosine_f32_normed(query, q_norm, &v);
             if adaptive.is_some() {
                 topk.push(std::cmp::Reverse(OrderedFloat(c)));
                 if topk.len() > k {
@@ -668,14 +670,14 @@ impl DiskVamanaIndex {
         // Flat scan of the delta (small, in RAM). Delta entries are always live.
         for (&id, v) in &self.delta {
             if matches.is_none_or(|m| m(id)) {
-                scored.push((OrderedFloat(cosine_f32(query, v)), id));
+                scored.push((OrderedFloat(skeg_simd::cosine_f32_normed(query, q_norm, v)), id));
             }
         }
         // Flat scan the in-flight flush staging too, skipping ids the delta
         // already covers (delta wins). Empty except during an off-thread flush.
         for (&id, v) in &self.flushing {
             if !self.delta.contains_key(&id) && matches.is_none_or(|m| m(id)) {
-                scored.push((OrderedFloat(cosine_f32(query, v)), id));
+                scored.push((OrderedFloat(skeg_simd::cosine_f32_normed(query, q_norm, v)), id));
             }
         }
 
@@ -694,7 +696,7 @@ impl DiskVamanaIndex {
                 cache
                     .lock()
                     .expect("entry cache poisoned")
-                    .put(sketch, rows);
+                    .put(sketch, rows, self.base_epoch);
             }
         }
         stats.record();
@@ -1458,6 +1460,161 @@ mod tests {
         let index = VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default());
         let hits = index.search(&vec![0.2f32; dim], 100);
         assert!(hits.len() <= 10, "k > n returns at most n results");
+    }
+
+    /// The seeds each slot of the entry cache names, as ids of the base the
+    /// index holds now.
+    fn seeded_ids(idx: &DiskVamanaIndex) -> Vec<(u16, Vec<u64>)> {
+        let cache = idx.entry_cache.as_ref().expect("entry cache").lock().unwrap();
+        cache
+            .slots
+            .iter()
+            .flatten()
+            .map(|(sketch, rows)| (*sketch, rows.iter().map(|&r| idx.base.ids[r as usize]).collect()))
+            .collect()
+    }
+
+    /// A base swap keeps the entry cache, each slot's seeds remapped to the
+    /// rows their ids have in the new base; an id deleted meanwhile is never a
+    /// seed again. Through the inline fold (which reopens the index) and the
+    /// off-thread one (begin, build, finish: the server's).
+    #[test]
+    fn the_entry_cache_follows_its_ids_across_a_base_swap() {
+        if !entry_cache_enabled() {
+            return;
+        }
+        for off_thread in [false, true] {
+            entry_cache_follows_its_ids(off_thread);
+        }
+    }
+
+    fn entry_cache_follows_its_ids(off_thread: bool) {
+        let dim = 16;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        for (i, v) in random_vectors(3000, dim, 81).chunks_exact(dim).enumerate() {
+            idx.insert(i as u64, v).unwrap();
+        }
+        idx.consolidate().unwrap().expect_clean();
+        for q in random_vectors(64, dim, 82).chunks_exact(dim) {
+            idx.search(q, 10).unwrap();
+        }
+        let before = seeded_ids(&idx);
+        assert!(!before.is_empty(), "fixture: the queries filled the cache");
+        let gone = before[0].1[0];
+        idx.delete(gone).unwrap();
+        // New rows ahead of the old ones in the new base's order shift every row.
+        for (i, v) in random_vectors(500, dim, 83).chunks_exact(dim).enumerate() {
+            idx.insert(10_000 + i as u64, v).unwrap();
+        }
+        if off_thread {
+            let job = idx.consolidate_begin().unwrap().expect("rows to fold");
+            let built = job.build(tmp.path()).unwrap();
+            idx.consolidate_finish(built).unwrap().expect_clean();
+        } else {
+            idx.consolidate().unwrap().expect_clean();
+        }
+        let after: std::collections::HashMap<u16, Vec<u64>> = seeded_ids(&idx).into_iter().collect();
+        for (sketch, ids) in &before {
+            let kept: Vec<u64> = ids.iter().copied().filter(|&id| id != gone).collect();
+            if kept.is_empty() {
+                assert!(!after.contains_key(sketch), "slot {sketch} kept with no live seed (off-thread {off_thread})");
+            } else {
+                assert_eq!(after.get(sketch), Some(&kept), "slot {sketch} after the swap (off-thread {off_thread})");
+            }
+        }
+        assert!(after.values().all(|ids| !ids.contains(&gone)), "a deleted id seeds again");
+    }
+
+    /// The recall the carried entry cache buys right after a base swap (MS80's
+    /// churn: three swaps): GloVe 100k from `SKEG_B7_DATA`, two thirds built,
+    /// the 200 queries run once to fill the cache, then per cycle a ninth more
+    /// rows and a fold; right after each, recall@10 at L 100 with the cache
+    /// carried and with it emptied, against the exact truth of the rows then
+    /// live. Ignored without `SKEG_B7_DATA` and `SKEG_B7_RESULT`.
+    #[test]
+    #[ignore = "measurement: needs SKEG_B7_DATA and SKEG_B7_RESULT"]
+    fn entry_cache_carry_recall_after_swaps() {
+        let dir = std::path::PathBuf::from(std::env::var("SKEG_B7_DATA").expect("SKEG_B7_DATA"));
+        let out = std::env::var("SKEG_B7_RESULT").expect("SKEG_B7_RESULT");
+        if !entry_cache_enabled() {
+            return;
+        }
+        let read = |f: &str| -> Vec<f32> {
+            std::fs::read(dir.join(f)).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        let (x, q) = (read("corpus.f32"), read("queries.f32"));
+        let dim = 104;
+        let n = x.len() / dim;
+        let nq = q.len() / dim;
+        let row = |i: usize| &x[i * dim..(i + 1) * dim];
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        let start = 2 * n / 3;
+        for i in 0..start {
+            idx.insert(i as u64, row(i)).unwrap();
+        }
+        idx.consolidate().unwrap().expect_clean();
+        let qrow = |j: usize| &q[j * dim..(j + 1) * dim];
+        for j in 0..nq {
+            idx.search_with_l(qrow(j), 10, 100).unwrap();
+        }
+        let mut live = start;
+        let mut cycles = Vec::new();
+        for c in 0..3 {
+            let next = (live + (n - start) / 3).min(n);
+            for i in live..next {
+                idx.insert(i as u64, row(i)).unwrap();
+            }
+            live = next;
+            idx.consolidate().unwrap().expect_clean();
+            let truth: Vec<Vec<u64>> = (0..nq)
+                .map(|j| {
+                    let mut all: Vec<(f32, u64)> = (0..live).map(|i| (skeg_simd::cosine_f32(qrow(j), row(i)), i as u64)).collect();
+                    all.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                    all.into_iter().take(10).map(|(_, i)| i).collect()
+                })
+                .collect();
+            let recall = |idx: &DiskVamanaIndex| -> f64 {
+                let hit: usize = (0..nq)
+                    .map(|j| idx.search_with_l(qrow(j), 10, 100).unwrap().iter().filter(|(id, _)| truth[j].contains(id)).count())
+                    .sum();
+                hit as f64 / (nq * 10) as f64
+            };
+            let carried: Vec<_> = idx.entry_cache.as_ref().unwrap().lock().unwrap().slots.clone();
+            let filled = carried.iter().flatten().count();
+            let with_cache = recall(&idx);
+            let after_carried: Vec<_> = idx.entry_cache.as_ref().unwrap().lock().unwrap().slots.clone();
+            idx.entry_cache.as_ref().unwrap().lock().unwrap().slots.iter_mut().for_each(|s| *s = None);
+            let emptied = recall(&idx);
+            // The next cycle continues with the carried policy's cache.
+            idx.entry_cache.as_ref().unwrap().lock().unwrap().slots = after_carried;
+            cycles.push(format!("{{\"cycle\": {c}, \"live\": {live}, \"carried_slots\": {filled}, \"recall_carried\": {with_cache:.4}, \"recall_emptied\": {emptied:.4}}}"));
+        }
+        std::fs::write(out, format!("[{}]\n", cycles.join(",\n"))).unwrap();
+    }
+
+    /// Rows put under one base epoch are not served under another.
+    #[test]
+    fn an_entry_cache_of_another_base_epoch_is_not_used() {
+        let mut cache = super::super::EntrySlotCache::new();
+        cache.put(7, SmallVec::from_slice(&[1, 2]), 3);
+        assert_eq!(cache.get(7, 3).map(|r| r.to_vec()), Some(vec![1, 2]));
+        assert_eq!(cache.get(7, 4), None, "rows of epoch 3 served under 4");
+        cache.put(9, SmallVec::from_slice(&[5]), 4);
+        assert_eq!(cache.get(7, 4), None, "a new epoch's put kept the old rows");
+    }
+
+    /// What a fold keeps across a base swap is the seeds' ids, not the base's.
+    #[test]
+    fn a_carried_entry_cache_keeps_only_its_seeds_ids() {
+        let mut cache = super::super::EntrySlotCache::new();
+        cache.put(7, SmallVec::from_slice(&[1, 998]), 3);
+        let ids: Vec<u64> = (0..1000).map(|r| 5000 + r).collect();
+        let seeds = super::super::ivf::entry_seed_ids(&cache, &ids, 3);
+        assert_eq!(seeds.len(), 1);
+        assert_eq!((seeds[0].1, seeds[0].2.to_vec()), (7, vec![5001, 5998]));
+        assert!(super::super::ivf::entry_seed_ids(&cache, &ids, 4).is_empty(), "another epoch's rows read as seeds");
     }
 
     /// A repeated query must hit the semantic entry cache and return the
