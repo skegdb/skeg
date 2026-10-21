@@ -645,6 +645,9 @@ pub enum PlacementFailpoint {
     /// A refused connection's answer, its task started, before it writes.
     /// Keyed by the listener's port.
     RefusalAnswering,
+    /// An accepted connection's task, before its handler starts: a runtime
+    /// slow to run it. Keyed by the listener's port.
+    ConnectionStarting,
     /// An ingress charge on the class share, before the governor is asked.
     /// SYNCHRONOUS: the thread parks. Keyed by the class's address.
     IngressClassCharged,
@@ -786,6 +789,7 @@ impl PlacementFailpoint {
             PlacementFailpoint::KvSetHeld => 1 << 13,
             PlacementFailpoint::VsetHeld => 1 << 14,
             PlacementFailpoint::ReshardMovesPending => 1 << 15,
+            PlacementFailpoint::ConnectionStarting => 1 << 16,
         }
     }
 }
@@ -808,6 +812,10 @@ const _: () = {
         PlacementTraining,
         PlacementBeforeArbitration,
         PlacementPublishWon,
+        KvSetHeld,
+        VsetHeld,
+        ReshardMovesPending,
+        ConnectionStarting,
     ];
     let mut seen = 0u64;
     let mut i = 0;

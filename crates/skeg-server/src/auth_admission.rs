@@ -6,12 +6,61 @@ use std::sync::{Arc, LazyLock};
 static PASSWORD_JOBS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
 
+/// The pre-auth deadline of one connection, fixed at its accept: read by the
+/// listener's timer and by the login that would end it.
+#[derive(Debug)]
+pub(crate) struct PreAuth {
+    deadline: tokio::time::Instant,
+    signed_in: std::sync::atomic::AtomicBool,
+}
+
+impl PreAuth {
+    pub(crate) fn new(deadline: tokio::time::Instant) -> Arc<Self> {
+        Arc::new(Self { deadline, signed_in: std::sync::atomic::AtomicBool::new(false) })
+    }
+
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    /// Whether a login ending at `at` ends the pre-auth state: strictly before
+    /// the deadline. A login that ends on it or later is refused.
+    pub(crate) fn in_time(&self, at: tokio::time::Instant) -> bool {
+        at < self.deadline
+    }
+
+    pub(crate) fn sign_in(&self) {
+        self.signed_in.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn signed_in(&self) -> bool {
+        self.signed_in.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+tokio::task_local! {
+    static PRE_AUTH: Arc<PreAuth>;
+}
+
+/// `conn` run with `pre_auth` as its connection's deadline, which the login
+/// path reads through [`current_pre_auth`].
+pub(crate) async fn under_pre_auth<F: std::future::Future>(pre_auth: Arc<PreAuth>, conn: F) -> F::Output {
+    PRE_AUTH.scope(pre_auth, conn).await
+}
+
+/// The pre-auth deadline of the connection this task serves, if it has one.
+pub(crate) fn current_pre_auth() -> Option<Arc<PreAuth>> {
+    PRE_AUTH.try_with(Arc::clone).ok()
+}
+
+/// A login's verification, and the instant it ended: on the blocking thread
+/// that ran it, not when its caller came back to it.
 pub(crate) async fn verify(
     backend: Arc<dyn TenantBackend>,
     memory: Arc<MemoryGovernor>,
     user: String,
     password: Vec<u8>,
-) -> Result<Option<TenantId>, &'static str> {
+) -> Result<(Option<TenantId>, tokio::time::Instant), &'static str> {
     verify_with(Arc::clone(&PASSWORD_JOBS), backend, memory, user, password).await
 }
 
@@ -21,7 +70,7 @@ async fn verify_with(
     memory: Arc<MemoryGovernor>,
     user: String,
     password: Vec<u8>,
-) -> Result<Option<TenantId>, &'static str> {
+) -> Result<(Option<TenantId>, tokio::time::Instant), &'static str> {
     let bytes = backend.login_memory_bytes(&user);
     if bytes == u64::MAX {
         return Err("ERR invalid authentication memory cost");
@@ -40,7 +89,8 @@ async fn verify_with(
     tokio::task::spawn_blocking(move || {
         // Cancelling the connection cannot release either permit while Argon2 runs.
         let (_permit, _reservation) = (permit, reservation);
-        backend.verify_login(&user, &password)
+        let tenant = backend.verify_login(&user, &password);
+        (tenant, tokio::time::Instant::now())
     })
     .await
     .map_err(|_| "ERR authentication worker failed")
@@ -69,6 +119,7 @@ mod tests {
             password,
         )
         .await
+        .map(|(tenant, _)| tenant)
     }
 
     #[derive(Debug)]
@@ -177,6 +228,7 @@ mod tests {
             verify_with(workers, backend, governor, "u".into(), vec![])
                 .await
                 .unwrap()
+                .0
                 .is_some()
         );
     }

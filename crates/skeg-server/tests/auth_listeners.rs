@@ -123,33 +123,53 @@ fn answer(s: &mut TcpStream) -> String {
     String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_owned()
 }
 
-/// Whether the server closed `s` within five seconds.
+/// How long a judge reads one stream, in all, and how many bytes: a peer
+/// that keeps sending cannot hold it longer.
+const JUDGE: Duration = Duration::from_secs(5);
+const JUDGE_BYTES: usize = 1 << 20;
+
+/// The next bytes on `s` within the judge's deadline: `None` once it is
+/// closed, or its time or byte allowance is spent.
+fn read_judged(s: &mut TcpStream, deadline: Instant, read: &mut usize, buf: &mut [u8]) -> Option<Result<usize, std::io::Error>> {
+    let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+    if *read > JUDGE_BYTES {
+        return None;
+    }
+    s.set_read_timeout(Some(left)).unwrap();
+    let r = s.read(buf);
+    if let Ok(n) = r {
+        *read += n;
+    }
+    Some(r)
+}
+
+/// Whether the server closed `s` within the judge's deadline.
 fn closed(s: &mut TcpStream) -> bool {
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut buf = [0u8; 512];
+    let (deadline, mut read, mut buf) = (Instant::now() + JUDGE, 0, [0u8; 512]);
     loop {
-        match s.read(&mut buf) {
-            Ok(0) => return true,
-            Ok(_) => {}
-            Err(e) => return e.kind() == std::io::ErrorKind::ConnectionReset,
+        match read_judged(s, deadline, &mut read, &mut buf) {
+            Some(Ok(0)) => return true,
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return e.kind() == std::io::ErrorKind::ConnectionReset,
+            None => return false,
         }
     }
 }
 
-/// Whether a line starting with `prefix` arrives on `s` before it closes or
-/// five seconds pass: the rest of an earlier reply may come first.
-fn reaches(s: &mut TcpStream, prefix: &str) -> bool {
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let (mut seen, mut buf) = (Vec::new(), [0u8; 512]);
+/// The first whole RESP3 frame on `s` that `wanted` accepts, decoded past
+/// whatever came before it; `None` if `s` closes first or the judge's
+/// deadline or byte allowance is spent.
+fn frame(s: &mut TcpStream, decoder: &mut skeg_resp3::FrameDecoder, wanted: impl Fn(&skeg_resp3::Frame) -> bool) -> Option<skeg_resp3::Frame> {
+    let (deadline, mut read, mut buf) = (Instant::now() + JUDGE, 0, [0u8; 512]);
     loop {
-        match s.read(&mut buf) {
-            Ok(n) if n > 0 => {
-                seen.extend_from_slice(&buf[..n]);
-                if String::from_utf8_lossy(&seen).lines().any(|l| l.starts_with(prefix)) {
-                    return true;
-                }
+        while let Some(f) = decoder.decode().expect("a RESP3 reply") {
+            if wanted(&f) {
+                return Some(f);
             }
-            _ => return false,
+        }
+        match read_judged(s, deadline, &mut read, &mut buf) {
+            Some(Ok(n)) if n > 0 => decoder.feed(&buf[..n]),
+            _ => return None,
         }
     }
 }
@@ -284,18 +304,20 @@ async fn an_unauthenticated_connection_is_closed_at_the_pre_auth_deadline() {
         let mut mute = TcpStream::connect(addr).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         let mut session = login(addr, "right");
-        let line = answer(&mut session);
+        let mut decoder = skeg_resp3::FrameDecoder::new();
+        let hello = frame(&mut session, &mut decoder, |_| true);
         let mute_closed = closed(&mut mute);
         let after = start.elapsed();
         std::thread::sleep(PRE_AUTH * 2);
         session.write_all(&command(&["PING"])).unwrap();
-        (mute_closed, after, line, reaches(&mut session, "+PONG"))
+        let pong = frame(&mut session, &mut decoder, |_| true);
+        (mute_closed, after, hello, pong == Some(skeg_resp3::Frame::Simple("PONG".into())))
     })
     .await
     .unwrap();
     assert!(mute_closed, "a connection that never authenticated was kept");
     assert!(after >= PRE_AUTH, "closed before its deadline: {after:?}");
-    assert!(line.starts_with('%'), "the login waiting for the slot: {line:?}");
+    assert!(matches!(line, Some(skeg_resp3::Frame::Map(_))), "the login waiting for the slot: {line:?}");
     assert!(kept, "an authenticated session was closed past the deadline");
     let _ = server.stop.send(());
     let _ = server.task.await;
@@ -338,6 +360,121 @@ async fn the_pre_auth_deadline_mid_verification_keeps_the_password_slots() {
     .await
     .unwrap();
     assert!(after.starts_with('%'), "a login after the slots came back: {after:?}");
+    let _ = server.stop.send(());
+    let _ = server.task.await;
+}
+
+/// AU1-6. The deadline counts from the accept, not from when the
+/// connection's task first runs: a task held past it closes its connection
+/// at its first poll, and a login that arrived before the deadline, read only
+/// after it, starts no verification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_whose_task_starts_late_keeps_its_accept_deadline() {
+    use skeg_server::failpoint::{PlacementFailpoint::ConnectionStarting, arm_gate_at, release_gate_at, wait_reached};
+    let _serial = SERIAL.lock().await;
+    let backend = parked();
+    let _release = Release(Arc::clone(&backend));
+    let server = listener_with(Arc::clone(&backend), 32, PRE_AUTH).await;
+    let (addr, key) = (server.addr, server.addr.port().to_string());
+    for sends_login in [false, true] {
+        arm_gate_at(ConnectionStarting, &key);
+        let mut s = tokio::task::spawn_blocking(move || if sends_login { login(addr, "right") } else { TcpStream::connect(addr).unwrap() })
+            .await
+            .unwrap();
+        wait_reached(ConnectionStarting, &key).await;
+        tokio::time::sleep(PRE_AUTH + Duration::from_millis(100)).await;
+        release_gate_at(ConnectionStarting, &key);
+        let released = Instant::now();
+        let (was_closed, s) = tokio::task::spawn_blocking(move || (closed(&mut s), s)).await.unwrap();
+        drop(s);
+        assert!(was_closed, "login={sends_login}: a connection past its accept deadline was kept");
+        assert!(released.elapsed() < PRE_AUTH / 2, "login={sends_login}: closed {:?} after its task started, not at once", released.elapsed());
+    }
+    assert_eq!(backend.most.load(Ordering::SeqCst), 0, "a login read past its deadline started a verification");
+    let _ = server.stop.send(());
+    let _ = server.task.await;
+}
+
+/// AU1-7. At the boundary, on a listener whose runtime is starved across the
+/// deadline: a login whose verification ended before the deadline signs in
+/// though the connection is seen only after it; one that ended after the
+/// deadline does not, though the connection is polled before the timer.
+#[test]
+fn a_login_counts_from_when_its_verification_ended() {
+    let backend = parked();
+    let _release = Release(Arc::clone(&backend));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let handle = rt.handle().clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let backend_ = Arc::clone(&backend);
+    let driver = std::thread::spawn(move || {
+        rt.block_on(async move {
+            let _serial = SERIAL.lock().await;
+            let server = listener_with(backend_, 32, PRE_AUTH).await;
+            tx.send(server.addr).unwrap();
+            let _ = stopped.await;
+            let _ = server.stop.send(());
+            let _ = server.task.await;
+        });
+    });
+    let addr = rx.recv().unwrap();
+    let mut seen = Vec::new();
+    for ends_after in [false, true] {
+        backend.released.store(false, Ordering::Release);
+        let mut s = login(addr, "right");
+        let sent = Instant::now();
+        wait("the login is verifying", || backend.inside.load(Ordering::SeqCst) == 1);
+        // The listener's only thread, blocked past the deadline.
+        handle.spawn(async { std::thread::sleep(PRE_AUTH + Duration::from_millis(300)) });
+        let ends = if ends_after { PRE_AUTH + Duration::from_millis(100) } else { Duration::from_millis(60) };
+        std::thread::sleep(ends.saturating_sub(sent.elapsed()));
+        backend.released.store(true, Ordering::Release);
+        let mut decoder = skeg_resp3::FrameDecoder::new();
+        seen.push((ends_after, frame(&mut s, &mut decoder, |_| true)));
+    }
+    let _ = stop.send(());
+    driver.join().unwrap();
+    for (ends_after, reply) in seen {
+        if ends_after {
+            assert!(!matches!(reply, Some(skeg_resp3::Frame::Map(_))), "a login that ended past the deadline signed in: {reply:?}");
+        } else {
+            assert!(matches!(reply, Some(skeg_resp3::Frame::Map(_))), "a login that ended in time was refused: {reply:?}");
+        }
+    }
+}
+
+/// AU1-8. The pre-auth deadline ends with the first sign-in: a session past
+/// it logs in again, and a second login that fails leaves it signed in as
+/// the tenant it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_in_session_logs_in_again_past_its_pre_auth_deadline() {
+    let _serial = SERIAL.lock().await;
+    let backend = parked();
+    backend.released.store(true, Ordering::Release);
+    let server = listener_with(Arc::clone(&backend), 32, PRE_AUTH).await;
+    let addr = server.addr;
+    let (first, set, again, wrong, got) = tokio::task::spawn_blocking(move || {
+        let mut s = login(addr, "right");
+        let mut decoder = skeg_resp3::FrameDecoder::new();
+        let first = frame(&mut s, &mut decoder, |_| true);
+        s.write_all(&command(&["SET", "k", "v"])).unwrap();
+        let set = frame(&mut s, &mut decoder, |_| true);
+        std::thread::sleep(PRE_AUTH * 2);
+        s.write_all(&command(&["HELLO", "3", "AUTH", "u", "right"])).unwrap();
+        let again = frame(&mut s, &mut decoder, |_| true);
+        s.write_all(&command(&["HELLO", "3", "AUTH", "u", "wrong"])).unwrap();
+        let wrong = frame(&mut s, &mut decoder, |_| true);
+        s.write_all(&command(&["GET", "k"])).unwrap();
+        (first, set, again, wrong, frame(&mut s, &mut decoder, |_| true))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(first, Some(skeg_resp3::Frame::Map(_))), "the first login: {first:?}");
+    assert!(!matches!(set, Some(skeg_resp3::Frame::Error(_)) | None), "the session's write: {set:?}");
+    assert!(matches!(again, Some(skeg_resp3::Frame::Map(_))), "a second login past the deadline: {again:?}");
+    assert!(matches!(&wrong, Some(skeg_resp3::Frame::Error(e)) if e.starts_with("WRONGPASS")), "a wrong second login: {wrong:?}");
+    assert!(matches!(&got, Some(skeg_resp3::Frame::Bulk(b)) if &b[..] == b"v"), "the session after a failed second login: {got:?}");
     let _ = server.stop.send(());
     let _ = server.task.await;
 }

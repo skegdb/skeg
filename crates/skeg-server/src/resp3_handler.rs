@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -423,26 +423,12 @@ async fn flush_reply(
 /// and held for the whole life of the connection. `fp_key` is the listener's
 /// port, which is what an ingress failpoint is keyed on.
 pub async fn handle_connection_resp3(
-    stream: TcpStream,
-    shards: ShardSet,
-    tenant_backend: Option<Arc<dyn TenantBackend>>,
-    budget: ConnectionBudget,
-    fp_key: Arc<str>,
-    admin_channel: crate::AdminChannel,
-) {
-    serve_resp3(stream, shards, tenant_backend, budget, fp_key, admin_channel, &AtomicBool::new(false)).await;
-}
-
-/// [`handle_connection_resp3`], setting `signed_in` once a login is
-/// verified: what the listener's pre-auth deadline reads.
-pub(crate) async fn serve_resp3(
     mut stream: TcpStream,
     shards: ShardSet,
     tenant_backend: Option<Arc<dyn TenantBackend>>,
     budget: ConnectionBudget,
     fp_key: Arc<str>,
     admin_channel: crate::AdminChannel,
-    signed_in: &AtomicBool,
 ) {
     let mut budget = HeldForWork::new(budget);
     let peer = stream.peer_addr().ok();
@@ -628,9 +614,6 @@ pub(crate) async fn serve_resp3(
                         }
                         Err(refusal) => refusal.into_frame(),
                     };
-                    if authenticated {
-                        signed_in.store(true, Ordering::Release);
-                    }
                     let held = decoder.capacity();
                     if !flush_reply(
                         &mut stream,
@@ -914,6 +897,9 @@ impl Refusal {
 
 /// The one refusal a strict server gives before authentication.
 const NOAUTH_STRICT: &str = "NOAUTH authentication required (server is in strict mode)";
+/// A login the connection's pre-auth deadline came before: not started, or
+/// ended on the deadline or after it. The listener closes the connection.
+const PRE_AUTH_EXPIRED: &str = "NOAUTH authentication deadline expired";
 
 /// The pre-authentication barrier, in front of BOTH execution paths: a
 /// frame is gated here, right after it parsed, before the pipelined arm
@@ -1417,6 +1403,15 @@ async fn run_command(
                                 "WRONGPASS too many failed attempts, try again later".into(),
                             );
                         }
+                        // Past the connection's pre-auth deadline no new
+                        // verification starts, and one that ends on it or
+                        // after does not sign the connection in. The deadline
+                        // ends with the first sign-in: a later login is the
+                        // session's, under no deadline.
+                        let pre_auth = crate::auth_admission::current_pre_auth().filter(|p| !p.signed_in());
+                        if pre_auth.as_ref().is_some_and(|p| !p.in_time(tokio::time::Instant::now())) {
+                            return Frame::Error(PRE_AUTH_EXPIRED.into());
+                        }
                         let verified = crate::auth_admission::verify(
                             Arc::clone(ctx),
                             Arc::clone(shards.memory()),
@@ -1426,14 +1421,20 @@ async fn run_command(
                         .await;
                         match verified {
                             Err(message) => return Frame::Error(message.into()),
-                            Ok(Some(tid)) => {
+                            Ok((Some(_), at)) if pre_auth.as_ref().is_some_and(|p| !p.in_time(at)) => {
+                                return Frame::Error(PRE_AUTH_EXPIRED.into());
+                            }
+                            Ok((Some(tid), _)) => {
                                 if let Some(ip) = peer_ip {
                                     auth_clear(ip);
                                 }
                                 *tenant = tid;
                                 *authenticated = true;
+                                if let Some(p) = &pre_auth {
+                                    p.sign_in();
+                                }
                             }
-                            Ok(None) => {
+                            Ok((None, _)) => {
                                 // Count the failure against the source IP and
                                 // tarpit the reply. HELLO/AUTH bypass the QoS
                                 // gate, so this is the only online-guessing

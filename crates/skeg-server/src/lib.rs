@@ -566,6 +566,9 @@ impl Server {
                     }
                 }
             };
+            // The pre-auth deadline counts from here, not from when the
+            // connection's task first runs.
+            let accepted_at = tokio::time::Instant::now();
             let refusal_wire = match protocol {
                 WireProtocol::Native => RefusalWire::Native,
                 WireProtocol::Resp3 => RefusalWire::Resp3,
@@ -595,16 +598,18 @@ impl Server {
             let fp_key = Arc::clone(&fp_key);
             connections.spawn(async move {
                 let _permit = permit;
+                #[cfg(any(test, feature = "failpoints"))]
+                crate::gate_at!(crate::failpoint::PlacementFailpoint::ConnectionStarting, &*fp_key);
                 match protocol {
                     WireProtocol::Native => {
                         handle_connection(stream, shards, budget, fp_key, admin_channel).await;
                     }
                     WireProtocol::Resp3 => {
                         let strict = backend.as_ref().is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict));
-                        let signed_in = std::sync::atomic::AtomicBool::new(false);
-                        let conn = resp3_handler::serve_resp3(stream, shards, backend, budget, fp_key, admin_channel, &signed_in);
+                        let conn = resp3_handler::handle_connection_resp3(stream, shards, backend, budget, fp_key, admin_channel);
                         if strict {
-                            until_signed_in_or(conn, &signed_in, pre_auth_deadline).await;
+                            let pre_auth = auth_admission::PreAuth::new(accepted_at + pre_auth_deadline);
+                            until_signed_in_or(auth_admission::under_pre_auth(Arc::clone(&pre_auth), conn), &pre_auth).await;
                         } else {
                             conn.await;
                         }
@@ -648,17 +653,22 @@ impl Server {
     }
 }
 
-/// `conn` to its end, unless it has not signed in by `deadline`: then it is
-/// dropped there, closing its socket and returning its connection slot. A
-/// login still verifying keeps its own password slot and memory, which its
-/// blocking job owns (`auth_admission::verify`); work the connection already
-/// spawned keeps its holds the same way.
-async fn until_signed_in_or(conn: impl Future<Output = ()>, signed_in: &std::sync::atomic::AtomicBool, deadline: Duration) {
+/// `conn` to its end, unless it has not signed in by its pre-auth deadline:
+/// then it is dropped there, closing its socket and returning its connection
+/// slot. The connection is polled before the timer, so a login that ended in
+/// time signs it in even when the timer is seen late; one that ended on the
+/// deadline or after is refused by the login path itself. A login still
+/// verifying keeps its own password slot and memory, which its blocking job
+/// owns (`auth_admission::verify`); work the connection already spawned keeps
+/// its holds the same way. The deadline is kept as far as the runtime runs
+/// the task: a starved runtime closes the socket at its next poll.
+async fn until_signed_in_or(conn: impl Future<Output = ()>, pre_auth: &auth_admission::PreAuth) {
     tokio::pin!(conn);
     tokio::select! {
+        biased;
         () = &mut conn => {}
-        () = tokio::time::sleep(deadline) => {
-            if signed_in.load(std::sync::atomic::Ordering::Acquire) {
+        () = tokio::time::sleep_until(pre_auth.deadline()) => {
+            if pre_auth.signed_in() {
                 conn.await;
             } else {
                 tracing::debug!("pre-auth deadline reached, closing the connection");
