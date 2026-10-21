@@ -2902,6 +2902,12 @@ pub struct DiskVamanaIndex {
     /// updates to the same id. Delta cardinality alone cannot measure this:
     /// a bounded key set can keep appending forever without growing `delta`.
     wal_records: usize,
+    /// Where the complete records of `delta_log` end: the offset a failed
+    /// append is rolled back to.
+    wal_len: u64,
+    /// A failed append left bytes past `wal_len` that the rollback could not
+    /// remove. Every later append is refused: it would land after them.
+    wal_unrolled: bool,
     /// When this object last changed logically: a value from
     /// [`next_write_stamp`], taken at open and at every insert and delete.
     /// Values never repeat in a process, so two equal readings mean the same
@@ -3306,13 +3312,35 @@ impl DiskVamanaIndex {
         // Only an absent WAL is an empty one, and only where an index may
         // have none (a base saved without ever being opened for writing). A
         // WAL that exists and cannot be read holds rows nobody else has.
-        let wal = match std::fs::read(&log_path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !read_only => Vec::new(),
-            Err(e) => return Err(e),
+        //
+        // Read through the handle that will append, so the bytes judged here
+        // and the file cut below are the same file.
+        let mut delta_log = if read_only {
+            std::fs::OpenOptions::new().read(true).open(&log_path)?
+        } else {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .create(true)
+                .append(true)
+                .open(&log_path)?
         };
-        let (wal_format, wal_ops) = decode_wal(&wal, dim)?;
+        let mut wal = Vec::new();
+        io::Read::read_to_end(&mut delta_log, &mut wal)?;
+        let (wal_format, wal_ops, wal_end) = decode_wal(&wal, dim)?;
         let wal_records = wal_ops.len();
+        // An incomplete final record is cut before this index may append:
+        // a record written after it would be read as its missing bytes, and
+        // the next recovery would fail. The cut is synced first, so no append
+        // can reach the disk ahead of it. A read-only open reads the complete
+        // records and leaves the file alone.
+        if !read_only && wal_end < wal.len() {
+            crate::fp!(
+                crate::failpoint::WriteFailpoint::DeltaWalRepair,
+                Err(io::Error::other("failpoint: delta WAL tail cut refused"))
+            );
+            delta_log.set_len(wal_end as u64)?;
+            Self::wal_barrier(&delta_log, crate::failpoint::WriteFailpoint::DeltaWalRepairSync)?;
+        }
         #[cfg(any(test, feature = "failpoints"))]
         crate::failpoint::checkpoint(crate::failpoint::AtCheckpoint {
             point: crate::failpoint::ReopenCheckpoint::WalDecoded,
@@ -3321,14 +3349,6 @@ impl DiskVamanaIndex {
             wal_bytes: wal.len(),
             wal_ops: wal_records,
         });
-        let delta_log = if read_only {
-            std::fs::OpenOptions::new().read(true).open(&log_path)?
-        } else {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)?
-        };
 
         let mut index = DiskVamanaIndex {
             dim,
@@ -3352,6 +3372,8 @@ impl DiskVamanaIndex {
             live_count,
             delta_log,
             wal_records,
+            wal_len: wal_end as u64,
+            wal_unrolled: false,
             write_stamp: next_write_stamp(),
             wal_format,
             tq1: Box::default(),
@@ -4271,11 +4293,7 @@ impl DiskVamanaIndex {
         // and the blob is filed under a version no live row carries; after it
         // both are. So this is the one step of the pair that is allowed to
         // fail the call.
-        crate::fp!(
-            crate::failpoint::WriteFailpoint::DeltaWalAppend,
-            Err(io::Error::other("failpoint: delta WAL append refused"))
-        );
-        self.delta_log.write_all(&rec)?;
+        self.append_wal(&rec)?;
         self.wal_records = self.wal_records.saturating_add(1);
         self.write_stamp = next_write_stamp();
         self.uncover(id);
@@ -4369,10 +4387,68 @@ impl DiskVamanaIndex {
         }
         let op = DeltaWalOp::Delete { id, version };
         let rec = encode_wal_record(self.wal_format, &op);
-        self.delta_log.write_all(&rec)?;
+        self.append_wal(&rec)?;
         self.wal_records = self.wal_records.saturating_add(1);
         self.write_stamp = next_write_stamp();
         Ok(self.apply_delete(id, version))
+    }
+
+    /// Append one whole record to the delta WAL, or leave the file as it
+    /// was. A write that fails part-way is cut back to where it began, and
+    /// the cut is synced before another append is admitted, so no later
+    /// record is written over bytes of the failed one that a crash could
+    /// still bring back. When the cut or its sync fails, this and every
+    /// later append is refused until the WAL is reopened or replaced.
+    fn append_wal(&mut self, rec: &[u8]) -> io::Result<()> {
+        if self.wal_unrolled {
+            return Err(io::Error::other(
+                "delta WAL holds a failed append that was not rolled back; reopen the index",
+            ));
+        }
+        let Err(e) = self.write_wal(rec) else {
+            self.wal_len += rec.len() as u64;
+            return Ok(());
+        };
+        if let Err(cut) = self.cut_wal() {
+            self.wal_unrolled = true;
+            return Err(io::Error::new(
+                e.kind(),
+                format!("delta WAL append failed ({e}) and was not rolled back: {cut}"),
+            ));
+        }
+        Err(e)
+    }
+
+    fn write_wal(&mut self, rec: &[u8]) -> io::Result<()> {
+        crate::fp!(
+            crate::failpoint::WriteFailpoint::DeltaWalAppend,
+            Err(io::Error::other("failpoint: delta WAL append refused"))
+        );
+        #[cfg(any(test, feature = "failpoints"))]
+        if crate::failpoint::armed(crate::failpoint::WriteFailpoint::DeltaWalAppendTorn) {
+            self.delta_log.write_all(&rec[..rec.len() / 2])?;
+            return Err(io::Error::other("failpoint: delta WAL append torn"));
+        }
+        self.delta_log.write_all(rec)
+    }
+
+    fn cut_wal(&mut self) -> io::Result<()> {
+        crate::fp!(
+            crate::failpoint::WriteFailpoint::DeltaWalRollback,
+            Err(io::Error::other("failpoint: delta WAL rollback refused"))
+        );
+        self.delta_log.set_len(self.wal_len)?;
+        Self::wal_barrier(&self.delta_log, crate::failpoint::WriteFailpoint::DeltaWalRollbackSync)
+    }
+
+    /// Sync the delta WAL at the barrier `fp` names: a cut that must be
+    /// durable before the next append is admitted.
+    fn wal_barrier(file: &File, fp: crate::failpoint::WriteFailpoint) -> io::Result<()> {
+        crate::fp!(fp, Err(io::Error::other(format!("failpoint: {fp:?} refused"))));
+        file.sync_all()?;
+        #[cfg(any(test, feature = "failpoints"))]
+        crate::failpoint::pass(fp);
+        Ok(())
     }
 
     /// The newest version this index knows for `id`, across every layer:

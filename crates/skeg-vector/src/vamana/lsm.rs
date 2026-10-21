@@ -650,7 +650,7 @@ impl DiskVamanaIndex {
         } else {
             let suffix_start = usize::try_from(built.wal_offset).unwrap_or(wal.len());
             let suffix = wal.get(suffix_start..).unwrap_or(&[]);
-            decode_wal_payload(self.wal_format, suffix, self.dim)?
+            decode_wal_payload(self.wal_format, suffix, self.dim)?.0
         };
         // A flush that compacted the WAL while this fold built kept the
         // delta in it, and the delta still held the rows this fold took: the
@@ -1628,6 +1628,7 @@ impl DiskVamanaIndex {
         write_framed_wal(&tmp, ops)?;
         let new_log = std::fs::OpenOptions::new().append(true).open(&tmp)?;
         new_log.sync_all()?;
+        let new_len = new_log.metadata()?.len();
         crate::fp!(
             crate::failpoint::WriteFailpoint::WalReplaceBeforeRename,
             Err(io::Error::other("failpoint: WAL replacement refused before its rename"))
@@ -1643,6 +1644,9 @@ impl DiskVamanaIndex {
         // not move under a fold building at that moment.
         self.delta_log = new_log;
         self.wal_records = ops.len();
+        // A new file holds no failed append: appends are admitted again.
+        self.wal_len = new_len;
+        self.wal_unrolled = false;
         // THE PROMOTION POINT. `write_framed_wal` above produced a V3 file, so
         // from here this index appends versioned records - and a store that
         // opened as V1 or V2 is upgraded by the first thing that rewrites its

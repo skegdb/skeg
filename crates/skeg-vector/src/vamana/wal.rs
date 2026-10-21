@@ -255,12 +255,18 @@ fn decode_wal_op(format: DeltaWalFormat, body: &[u8]) -> DeltaWalOp {
     }
 }
 
-/// A short tail is ignored. A bad V2 checksum fails recovery.
+/// The records of `payload`, and how many of its bytes they take.
+///
+/// Only a final record cut short ends the decode early: one too short to
+/// size, or shorter than its size. Those bytes are what an interrupted
+/// append leaves, and they are not counted. Anything else that does not
+/// decode - an opcode or a payload tag naming nothing, a checksum that does
+/// not match - is an error, wherever it is.
 pub(super) fn decode_wal_payload(
     format: DeltaWalFormat,
     payload: &[u8],
     dim: usize,
-) -> io::Result<Vec<DeltaWalOp>> {
+) -> io::Result<(Vec<DeltaWalOp>, usize)> {
     let mut ops = Vec::new();
     let mut pos = 0;
     while pos < payload.len() {
@@ -292,15 +298,19 @@ pub(super) fn decode_wal_payload(
         ops.push(decode_wal_op(format, body));
         pos += record_len;
     }
-    Ok(ops)
+    Ok((ops, pos))
 }
 
+/// A whole log: its format, its records, and the offset in `bytes`, header
+/// included, where its complete records end. Bytes past that offset are an
+/// incomplete final record.
 pub(super) fn decode_wal(
     bytes: &[u8],
     dim: usize,
-) -> io::Result<(DeltaWalFormat, Vec<DeltaWalOp>)> {
+) -> io::Result<(DeltaWalFormat, Vec<DeltaWalOp>, usize)> {
     let (format, payload) = DeltaWalFormat::detect(bytes)?;
-    Ok((format, decode_wal_payload(format, payload, dim)?))
+    let (ops, used) = decode_wal_payload(format, payload, dim)?;
+    Ok((format, ops, format.magic().len() + used))
 }
 
 /// Encode `op` in `format`.
@@ -468,6 +478,415 @@ mod tests {
         ));
         assert!(err.to_string().contains("delta WAL sync"));
         idx.sync_wal().expect("disarmed barrier succeeds");
+    }
+
+    const FORMATS: [DeltaWalFormat; 3] = [
+        DeltaWalFormat::LegacyV1,
+        DeltaWalFormat::FramedV2,
+        DeltaWalFormat::V3Versioned,
+    ];
+
+    fn insert_op(id: u64, x: f32) -> DeltaWalOp {
+        DeltaWalOp::Insert {
+            id,
+            version: VectorVersion::new(id),
+            payload_ref: PayloadRef::Blob(id),
+            vector: vec![x; 4],
+        }
+    }
+
+    /// An empty dim-4 index whose delta log is `bytes`.
+    fn index_with_wal(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        drop(DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap());
+        let log = tmp.path().join(DELTA_LOG_FILE);
+        std::fs::write(&log, bytes).unwrap();
+        (tmp, log)
+    }
+
+    fn open_read_only(dir: &Path) -> io::Result<DiskVamanaIndex> {
+        let tier = crate::vamana::read_tier(dir)?;
+        DiskVamanaIndex::open_with_tier_full_read_only(dir, tier, false, false)
+    }
+
+    /// Recovery, then a write, then a second recovery, with the last record
+    /// cut at every length short of whole: the opcode alone, the id, the
+    /// version, the payload reference, the vector, the checksum. The first
+    /// open must drop the incomplete record before it appends, or the second
+    /// reads the new record as the rest of the old one.
+    #[test]
+    fn a_torn_tail_is_cut_before_the_next_append_in_every_format() {
+        use crate::failpoint::{WriteFailpoint, take_passed};
+        for format in FORMATS {
+            for last in [insert_op(2, 2.0), DeltaWalOp::Delete { id: 1, version: VectorVersion::new(5) }] {
+                let mut head = format.magic().to_vec();
+                head.extend_from_slice(&encode_wal_record(format, &insert_op(1, 1.0)));
+                let torn = encode_wal_record(format, &last);
+                for keep in 1..torn.len() {
+                    let what = format!("{format:?} {last:?} keep {keep}/{}", torn.len());
+                    let mut bytes = head.clone();
+                    bytes.extend_from_slice(&torn[..keep]);
+                    let (tmp, log) = index_with_wal(&bytes);
+                    let _ = take_passed(WriteFailpoint::DeltaWalRepairSync);
+                    let mut idx = DiskVamanaIndex::open(tmp.path()).expect(&what);
+                    assert!(take_passed(WriteFailpoint::DeltaWalRepairSync), "{what}: the cut is synced at open");
+                    idx.insert(3, &[3.0; 4]).expect(&what);
+                    drop(idx);
+                    let idx = DiskVamanaIndex::open(tmp.path())
+                        .unwrap_or_else(|e| panic!("{what}: second recovery: {e}"));
+                    assert!(idx.get(1).unwrap().is_some(), "{what}: the complete record");
+                    assert!(idx.get(2).unwrap().is_none(), "{what}: the incomplete one");
+                    assert_eq!(idx.get(3).unwrap(), Some(vec![3.0; 4]), "{what}: the new one");
+                    assert_eq!(idx.wal_records(), 2, "{what}");
+                    let three = DeltaWalOp::Insert {
+                        id: 3,
+                        version: idx.version_of(3),
+                        payload_ref: PayloadRef::Unchanged,
+                        vector: vec![3.0; 4],
+                    };
+                    let mut want = head.clone();
+                    want.extend_from_slice(&encode_wal_record(format, &three));
+                    assert_eq!(std::fs::read(&log).unwrap(), want, "{what}: nothing of the cut record is left");
+                }
+            }
+        }
+    }
+
+    /// A header alone, and an empty file: nothing to cut, the append lands
+    /// right after it.
+    #[test]
+    fn an_empty_log_takes_its_first_append_whole() {
+        for format in FORMATS {
+            let (tmp, _) = index_with_wal(format.magic());
+            let mut idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+            idx.insert(3, &[3.0; 4]).unwrap();
+            drop(idx);
+            let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert_eq!(idx.get(3).unwrap(), Some(vec![3.0; 4]), "{format:?}");
+        }
+    }
+
+    /// What is not a short final record is an error at open, writable or
+    /// not, and the open leaves every byte where it was: a wrong checksum, an
+    /// opcode or a payload tag that names nothing, a header cut or mangled.
+    ///
+    /// A V1 log has no checksum: a flipped byte inside its records is not
+    /// detectable, and nothing here claims it is.
+    #[test]
+    fn a_corrupt_log_is_refused_and_left_as_it_was() {
+        let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+        for format in FORMATS {
+            let mut good = format.magic().to_vec();
+            good.extend_from_slice(&encode_wal_record(format, &insert_op(1, 1.0)));
+            let mut last = encode_wal_record(format, &insert_op(2, 2.0));
+            let mut opcode = good.clone();
+            opcode.push(7);
+            cases.push((format!("{format:?} unknown opcode at the tail"), opcode));
+            if format.checksum_len() != 0 {
+                *last.last_mut().unwrap() ^= 1;
+                let mut crc = good.clone();
+                crc.extend_from_slice(&last);
+                cases.push((format!("{format:?} checksum of the last record"), crc));
+            }
+            if format == DeltaWalFormat::V3Versioned {
+                let mut tag = good.clone();
+                let mut rec = encode_wal_record(format, &insert_op(2, 2.0));
+                rec[format.record_head()] = 9;
+                tag.extend_from_slice(&rec);
+                cases.push((format!("{format:?} unknown payload tag"), tag));
+            }
+        }
+        for cut in [b"S".as_slice(), b"SKW", b"SKWL", b"SKWL\x07"] {
+            cases.push((format!("header {cut:?}"), cut.to_vec()));
+        }
+        for (what, bytes) in cases {
+            let (tmp, log) = index_with_wal(&bytes);
+            for read_only in [false, true] {
+                let r = if read_only { open_read_only(tmp.path()) } else { DiskVamanaIndex::open(tmp.path()) };
+                let Err(e) = r else { panic!("{what}, read_only {read_only}: opened") };
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{what}: {e}");
+                assert_eq!(std::fs::read(&log).unwrap(), bytes, "{what}, read_only {read_only}: bytes changed");
+            }
+        }
+    }
+
+    /// A read-only open of a log with a torn tail reads its complete records
+    /// and writes nothing.
+    #[test]
+    fn a_read_only_open_reads_past_a_torn_tail_and_writes_nothing() {
+        for format in FORMATS {
+            let mut bytes = format.magic().to_vec();
+            bytes.extend_from_slice(&encode_wal_record(format, &insert_op(1, 1.0)));
+            let torn = encode_wal_record(format, &insert_op(2, 2.0));
+            bytes.extend_from_slice(&torn[..torn.len() - 1]);
+            let (tmp, log) = index_with_wal(&bytes);
+            let idx = open_read_only(tmp.path()).unwrap();
+            assert!(idx.get(1).unwrap().is_some() && idx.get(2).unwrap().is_none(), "{format:?}");
+            drop(idx);
+            assert_eq!(std::fs::read(&log).unwrap(), bytes, "{format:?}");
+        }
+    }
+
+    /// The cut at open goes through before anything is appended: when it
+    /// fails, the open fails and the file is as it was.
+    #[test]
+    fn an_open_whose_cut_fails_refuses_and_appends_nothing() {
+        use crate::failpoint::{WriteFailpoint, arm, disarm_all, fired};
+        let mut bytes = DELTA_WAL_V3_MAGIC.to_vec();
+        bytes.extend_from_slice(&encode_wal_record(DeltaWalFormat::V3Versioned, &insert_op(1, 1.0)));
+        bytes.push(0);
+        let (tmp, log) = index_with_wal(&bytes);
+        arm(WriteFailpoint::DeltaWalRepair);
+        let r = DiskVamanaIndex::open(tmp.path());
+        disarm_all();
+        assert!(fired(WriteFailpoint::DeltaWalRepair));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&log).unwrap(), bytes);
+    }
+
+    /// An append that fails after part of its record reached the file is
+    /// rolled back to where it began, on the insert and the delete path:
+    /// the next append is the next record, and a reopen sees no trace.
+    #[test]
+    fn a_failed_append_is_rolled_back_before_the_next_one() {
+        use crate::failpoint::{WriteFailpoint, arm, disarm_all, fired, take_passed};
+        for delete in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let log = tmp.path().join(DELTA_LOG_FILE);
+            let mut idx = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
+            idx.insert(1, &[1.0; 4]).unwrap();
+            let before = std::fs::read(&log).unwrap();
+            arm(WriteFailpoint::DeltaWalAppendTorn);
+            let _ = take_passed(WriteFailpoint::DeltaWalRollbackSync);
+            let r = if delete { idx.delete(1).map(drop) } else { idx.insert(2, &[2.0; 4]) };
+            disarm_all();
+            assert!(fired(WriteFailpoint::DeltaWalAppendTorn) && r.is_err(), "delete {delete}");
+            assert!(take_passed(WriteFailpoint::DeltaWalRollbackSync), "delete {delete}: the rollback is synced");
+            assert_eq!(std::fs::read(&log).unwrap(), before, "delete {delete}: rolled back");
+            assert!(idx.get(1).unwrap().is_some(), "delete {delete}: the failed write is not applied");
+            idx.insert(3, &[3.0; 4]).unwrap();
+            drop(idx);
+            let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert!(idx.get(1).unwrap().is_some() && idx.get(2).unwrap().is_none(), "delete {delete}");
+            assert_eq!(idx.get(3).unwrap(), Some(vec![3.0; 4]), "delete {delete}");
+        }
+    }
+
+    /// When the rollback itself fails, the index refuses every later append,
+    /// insert and delete alike, with an error that says so; a reopen cuts the
+    /// incomplete record and writes again.
+    #[test]
+    fn an_append_whose_rollback_fails_refuses_every_later_append() {
+        use crate::failpoint::{WriteFailpoint, arm, disarm_all, fired};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
+        idx.insert(1, &[1.0; 4]).unwrap();
+        arm(WriteFailpoint::DeltaWalAppendTorn);
+        arm(WriteFailpoint::DeltaWalRollback);
+        assert!(idx.insert(2, &[2.0; 4]).is_err());
+        disarm_all();
+        assert!(fired(WriteFailpoint::DeltaWalAppendTorn) && fired(WriteFailpoint::DeltaWalRollback));
+        let e = idx.insert(3, &[3.0; 4]).unwrap_err();
+        assert!(e.to_string().contains("not rolled back"), "{e}");
+        assert!(idx.delete(1).unwrap_err().to_string().contains("not rolled back"));
+        assert!(idx.get(1).unwrap().is_some() && idx.get(3).unwrap().is_none());
+        drop(idx);
+        let mut idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert!(idx.get(1).unwrap().is_some() && idx.get(2).unwrap().is_none());
+        idx.insert(3, &[3.0; 4]).unwrap();
+        drop(idx);
+        assert_eq!(DiskVamanaIndex::open(tmp.path()).unwrap().get(3).unwrap(), Some(vec![3.0; 4]));
+    }
+
+    /// The cut at open went through and its sync failed: the open is
+    /// refused, nothing is appended, and the next open finds the cut file.
+    #[test]
+    fn an_open_whose_cut_does_not_sync_refuses_and_appends_nothing() {
+        use crate::failpoint::{WriteFailpoint, arm, disarm_all, fired};
+        let mut head = DELTA_WAL_V3_MAGIC.to_vec();
+        head.extend_from_slice(&encode_wal_record(DeltaWalFormat::V3Versioned, &insert_op(1, 1.0)));
+        let mut bytes = head.clone();
+        bytes.push(0);
+        let (tmp, log) = index_with_wal(&bytes);
+        arm(WriteFailpoint::DeltaWalRepairSync);
+        let r = DiskVamanaIndex::open(tmp.path());
+        disarm_all();
+        assert!(fired(WriteFailpoint::DeltaWalRepairSync));
+        assert!(r.is_err(), "an open whose cut is not durable");
+        assert_eq!(std::fs::read(&log).unwrap(), head, "cut, and nothing appended");
+        let mut idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert!(idx.get(1).unwrap().is_some());
+        idx.insert(3, &[3.0; 4]).unwrap();
+        drop(idx);
+        assert_eq!(DiskVamanaIndex::open(tmp.path()).unwrap().get(3).unwrap(), Some(vec![3.0; 4]));
+    }
+
+    /// The rollback's cut went through and its sync failed: the same refusal
+    /// as a failed cut, for inserts and deletes.
+    #[test]
+    fn a_rollback_that_does_not_sync_refuses_every_later_append() {
+        use crate::failpoint::{WriteFailpoint, arm, disarm_all, fired};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
+        idx.insert(1, &[1.0; 4]).unwrap();
+        arm(WriteFailpoint::DeltaWalAppendTorn);
+        arm(WriteFailpoint::DeltaWalRollbackSync);
+        assert!(idx.insert(2, &[2.0; 4]).is_err());
+        disarm_all();
+        assert!(fired(WriteFailpoint::DeltaWalRollbackSync));
+        let e = idx.insert(3, &[3.0; 4]).unwrap_err();
+        assert!(e.to_string().contains("not rolled back"), "{e}");
+        assert!(idx.delete(1).unwrap_err().to_string().contains("not rolled back"));
+    }
+
+    /// After a rollback failed, a WAL replacement that fails before its
+    /// rename keeps appends refused; one that commits admits them again, and
+    /// a failed append after it is rolled back to the new file's end.
+    #[test]
+    fn a_wal_replacement_readmits_appends_only_once_it_commits() {
+        use crate::failpoint::{WriteFailpoint, arm, disarm_all, fired};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let log = tmp.path().join(DELTA_LOG_FILE);
+        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
+        idx.insert(1, &[1.0; 4]).unwrap();
+        arm(WriteFailpoint::DeltaWalAppendTorn);
+        arm(WriteFailpoint::DeltaWalRollback);
+        assert!(idx.insert(2, &[2.0; 4]).is_err());
+        disarm_all();
+        let job = idx.flush_begin().unwrap().expect("a delta to flush");
+        let built = job.build(tmp.path()).unwrap();
+        arm(WriteFailpoint::WalReplaceBeforeRename);
+        let failed = idx.flush_finish(built);
+        disarm_all();
+        assert!(fired(WriteFailpoint::WalReplaceBeforeRename) && failed.is_err());
+        let e = idx.insert(3, &[3.0; 4]).unwrap_err();
+        assert!(e.to_string().contains("not rolled back"), "a failed replacement readmitted appends: {e}");
+        let job = idx.flush_begin().unwrap().expect("the rows given back");
+        idx.flush_finish(job.build(tmp.path()).unwrap()).unwrap().expect_clean();
+        idx.insert(3, &[3.0; 4]).expect("the replacement readmits appends");
+        let before = std::fs::read(&log).unwrap();
+        arm(WriteFailpoint::DeltaWalAppendTorn);
+        assert!(idx.insert(4, &[4.0; 4]).is_err());
+        disarm_all();
+        assert_eq!(std::fs::read(&log).unwrap(), before, "rolled back to the new file's end");
+        drop(idx);
+        let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert!(idx.get(1).unwrap().is_some() && idx.get(2).unwrap().is_none());
+        assert_eq!(idx.get(3).unwrap(), Some(vec![3.0; 4]));
+        assert!(idx.get(4).unwrap().is_none());
+    }
+
+    /// Bridge from the lab's crash model (`scripts/wal_crash_model.py`):
+    /// every file state it lets a crash leave, opened by the engine.
+    ///
+    /// Each state must decode as the model's mirror of the decoder says:
+    /// refused with InvalidData and the file untouched, read-only or not; or
+    /// opened, read-only and writable alike, with exactly the live rows the
+    /// decoded records leave - their number, vectors, versions and payload
+    /// references - and, writable, take an append and reopen with all of it.
+    ///
+    /// This shows the engine and the mirror agree. Whether those records
+    /// are the ones a crash may leave is the model's judgement, not this.
+    ///
+    /// `SKEG_WAL_CRASH_STATES=<states.txt>`: the header
+    /// `# wal-crash-states 2 <count>`, then `<hex|-> err` or
+    /// `<hex|-> ok <n>` and n records `<ins|del>:<id>:<version>:<vector hex|->:<u|c|b<seq>|->`.
+    #[test]
+    #[ignore = "needs SKEG_WAL_CRASH_STATES from the lab's crash model"]
+    fn crash_states_open_as_the_model_decodes() {
+        type Row = (Vec<f32>, VectorVersion, PayloadRef);
+        let path = std::env::var("SKEG_WAL_CRASH_STATES").expect("SKEG_WAL_CRASH_STATES");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().expect("a header").split(' ').collect();
+        assert_eq!(header[..3], ["#", "wal-crash-states", "2"], "header {header:?}");
+        assert_eq!(header.len(), 4, "header {header:?}");
+        let count: usize = header[3].parse().unwrap();
+        fn rows_of(idx: &DiskVamanaIndex, live: &std::collections::BTreeMap<u64, Row>, line: &str, when: &str) {
+            assert_eq!(idx.len(), live.len(), "{line}: {when}: live rows");
+            for (&id, (vector, version, payload_ref)) in live {
+                assert_eq!(idx.get(id).unwrap().as_ref(), Some(vector), "{line}: {when}: vector of {id}");
+                assert_eq!(idx.version_of(id), *version, "{line}: {when}: version of {id}");
+                assert_eq!(idx.payload_ref_of(id), *payload_ref, "{line}: {when}: payload of {id}");
+            }
+            for id in [0, 1, 2, 3, 9] {
+                if !live.contains_key(&id) {
+                    assert!(idx.get(id).unwrap().is_none(), "{line}: {when}: row {id} is not live");
+                }
+            }
+        }
+        let mut checked = 0usize;
+        for line in lines {
+            let mut words = line.split(' ');
+            let hex = words.next().unwrap();
+            let bytes: Vec<u8> = if hex == "-" {
+                Vec::new()
+            } else {
+                assert!(hex.len() % 2 == 0, "{line}: odd hex");
+                (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+            };
+            let decoded = words.next().unwrap();
+            let mut live: std::collections::BTreeMap<u64, Row> = std::collections::BTreeMap::new();
+            match decoded {
+                "err" => assert!(words.next().is_none(), "{line}: fields after err"),
+                "ok" => {
+                    let n: usize = words.next().expect("a record count").parse().unwrap();
+                    let recs: Vec<&str> = words.collect();
+                    assert_eq!(recs.len(), n, "{line}: record count");
+                    for rec in recs {
+                        let f: Vec<&str> = rec.split(':').collect();
+                        assert_eq!(f.len(), 5, "{line}: record {rec}");
+                        let id: u64 = f[1].parse().unwrap();
+                        let version = VectorVersion::new(f[2].parse().unwrap());
+                        match f[0] {
+                            "ins" => {
+                                let bits = u32::from_str_radix(f[3], 16).unwrap().swap_bytes();
+                                let payload_ref = match f[4] {
+                                    "u" => PayloadRef::Unchanged,
+                                    "c" => PayloadRef::Cleared,
+                                    b => PayloadRef::Blob(b.strip_prefix('b').expect("a payload reference").parse().unwrap()),
+                                };
+                                live.insert(id, (vec![f32::from_bits(bits)], version, payload_ref));
+                            }
+                            "del" => {
+                                assert_eq!((f[3], f[4]), ("-", "-"), "{line}: delete fields");
+                                live.remove(&id);
+                            }
+                            other => panic!("{line}: operation {other}"),
+                        }
+                    }
+                }
+                other => panic!("{line}: tag {other}"),
+            }
+            let tmp = tempfile::TempDir::new().unwrap();
+            drop(DiskVamanaIndex::create_empty(tmp.path(), 1, 64).unwrap());
+            let log = tmp.path().join(DELTA_LOG_FILE);
+            std::fs::write(&log, &bytes).unwrap();
+            if decoded == "err" {
+                for read_only in [true, false] {
+                    let r = if read_only { open_read_only(tmp.path()) } else { DiskVamanaIndex::open(tmp.path()) };
+                    let Err(e) = r else { panic!("{line}: opened, the model refuses it") };
+                    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{line}: {e}");
+                    assert_eq!(std::fs::read(&log).unwrap(), bytes, "{line}: a refused open changed the file");
+                }
+            } else {
+                let ro = open_read_only(tmp.path()).unwrap_or_else(|e| panic!("{line}: read-only: {e}"));
+                rows_of(&ro, &live, line, "read-only");
+                drop(ro);
+                assert_eq!(std::fs::read(&log).unwrap(), bytes, "{line}: a read-only open wrote");
+                let mut idx = DiskVamanaIndex::open(tmp.path()).unwrap_or_else(|e| panic!("{line}: {e}"));
+                rows_of(&idx, &live, line, "writable");
+                idx.insert(99, &[99.0]).unwrap();
+                let appended = (vec![99.0], idx.version_of(99), PayloadRef::Unchanged);
+                drop(idx);
+                let idx = DiskVamanaIndex::open(tmp.path()).unwrap_or_else(|e| panic!("{line}: after an append: {e}"));
+                live.insert(99, appended);
+                rows_of(&idx, &live, line, "after an append");
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, count, "states consumed against the header's count");
+        println!("crash states checked: {checked}");
     }
 
     #[test]

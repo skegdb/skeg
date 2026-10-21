@@ -18,6 +18,16 @@ pub enum WriteFailpoint {
     VersionsSidecarWrite,
     /// Appending a record to the delta WAL.
     DeltaWalAppend,
+    /// Appending a record to the delta WAL after half of it was written.
+    DeltaWalAppendTorn,
+    /// Truncating the delta WAL back to where a failed append began.
+    DeltaWalRollback,
+    /// Cutting an incomplete final record from the delta WAL at open.
+    DeltaWalRepair,
+    /// Syncing the delta WAL after that cut, before any append.
+    DeltaWalRepairSync,
+    /// Syncing the delta WAL after a failed append was truncated back.
+    DeltaWalRollbackSync,
     /// Synchronising the delta WAL at a process shutdown barrier.
     DeltaWalSync,
     /// Syncing the IVF sidecar's temporary file, written but not yet renamed.
@@ -65,6 +75,11 @@ impl WriteFailpoint {
             WriteFailpoint::RunMarkerSync => 1 << 9,
             WriteFailpoint::ReopenRunEntry => 1 << 10,
             WriteFailpoint::ReopenRunListing => 1 << 11,
+            WriteFailpoint::DeltaWalAppendTorn => 1 << 12,
+            WriteFailpoint::DeltaWalRollback => 1 << 13,
+            WriteFailpoint::DeltaWalRepair => 1 << 14,
+            WriteFailpoint::DeltaWalRepairSync => 1 << 15,
+            WriteFailpoint::DeltaWalRollbackSync => 1 << 16,
         }
     }
 }
@@ -97,6 +112,24 @@ mod armed_state {
         /// site moved onto another thread, or behind a branch that no longer
         /// runs, fails silently that way.
         static FIRED: Cell<u64> = const { Cell::new(0) };
+        /// Points whose step completed, armed or not: what shows that a
+        /// barrier ran, which its success alone cannot.
+        static PASSED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Record that the step at `fp` completed.
+    pub fn pass(fp: WriteFailpoint) {
+        PASSED.with(|p| p.set(p.get() | fp.bit()));
+    }
+
+    /// Did the step at `fp` complete since the last call? Clears the record.
+    #[must_use]
+    pub fn take_passed(fp: WriteFailpoint) -> bool {
+        PASSED.with(|p| {
+            let hit = p.get() & fp.bit() != 0;
+            p.set(p.get() & !fp.bit());
+            hit
+        })
     }
 
     /// Make `fp` fail on THIS THREAD until it is disarmed. Clears its fired
@@ -138,7 +171,7 @@ mod armed_state {
 }
 
 #[cfg(any(test, feature = "failpoints"))]
-pub use armed_state::{arm, armed, disarm, disarm_all, fired};
+pub use armed_state::{arm, armed, disarm, disarm_all, fired, pass, take_passed};
 
 /// A point in a maintenance build where a test can hold the building thread,
 /// to put another operation between two of its steps deterministically.
