@@ -1182,6 +1182,65 @@ pub fn native_feeds(key: &str) -> (u64, u64, u64) {
     NATIVE_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).copied().unwrap_or_default()
 }
 
+/// Accept errors queued for the listener `key`, as raw OS error codes, and
+/// how many accepts it has run: each accept takes the next code, if any,
+/// before it reaches the socket.
+#[cfg(any(test, feature = "failpoints"))]
+static ACCEPT_FAULTS: std::sync::Mutex<std::collections::BTreeMap<String, (std::collections::VecDeque<i32>, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Make the next accepts of the listener `key` fail with these OS errors, in order.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn inject_accept_errors(key: &str, codes: impl IntoIterator<Item = i32>) {
+    let mut faults = ACCEPT_FAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    faults.entry(key.to_owned()).or_default().0.extend(codes);
+}
+
+/// Per listener: how many failed accepts it has retried, and the OS error
+/// of the last one.
+#[cfg(any(test, feature = "failpoints"))]
+static ACCEPT_RETRIES: std::sync::Mutex<std::collections::BTreeMap<String, (u64, Option<i32>)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Forget the listener `key`'s queued errors and counts.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn clear_accept_errors(key: &str) {
+    ACCEPT_FAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(key);
+    ACCEPT_RETRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(key);
+}
+
+/// The listener `key` is retrying after `e`.
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) fn accept_retried(key: &str, e: &std::io::Error) {
+    let mut retries = ACCEPT_RETRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = retries.entry(key.to_owned()).or_default();
+    entry.0 += 1;
+    entry.1 = e.raw_os_error();
+}
+
+/// Failed accepts the listener `key` has retried, and the OS error of the last.
+#[cfg(any(test, feature = "failpoints"))]
+#[must_use]
+pub fn accept_retries(key: &str) -> (u64, Option<i32>) {
+    ACCEPT_RETRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).copied().unwrap_or_default()
+}
+
+/// One accept on the listener `key`: counted, and failed when an error is queued.
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) fn accept_fault(key: &str) -> Option<std::io::Error> {
+    let mut faults = ACCEPT_FAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = faults.entry(key.to_owned()).or_default();
+    entry.1 += 1;
+    entry.0.pop_front().map(std::io::Error::from_raw_os_error)
+}
+
+/// Accepts the listener `key` has run, failed ones included.
+#[cfg(any(test, feature = "failpoints"))]
+#[must_use]
+pub fn accept_attempts(key: &str) -> u64 {
+    ACCEPT_FAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).map_or(0, |e| e.1)
+}
+
 /// Refused connections' answers alive on the listener `key`.
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]

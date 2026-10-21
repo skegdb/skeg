@@ -501,13 +501,49 @@ impl Server {
                     permit.expect("connection semaphore is never closed")
                 }
             };
-            let (stream, _) = tokio::select! {
-                signal = &mut shutdown => {
-                    if let Err(e) = signal { failures.push(format!("shutdown signal failed: {e}")); }
-                    break 'accept;
-                }
-                accepted = listener.accept() => match accepted {
-                    Ok(pair) => pair,
+            // An error that leaves the listener usable - one connection's,
+            // or a resource that frees itself - is retried, holding the slot
+            // taken above, after a wait that doubles up to a second and that
+            // a shutdown ends. Logged at the 1st, 2nd, 4th, 8th... failure in
+            // a row, and nothing is kept: a storm costs a few lines, not
+            // memory. Any other error ends the loop and fails the run.
+            let mut failed_in_a_row = 0u32;
+            let (stream, _) = loop {
+                let accepted = tokio::select! {
+                    signal = &mut shutdown => {
+                        if let Err(e) = signal { failures.push(format!("shutdown signal failed: {e}")); }
+                        break 'accept;
+                    }
+                    accepted = async {
+                        #[cfg(any(test, feature = "failpoints"))]
+                        if let Some(e) = crate::failpoint::accept_fault(&fp_key) {
+                            return Err(e);
+                        }
+                        listener.accept().await
+                    } => accepted,
+                };
+                match accepted {
+                    Ok(pair) => {
+                        if failed_in_a_row > 0 {
+                            info!(failures = failed_in_a_row, "listener accept recovered");
+                        }
+                        break pair;
+                    }
+                    Err(e) if skeg_platform::accept_error_is_transient(&e) => {
+                        #[cfg(any(test, feature = "failpoints"))]
+                        crate::failpoint::accept_retried(&fp_key, &e);
+                        failed_in_a_row = failed_in_a_row.saturating_add(1);
+                        if failed_in_a_row.is_power_of_two() {
+                            warn!(error = %e, failures = failed_in_a_row, "listener accept failed; retrying");
+                        }
+                        tokio::select! {
+                            signal = &mut shutdown => {
+                                if let Err(e) = signal { failures.push(format!("shutdown signal failed: {e}")); }
+                                break 'accept;
+                            }
+                            () = tokio::time::sleep(accept_retry_wait(failed_in_a_row)) => {}
+                        }
+                    }
                     Err(e) => {
                         failures.push(format!("listener accept failed: {e}"));
                         break 'accept;
@@ -606,6 +642,12 @@ enum RefusalWire {
 /// is what makes it a listener's business and not only the store's. Raise it
 /// toward the hard limit at boot; a refusal is logged, not hidden, so an
 /// operator can raise the hard limit themselves.
+/// The wait before the next accept after `n` failed in a row: 1 ms,
+/// doubling, at most a second.
+fn accept_retry_wait(n: u32) -> Duration {
+    Duration::from_millis((1u64 << n.saturating_sub(1).min(10)).min(1000))
+}
+
 fn raise_descriptor_limit() -> u64 {
     let want_fds = std::env::var("SKEG_MAX_FDS")
         .ok()

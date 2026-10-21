@@ -4,6 +4,49 @@
 //! user+system seconds from getrusage (a monotone counter - consumers take
 //! window deltas for a percentage).
 
+/// Whether an error from `accept()` leaves the listening socket usable, so
+/// the accept can be retried.
+///
+/// Per platform, from its `accept(2)` contract:
+///
+/// - Every Unix: the call was interrupted or would block, the connection was
+///   aborted before it was taken, or descriptors or memory ran out - a
+///   resource that frees itself again.
+/// - Linux, in addition: the network errors already pending on the new
+///   connection, which Linux reports from `accept()` and asks callers to
+///   retry (ENETDOWN, EPROTO, ENOPROTOOPT, EHOSTDOWN, ENONET, EHOSTUNREACH,
+///   EOPNOTSUPP, ENETUNREACH), firewall refusals (EPERM), and socket buffer
+///   limits (ENOBUFS).
+///
+/// Anything else - on macOS EOPNOTSUPP means a socket that cannot accept at
+/// all - leaves the listener unusable.
+#[must_use]
+pub fn accept_error_is_transient(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error() {
+        if [libc::EINTR, libc::EAGAIN, libc::EWOULDBLOCK, libc::ECONNABORTED, libc::EMFILE, libc::ENFILE, libc::ENOMEM].contains(&code) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        return [
+            libc::ENETDOWN,
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+            libc::EPERM,
+            libc::ENOBUFS,
+        ]
+        .contains(&code);
+        #[cfg(not(target_os = "linux"))]
+        return false;
+    }
+    matches!(e.kind(), std::io::ErrorKind::Interrupted)
+}
+
 /// Current resident set size in bytes, or 0 where unsupported.
 #[must_use]
 pub fn rss_bytes() -> u64 {
@@ -214,5 +257,53 @@ mod tests {
         }
         std::hint::black_box(x);
         assert!(cpu_seconds() >= c0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod accept_error_tests {
+    use super::accept_error_is_transient;
+    use std::io::Error;
+
+    fn transient(code: i32) -> bool {
+        accept_error_is_transient(&Error::from_raw_os_error(code))
+    }
+
+    #[test]
+    fn every_unix_retries_interruptions_aborted_connections_and_exhaustion() {
+        for code in [libc::EINTR, libc::EAGAIN, libc::ECONNABORTED, libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+            assert!(transient(code), "{code}");
+        }
+        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EFAULT] {
+            assert!(!transient(code), "{code}");
+        }
+        assert!(!accept_error_is_transient(&Error::other("not an OS error")));
+    }
+
+    /// Linux reports the new connection's pending network errors from
+    /// accept, and they are retried there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_retries_the_pending_network_errors_it_reports() {
+        for code in [
+            libc::ENETDOWN, libc::EPROTO, libc::ENOPROTOOPT, libc::EHOSTDOWN, libc::ENONET,
+            libc::EHOSTUNREACH, libc::EOPNOTSUPP, libc::ENETUNREACH, libc::EPERM, libc::ENOBUFS,
+        ] {
+            assert!(transient(code), "{code}");
+        }
+    }
+
+    /// On macOS those codes are not accept's to report for one connection:
+    /// EOPNOTSUPP there means a socket that cannot accept, and none of them
+    /// is retried.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_does_not_retry_what_its_accept_does_not_document_as_passing() {
+        for code in [
+            libc::EOPNOTSUPP, libc::ENETDOWN, libc::EPROTO, libc::ENOPROTOOPT, libc::EHOSTDOWN,
+            libc::EHOSTUNREACH, libc::ENETUNREACH, libc::EPERM, libc::ENOBUFS,
+        ] {
+            assert!(!transient(code), "{code}");
+        }
     }
 }

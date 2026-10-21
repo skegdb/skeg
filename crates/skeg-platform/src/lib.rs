@@ -11,7 +11,7 @@ pub mod file;
 pub mod beneath;
 pub mod lock;
 mod process;
-pub use process::{cpu_seconds, fd_limit, open_fd_count, raise_fd_limit, rss_bytes, thread_cpu_ns};
+pub use process::{accept_error_is_transient, cpu_seconds, fd_limit, open_fd_count, raise_fd_limit, rss_bytes, thread_cpu_ns};
 pub mod uring;
 
 pub use affinity::{QosClass, current_thread_qos, pin_current_thread_to_performance_core};
