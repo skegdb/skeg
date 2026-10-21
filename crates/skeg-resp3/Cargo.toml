@@ -12,6 +12,11 @@ readme = "../../README.md"
 keywords = ["resp3", "redis", "protocol", "skeg", "framing"]
 categories = ["network-programming", "encoding"]
 
+[features]
+# A deterministic count of the decoder's work (bytes scanned, frames
+# visited, bytes copied by buffer growth), for tests outside this crate.
+work-count = []
+
 [dependencies]
 bytes = { workspace = true }
 thiserror = { workspace = true }

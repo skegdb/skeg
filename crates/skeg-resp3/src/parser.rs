@@ -95,13 +95,24 @@ pub enum ParseError {
 /// recognised RESP marker, and the various specific variants when a length
 /// prefix, integer, or aggregate exceeds limits or fails to parse.
 pub fn parse_frame(input: &[u8]) -> ParseResult {
-    parse_frame_depth(input, 0)
+    parse_frame_depth::<true>(input, 0)
+}
+
+/// [`parse_frame`] at nesting `depth` without building the frame: the same
+/// checks and the same length, and a placeholder that copies nothing in the
+/// frame's place. The incremental decoder checks elements with it as they
+/// arrive.
+pub(crate) fn check_frame(input: &[u8], depth: usize) -> ParseResult {
+    parse_frame_depth::<false>(input, depth)
 }
 
 /// Inner parser that tracks aggregate nesting `depth`. Each level of array/map/
 /// set/push recurses with `depth + 1`; exceeding [`MAX_NESTING_DEPTH`] is a
 /// `NestingTooDeep` error rather than unbounded recursion (stack-overflow DoS).
-fn parse_frame_depth(input: &[u8], depth: usize) -> ParseResult {
+/// `B` builds the frame; without it the payloads are checked, not copied.
+fn parse_frame_depth<const B: bool>(input: &[u8], depth: usize) -> ParseResult {
+    #[cfg(any(test, feature = "work-count"))]
+    crate::work::add(1);
     if input.is_empty() {
         return Ok(None);
     }
@@ -111,21 +122,21 @@ fn parse_frame_depth(input: &[u8], depth: usize) -> ParseResult {
     let body = &input[1..];
     match input[0] {
         // RESP2
-        b'+' => Ok(parse_line(body)?.map(|(s, n)| (Frame::Simple(s), n + 1))),
-        b'-' => Ok(parse_line(body)?.map(|(s, n)| (Frame::Error(s), n + 1))),
+        b'+' => Ok(parse_line::<B>(body)?.map(|(s, n)| (Frame::Simple(s), n + 1))),
+        b'-' => Ok(parse_line::<B>(body)?.map(|(s, n)| (Frame::Error(s), n + 1))),
         b':' => Ok(parse_integer_line(body)?.map(|(i, n)| (Frame::Integer(i), n + 1))),
-        b'$' => Ok(shift(parse_bulk(body)?)),
-        b'*' => Ok(shift(parse_aggregate(body, AggKind::Array, depth)?)),
+        b'$' => Ok(shift(parse_bulk::<B>(body)?)),
+        b'*' => Ok(shift(parse_aggregate::<B>(body, AggKind::Array, depth)?)),
         // RESP3
         b'_' => Ok(shift(parse_null_resp3(body)?)),
         b'#' => Ok(shift(parse_boolean(body)?)),
         b',' => Ok(shift(parse_double(body)?)),
-        b'%' => Ok(shift(parse_aggregate(body, AggKind::Map, depth)?)),
-        b'~' => Ok(shift(parse_aggregate(body, AggKind::Set, depth)?)),
-        b'>' => Ok(shift(parse_aggregate(body, AggKind::Push, depth)?)),
-        b'!' => Ok(shift(parse_blob_error(body)?)),
-        b'=' => Ok(shift(parse_verbatim(body)?)),
-        b'(' => Ok(shift(parse_big_number(body)?)),
+        b'%' => Ok(shift(parse_aggregate::<B>(body, AggKind::Map, depth)?)),
+        b'~' => Ok(shift(parse_aggregate::<B>(body, AggKind::Set, depth)?)),
+        b'>' => Ok(shift(parse_aggregate::<B>(body, AggKind::Push, depth)?)),
+        b'!' => Ok(shift(parse_blob_error::<B>(body)?)),
+        b'=' => Ok(shift(parse_verbatim::<B>(body)?)),
+        b'(' => Ok(shift(parse_big_number::<B>(body)?)),
         c => Err(ParseError::UnknownTypeMarker(c)),
     }
 }
@@ -136,18 +147,31 @@ fn shift(opt: Option<(Frame, usize)>) -> Option<(Frame, usize)> {
     opt.map(|(f, n)| (f, n + 1))
 }
 
-fn find_crlf(input: &[u8]) -> Option<usize> {
-    input.windows(2).position(|w| w == b"\r\n")
+pub(crate) fn find_crlf(input: &[u8]) -> Option<usize> {
+    let found = input.windows(2).position(|w| w == b"\r\n");
+    #[cfg(any(test, feature = "work-count"))]
+    crate::work::add(found.map_or(input.len(), |at| at + 2));
+    found
 }
 
 /// Parse `<line>\r\n`. Returns the line text (without CRLF) and the total
 /// number of bytes consumed (line length + 2).
-fn parse_line(body: &[u8]) -> Result<Option<(String, usize)>, ParseError> {
+fn parse_line<const B: bool>(body: &[u8]) -> Result<Option<(String, usize)>, ParseError> {
     let Some(end) = find_crlf(body) else {
         return Ok(None);
     };
     let line = std::str::from_utf8(&body[..end]).map_err(|_| ParseError::InvalidUtf8)?;
-    Ok(Some((line.to_string(), end + 2)))
+    Ok(Some((owned::<B>(line), end + 2)))
+}
+
+/// `s` copied when building, an empty string (no allocation) otherwise.
+fn owned<const B: bool>(s: &str) -> String {
+    if B { s.to_string() } else { String::new() }
+}
+
+/// `b` copied when building, empty bytes (no allocation) otherwise.
+fn copied<const B: bool>(b: &[u8]) -> Bytes {
+    if B { Bytes::copy_from_slice(b) } else { Bytes::new() }
 }
 
 fn parse_integer_line(body: &[u8]) -> Result<Option<(i64, usize)>, ParseError> {
@@ -161,7 +185,7 @@ fn parse_integer_line(body: &[u8]) -> Result<Option<(i64, usize)>, ParseError> {
     Ok(Some((n, end + 2)))
 }
 
-fn parse_bulk(body: &[u8]) -> ParseResult {
+fn parse_bulk<const B: bool>(body: &[u8]) -> ParseResult {
     let Some(len_end) = find_crlf(body) else {
         return Ok(None);
     };
@@ -193,7 +217,7 @@ fn parse_bulk(body: &[u8]) -> ParseResult {
         return Err(ParseError::Protocol("bulk string missing trailing CRLF"));
     }
     Ok(Some((
-        Frame::Bulk(Bytes::copy_from_slice(&body[start..end])),
+        Frame::Bulk(copied::<B>(&body[start..end])),
         end + 2,
     )))
 }
@@ -206,18 +230,41 @@ enum AggKind {
     Map,
 }
 
-fn parse_aggregate(body: &[u8], kind: AggKind, depth: usize) -> ParseResult {
-    let Some(len_end) = find_crlf(body) else {
-        return Ok(None);
-    };
-    let len_str = std::str::from_utf8(&body[..len_end]).map_err(|_| ParseError::InvalidUtf8)?;
+impl AggKind {
+    fn of(marker: u8) -> Option<Self> {
+        match marker {
+            b'*' => Some(Self::Array),
+            b'%' => Some(Self::Map),
+            b'~' => Some(Self::Set),
+            b'>' => Some(Self::Push),
+            _ => None,
+        }
+    }
+}
+
+/// What an aggregate header line declares.
+pub(crate) enum Header {
+    /// `*-1`: a whole frame, RESP2's null array.
+    Null,
+    /// How many frames follow on the wire: 2N for a map of N pairs.
+    Frames(usize),
+}
+
+/// The header of the aggregate `marker` opens, read from `line` (the bytes
+/// between the marker and the CRLF). `None` when `marker` opens no aggregate.
+pub(crate) fn aggregate_header(marker: u8, line: &[u8]) -> Option<Result<Header, ParseError>> {
+    AggKind::of(marker).map(|kind| header(line, kind))
+}
+
+fn header(line: &[u8], kind: AggKind) -> Result<Header, ParseError> {
+    let len_str = std::str::from_utf8(line).map_err(|_| ParseError::InvalidUtf8)?;
     let count: i64 = len_str
         .parse()
         .map_err(|_| ParseError::InvalidInteger(len_str.to_string()))?;
     if count == -1 {
         // Only Array has a RESP2 null form (*-1). Map/Set/Push don't.
         if matches!(kind, AggKind::Array) {
-            return Ok(Some((Frame::Null, len_end + 2)));
+            return Ok(Header::Null);
         }
         return Err(ParseError::InvalidLength(-1));
     }
@@ -228,15 +275,27 @@ fn parse_aggregate(body: &[u8], kind: AggKind, depth: usize) -> ParseResult {
         return Err(ParseError::AggregateTooLarge(count));
     }
     // Map encodes N key-value pairs as 2N frames on the wire.
-    let frame_count = if matches!(kind, AggKind::Map) {
-        count * 2
-    } else {
-        count
+    Ok(Header::Frames(if matches!(kind, AggKind::Map) { count * 2 } else { count }))
+}
+
+/// Whether `marker` opens a frame of any kind.
+pub(crate) fn is_marker(marker: u8) -> bool {
+    matches!(marker, b'+' | b'-' | b':' | b'$' | b'_' | b'#' | b',' | b'!' | b'=' | b'(') || AggKind::of(marker).is_some()
+}
+
+fn parse_aggregate<const B: bool>(body: &[u8], kind: AggKind, depth: usize) -> ParseResult {
+    let Some(len_end) = find_crlf(body) else {
+        return Ok(None);
     };
+    let frame_count = match header(&body[..len_end], kind)? {
+        Header::Null => return Ok(Some((Frame::Null, len_end + 2))),
+        Header::Frames(n) => n,
+    };
+    let count = if matches!(kind, AggKind::Map) { frame_count / 2 } else { frame_count };
     let mut consumed = len_end + 2;
     let mut items = Vec::with_capacity(prealloc(frame_count, body.len() - consumed));
     for _ in 0..frame_count {
-        match parse_frame_depth(&body[consumed..], depth + 1)? {
+        match parse_frame_depth::<B>(&body[consumed..], depth + 1)? {
             None => return Ok(None),
             Some((frame, n)) => {
                 items.push(frame);
@@ -297,7 +356,7 @@ fn parse_double(body: &[u8]) -> ParseResult {
     Ok(Some((Frame::Double(v), end + 2)))
 }
 
-fn parse_blob_error(body: &[u8]) -> ParseResult {
+fn parse_blob_error<const B: bool>(body: &[u8]) -> ParseResult {
     let Some(len_end) = find_crlf(body) else {
         return Ok(None);
     };
@@ -322,13 +381,13 @@ fn parse_blob_error(body: &[u8]) -> ParseResult {
     let payload = std::str::from_utf8(&body[start..end]).map_err(|_| ParseError::InvalidUtf8)?;
     // Convention: "<CODE> <message>". Empty message if no space.
     let (code, message) = payload.find(' ').map_or_else(
-        || (payload.to_string(), String::new()),
-        |idx| (payload[..idx].to_string(), payload[idx + 1..].to_string()),
+        || (owned::<B>(payload), String::new()),
+        |idx| (owned::<B>(&payload[..idx]), owned::<B>(&payload[idx + 1..])),
     );
     Ok(Some((Frame::BlobError { code, message }, end + 2)))
 }
 
-fn parse_verbatim(body: &[u8]) -> ParseResult {
+fn parse_verbatim<const B: bool>(body: &[u8]) -> ParseResult {
     let Some(len_end) = find_crlf(body) else {
         return Ok(None);
     };
@@ -358,11 +417,11 @@ fn parse_verbatim(body: &[u8]) -> ParseResult {
         return Err(ParseError::InvalidVerbatim);
     }
     let fmt = [body[start], body[start + 1], body[start + 2]];
-    let data = Bytes::copy_from_slice(&body[start + 4..end]);
+    let data = copied::<B>(&body[start + 4..end]);
     Ok(Some((Frame::Verbatim { fmt, data }, end + 2)))
 }
 
-fn parse_big_number(body: &[u8]) -> ParseResult {
+fn parse_big_number<const B: bool>(body: &[u8]) -> ParseResult {
     let Some(end) = find_crlf(body) else {
         return Ok(None);
     };
@@ -376,7 +435,7 @@ fn parse_big_number(body: &[u8]) -> ParseResult {
     if !valid {
         return Err(ParseError::InvalidInteger(s.to_string()));
     }
-    Ok(Some((Frame::BigNumber(s.to_string()), end + 2)))
+    Ok(Some((Frame::BigNumber(owned::<B>(s)), end + 2)))
 }
 
 #[cfg(test)]

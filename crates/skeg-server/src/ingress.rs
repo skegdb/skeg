@@ -730,6 +730,19 @@ mod tests {
     use super::*;
     use crate::memory::{Headroom, MemorySource};
 
+    /// The RESP decoder keeps its stack of open aggregates in the parse share
+    /// of a buffer's charge, the part past the buffer itself: at every buffer
+    /// size, round or not, that share holds the whole stack.
+    #[test]
+    fn the_parse_share_of_any_charge_holds_the_decoder_stack() {
+        let stack = skeg_resp3::decoder::STACK_BYTES as u64;
+        let chunk = (CHUNK_BYTES / PARSE_FACTOR) as usize;
+        for cap in [0, 1, 512, 4095, 4096, 4097, 8192, chunk - 1, chunk, chunk + 1, 2 * chunk, 64 << 20] {
+            let share = charge_for(cap) - cap as u64;
+            assert!(share >= stack, "capacity {cap}: parse share {share} under the stack's {stack}");
+        }
+    }
+
     #[derive(Debug)]
     struct Fixed(Headroom);
 

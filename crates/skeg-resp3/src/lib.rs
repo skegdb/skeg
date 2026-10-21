@@ -28,6 +28,8 @@ pub mod frame;
 pub mod handlers;
 pub mod parser;
 pub mod version;
+#[cfg(any(test, feature = "work-count"))]
+pub mod work;
 
 pub use command::{Command, CommandError, HelloArgs, VINDEX_CREATE_KEYWORDS, parse_command};
 pub use connection::ConnectionState;
