@@ -3735,6 +3735,28 @@ impl DiskVamanaIndex {
         self.tombstones.len()
     }
 
+    /// Base rows that are dead: tombstoned, or rewritten by a newer copy in a
+    /// run, the delta or flush staging - the rule `delete_patch_begin` reclaims
+    /// by - each counted once. What the maintenance ladder reads as the dead
+    /// part of the base. Allocates nothing: a row is counted in the first
+    /// layer that names it (tombstones, the runs in order, the delta, flush
+    /// staging) and skipped in the later ones. O(entries x layers) lookups in
+    /// maps the index already holds; no scan of the base.
+    #[must_use]
+    pub fn base_dead_count(&self) -> usize {
+        let in_base = |id: &u64| self.base.id_to_main_row.contains_key(id);
+        let tombstoned = |id: &u64| self.tombstones.contains_key(id);
+        let in_runs = |id: &u64, before: usize| self.runs[..before].iter().any(|r| r.id_to_main_row.contains_key(id));
+        let mut dead = self.tombstones.keys().filter(|id| in_base(id)).count();
+        for (k, run) in self.runs.iter().enumerate() {
+            dead += run.ids.iter().filter(|id| in_base(id) && !tombstoned(id) && !in_runs(id, k)).count();
+        }
+        let earlier = |id: &u64| tombstoned(id) || in_runs(id, self.runs.len());
+        dead += self.delta.keys().filter(|id| in_base(id) && !earlier(id)).count();
+        dead += self.flushing.keys().filter(|id| in_base(id) && !earlier(id) && !self.delta.contains_key(id)).count();
+        dead
+    }
+
     /// Graph entry point (the approximate medoid). Used by an external walk
     /// that drives the graph with its own proxy distance (the PQ-tier gate).
     #[must_use]

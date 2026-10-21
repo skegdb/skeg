@@ -225,7 +225,7 @@ mod plan {
     use super::super::maintenance::{LsmState, Rung, ladder_plan};
 
     fn st(delta: usize, wal: usize, base: usize, quiet: bool) -> LsmState {
-        LsmState { delta, wal_records: wal, runs: 0, run_rows: 0, tombs: 0, base, flush_streak: 0, quiet }
+        LsmState { delta, wal_records: wal, runs: 0, run_rows: 0, tombs: 0, base_dead: 0, base, flush_streak: 0, quiet }
     }
 
     #[test]
@@ -497,4 +497,56 @@ async fn transient_rows_do_not_pile_up_in_the_wal() {
         g.backend.tombstone_count(),
         rounds * batch
     );
+}
+
+/// A base half rewritten, nothing deleted: past a quarter of it dead, the
+/// ladder offers the fold. Read from a real index, not a hand-made state.
+#[test]
+fn a_half_rewritten_base_is_due_for_cleanup() {
+    use crate::shard::maintenance::{LsmState, Rung, ladder_plan};
+    let dim = 8;
+    let n = 4200usize;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut idx = skeg_vector::DiskVamanaIndex::create_empty(tmp.path(), dim, 32).unwrap();
+    let row = |i: usize, seed: f32| (0..dim).map(|j| ((i * 13 + j) as f32 * 0.37 + seed).sin()).collect::<Vec<f32>>();
+    for i in 0..n {
+        idx.insert(i as u64, &row(i, 0.0)).unwrap();
+    }
+    idx.consolidate().unwrap().expect_clean();
+    for i in 0..n / 2 {
+        idx.insert(i as u64, &row(i, 1.0)).unwrap();
+    }
+    let backend = crate::shard::VectorBackend::Disk(Box::new(idx));
+    let state = LsmState::of(&backend, 0, true);
+    assert_eq!(state.base, n, "fixture: the whole base");
+    assert!(ladder_plan(&state, 1 << 30).contains(&Rung::Consolidate), "{state:?}");
+}
+
+/// A base left whole and a run of new ids, every one deleted since, the delta
+/// empty: the run is dirty, and the ladder offers to merge it away, whatever
+/// the base's own dead count says.
+#[test]
+fn a_run_of_new_ids_all_deleted_is_due_for_a_merge() {
+    use crate::shard::maintenance::{LsmState, Rung, ladder_plan};
+    let dim = 8;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut idx = skeg_vector::DiskVamanaIndex::create_empty(tmp.path(), dim, 32).unwrap();
+    let row = |i: u64| (0..dim).map(|j| ((i as usize * 13 + j) as f32 * 0.37).sin()).collect::<Vec<f32>>();
+    for i in 0..4200u64 {
+        idx.insert(i, &row(i)).unwrap();
+    }
+    idx.consolidate().unwrap().expect_clean();
+    for i in 10_000..10_500u64 {
+        idx.insert(i, &row(i)).unwrap();
+    }
+    let job = idx.flush_begin().unwrap().expect("a delta to flush");
+    let built = job.build(tmp.path()).unwrap();
+    idx.flush_finish(built).unwrap().expect_clean();
+    for i in 10_000..10_500u64 {
+        idx.delete(i).unwrap();
+    }
+    let backend = crate::shard::VectorBackend::Disk(Box::new(idx));
+    let state = LsmState::of(&backend, 0, true);
+    assert_eq!((state.runs, state.delta), (1, 0), "fixture: one run, no delta");
+    assert!(ladder_plan(&state, 1 << 30).contains(&Rung::RunsMerge), "{state:?}");
 }

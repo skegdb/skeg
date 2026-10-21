@@ -63,7 +63,11 @@ pub(super) struct LsmState {
     pub(super) wal_records: usize,
     pub(super) runs: usize,
     pub(super) run_rows: usize,
+    /// Live tombstones, over every layer: what makes a run dirty.
     pub(super) tombs: usize,
+    /// Dead base rows: deleted, or rewritten by a newer copy (the rows
+    /// delete-patch and the fold reclaim), each once.
+    pub(super) base_dead: usize,
     pub(super) base: usize,
     /// Consecutive ticks a due merge has lost to the flush.
     pub(super) flush_streak: u64,
@@ -82,6 +86,21 @@ pub(super) enum Rung {
 }
 
 impl LsmState {
+    /// The state of `backend`, read at once.
+    pub(super) fn of(backend: &super::VectorBackend, flush_streak: u64, quiet: bool) -> Self {
+        LsmState {
+            delta: backend.delta_len(),
+            wal_records: backend.wal_records(),
+            runs: backend.run_count(),
+            run_rows: backend.run_rows(),
+            tombs: backend.tombstone_count(),
+            base_dead: backend.base_dead_count(),
+            base: backend.main_len(),
+            flush_streak,
+            quiet,
+        }
+    }
+
     /// Count OR mass. The count alone left a single fat dirty run untouched
     /// forever - one run is not "four runs" however much garbage it holds. A
     /// lone run is only OFFERED; whether it is dirty enough to rewrite is
@@ -96,7 +115,7 @@ impl LsmState {
     /// straight to the full fold. Without this arm nothing would ever reclaim
     /// a heavily-tombstoned base: the geometric trigger only watches runs.
     fn heavy_dead(&self) -> bool {
-        self.base >= DELETE_PATCH_MIN_BASE && self.tombs * 4 > self.base
+        self.base >= DELETE_PATCH_MIN_BASE && self.base_dead * 4 > self.base
     }
 
     fn consolidate_due(&self) -> bool {
@@ -105,8 +124,8 @@ impl LsmState {
 
     fn delete_patch_due(&self) -> bool {
         self.base >= DELETE_PATCH_MIN_BASE
-            && self.tombs >= self.base / DELETE_PATCH_DEAD_DIVISOR
-            && self.tombs * 4 <= self.base
+            && self.base_dead >= self.base / DELETE_PATCH_DEAD_DIVISOR
+            && self.base_dead * 4 <= self.base
     }
 }
 
@@ -233,16 +252,7 @@ pub(super) async fn maintenance_tick_of(
     // this task waiting and the runtime free for every other request.
     let state = {
         let g = arc.read_async().await;
-        LsmState {
-            delta: g.backend.delta_len(),
-            wal_records: g.backend.wal_records(),
-            runs: g.backend.run_count(),
-            run_rows: g.backend.run_rows(),
-            tombs: g.backend.tombstone_count(),
-            base: g.backend.main_len(),
-            flush_streak: g.flush_streak.load(Ordering::Relaxed),
-            quiet: idle,
-        }
+        LsmState::of(&g.backend, g.flush_streak.load(Ordering::Relaxed), idle)
     };
     let merge_due = state.merge_due();
 

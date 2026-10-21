@@ -1311,6 +1311,14 @@ impl VectorBackend {
         }
     }
 
+    /// Dead base rows, rewritten or deleted (0 for flat).
+    fn base_dead_count(&self) -> usize {
+        match self {
+            VectorBackend::Flat(_) => 0,
+            VectorBackend::Disk(i) => i.base_dead_count(),
+        }
+    }
+
     // ── Off-thread maintenance: begin (short lock) → build (off-lock, on the
     // blocking pool) → finish (short lock). Flat has no maintenance, so `begin`
     // returns `None` and the caller skips straight past. ──────────────────────
@@ -10522,6 +10530,8 @@ mod tests {
             runs,
             run_rows,
             tombs,
+            // These states are deleted base rows: each tombstone one of them.
+            base_dead: tombs,
             base,
             flush_streak: 0,
             quiet: false,
@@ -12597,16 +12607,7 @@ mod tests {
             // run in four.
             let state = {
                 let g = arc.read();
-                LsmState {
-                    delta: g.backend.delta_len(),
-                    wal_records: g.backend.wal_records(),
-                    runs: g.backend.run_count(),
-                    run_rows: g.backend.run_rows(),
-                    tombs: g.backend.tombstone_count(),
-                    base: g.backend.main_len(),
-                    flush_streak: g.flush_streak.load(Ordering::Relaxed),
-                    quiet: true,
-                }
+                LsmState::of(&g.backend, g.flush_streak.load(Ordering::Relaxed), true)
             };
             assert_eq!(
                 ladder_plan(&state, FLUSH_ROWS),

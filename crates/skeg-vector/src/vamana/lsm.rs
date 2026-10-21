@@ -2187,6 +2187,35 @@ mod tests {
         );
     }
 
+    /// The dead part of the base counts rows rewritten anywhere newer as well as
+    /// deleted ones, a row both rewritten and deleted once, and reads the same
+    /// after a reopen.
+    #[test]
+    fn base_dead_counts_rewritten_rows_once_and_survives_a_reopen() {
+        let dim = 16;
+        let n = 400usize;
+        let vecs = random_vectors(n, dim, 37);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+        for (i, v) in vecs.chunks_exact(dim).enumerate() {
+            idx.insert(i as u64, v).unwrap();
+        }
+        idx.consolidate().unwrap().expect_clean();
+        assert_eq!(idx.base_dead_count(), 0, "a fresh base");
+        let again = random_vectors(n / 2, dim, 38);
+        for (i, v) in again.chunks_exact(dim).enumerate() {
+            idx.insert(i as u64, v).unwrap();
+        }
+        assert_eq!(idx.base_dead_count(), n / 2, "half the base rewritten");
+        idx.delete(0).unwrap();
+        assert_eq!(idx.base_dead_count(), n / 2, "a rewritten row deleted is still one");
+        idx.delete(n as u64 - 1).unwrap();
+        assert_eq!(idx.base_dead_count(), n / 2 + 1, "a base row deleted");
+        drop(idx);
+        let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert_eq!(idx.base_dead_count(), n / 2 + 1, "after a reopen");
+    }
+
     /// Delete-patch removes the tombstoned rows from the base graph in place
     /// (O(deleted), no full rebuild) while keeping the survivors searchable.
     #[test]
