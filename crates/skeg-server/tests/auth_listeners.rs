@@ -73,12 +73,17 @@ struct Running {
 }
 
 async fn listener(backend: Arc<Parked>) -> Running {
+    listener_with(backend, 32, skeg_server::DEFAULT_PRE_AUTH_DEADLINE).await
+}
+
+async fn listener_with(backend: Arc<Parked>, connections: usize, pre_auth: Duration) -> Running {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::bind_with_shards("127.0.0.1:0", dir.path(), 1, 0)
         .await
         .unwrap()
         .with_tenant_backend(backend)
-        .with_max_connections(32);
+        .with_max_connections(connections)
+        .with_pre_auth_deadline(pre_auth);
     let addr = server.local_addr().unwrap();
     let memory = Arc::clone(server.shards().memory());
     let (stop, rx) = tokio::sync::oneshot::channel::<()>();
@@ -117,6 +122,40 @@ fn answer(s: &mut TcpStream) -> String {
     let n = s.read(&mut buf).unwrap_or(0);
     String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_owned()
 }
+
+/// Whether the server closed `s` within five seconds.
+fn closed(s: &mut TcpStream) -> bool {
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = [0u8; 512];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) => return e.kind() == std::io::ErrorKind::ConnectionReset,
+        }
+    }
+}
+
+/// Whether a line starting with `prefix` arrives on `s` before it closes or
+/// five seconds pass: the rest of an earlier reply may come first.
+fn reaches(s: &mut TcpStream, prefix: &str) -> bool {
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (mut seen, mut buf) = (Vec::new(), [0u8; 512]);
+    loop {
+        match s.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                seen.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&seen).lines().any(|l| l.starts_with(prefix)) {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// The pre-auth deadline of the listeners that test it.
+const PRE_AUTH: Duration = Duration::from_millis(300);
 
 fn wait(what: &str, until: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -225,6 +264,80 @@ async fn a_login_whose_caller_left_authenticates_no_other_session() {
     .unwrap();
     assert!(before.starts_with("-NOAUTH"), "while the other login ran: {before:?}");
     assert!(after.starts_with("-NOAUTH"), "after the other login succeeded: {after:?}");
+    let _ = server.stop.send(());
+    let _ = server.task.await;
+}
+
+/// AU1-4. A connection that does not authenticate is closed at the pre-auth
+/// deadline, not before, and its slot serves the next client: here the only
+/// one, held by a client that sends nothing while a login waits in the
+/// backlog. A session that authenticated outlives the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unauthenticated_connection_is_closed_at_the_pre_auth_deadline() {
+    let _serial = SERIAL.lock().await;
+    let backend = parked();
+    backend.released.store(true, Ordering::Release);
+    let server = listener_with(Arc::clone(&backend), 1, PRE_AUTH).await;
+    let addr = server.addr;
+    let (mute_closed, after, line, kept) = tokio::task::spawn_blocking(move || {
+        let start = Instant::now();
+        let mut mute = TcpStream::connect(addr).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut session = login(addr, "right");
+        let line = answer(&mut session);
+        let mute_closed = closed(&mut mute);
+        let after = start.elapsed();
+        std::thread::sleep(PRE_AUTH * 2);
+        session.write_all(&command(&["PING"])).unwrap();
+        (mute_closed, after, line, reaches(&mut session, "+PONG"))
+    })
+    .await
+    .unwrap();
+    assert!(mute_closed, "a connection that never authenticated was kept");
+    assert!(after >= PRE_AUTH, "closed before its deadline: {after:?}");
+    assert!(line.starts_with('%'), "the login waiting for the slot: {line:?}");
+    assert!(kept, "an authenticated session was closed past the deadline");
+    let _ = server.stop.send(());
+    let _ = server.task.await;
+}
+
+/// AU1-5. The deadline closes connections whose logins are still verifying,
+/// and leaves those verifications their password slots and memory until
+/// they end: a login meanwhile is answered busy, and goes through after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pre_auth_deadline_mid_verification_keeps_the_password_slots() {
+    let _serial = SERIAL.lock().await;
+    let backend = parked();
+    let _release = Release(Arc::clone(&backend));
+    let server = listener_with(Arc::clone(&backend), 32, PRE_AUTH).await;
+    let (addr, rest) = (server.addr, server.memory.reserved_bytes());
+    let backend_ = Arc::clone(&backend);
+    let (both_closed, busy) = tokio::task::spawn_blocking(move || {
+        let (mut a, mut b) = (login(addr, "right"), login(addr, "right"));
+        wait("both slots taken", || backend_.inside.load(Ordering::SeqCst) == SLOTS);
+        let both_closed = closed(&mut a) && closed(&mut b);
+        let mut s = login(addr, "right");
+        (both_closed, answer(&mut s))
+    })
+    .await
+    .unwrap();
+    assert!(both_closed, "connections verifying past the deadline were kept");
+    assert!(busy.starts_with("-BACKPRESSURE authentication workers busy"), "a closed login's slot was handed out: {busy:?}");
+    assert_eq!(backend.most.load(Ordering::SeqCst), SLOTS);
+    assert!(server.memory.reserved_bytes() >= rest + SLOTS as u64 * LOGIN_BYTES, "a closed login gave its memory back while verifying");
+
+    backend.released.store(true, Ordering::Release);
+    let backend_ = Arc::clone(&backend);
+    let memory = Arc::clone(&server.memory);
+    let after = tokio::task::spawn_blocking(move || {
+        wait("the parked logins ended", || backend_.inside.load(Ordering::SeqCst) == 0);
+        wait("their memory came back", || memory.reserved_bytes() == rest);
+        let mut s = login(addr, "right");
+        answer(&mut s)
+    })
+    .await
+    .unwrap();
+    assert!(after.starts_with('%'), "a login after the slots came back: {after:?}");
     let _ = server.stop.send(());
     let _ = server.task.await;
 }

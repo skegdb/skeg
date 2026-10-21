@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -423,12 +423,26 @@ async fn flush_reply(
 /// and held for the whole life of the connection. `fp_key` is the listener's
 /// port, which is what an ingress failpoint is keyed on.
 pub async fn handle_connection_resp3(
+    stream: TcpStream,
+    shards: ShardSet,
+    tenant_backend: Option<Arc<dyn TenantBackend>>,
+    budget: ConnectionBudget,
+    fp_key: Arc<str>,
+    admin_channel: crate::AdminChannel,
+) {
+    serve_resp3(stream, shards, tenant_backend, budget, fp_key, admin_channel, &AtomicBool::new(false)).await;
+}
+
+/// [`handle_connection_resp3`], setting `signed_in` once a login is
+/// verified: what the listener's pre-auth deadline reads.
+pub(crate) async fn serve_resp3(
     mut stream: TcpStream,
     shards: ShardSet,
     tenant_backend: Option<Arc<dyn TenantBackend>>,
     budget: ConnectionBudget,
     fp_key: Arc<str>,
     admin_channel: crate::AdminChannel,
+    signed_in: &AtomicBool,
 ) {
     let mut budget = HeldForWork::new(budget);
     let peer = stream.peer_addr().ok();
@@ -614,6 +628,9 @@ pub async fn handle_connection_resp3(
                         }
                         Err(refusal) => refusal.into_frame(),
                     };
+                    if authenticated {
+                        signed_in.store(true, Ordering::Release);
+                    }
                     let held = decoder.capacity();
                     if !flush_reply(
                         &mut stream,

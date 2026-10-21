@@ -53,7 +53,6 @@ pub use admin_channel::AdminChannel;
 use handler::handle_connection;
 pub use ingress::{ConnectionBudget, IngressBudget, IngressCap, IngressRejected};
 pub use quota::{TenantLimits, TenantQos, TenantVectorQuota};
-use resp3_handler::handle_connection_resp3;
 use shard::ShardSet;
 pub use shard::{ControlHandle, IndexStat};
 use skeg_vector::QuantKind;
@@ -87,6 +86,10 @@ pub struct Server {
     /// up to the frame ceiling, so an unbounded accept loop is a memory-DoS
     /// surface; both protocols hold a permit for the connection's lifetime.
     max_connections: usize,
+    /// How long a connection to a strict tenant backend may stay
+    /// unauthenticated, from its accept: past it the connection is closed and
+    /// its slot comes back. See [`Server::with_pre_auth_deadline`].
+    pre_auth_deadline: std::time::Duration,
     /// Optional multi-tenant backend. `None` keeps single-tenant
     /// semantics; wiring an `Arc<dyn TenantBackend>` enables RESP3
     /// AUTH + per-tenant key scoping on this listener.
@@ -186,6 +189,7 @@ impl Server {
             shards,
             ingress,
             max_connections: max_connections_from_env(),
+            pre_auth_deadline: DEFAULT_PRE_AUTH_DEADLINE,
             tenant_backend: None,
             admin_channel: AdminChannel::None,
         })
@@ -248,6 +252,16 @@ impl Server {
     #[must_use]
     pub fn with_max_connections(mut self, n: usize) -> Self {
         self.max_connections = bounded_max_connections(n);
+        self
+    }
+
+    /// Close a connection to a strict tenant backend that has not
+    /// authenticated within `d` of its accept, instead of
+    /// [`DEFAULT_PRE_AUTH_DEADLINE`]. A test seam, as
+    /// [`Server::with_max_connections`].
+    #[must_use]
+    pub fn with_pre_auth_deadline(mut self, d: std::time::Duration) -> Self {
+        self.pre_auth_deadline = d;
         self
     }
 
@@ -336,6 +350,7 @@ impl Server {
             shards,
             ingress,
             max_connections: max_connections_from_env(),
+            pre_auth_deadline: DEFAULT_PRE_AUTH_DEADLINE,
             tenant_backend: None,
             admin_channel: AdminChannel::None,
         })
@@ -441,6 +456,7 @@ impl Server {
             shards,
             ingress,
             max_connections,
+            pre_auth_deadline,
             tenant_backend,
             admin_channel,
         } = self;
@@ -584,7 +600,14 @@ impl Server {
                         handle_connection(stream, shards, budget, fp_key, admin_channel).await;
                     }
                     WireProtocol::Resp3 => {
-                        handle_connection_resp3(stream, shards, backend, budget, fp_key, admin_channel).await;
+                        let strict = backend.as_ref().is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict));
+                        let signed_in = std::sync::atomic::AtomicBool::new(false);
+                        let conn = resp3_handler::serve_resp3(stream, shards, backend, budget, fp_key, admin_channel, &signed_in);
+                        if strict {
+                            until_signed_in_or(conn, &signed_in, pre_auth_deadline).await;
+                        } else {
+                            conn.await;
+                        }
                     }
                 }
             });
@@ -621,6 +644,25 @@ impl Server {
         } else {
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::ShutdownFailures);
             Err(io::Error::other(failures.join("; ")))
+        }
+    }
+}
+
+/// `conn` to its end, unless it has not signed in by `deadline`: then it is
+/// dropped there, closing its socket and returning its connection slot. A
+/// login still verifying keeps its own password slot and memory, which its
+/// blocking job owns (`auth_admission::verify`); work the connection already
+/// spawned keeps its holds the same way.
+async fn until_signed_in_or(conn: impl Future<Output = ()>, signed_in: &std::sync::atomic::AtomicBool, deadline: Duration) {
+    tokio::pin!(conn);
+    tokio::select! {
+        () = &mut conn => {}
+        () = tokio::time::sleep(deadline) => {
+            if signed_in.load(std::sync::atomic::Ordering::Acquire) {
+                conn.await;
+            } else {
+                tracing::debug!("pre-auth deadline reached, closing the connection");
+            }
         }
     }
 }
@@ -740,6 +782,10 @@ impl Drop for RefusalAlive {
 /// The default is a capacity decision, not a shell convention: each connection
 /// can hold its floor of the ingress budget for as long as it is open.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+/// How long a connection to a strict tenant backend may stay
+/// unauthenticated: room for a login's verification and its retries.
+pub const DEFAULT_PRE_AUTH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `SKEG_MAX_CONNECTIONS`, or the default. An unparseable value or one outside
 /// the semaphore's supported range is "not set".
