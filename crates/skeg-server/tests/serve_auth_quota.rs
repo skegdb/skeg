@@ -16,6 +16,8 @@ use std::sync::{
 };
 use std::time::Duration;
 
+/// Every file under `root` and its bytes, the writer's lease `<auth>.lock` aside: a writable backend creates it,
+/// empty and owner-only, which [`lease_is_all_the_open_made`] checks on its own.
 fn inventory(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -30,6 +32,9 @@ fn inventory(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
                 "fixture has no symlinks"
             );
             let relative = path.strip_prefix(root).unwrap().to_owned();
+            if path.extension().is_some_and(|e| e == "lock") {
+                continue;
+            }
             if path.is_dir() {
                 out.push((relative, None));
                 walk(root, &path, out);
@@ -337,6 +342,16 @@ fn opening_auth_without_a_quota_sidecar_creates_nothing() {
         inventory(dir.path()) == before,
         "opening created a quota sidecar or temporary file"
     );
+    lease_is_all_the_open_made(&path);
+}
+
+/// The writer's lease beside `auth`: there, empty, owner-only.
+fn lease_is_all_the_open_made(auth: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let lease = auth.with_file_name("auth.kdb.lock");
+    let m = std::fs::symlink_metadata(&lease).expect("the writer's lease");
+    assert!(m.is_file() && m.len() == 0, "{} not an empty file", lease.display());
+    assert_eq!(m.permissions().mode() & 0o777, 0o600, "{} mode", lease.display());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

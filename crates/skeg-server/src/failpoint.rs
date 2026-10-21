@@ -109,6 +109,18 @@ pub enum WriteFailpoint {
     PlacementTrainingPanic,
     /// Saving a trained router's sidecar, after the job won publication.
     RouterSave,
+    /// A credentials file (`auth.kdb` or its `.quotas`) being replaced: its
+    /// temporary written, not yet synced. Keyed by the file's path.
+    CredentialWrite,
+    /// The same temporary's sync, before its rename.
+    CredentialFileSync,
+    /// The rename that publishes it: the commit.
+    CredentialRename,
+    /// The directory sync after that rename.
+    CredentialDirSync,
+    /// A tenant's erase, refused before any shard is swept. Keyed by
+    /// `ShardSet::erase_key`.
+    TenantErase,
 }
 
 impl WriteFailpoint {
@@ -141,6 +153,11 @@ impl WriteFailpoint {
             WriteFailpoint::PlacementJobError => 1 << 21,
             WriteFailpoint::PlacementTrainingPanic => 1 << 22,
             WriteFailpoint::RouterSave => 1 << 23,
+            WriteFailpoint::CredentialWrite => 1 << 24,
+            WriteFailpoint::CredentialFileSync => 1 << 25,
+            WriteFailpoint::CredentialRename => 1 << 26,
+            WriteFailpoint::CredentialDirSync => 1 << 27,
+            WriteFailpoint::TenantErase => 1 << 28,
         }
     }
 }
@@ -595,6 +612,16 @@ pub use admission_at_state::{
 /// task called it, which is never the thread that armed the gate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlacementFailpoint {
+    /// The shard worker, running a `SET` it received, before the write: what
+    /// a write waiting on the group commit looks like to a task beside it.
+    /// Keyed by the key as its owner wrote it.
+    KvSetHeld,
+    /// The same for a `VSET` row, before anything of it is written. Keyed
+    /// `<scoped index>#<id>`.
+    VsetHeld,
+    /// A reshard's job with its router published and its moves not begun.
+    /// Keyed by the scoped index name.
+    ReshardMovesPending,
     /// Inside the exclusive placement section of `rebuild_owner_maps`,
     /// immediately before the wholesale `owners.insert(name, map)`. Every
     /// shard has been scanned; nothing is published yet.
@@ -756,6 +783,9 @@ impl PlacementFailpoint {
             PlacementFailpoint::PlacementTraining => 1 << 10,
             PlacementFailpoint::PlacementBeforeArbitration => 1 << 11,
             PlacementFailpoint::PlacementPublishWon => 1 << 12,
+            PlacementFailpoint::KvSetHeld => 1 << 13,
+            PlacementFailpoint::VsetHeld => 1 << 14,
+            PlacementFailpoint::ReshardMovesPending => 1 << 15,
         }
     }
 }
@@ -1806,4 +1836,23 @@ mod tests {
         disarm_ingress_at(IngressFailpoint::GrowRefusedMidFrame, key);
         assert!(fired_ingress_at(IngressFailpoint::GrowRefusedMidFrame, key));
     }
+}
+
+/// How many times a removal has found admitted work still running, by the
+/// backend it removes from (its address while it lives): what a test reads,
+/// against a count taken before, to know the removal reached its wait.
+#[cfg(any(test, feature = "failpoints"))]
+static REMOVAL_WAITS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) fn note_removal_waiting(backend: usize) {
+    *REMOVAL_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(backend).or_default() += 1;
+}
+
+/// The count [`note_removal_waiting`] keeps for `backend`.
+#[cfg(any(test, feature = "failpoints"))]
+#[must_use]
+pub fn removal_waits(backend: usize) -> u64 {
+    REMOVAL_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&backend).copied().unwrap_or(0)
 }

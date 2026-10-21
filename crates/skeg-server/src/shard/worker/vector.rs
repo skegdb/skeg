@@ -85,6 +85,7 @@ pub(in crate::shard) async fn on_vset(
     // write is admitted for are exactly the fields it indexes - never a
     // second, possibly different, parse of the same blob.
     let fields = payload.as_ref().map(|blob| parse_fields(blob));
+    crate::gate_at!(crate::failpoint::PlacementFailpoint::VsetHeld, &format!("{name}#{id}"));
 
     // Outer read to look up the entry; clone the Arc and drop the
     // outer lock before taking the per-vindex write. This lets

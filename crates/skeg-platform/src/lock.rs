@@ -100,6 +100,27 @@ impl DirLock {
         }
         Ok(Self { _file: file })
     }
+
+    /// A shared lock on a lock file the caller opened (read-only, without
+    /// creating it, by a path the caller trusts): many holders at once, none
+    /// while an exclusive one is held. Refused, not waited for.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::WouldBlock`] while an exclusive lock is held, or the
+    /// error of locking.
+    pub fn lock_shared_existing(file: File) -> io::Result<Self> {
+        // SAFETY: `flock` on a valid fd owned by `file`; LOCK_NB as above.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "held exclusively by another process"));
+            }
+            return Err(err);
+        }
+        Ok(Self { _file: file })
+    }
 }
 
 /// The exclusive lock of one store directory, carried from the moment it is

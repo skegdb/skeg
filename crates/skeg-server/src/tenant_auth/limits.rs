@@ -8,10 +8,13 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::commit::Commit;
+
 /// One tenant's limits: `(max_vectors, max_disk_bytes)`, `None` = unlimited.
 pub type Limits = (Option<u64>, Option<u64>);
 
-/// On-disk map of tenant id to limits. Writes are atomic (temp + rename).
+/// On-disk map of tenant id to limits. Writes go through
+/// [`super::commit::replace`].
 #[derive(Debug, Default)]
 pub struct LimitsStore {
     path: PathBuf,
@@ -47,6 +50,11 @@ impl LimitsStore {
         Ok((Self { path, by_tenant }, identity))
     }
 
+    /// No limits for `path`, nothing read: see `AuthStore::empty`.
+    pub(crate) fn empty(path: impl AsRef<Path>) -> Self {
+        Self { path: path.as_ref().to_path_buf(), by_tenant: HashMap::new() }
+    }
+
     /// The limits `file` holds, read through that descriptor - never by
     /// opening `path` again; the decoding is [`open_identified`]'s.
     ///
@@ -62,48 +70,52 @@ impl LimitsStore {
         Ok(Self { path: path.as_ref().to_path_buf(), by_tenant: parse_limits(&text)? })
     }
 
+    /// Every row, by tenant: what a test compares with the rows it expects.
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> std::collections::BTreeMap<[u8; 16], Limits> {
+        self.by_tenant.iter().map(|(t, l)| (*t, *l)).collect()
+    }
+
     /// Limits for `tenant` (both `None` if untracked).
     #[must_use]
     pub fn get(&self, tenant: [u8; 16]) -> Limits {
         self.by_tenant.get(&tenant).copied().unwrap_or((None, None))
     }
 
-    /// Set `tenant`'s limits and persist atomically. Applied only once
-    /// saved: on an error the limits in force are unchanged.
+    /// Set `tenant`'s limits and persist them. Applied once the file is
+    /// renamed into place, durable or not; on an error nothing changed.
     ///
     /// # Errors
     ///
     /// Returns an IO error if the file cannot be written.
-    pub fn set(&mut self, tenant: [u8; 16], limits: Limits) -> io::Result<()> {
+    pub(crate) fn set(&mut self, tenant: [u8; 16], limits: Limits) -> io::Result<Commit> {
         let mut next = self.by_tenant.clone();
         next.insert(tenant, limits);
         self.commit(next)
     }
 
-    /// Drop `tenant`'s limits and persist. A no-op (still persists) if the
-    /// tenant had no entry. Applied only once saved, like [`set`](Self::set).
+    /// Drop `tenant`'s limits and persist. Still persists if the tenant had
+    /// no entry. Applied as [`set`](Self::set) is.
     ///
     /// # Errors
     ///
     /// Returns an IO error if the file cannot be written.
-    pub fn remove(&mut self, tenant: [u8; 16]) -> io::Result<()> {
+    pub(crate) fn remove(&mut self, tenant: [u8; 16]) -> io::Result<Commit> {
         let mut next = self.by_tenant.clone();
         next.remove(&tenant);
         self.commit(next)
     }
 
-    /// Write `next` out atomically (tmp + rename), then make it the table in
-    /// force. The rename is the commit: nothing changes in memory before it.
-    fn commit(&mut self, next: HashMap<[u8; 16], Limits>) -> io::Result<()> {
+    /// Write `next` out, then make it the table in force. The rename is the
+    /// commit: nothing changes in memory before it.
+    fn commit(&mut self, next: HashMap<[u8; 16], Limits>) -> io::Result<Commit> {
         let body: String = next
             .iter()
             .map(|(t, (mv, md))| format!("{} {} {}\n", u128::from_le_bytes(*t), opt(*mv), opt(*md)))
             .collect();
-        let tmp = self.path.with_extension("quotas.tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &self.path)?;
+        let committed = super::commit::replace(&self.path, body.as_bytes())?;
         self.by_tenant = next;
-        Ok(())
+        Ok(committed)
     }
 }
 

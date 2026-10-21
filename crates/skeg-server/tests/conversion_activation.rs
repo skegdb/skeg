@@ -58,21 +58,17 @@ async fn a_store_converted_with_external_auth_serves_only_with_that_file() {
     let e = serve_once(server).await.unwrap_err();
     assert!(e.to_string().contains("--tenant-auth"), "another file: {e}");
 
-    // The authentication file by another name reads its quotas beside that
-    // name: other quotas than the ones declared.
-    let server = Server::bind_with_shards("127.0.0.1:0", data.path(), 2, 0)
-        .await
-        .unwrap()
-        .with_tenant_backend(AuthStoreBackend::open(&alias, true, None).unwrap());
-    let e = serve_once(server).await.unwrap_err();
-    assert!(e.to_string().contains("quotas declared in"), "quotas beside the alias: {e}");
-
+    // The authentication file by another name - a link - is not opened at
+    // all: its lock would be another file than the real name's.
+    assert!(AuthStoreBackend::open(&alias, true, None).is_err(), "credentials through a link");
     std::os::unix::fs::symlink(&quotas, secrets.path().join("alias.kdb.quotas")).unwrap();
+    assert!(AuthStoreBackend::open(&alias, true, None).is_err(), "credentials and quotas through links");
+
     let server = Server::bind_with_shards("127.0.0.1:0", data.path(), 2, 0)
         .await
         .unwrap()
-        .with_tenant_backend(AuthStoreBackend::open(&alias, true, None).unwrap());
-    serve_once(server).await.expect("the declared files, by other names");
+        .with_tenant_backend(AuthStoreBackend::open(&auth, true, None).unwrap());
+    serve_once(server).await.expect("the declared files, by their own names");
 }
 
 /// The file compared is the file the server read, not whatever the path

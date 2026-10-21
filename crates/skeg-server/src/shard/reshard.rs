@@ -120,10 +120,11 @@ impl ShardSet {
         });
         let _cancel = CancelOnDrop(Arc::clone(&job));
         let set = self.clone();
-        let task = tokio::spawn(async move {
+        // The caller's admission goes with the job to its last effect.
+        let task = tokio::spawn(super::inheriting(async move {
             let _permit = permit;
             body(set, job).await
-        });
+        }));
         match task.await {
             Ok(result) => result,
             Err(e) => Err(ShardError::Storage(format!("placement job on '{name}' failed: {e}"))),
@@ -280,6 +281,7 @@ impl ShardSet {
         const BATCH: usize = 512;
         self.train_in(job, lambda, iters).await?;
         let router = self.router(name).expect("router just trained");
+        crate::gate_at!(PlacementFailpoint::ReshardMovesPending, name);
         // From here every write routes semantically; the map records them.
         let mut moved = 0u64;
         for source in 0..self.inner.n {

@@ -1268,7 +1268,7 @@ async fn exec_pipelined(
     shards: ShardSet,
     backend: Option<Arc<dyn TenantBackend>>,
 ) -> Frame {
-    let _admit = match backend.as_ref() {
+    let admit = match backend.as_ref() {
         None => None,
         Some(ctx) => match ctx.admit(Admission {
             tenant,
@@ -1283,6 +1283,16 @@ async fn exec_pipelined(
             }
         },
     };
+    owned_by(admit, exec_admitted(cmd, tenant, shards, backend)).await
+}
+
+/// [`exec_pipelined`] once admitted.
+async fn exec_admitted(
+    cmd: Command,
+    tenant: TenantId,
+    shards: ShardSet,
+    backend: Option<Arc<dyn TenantBackend>>,
+) -> Frame {
     let be = backend.as_ref();
     match cmd {
         Command::SkegVset { args } => skeg_vset(&args, &shards, tenant, be).await,
@@ -1313,12 +1323,12 @@ async fn dispatch_command(
     peer: Peer,
     read_admission: Option<&mut ReadAdmission<'_>>,
 ) -> Frame {
-    let peer_ip = peer.ip;
     // Per-command admission (multi-tenant QoS). Hello/SkegAuth establish or
     // change the tenant and are never gated. Single-tenant (no backend) skips
-    // entirely. `_admit` is held until this function returns, so a concurrency
-    // cap reserved in `admit` actually bounds the command's in-flight lifetime.
-    let _admit = match (&cmd, tenant_backend) {
+    // entirely. The admission is held by the command and by every shard
+    // request it sends (`owned_by`), so a concurrency cap reserved in `admit`
+    // bounds the command's work, not only its caller's future.
+    let admit = match (&cmd, tenant_backend) {
         (Command::Hello(_) | Command::SkegAuth { .. }, _) | (_, None) => None,
         (_, Some(ctx)) => {
             let admission = Admission {
@@ -1342,6 +1352,37 @@ async fn dispatch_command(
             }
         }
     };
+    owned_by(
+        admit,
+        run_command(cmd, state, tenant, authenticated, shards, tenant_backend, peer, read_admission),
+    )
+    .await
+}
+
+/// `work` with the command's admission held by it and by every shard request
+/// it sends, beside the hold already in force: the tenant's admitted work
+/// ends when the last of them is done - a write published, or dropped
+/// unserved - not when the caller's future goes.
+async fn owned_by<F: std::future::Future>(admit: Option<crate::tenant::AdmitGuard>, work: F) -> F::Output {
+    let Some(admit) = admit else {
+        return work.await;
+    };
+    crate::shard::holding(Arc::new(std::sync::Mutex::new(admit)), work).await
+}
+
+/// [`dispatch_command`] once admitted.
+#[allow(clippy::too_many_arguments)]
+async fn run_command(
+    cmd: Command,
+    state: &mut ConnectionState,
+    tenant: &mut TenantId,
+    authenticated: &mut bool,
+    shards: &ShardSet,
+    tenant_backend: Option<&Arc<dyn TenantBackend>>,
+    peer: Peer,
+    read_admission: Option<&mut ReadAdmission<'_>>,
+) -> Frame {
+    let peer_ip = peer.ip;
     match cmd {
         Command::Hello(args) => {
             // Verify credentials when AUTH is supplied. When AUTH is
@@ -2052,44 +2093,97 @@ async fn skeg_tenant_erase(
 }
 
 /// `SKEG.TENANT.DELETE tenant`. Admin only. The full offboarding lifecycle:
-/// erase the tenant's data, then remove its identity (logins + limits) so the
-/// tenant ceases to exist. Returns `[vindexes, keys, logins_removed]`.
+/// remove the tenant's identity (logins, then limits), wait for its commands
+/// already admitted, erase its data. Returns `[vindexes, keys, logins_removed]`.
 ///
-/// Data is erased *before* the identity is removed: if the identity went first
-/// and the erase failed, the data would be orphaned under a tenant that can no
-/// longer log in - the exact leak this command closes. This way a failure
-/// leaves a still-valid tenant with erased data, which a retry finishes.
-/// Erasure is logical (tombstones); run `SKEG.RECLAIM` to reclaim the bytes.
+/// The removal's rename is the revocation: from it on no command of the
+/// tenant is admitted, on any connection. Commands admitted before it end
+/// before the erase, or their writes would outlive it and pass to a tenant
+/// created again under the name. A wait past `TENANT_DELETE_DRAIN` answers an
+/// error with the tenant revoked and its data not erased.
+///
+/// The target is the id the name has, whether or not its logins remain, so
+/// the same command again finishes whatever a failure, or a caller gone
+/// mid-way, left: a removal `NOTDURABLE` or with its quota row, a wait past
+/// its limit, an erase not done. On a name never used it erases nothing and
+/// removes nothing. Erasure is logical (tombstones); run `SKEG.RECLAIM` to
+/// reclaim the bytes.
 async fn skeg_tenant_delete(
     args: &[Bytes],
     shards: &ShardSet,
     caller: TenantId,
     ctx: Option<&Arc<dyn TenantBackend>>,
 ) -> Frame {
-    let (backend, target) = match admin_target(&args[0], caller, ctx) {
+    tenant_delete_within(args, shards, caller, ctx, TENANT_DELETE_DRAIN).await
+}
+
+/// How long `SKEG.TENANT.DELETE` waits for the tenant's admitted commands.
+const TENANT_DELETE_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn tenant_delete_within(
+    args: &[Bytes],
+    shards: &ShardSet,
+    caller: TenantId,
+    ctx: Option<&Arc<dyn TenantBackend>>,
+    drain: std::time::Duration,
+) -> Frame {
+    use crate::tenant::QuotaAdminError as E;
+    let (backend, target) = match admin_target_by(&args[0], caller, ctx, |b, name| b.tenant_id_of(name)) {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let (vindexes, keys) = match shards
-        .erase_tenant(tenant_u128(target), DEFAULT_DURABILITY)
-        .await
-    {
-        Ok(counts) => counts,
-        Err(e) => return shard_error(&e, caller),
-    };
-    let logins = match backend.remove_tenant(target) {
-        Ok(n) => n,
-        Err(e) => {
-            return Frame::Error(format!(
-                "ERR data erased but identity removal failed: {e:?}"
-            ));
+    if target == caller {
+        // Its own command, admitted, would be waited on.
+        return Frame::Error("ERR an admin cannot delete its own tenant".into());
+    }
+    let removal = backend.remove_tenant(target);
+    if let Err(e @ (E::Unsupported | E::NotSaved(_))) = &removal {
+        return Frame::Error(quota_error(e, "identity removal"));
+    }
+    let deadline = tokio::time::Instant::now() + drain;
+    loop {
+        let running = backend.in_flight(target);
+        if running == 0 {
+            break;
         }
+        #[cfg(any(test, feature = "failpoints"))]
+        crate::failpoint::note_removal_waiting(Arc::as_ptr(backend) as *const () as usize);
+        if tokio::time::Instant::now() >= deadline {
+            return removal_reply(&removal, Err(format!(
+                "ERR tenant revoked, {running} of its commands still running after {drain:?}: data not erased, retry"
+            )));
+        }
+        // ponytail: polled; a notify on the last guard's drop if removals become frequent.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let erased = match shards.erase_tenant(tenant_u128(target), DEFAULT_DURABILITY).await {
+        Ok(counts) => Ok(counts),
+        Err(e) => Err(match shard_error(&e, caller) {
+            Frame::Error(m) => m,
+            other => format!("ERR {other:?}"),
+        }),
     };
-    Frame::Array(vec![
-        Frame::Integer(vindexes as i64),
-        Frame::Integer(keys as i64),
-        Frame::Integer(logins as i64),
-    ])
+    removal_reply(&removal, erased)
+}
+
+/// A removal's reply once the identity part is decided, from what came after
+/// it (the wait, the erase). The identity outcome leads: a revocation not yet
+/// durable, or a quota row left, is said whatever failed next.
+fn removal_reply(removal: &Result<u64, crate::tenant::QuotaAdminError>, then: Result<(u64, u64), String>) -> Frame {
+    match (removal, then) {
+        (Ok(logins), Ok((vindexes, keys))) => Frame::Array(vec![
+            Frame::Integer(vindexes as i64),
+            Frame::Integer(keys as i64),
+            Frame::Integer(*logins as i64),
+        ]),
+        (Ok(_), Err(later)) => Frame::Error(later),
+        (Err(e), Ok(_)) => Frame::Error(format!("{}; the tenant's data is erased", quota_error(e, "identity removal"))),
+        (Err(e), Err(later)) => Frame::Error(format!(
+            "{}; then: {}",
+            quota_error(e, "identity removal"),
+            later.strip_prefix("ERR ").unwrap_or(&later)
+        )),
+    }
 }
 
 /// `SKEG.RECLAIM`. The operator's ([`is_operator`], checked by the dispatch).
@@ -2619,6 +2713,15 @@ fn admin_target<'a>(
     caller: TenantId,
     ctx: Option<&'a Arc<dyn TenantBackend>>,
 ) -> Result<(&'a Arc<dyn TenantBackend>, TenantId), Frame> {
+    admin_target_by(name_arg, caller, ctx, |b, name| b.resolve_tenant(name))
+}
+
+fn admin_target_by<'a>(
+    name_arg: &Bytes,
+    caller: TenantId,
+    ctx: Option<&'a Arc<dyn TenantBackend>>,
+    resolve: impl FnOnce(&dyn TenantBackend, &str) -> Option<TenantId>,
+) -> Result<(&'a Arc<dyn TenantBackend>, TenantId), Frame> {
     let Some(backend) = ctx else {
         return Err(Frame::Error(
             "ERR multi-tenant backend not configured".into(),
@@ -2628,8 +2731,7 @@ fn admin_target<'a>(
         return Err(Frame::Error("ERR admin privileges required".into()));
     }
     let name = parse_utf8_arg(name_arg, "tenant")?;
-    backend
-        .resolve_tenant(name)
+    resolve(backend.as_ref(), name)
         .map(|target| (backend, target))
         .ok_or_else(|| Frame::Error("ERR unknown tenant".into()))
 }
@@ -2660,8 +2762,22 @@ fn skeg_quota_set(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantB
     };
     match backend.set_limits(target, limits) {
         Ok(()) => Frame::ok(),
-        Err(crate::tenant::QuotaAdminError::Unsupported) => {
-            Frame::Error("ERR backend does not support setting quotas".into())
+        Err(e) => Frame::Error(quota_error(&e, "setting quotas")),
+    }
+}
+
+/// The reply to a credentials or quota write that did not complete: what it
+/// left in force, so a client never reads "nothing changed" for a change
+/// already applied.
+fn quota_error(e: &crate::tenant::QuotaAdminError, what: &str) -> String {
+    use crate::tenant::QuotaAdminError as E;
+    match e {
+        E::Unsupported => format!("ERR backend does not support {what}"),
+        E::NotSaved(why) => format!("ERR {what} failed, nothing changed: {why}"),
+        E::NotDurable(why) => format!("NOTDURABLE {what} applied but not yet durable, retry to make it so: {why}"),
+        E::LimitsLeft { why, durable: true } => format!("ERR logins removed, quota row left, retry to remove it: {why}"),
+        E::LimitsLeft { why, durable: false } => {
+            format!("NOTDURABLE logins removed but not yet durable, quota row left, retry to finish: {why}")
         }
     }
 }
@@ -2710,9 +2826,7 @@ fn skeg_qos_set(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantBac
     };
     match backend.set_qos(target, qos) {
         Ok(()) => Frame::ok(),
-        Err(crate::tenant::QuotaAdminError::Unsupported) => {
-            Frame::Error("ERR backend does not support setting qos".into())
-        }
+        Err(e) => Frame::Error(quota_error(&e, "setting qos")),
     }
 }
 
@@ -9853,5 +9967,586 @@ mod trained_code_contract_tests {
         }
         assert!(shards.vindex_info_scoped("existing").await.is_err(), "fixture must make a real INFO fail to reopen");
         shards.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "tenant-auth"))]
+mod tenant_delete_commit_tests {
+    use super::*;
+    use crate::failpoint::{WriteFailpoint as W, arm_at, disarm_at, fired_at};
+    use skeg_tenant::auth::{Argon2Params, hash_password_with};
+
+    fn int(n: i64) -> Frame {
+        Frame::Integer(n)
+    }
+
+    /// A removal whose limits row was not saved is finished by the same
+    /// command again, on a tenant whose logins are already gone: answered as
+    /// done, never "unknown tenant".
+    #[tokio::test]
+    async fn tenant_delete_again_finishes_a_removal_left_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let shards = ShardSet::open(&dir.path().join("data"), 1).unwrap();
+        let auth = dir.path().join("auth.kdb");
+        let mut store = skeg_tenant::AuthStore::open(&auth).unwrap();
+        let hash = hash_password_with(b"pw", Argon2Params::default()).unwrap();
+        for (user, tenant) in [("admin", "admin"), ("u", "acme")] {
+            store.upsert(user, skeg_tenant::TenantId::from_name(tenant), hash.clone()).unwrap();
+        }
+        store.save().unwrap();
+        let be = crate::tenant_auth::AuthStoreBackend::open(&auth, false, Some("admin")).unwrap();
+        let (admin, acme) = (be.resolve_tenant("admin").unwrap(), be.resolve_tenant("acme").unwrap());
+        let limited = crate::quota::TenantLimits { max_vectors: Some(1), max_disk_bytes: None };
+        be.set_limits(acme, limited).unwrap();
+        let backend: Arc<dyn TenantBackend> = be.clone();
+        let name = [Bytes::from_static(b"acme")];
+
+        let quotas = format!("{}.quotas", auth.display());
+        arm_at(W::CredentialRename, &quotas);
+        let first = skeg_tenant_delete(&name, &shards, admin, Some(&backend)).await;
+        disarm_at(W::CredentialRename, &quotas);
+        assert!(fired_at(W::CredentialRename, &quotas));
+        assert!(matches!(&first, Frame::Error(e) if e.contains("quota row left")), "{first:?}");
+        assert!(!be.has_tenant(acme));
+
+        let again = skeg_tenant_delete(&name, &shards, admin, Some(&backend)).await;
+        assert_eq!(again, Frame::Array(vec![int(0), int(0), int(0)]));
+        assert_eq!(be.limits(acme), crate::quota::TenantLimits::default(), "row left after the retry");
+        shards.shutdown().await.unwrap();
+    }
+
+    struct Setup {
+        _dir: tempfile::TempDir,
+        shards: ShardSet,
+        auth: std::path::PathBuf,
+        be: Arc<crate::tenant_auth::AuthStoreBackend>,
+        backend: Arc<dyn TenantBackend>,
+        admin: TenantId,
+        acme: TenantId,
+    }
+
+    fn write_logins(auth: &std::path::Path, logins: &[(&str, &str)]) {
+        let mut store = skeg_tenant::AuthStore::open(auth).unwrap();
+        let hash = hash_password_with(b"pw", Argon2Params::default()).unwrap();
+        for (user, tenant) in logins {
+            store.upsert(*user, skeg_tenant::TenantId::from_name(tenant), hash.clone()).unwrap();
+        }
+        store.save().unwrap();
+    }
+
+    fn setup() -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let shards = ShardSet::open(&dir.path().join("data"), 1).unwrap();
+        let auth = dir.path().join("auth.kdb");
+        write_logins(&auth, &[("admin", "admin"), ("u", "acme")]);
+        let be = crate::tenant_auth::AuthStoreBackend::open(&auth, false, Some("admin")).unwrap();
+        let (admin, acme) = (be.resolve_tenant("admin").unwrap(), be.resolve_tenant("acme").unwrap());
+        let backend: Arc<dyn TenantBackend> = be.clone();
+        Setup { _dir: dir, shards, auth, be, backend, admin, acme }
+    }
+
+    fn kv(parts: &[&str]) -> Vec<Bytes> {
+        parts.iter().map(|p| Bytes::copy_from_slice(p.as_bytes())).collect()
+    }
+
+    fn admitted(s: &Setup) -> crate::tenant::AdmitGuard {
+        s.backend
+            .admit(crate::tenant::Admission { tenant: s.acme, op: crate::tenant::CommandKind::KvWrite, cost: 1 })
+            .unwrap()
+    }
+
+    /// A write admitted before the removal lands before the erase: the
+    /// removal waits for it, so nothing of the tenant is left once it answers.
+    #[tokio::test]
+    async fn tenant_delete_erases_after_the_commands_already_admitted() {
+        let s = setup();
+        assert_eq!(kv_set(&kv(&["early", "1"]), &s.shards, s.acme, Some(&s.backend)).await, Frame::ok());
+        let held = admitted(&s);
+        let name = [Bytes::from_static(b"acme")];
+        let delete = tenant_delete_within(&name, &s.shards, s.admin, Some(&s.backend), std::time::Duration::from_secs(10));
+        tokio::pin!(delete);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut delete).await.is_err(),
+            "the removal answered while a command of the tenant was running"
+        );
+        // The admitted command's own write, then its end.
+        assert_eq!(kv_set(&kv(&["late", "2"]), &s.shards, s.acme, Some(&s.backend)).await, Frame::ok());
+        drop(held);
+        let done = delete.await;
+        assert!(matches!(&done, Frame::Array(v) if v.len() == 3), "{done:?}");
+        for key in ["early", "late"] {
+            let got = kv_get(&kv(&[key]), &s.shards, s.acme, None).await;
+            assert!(!matches!(got, Frame::Bulk(_)), "{key} left after the removal: {got:?}");
+        }
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// An authenticated session of the removed tenant: its next command is
+    /// refused, and a tenant created again under the name inherits nothing.
+    #[tokio::test]
+    async fn a_removed_tenants_session_is_refused_and_a_new_tenant_inherits_nothing() {
+        let s = setup();
+        assert_eq!(kv_set(&kv(&["k", "v"]), &s.shards, s.acme, Some(&s.backend)).await, Frame::ok());
+        let name = [Bytes::from_static(b"acme")];
+        let done = skeg_tenant_delete(&name, &s.shards, s.admin, Some(&s.backend)).await;
+        assert!(matches!(&done, Frame::Array(_)), "{done:?}");
+
+        let mut state = ConnectionState::new(0);
+        let (mut tenant, mut authed) = (s.acme, true);
+        let f = dispatch_command(
+            Command::Ping(None), &mut state, &mut tenant, &mut authed, &s.shards, Some(&s.backend), Peer::UNKNOWN, None,
+        )
+        .await;
+        assert!(matches!(&f, Frame::Error(e) if e.starts_with("NOAUTH")), "{f:?}");
+
+        write_logins(&s.auth, &[("u2", "acme")]);
+        let again = skeg_tenant::AuthStore::open(&s.auth).unwrap();
+        assert_eq!(again.get("u2").map(|r| *r.tenant.as_bytes()), Some(*s.acme.as_bytes()));
+        let got = kv_get(&kv(&["k"]), &s.shards, s.acme, None).await;
+        assert!(!matches!(got, Frame::Bulk(_)), "the new tenant inherited {got:?}");
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// A command that does not end within the wait: the removal answers an
+    /// error, the tenant stays revoked and its data is not erased under the
+    /// running command; the same command again, once it ended, finishes.
+    #[tokio::test]
+    async fn tenant_delete_past_its_wait_keeps_the_revocation_and_a_retry_finishes() {
+        let s = setup();
+        assert_eq!(kv_set(&kv(&["k", "v"]), &s.shards, s.acme, Some(&s.backend)).await, Frame::ok());
+        let held = admitted(&s);
+        let name = [Bytes::from_static(b"acme")];
+        let short = std::time::Duration::from_millis(100);
+        let first = tenant_delete_within(&name, &s.shards, s.admin, Some(&s.backend), short).await;
+        assert!(matches!(&first, Frame::Error(e) if e.contains("still running")), "{first:?}");
+        assert!(s.backend.admit(crate::tenant::Admission { tenant: s.acme, op: crate::tenant::CommandKind::KvRead, cost: 1 }).is_err());
+        assert!(matches!(kv_get(&kv(&["k"]), &s.shards, s.acme, None).await, Frame::Bulk(_)), "erased under a running command");
+        drop(held);
+        let again = tenant_delete_within(&name, &s.shards, s.admin, Some(&s.backend), short).await;
+        assert!(matches!(&again, Frame::Array(_)), "{again:?}");
+        assert!(!matches!(kv_get(&kv(&["k"]), &s.shards, s.acme, None).await, Frame::Bulk(_)));
+        s.shards.shutdown().await.unwrap();
+    }
+
+    use crate::failpoint::{PlacementFailpoint as P, arm_gate_at, fired_gate_at, release_gate_at, wait_reached};
+
+    /// A gate released however the test ends, so no parked task outlives it.
+    struct Released(P, String);
+
+    impl Drop for Released {
+        fn drop(&mut self) {
+            release_gate_at(self.0, &self.1);
+        }
+    }
+
+    fn gate(fp: P, key: &str) -> Released {
+        arm_gate_at(fp, key);
+        Released(fp, key.to_owned())
+    }
+
+    /// A write failpoint disarmed however the test ends.
+    struct Disarmed(W, String);
+
+    impl Drop for Disarmed {
+        fn drop(&mut self) {
+            disarm_at(self.0, &self.1);
+        }
+    }
+
+    fn failing_at(fp: W, key: &str) -> Disarmed {
+        arm_at(fp, key);
+        Disarmed(fp, key.to_owned())
+    }
+
+    /// Wait for `holds`, polled, at most 10 s.
+    async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !holds() {
+            assert!(tokio::time::Instant::now() < deadline, "not within 10 s: {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    fn row(id: u64) -> Vec<f32> {
+        (0..4).map(|j| ((id * 7 + j) as f32).sin() + 1.5).collect()
+    }
+
+    fn row_bytes(id: u64) -> Bytes {
+        Bytes::from(row(id).iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+    }
+
+    /// `shards` with the tenant's index `name` holding `rows` rows; its scoped
+    /// name. Each test names its own, so no two share a gate key.
+    async fn indexed(shards: &ShardSet, tenant: TenantId, name: &str, rows: u64) -> String {
+        let scoped = scope_vindex_or_reject(tenant, name).unwrap();
+        shards.vindex_create_scoped(&scoped, 4, 1, 1).await.unwrap();
+        for id in 0..rows {
+            shards.vset(&scoped, id, row(id), tenant_u128(tenant), None, None).await.unwrap();
+        }
+        scoped
+    }
+
+    /// Nothing of the tenant left: no index, no router, no key, no admitted
+    /// work, no disk charge, and the memory credit back at `reserved`, taken
+    /// before the fixture made anything of the tenant.
+    async fn nothing_left(s: &Setup, shards: &ShardSet, scoped: &str, reserved: u64) {
+        let t = tenant_u128(s.acme);
+        let prefix = &scoped[..scoped.rfind("::").unwrap() + 2];
+        let indexes: Vec<String> =
+            shards.vindex_list().await.unwrap().into_iter().map(|r| r.name).filter(|n| n.starts_with(prefix)).collect();
+        assert!(indexes.is_empty(), "indexes of the removed tenant: {indexes:?}");
+        assert!(shards.router(scoped).is_none(), "a router of the removed tenant");
+        assert_eq!(shards.count_tenant_keys(t).await.unwrap(), 0, "keys of the removed tenant");
+        assert_eq!(s.backend.in_flight(s.acme), 0, "admitted work of the removed tenant");
+        assert_eq!(shards.tenant_disk_bytes(t), 0, "the removed tenant's disk charge");
+        assert_eq!(shards.memory().reserved_bytes(), reserved, "memory credit not back");
+    }
+
+    /// The removal of `acme` against `shards` with the wait `drain`: whether
+    /// it reached its wait on admitted work before it answered, then, after
+    /// `release`, its answer and the end of every admitted work of the tenant.
+    async fn delete_releasing(s: &Setup, shards: &ShardSet, drain: std::time::Duration, release: impl FnOnce()) -> (bool, Frame) {
+        let name = [Bytes::from_static(b"acme")];
+        let probe = Arc::as_ptr(&s.backend) as *const () as usize;
+        let before = crate::failpoint::removal_waits(probe);
+        let delete = tenant_delete_within(&name, shards, s.admin, Some(&s.backend), drain);
+        tokio::pin!(delete);
+        let early = tokio::select! {
+            f = &mut delete => Some(f),
+            () = until("the removal waits on admitted work", || crate::failpoint::removal_waits(probe) > before) => None,
+        };
+        let waited = early.is_none();
+        release();
+        let done = match early {
+            Some(f) => f,
+            None => delete.await,
+        };
+        until("the tenant's admitted work ended", || s.backend.in_flight(s.acme) == 0).await;
+        (waited, done)
+    }
+
+    fn delete_again(s: &Setup, shards: &ShardSet) -> impl std::future::Future<Output = Frame> {
+        let name = [Bytes::from_static(b"acme")];
+        let (shards, admin, backend) = (shards.clone(), s.admin, Arc::clone(&s.backend));
+        async move { tenant_delete_within(&name, &shards, admin, Some(&backend), std::time::Duration::from_secs(5)).await }
+    }
+
+    /// A real SET of the tenant, received by its shard and still running
+    /// there when its caller goes: the removal waits for it, so the write
+    /// does not outlive the erase. The gate stands in for the write's wait on
+    /// the group commit, during which the erase's snapshot does not see it.
+    #[tokio::test]
+    async fn a_write_whose_caller_is_gone_does_not_outlive_the_removal() {
+        let s = setup();
+        let reserved = s.shards.memory().reserved_bytes();
+        let held = gate(P::KvSetHeld, "late");
+        {
+            let mut state = ConnectionState::new(0);
+            let (mut tenant, mut authed) = (s.acme, true);
+            let set = Command::Set { key: Bytes::from_static(b"late"), value: Bytes::from_static(b"v") };
+            let write = dispatch_command(set, &mut state, &mut tenant, &mut authed, &s.shards, Some(&s.backend), Peer::UNKNOWN, None);
+            tokio::pin!(write);
+            tokio::select! {
+                f = &mut write => panic!("the write answered through its gate: {f:?}"),
+                () = wait_reached(P::KvSetHeld, "late") => {}
+            }
+            // The caller goes: its future, and the guard it held, dropped.
+        }
+        let (waited, done) = delete_releasing(&s, &s.shards, std::time::Duration::from_secs(5), || drop(held)).await;
+        assert!(waited, "the removal answered with the tenant's write still in its shard");
+        assert!(fired_gate_at(P::KvSetHeld, "late"));
+        assert!(matches!(&done, Frame::Array(_)), "{done:?}");
+        let got = kv_get(&kv(&["late"]), &s.shards, s.acme, None).await;
+        assert!(!matches!(got, Frame::Bulk(_)), "a write of the removed tenant outlived the removal: {got:?}");
+        nothing_left(&s, &s.shards, &scope_vindex_or_reject(s.acme, "none").unwrap(), reserved).await;
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// A reshard of the tenant's index whose caller goes before the job
+    /// decides to publish: the removal waits for the job, and nothing of the
+    /// tenant is left.
+    #[tokio::test]
+    async fn a_reshard_whose_caller_is_gone_ends_before_the_removal_answers() {
+        let s = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let reserved = shards.memory().reserved_bytes();
+        let scoped = indexed(&shards, s.acme, "pre", 40).await;
+        let held = gate(P::PlacementBeforeArbitration, &scoped);
+        {
+            let mut state = ConnectionState::new(0);
+            let (mut tenant, mut authed) = (s.acme, true);
+            let cmd = Command::SkegVindexReshard { args: kv(&["pre"]) };
+            let reshard = dispatch_command(cmd, &mut state, &mut tenant, &mut authed, &shards, Some(&s.backend), Peer::UNKNOWN, None);
+            tokio::pin!(reshard);
+            tokio::select! {
+                f = &mut reshard => panic!("the reshard answered through its gate: {f:?}"),
+                () = wait_reached(P::PlacementBeforeArbitration, &scoped) => {}
+            }
+        }
+        let (waited, done) = delete_releasing(&s, &shards, std::time::Duration::from_secs(5), || drop(held)).await;
+        assert!(waited, "the removal answered with the tenant's placement job still running");
+        assert!(fired_gate_at(P::PlacementBeforeArbitration, &scoped));
+        assert!(matches!(&done, Frame::Array(_)), "{done:?}");
+        nothing_left(&s, &shards, &scoped, reserved).await;
+        shards.shutdown().await.unwrap();
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// The reshard's router published and its moves still to come when the
+    /// caller goes: the removal waits; past its limit it answers an error
+    /// that does not claim the erase, the data still there; once the job has
+    /// ended the same removal again leaves nothing, router included.
+    #[tokio::test]
+    async fn a_reshard_past_its_publication_whose_caller_is_gone_holds_the_removal() {
+        let s = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let reserved = shards.memory().reserved_bytes();
+        let scoped = indexed(&shards, s.acme, "post", 40).await;
+        let held = gate(P::ReshardMovesPending, &scoped);
+        {
+            let mut state = ConnectionState::new(0);
+            let (mut tenant, mut authed) = (s.acme, true);
+            let cmd = Command::SkegVindexReshard { args: kv(&["post"]) };
+            let reshard = dispatch_command(cmd, &mut state, &mut tenant, &mut authed, &shards, Some(&s.backend), Peer::UNKNOWN, None);
+            tokio::pin!(reshard);
+            tokio::select! {
+                f = &mut reshard => panic!("the reshard answered through its gate: {f:?}"),
+                () = wait_reached(P::ReshardMovesPending, &scoped) => {}
+            }
+        }
+        assert!(shards.router(&scoped).is_some(), "fixture: the router is published");
+        let (waited, first) = {
+            let name = [Bytes::from_static(b"acme")];
+            let probe = Arc::as_ptr(&s.backend) as *const () as usize;
+            let before = crate::failpoint::removal_waits(probe);
+            let delete = tenant_delete_within(&name, &shards, s.admin, Some(&s.backend), std::time::Duration::from_millis(300));
+            tokio::pin!(delete);
+            let early = tokio::select! {
+                f = &mut delete => Some(f),
+                () = until("the removal waits on admitted work", || crate::failpoint::removal_waits(probe) > before) => None,
+            };
+            let waited = early.is_none();
+            (waited, match early {
+                Some(f) => f,
+                None => delete.await,
+            })
+        };
+        assert!(waited, "the removal did not wait on the job");
+        assert!(matches!(&first, Frame::Error(e) if e.contains("still running") && e.contains("not erased")), "{first:?}");
+        assert!(
+            shards.vindex_list().await.unwrap().iter().any(|r| r.name == scoped),
+            "the index erased under a job still moving its rows"
+        );
+        drop(held);
+        assert!(fired_gate_at(P::ReshardMovesPending, &scoped));
+        until("the job ended", || s.backend.in_flight(s.acme) == 0).await;
+        let again = delete_again(&s, &shards).await;
+        assert!(matches!(&again, Frame::Array(_)), "{again:?}");
+        nothing_left(&s, &shards, &scoped, reserved).await;
+        shards.shutdown().await.unwrap();
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// A pipelined VSET held in its shard, its caller gone: the removal waits
+    /// for the row and leaves nothing of it.
+    #[tokio::test]
+    async fn a_pipelined_write_whose_caller_is_gone_does_not_outlive_the_removal() {
+        let s = setup();
+        let reserved = s.shards.memory().reserved_bytes();
+        let scoped = indexed(&s.shards, s.acme, "pipe", 0).await;
+        let key = format!("{scoped}#7");
+        let held = gate(P::VsetHeld, &key);
+        {
+            let cmd = Command::SkegVset { args: vec![Bytes::from_static(b"pipe"), Bytes::from_static(b"7"), row_bytes(7)] };
+            let write = exec_pipelined(cmd, s.acme, s.shards.clone(), Some(Arc::clone(&s.backend)));
+            tokio::pin!(write);
+            tokio::select! {
+                f = &mut write => panic!("the write answered through its gate: {f:?}"),
+                () = wait_reached(P::VsetHeld, &key) => {}
+            }
+        }
+        let (waited, done) = delete_releasing(&s, &s.shards, std::time::Duration::from_secs(5), || drop(held)).await;
+        assert!(waited, "the removal answered with the tenant's pipelined write still in its shard");
+        assert!(fired_gate_at(P::VsetHeld, &key));
+        assert!(matches!(&done, Frame::Array(_)), "{done:?}");
+        nothing_left(&s, &s.shards, &scoped, reserved).await;
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// A VMSET over two shards, one row held in its shard while the rows of
+    /// the other shard are committed, its caller gone: the removal waits for
+    /// that one shard.
+    #[tokio::test]
+    async fn a_multi_shard_write_with_one_shard_held_does_not_outlive_the_removal() {
+        let s = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let reserved = shards.memory().reserved_bytes();
+        let scoped = indexed(&shards, s.acme, "multi", 0).await;
+        let on = |id: u64| crate::shard::shard_for(&id.to_le_bytes(), 2);
+        let ids: Vec<u64> = (0..8).collect();
+        let held_id = ids[0];
+        let other: Vec<u64> = ids.iter().copied().filter(|id| on(*id) != on(held_id)).collect();
+        assert!(!other.is_empty(), "fixture: the rows fall on both shards");
+        let key = format!("{scoped}#{held_id}");
+        let held = gate(P::VsetHeld, &key);
+        {
+            let mut args = vec![Bytes::from_static(b"multi")];
+            for id in &ids {
+                args.extend([Bytes::from(id.to_string()), row_bytes(*id), Bytes::new()]);
+            }
+            let write = exec_pipelined(Command::SkegVmset { args }, s.acme, shards.clone(), Some(Arc::clone(&s.backend)));
+            tokio::pin!(write);
+            tokio::select! {
+                f = &mut write => panic!("the write answered through its gate: {f:?}"),
+                () = wait_reached(P::VsetHeld, &key) => {}
+            }
+            // The other shard's rows committed, observed, before the caller goes.
+            for id in &other {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                while shards.vget(&scoped, *id).await.unwrap().is_none() {
+                    assert!(tokio::time::Instant::now() < deadline, "row {id} of the other shard not committed");
+                    tokio::select! {
+                        f = &mut write => panic!("the write answered through its gate: {f:?}"),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                    }
+                }
+            }
+        }
+        let (waited, done) = delete_releasing(&s, &shards, std::time::Duration::from_secs(5), || drop(held)).await;
+        assert!(waited, "the removal answered with one shard still holding the tenant's row");
+        assert!(fired_gate_at(P::VsetHeld, &key));
+        assert!(matches!(&done, Frame::Array(_)), "{done:?}");
+        nothing_left(&s, &shards, &scoped, reserved).await;
+        shards.shutdown().await.unwrap();
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// A placement job held before it decides to publish while its index is
+    /// dropped and made again under the same name: the job refuses to
+    /// publish, and the new index keeps its rows and gets no router.
+    #[tokio::test]
+    async fn an_old_placement_job_does_not_touch_an_index_made_again_under_its_name() {
+        let s = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let t = tenant_u128(s.acme);
+        let scoped = indexed(&shards, s.acme, "gen", 40).await;
+        let held = gate(P::PlacementBeforeArbitration, &scoped);
+        let job = tokio::spawn({
+            let (shards, scoped) = (shards.clone(), scoped.clone());
+            async move { shards.reshard(&scoped, 0.25, 10, t).await }
+        });
+        wait_reached(P::PlacementBeforeArbitration, &scoped).await;
+        shards.vindex_drop(&scoped, t).await.unwrap();
+        shards.vindex_create_scoped(&scoped, 4, 1, 1).await.unwrap();
+        for id in 100..103 {
+            shards.vset(&scoped, id, row(id), t, None, None).await.unwrap();
+        }
+        drop(held);
+        let refused = job.await.unwrap();
+        assert!(matches!(&refused, Err(crate::shard::ShardError::InvalidRequest(m)) if m.contains("dropped or recreated")), "{refused:?}");
+        assert!(shards.router(&scoped).is_none(), "the old job published a router into the new index");
+        for id in 100..103 {
+            assert!(shards.vget(&scoped, id).await.unwrap().is_some(), "row {id} of the new index");
+        }
+        assert!(shards.vget(&scoped, 0).await.unwrap().is_none(), "a row of the old index in the new one");
+        shards.shutdown().await.unwrap();
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// The identity removed and not durable, its quota row left, then the
+    /// wait expiring: the reply keeps the first fact ahead of the second.
+    #[tokio::test]
+    async fn a_removal_not_durable_then_past_its_wait_says_both() {
+        let s = setup();
+        s.be.set_limits(s.acme, crate::quota::TenantLimits { max_vectors: Some(1), max_disk_bytes: None }).unwrap();
+        let quotas = format!("{}.quotas", s.auth.display());
+        let auth_bytes = std::fs::read(&s.auth).unwrap();
+        let held = admitted(&s);
+        let f = {
+            let _a = failing_at(W::CredentialDirSync, &s.auth.display().to_string());
+            let _q = failing_at(W::CredentialRename, &quotas);
+            tenant_delete_within(&[Bytes::from_static(b"acme")], &s.shards, s.admin, Some(&s.backend), std::time::Duration::from_millis(200)).await
+        };
+        assert!(
+            matches!(&f, Frame::Error(e) if e.starts_with("NOTDURABLE") && e.contains("quota row left") && e.contains("still running")),
+            "{f:?}"
+        );
+        assert!(!s.be.has_tenant(s.acme), "logins back in memory");
+        assert_ne!(std::fs::read(&s.auth).unwrap(), auth_bytes, "auth file not renamed");
+        drop(held);
+        let again = delete_again(&s, &s.shards).await;
+        assert!(matches!(&again, Frame::Array(_)), "{again:?}");
+        assert_eq!(s.be.limits(s.acme), crate::quota::TenantLimits::default());
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// The same, the erase failing instead: the reply keeps NOTDURABLE; a
+    /// durable removal whose erase fails says only the erase.
+    #[tokio::test]
+    async fn a_removal_whose_erase_fails_keeps_what_the_identity_removal_left() {
+        let s = setup();
+        let erase = s.shards.erase_key(tenant_u128(s.acme));
+        let quotas = format!("{}.quotas", s.auth.display());
+        let f = {
+            let _a = failing_at(W::CredentialDirSync, &s.auth.display().to_string());
+            let _q = failing_at(W::CredentialRename, &quotas);
+            let _e = failing_at(W::TenantErase, &erase);
+            delete_again(&s, &s.shards).await
+        };
+        assert!(fired_at(W::TenantErase, &erase));
+        assert!(matches!(&f, Frame::Error(e) if e.starts_with("NOTDURABLE") && e.contains("erase refused")), "{f:?}");
+        let control = {
+            let _e = failing_at(W::TenantErase, &erase);
+            delete_again(&s, &s.shards).await
+        };
+        assert!(matches!(&control, Frame::Error(e) if !e.contains("NOTDURABLE") && e.contains("erase refused")), "{control:?}");
+        let again = delete_again(&s, &s.shards).await;
+        assert!(matches!(&again, Frame::Array(_)), "{again:?}");
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// The caller's own tenant: its own command would wait on itself.
+    #[tokio::test]
+    async fn an_admin_cannot_delete_its_own_tenant() {
+        let s = setup();
+        let f = skeg_tenant_delete(&[Bytes::from_static(b"admin")], &s.shards, s.admin, Some(&s.backend)).await;
+        assert!(matches!(&f, Frame::Error(e) if e.contains("own tenant")), "{f:?}");
+        assert!(s.be.has_tenant(s.admin));
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// The composed failure through the dispatcher: the reply says the
+    /// removal is not durable and the row is left, and the erase still ran.
+    #[tokio::test]
+    async fn tenant_delete_reports_a_removal_not_durable_with_its_row_left() {
+        let s = setup();
+        s.be.set_limits(s.acme, crate::quota::TenantLimits { max_vectors: Some(1), max_disk_bytes: None }).unwrap();
+        let quotas = format!("{}.quotas", s.auth.display());
+        let auth = s.auth.display().to_string();
+        arm_at(W::CredentialDirSync, &auth);
+        arm_at(W::CredentialRename, &quotas);
+        let f = skeg_tenant_delete(&[Bytes::from_static(b"acme")], &s.shards, s.admin, Some(&s.backend)).await;
+        disarm_at(W::CredentialDirSync, &auth);
+        disarm_at(W::CredentialRename, &quotas);
+        assert!(fired_at(W::CredentialDirSync, &auth) && fired_at(W::CredentialRename, &quotas));
+        assert!(
+            matches!(&f, Frame::Error(e) if e.starts_with("NOTDURABLE") && e.contains("quota row left") && e.contains("data is erased")),
+            "{f:?}"
+        );
+        s.shards.shutdown().await.unwrap();
+    }
+
+    /// What a client reads for each way a write can stop short.
+    #[test]
+    fn a_write_applied_and_not_durable_never_reads_as_nothing_changed() {
+        use crate::tenant::QuotaAdminError as E;
+        assert_eq!(quota_error(&E::Unsupported, "setting quotas"), "ERR backend does not support setting quotas");
+        assert!(quota_error(&E::NotSaved("x".into()), "setting quotas").contains("nothing changed"));
+        let not_durable = quota_error(&E::NotDurable("x".into()), "setting quotas");
+        assert!(not_durable.starts_with("NOTDURABLE ") && !not_durable.contains("nothing changed"), "{not_durable}");
     }
 }

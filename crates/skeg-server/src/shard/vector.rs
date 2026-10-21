@@ -344,7 +344,7 @@ impl ShardSet {
             };
             let this = self.clone();
             let name = name.to_owned();
-            set.spawn(async move {
+            set.spawn(super::inheriting(async move {
                 let _inflight = vmset_inflight::Guard::enter();
                 (
                     i,
@@ -353,7 +353,7 @@ impl ShardSet {
                     )
                     .await,
                 )
-            });
+            }));
             true
         };
         for _ in 0..VMSET_INFLIGHT {

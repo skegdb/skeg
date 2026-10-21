@@ -66,6 +66,13 @@ impl ShardSet {
         Ok(total)
     }
 
+    /// The key `TenantErase` is armed under for `tenant` on this store: the
+    /// store's own, so tests removing the same tenant elsewhere are not hit.
+    #[cfg(any(test, feature = "failpoints"))]
+    pub(crate) fn erase_key(&self, tenant: u128) -> String {
+        format!("{:x}:{tenant:032x}", std::sync::Arc::as_ptr(&self.inner) as usize)
+    }
+
     /// Erase every trace of `tenant`: its vindexes (payload blobs and vector
     /// quota included) and every KV key under its prefix. Returns
     /// `(vindexes_dropped, keys_deleted)` summed over the shards.
@@ -90,6 +97,11 @@ impl ShardSet {
                 "cannot erase the anonymous tenant (0)".to_owned(),
             ));
         }
+        crate::fp_at!(
+            crate::failpoint::WriteFailpoint::TenantErase,
+            &self.erase_key(tenant),
+            Err(ShardError::Storage("failpoint: tenant erase refused".to_owned()))
+        );
         let (mut vindexes, mut keys) = (0u64, 0u64);
         for shard in 0..self.inner.n {
             let req = ShardReq::EraseTenant { tenant, durability };

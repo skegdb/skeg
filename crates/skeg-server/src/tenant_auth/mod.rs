@@ -10,17 +10,22 @@
 //! decision, so an operator cannot start the wrong one. `skeg-server-tenant`
 //! remains as a compatibility shim that re-exports this module.
 
+mod commit;
 pub(crate) mod limits;
+#[cfg(test)]
+mod commit_tests;
 
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::tenant::{AdmitGuard, AdmitRejected, Admission};
 use crate::{AnonymousPolicy, QuotaAdminError, TenantBackend, TenantId, TenantLimits};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use skeg_tenant::auth::{Argon2Params, PasswordHash, hash_password_with};
 use skeg_tenant::{AuthStore, TenantId as TenantTenantId};
 
+use self::commit::Commit;
 use self::limits::LimitsStore;
 
 /// `TenantBackend` implementation backed by an on-disk `auth.kdb` (identity)
@@ -39,6 +44,109 @@ pub struct AuthStoreBackend {
     /// Opened for a serve-mode server: nothing of the credentials or the
     /// quotas is changed, in memory or on disk.
     read_only: bool,
+    gate: Arc<Mutex<Gate>>,
+    /// The lease on `<auth>.lock`, exclusive or shared, held while the
+    /// backend lives.
+    _lease: Box<dyn Send + Sync>,
+}
+
+/// The lease on the credentials: a lock on `<auth>.lock` beside the auth
+/// file, the one authority every user of these credentials takes. A writer
+/// (a writable server, a skeg-cli auth command) takes it exclusive; a
+/// read-only server, which still authenticates with what it read, takes it
+/// shared - so no writer changes the credentials under a running server, and
+/// several read-only servers can share them. Refused, not waited for. A writer
+/// makes the marker owner-only if it is absent; a reader does not make it and
+/// refuses without it. An existing marker is used as it is, its mode
+/// unchecked. Never reached through a link. Cooperative: a writer that ignores
+/// it is not stopped.
+fn credentials_lease(auth: &Path, read_only: bool) -> std::io::Result<Box<dyn Send + Sync>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut name = auth
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the auth path has no file name"))?
+        .to_owned();
+    name.push(".lock");
+    let path = auth.with_file_name(name);
+    if !read_only {
+        // O_EXCL: made here owner-only, or already there; a link is not followed.
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+    }
+    let file = skeg_platform::open_regular_nofollow(&path).map_err(|e| {
+        let why = if e.kind() == std::io::ErrorKind::NotFound {
+            "no lease marker, and a read-only server does not make one: start a writer once (a writable server or a skeg-cli auth command)".to_owned()
+        } else {
+            e.to_string()
+        };
+        std::io::Error::new(e.kind(), format!("{}: {why}", path.display()))
+    })?;
+    let held = |e: std::io::Error| {
+        std::io::Error::new(
+            e.kind(),
+            format!("{} is held by another user of these credentials (a server or a skeg-cli auth command): {e}", path.display()),
+        )
+    };
+    Ok(if read_only {
+        Box::new(skeg_platform::DirLock::lock_shared_existing(file).map_err(held)?)
+    } else {
+        Box::new(skeg_platform::ExclusiveDirLock::lock_existing(file).map_err(held)?)
+    })
+}
+
+/// `path` opened by its own name: a regular file reached through no link and
+/// with no other name, so the lease beside it is the only one that guards it;
+/// `None` when there is none.
+fn open_own(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::MetadataExt;
+    match skeg_platform::open_regular_nofollow(path) {
+        Ok(file) => {
+            let names = file.metadata()?.nlink();
+            if names > 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{}: the credentials have {names} names; they are kept under one", path.display()),
+                ));
+            }
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(std::io::Error::new(
+            e.kind(),
+            format!("{}: credentials are a regular file opened by its own name, not through a link: {e}", path.display()),
+        )),
+    }
+}
+
+/// Admission's view of the tenants: those removed while this backend lives,
+/// refused from the rename of their removal on, and the commands of each
+/// admitted and not yet ended. A tenant created again under a removed name
+/// is read at the next start, which begins with nothing revoked.
+// ponytail: one lock taken twice per command; per-tenant counters if it shows in profiles.
+#[derive(Default)]
+struct Gate {
+    revoked: std::collections::HashSet<TenantId>,
+    running: std::collections::HashMap<TenantId, u64>,
+}
+
+/// One admitted command of `tenant`, counted until it is dropped.
+struct Running {
+    gate: Arc<Mutex<Gate>>,
+    tenant: TenantId,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut gate = self.gate.lock();
+        if let Some(n) = gate.running.get_mut(&self.tenant) {
+            *n -= 1;
+            if *n == 0 {
+                gate.running.remove(&self.tenant);
+            }
+        }
+    }
 }
 
 impl AuthStoreBackend {
@@ -75,12 +183,23 @@ impl AuthStoreBackend {
     }
 
     fn open_as(path: &Path, strict: bool, admin_tenant: Option<&str>, read_only: bool) -> Result<Arc<Self>, Box<dyn Error>> {
-        let (store, auth_file) = AuthStore::open_identified(path)?;
-        if read_only && auth_file.is_none() {
-            return Err(format!("{}: no auth file, and a read-only server creates none", path.display()).into());
-        }
+        // Taken before anything is read: what this backend holds is what no
+        // writer changes after.
+        let lease = credentials_lease(path, read_only)?;
+        // An absence seen is not looked at again by path: that second look
+        // could follow a link put there meanwhile.
+        let (store, auth_file) = match open_own(path)? {
+            Some(mut file) => (AuthStore::read_open(path, &mut file)?, Some(file)),
+            None if read_only => {
+                return Err(format!("{}: no auth file, and a read-only server creates none", path.display()).into());
+            }
+            None => (AuthStore::empty(path), None),
+        };
         let quotas_path: std::path::PathBuf = format!("{}.quotas", path.to_string_lossy()).into();
-        let (limits, quotas_file) = LimitsStore::open_identified(&quotas_path)?;
+        let (limits, quotas_file) = match open_own(&quotas_path)? {
+            Some(mut file) => (LimitsStore::read_open(&quotas_path, &mut file)?, Some(file)),
+            None => (LimitsStore::empty(&quotas_path), None),
+        };
         // Precomputed decoy hash used when verifying an unknown user, so the
         // timing of "wrong password" and "unknown user" is the same.
         let decoy = hash_password_with(b"skeg-decoy", Argon2Params::default())?;
@@ -93,7 +212,20 @@ impl AuthStoreBackend {
             auth_file,
             quotas_file,
             read_only,
+            gate: Arc::default(),
+            _lease: lease,
         }))
+    }
+}
+
+fn not_saved(e: impl std::fmt::Display) -> QuotaAdminError {
+    QuotaAdminError::NotSaved(e.to_string())
+}
+
+fn durable(committed: Commit) -> Result<(), QuotaAdminError> {
+    match committed {
+        Commit::Durable => Ok(()),
+        Commit::NotDurable(e) => Err(QuotaAdminError::NotDurable(e.to_string())),
     }
 }
 
@@ -165,36 +297,71 @@ impl TenantBackend for AuthStoreBackend {
         self.auth.read().has_tenant(t).then(|| tid_to_engine(t))
     }
 
+    fn admit(&self, admission: Admission) -> Result<AdmitGuard, AdmitRejected> {
+        let tenant = admission.tenant;
+        if tenant.is_zero() {
+            return Ok(AdmitGuard::allow());
+        }
+        let mut gate = self.gate.lock();
+        if gate.revoked.contains(&tenant) {
+            return Err(AdmitRejected { message: "NOAUTH tenant removed".into() });
+        }
+        *gate.running.entry(tenant).or_default() += 1;
+        Ok(AdmitGuard::holding(Running { gate: Arc::clone(&self.gate), tenant }))
+    }
+
+    fn in_flight(&self, id: TenantId) -> u64 {
+        self.gate.lock().running.get(&id).copied().unwrap_or(0)
+    }
+
+    fn tenant_id_of(&self, name: &str) -> Option<TenantId> {
+        Some(tid_to_engine(TenantTenantId::from_name(name)))
+    }
+
     fn set_limits(&self, id: TenantId, limits: TenantLimits) -> Result<(), QuotaAdminError> {
         if self.read_only {
             return Err(QuotaAdminError::Unsupported);
         }
-        self.limits
+        let committed = self
+            .limits
             .write()
-            .set(
-                *tid_from_engine(id).as_bytes(),
-                (limits.max_vectors, limits.max_disk_bytes),
-            )
-            .map_err(|_| QuotaAdminError::Unsupported)
+            .set(*tid_from_engine(id).as_bytes(), (limits.max_vectors, limits.max_disk_bytes))
+            .map_err(not_saved)?;
+        durable(committed)
     }
 
+    /// The tenant's logins, then its limits row, each file committed in
+    /// turn. Logins first: once they are gone the tenant can no longer
+    /// authenticate, which holds even if the limits write fails. Run again
+    /// on a tenant already absent it rewrites both files, which finishes a
+    /// removal left not durable or with its row.
     fn remove_tenant(&self, id: TenantId) -> Result<u64, QuotaAdminError> {
         if self.read_only {
             return Err(QuotaAdminError::Unsupported);
         }
         let engine_tid = tid_from_engine(id);
-        // Auth first, persisted: once its logins are gone the tenant can no
-        // longer authenticate, which must hold even if the limits write below
-        // fails.
-        let removed = {
+        let (removed, auth_durable) = {
             let mut auth = self.auth.write();
-            let n = auth.remove_tenant(engine_tid);
-            auth.save().map_err(|_| QuotaAdminError::Unsupported)?;
-            n
+            let mut next = auth.clone();
+            let n = next.remove_tenant(engine_tid);
+            // The gate is held from before the rename to the revocation, so
+            // an admission is ordered before the rename or refused after it;
+            // a rename that fails revokes nothing. Lock order: auth, gate.
+            // ponytail: every admission waits out this commit's syncs; a per-tenant pending mark if removals become frequent.
+            let mut gate = self.gate.lock();
+            let committed = commit::replace(next.path(), &next.encode()).map_err(not_saved)?;
+            *auth = next;
+            gate.revoked.insert(id);
+            (n, matches!(committed, Commit::Durable))
         };
-        // Best-effort: a leftover limits row maps to no login, so it is inert.
-        let _ = self.limits.write().remove(*engine_tid.as_bytes());
-        Ok(removed as u64)
+        // A quota rename syncs the same directory, which makes the auth
+        // rename durable too; one that fails leaves the auth outcome to say.
+        let committed = self
+            .limits
+            .write()
+            .remove(*engine_tid.as_bytes())
+            .map_err(|e| QuotaAdminError::LimitsLeft { why: e.to_string(), durable: auth_durable })?;
+        durable(committed).map(|()| removed as u64)
     }
 }
 

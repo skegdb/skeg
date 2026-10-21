@@ -53,7 +53,7 @@ pub struct AuthRecord {
     pub hash: PasswordHash,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AuthStore {
     path: PathBuf,
     by_user: HashMap<String, AuthRecord>,
@@ -97,6 +97,13 @@ impl AuthStore {
         file.read_to_end(&mut bytes)?;
         store.parse_into(&bytes)?;
         Ok((store, Some(file)))
+    }
+
+    /// An empty store for `path`, nothing read: for a caller that has seen
+    /// no file there itself and must not open the path again.
+    #[must_use]
+    pub fn empty(path: impl AsRef<Path>) -> Self {
+        Self { path: path.as_ref().to_path_buf(), by_user: HashMap::new() }
     }
 
     /// The store `file` holds, read through that descriptor - never by
@@ -313,7 +320,10 @@ impl AuthStore {
         Ok(())
     }
 
-    fn encode(&self) -> Vec<u8> {
+    /// The snapshot [`save`](Self::save) writes: for a caller that commits
+    /// the file itself and applies the store only once it is published.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(16 + self.by_user.len() * 64);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());

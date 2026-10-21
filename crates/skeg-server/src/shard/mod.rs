@@ -3048,9 +3048,32 @@ tokio::task_local! {
     static HOLD: WorkHold;
 }
 
-/// `work`, every shard request it sends carrying `hold`.
+/// The hold the calling task's shard requests carry now, if any.
+pub(crate) fn current_hold() -> Option<WorkHold> {
+    HOLD.try_with(Arc::clone).ok()
+}
+
+/// `work`, every shard request it sends carrying `hold` beside the hold
+/// already in force: an inner scope adds to what the work holds, it never
+/// lets an outer one - a command's admission - go.
 pub(crate) async fn holding<F: std::future::Future>(hold: WorkHold, work: F) -> F::Output {
+    let hold: WorkHold = match current_hold() {
+        Some(outer) => Arc::new((hold, outer)),
+        None => hold,
+    };
     HOLD.scope(hold, work).await
+}
+
+/// `work` made to run as a task of its own, carrying the hold in force
+/// where it is made: a spawned task does not inherit the caller's.
+pub(crate) fn inheriting<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
+    let hold = current_hold();
+    async move {
+        match hold {
+            Some(hold) => HOLD.scope(hold, work).await,
+            None => work.await,
+        }
+    }
 }
 
 /// A value and the hold of the credit it was admitted against. Fields drop
@@ -14045,5 +14068,22 @@ mod filtered_layer_visibility {
             assert!((hits[0].1 - 1.0).abs() < 1e-4, "id {id} scored {} on a stale copy", hits[0].1);
         }
         drop(job);
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    /// A request sent inside a nested `holding` carries the outer hold too:
+    /// the inner one adds to what the work holds, it does not replace it.
+    #[tokio::test]
+    async fn a_nested_hold_keeps_the_outer_one() {
+        let outer: WorkHold = Arc::new(());
+        let gone = Arc::downgrade(&outer);
+        let carried = holding(outer, async { holding(Arc::new(()), async { current_hold().unwrap() }).await }).await;
+        assert!(gone.upgrade().is_some(), "a request sent in the inner scope let the outer hold go");
+        drop(carried);
+        assert!(gone.upgrade().is_none());
     }
 }

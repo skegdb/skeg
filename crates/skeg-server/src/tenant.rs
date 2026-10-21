@@ -176,6 +176,13 @@ pub trait TenantBackend: Send + Sync {
         None
     }
 
+    /// The id a tenant named `name` has, whether or not it exists now: the
+    /// target of a removal that must be repeatable once its logins are gone.
+    /// Default: [`resolve_tenant`](Self::resolve_tenant).
+    fn tenant_id_of(&self, name: &str) -> Option<TenantId> {
+        self.resolve_tenant(name)
+    }
+
     /// Set hard limits for `id`. Default: unsupported (no writable store).
     ///
     /// # Errors
@@ -226,6 +233,14 @@ pub trait TenantBackend: Send + Sync {
     fn remove_tenant(&self, id: TenantId) -> Result<u64, QuotaAdminError> {
         let _ = id;
         Err(QuotaAdminError::Unsupported)
+    }
+
+    /// How many of `id`'s commands are admitted and not yet ended: what a
+    /// tenant removal waits on before it erases the tenant's data. Default
+    /// 0: a backend that tracks nothing.
+    fn in_flight(&self, id: TenantId) -> u64 {
+        let _ = id;
+        0
     }
 
     /// Per-command admission + authorization gate. Called once per command after
@@ -286,10 +301,20 @@ pub struct AdmitRejected {
     pub message: String,
 }
 
-/// Why an admin quota write could not be applied. The dispatcher resolves the
-/// tenant before calling `set_limits`, so "unknown tenant" never reaches here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why an admin write to credentials or quotas did not complete. The
+/// dispatcher resolves the tenant before calling `set_limits`, so "unknown
+/// tenant" never reaches here.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuotaAdminError {
     /// The backend has no writable per-tenant limits store.
     Unsupported,
+    /// Not saved: nothing changed, in memory or on disk.
+    NotSaved(String),
+    /// Applied and on disk, but its directory not synced: a crash may undo
+    /// it. The same command again makes it durable.
+    NotDurable(String),
+    /// A tenant removal whose logins are removed but whose limits row could
+    /// not be: inert while no login maps to it. `durable` says whether the
+    /// logins' removal is. The same command again finishes both.
+    LimitsLeft { why: String, durable: bool },
 }
