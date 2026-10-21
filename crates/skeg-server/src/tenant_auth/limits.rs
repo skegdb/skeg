@@ -31,7 +31,8 @@ impl LimitsStore {
     /// # Errors
     ///
     /// Returns an IO error on read failure or a malformed line.
-    pub fn open_identified(path: impl AsRef<Path>) -> io::Result<(Self, Option<std::fs::File>)> {
+    #[cfg(test)]
+    pub(crate) fn open_identified(path: impl AsRef<Path>) -> io::Result<(Self, Option<std::fs::File>)> {
         use std::io::Read;
         let path = path.as_ref().to_path_buf();
         let mut by_tenant = HashMap::new();
