@@ -68,7 +68,6 @@ impl ShardSet {
 
     /// The key `TenantErase` is armed under for `tenant` on this store: the
     /// store's own, so tests removing the same tenant elsewhere are not hit.
-    #[cfg(any(test, feature = "failpoints"))]
     pub(crate) fn erase_key(&self, tenant: u128) -> String {
         format!("{:x}:{tenant:032x}", std::sync::Arc::as_ptr(&self.inner) as usize)
     }

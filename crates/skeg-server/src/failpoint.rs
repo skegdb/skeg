@@ -1547,7 +1547,9 @@ macro_rules! fp_at {
 macro_rules! fp_at {
     ($fp:expr, $key:expr, $err:expr) => {{
         let _: $crate::failpoint::WriteFailpoint = $fp;
-        let _ = &$key;
+        if false {
+            let _ = &$key;
+        }
     }};
 }
 
@@ -1571,7 +1573,9 @@ macro_rules! fp_check_at {
 macro_rules! fp_check_at {
     ($fp:expr, $key:expr, $err:expr) => {{
         let _: $crate::failpoint::WriteFailpoint = $fp;
-        let _ = &$key;
+        if false {
+            let _ = &$key;
+        }
         Ok(())
     }};
 }
