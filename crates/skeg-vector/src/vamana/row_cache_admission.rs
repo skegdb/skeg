@@ -2,22 +2,12 @@
 //! Callers validate dimensions before admission. This models resident slots
 //! and exact-sized row buffers, not readers retaining evicted rows or RSS.
 
-use super::VecId;
+use super::{CachedRow, VecId};
 use std::sync::Arc;
 
-pub(super) type RowCacheSlot = Option<(VecId, Arc<Vec<f32>>)>;
+pub(super) type RowCacheSlot = Option<(VecId, Arc<CachedRow>)>;
 
-/// Bytes for a configured number of mebibytes.
-///
-/// Saturating, because a configured number that does not fit in bytes is a
-/// ceiling nobody can reach rather than a wrap to a small one: unchecked,
-/// 2^44 mebibytes came out as zero, which reads as "no cache" - the opposite
-/// of what was asked for.
-pub(super) fn budget_bytes(mib: usize) -> usize {
-    mib.saturating_mul(1024 * 1024)
-}
-
-/// The existing Arc<Vec<f32>> allocation model; allocator tests check it
+/// The cached-row allocation model; allocator tests check it
 /// against actual allocations on the engine's target/toolchain.
 pub(super) fn row_cache_slots(budget_bytes: usize, dim: usize) -> usize {
     budget_bytes / per_row(dim)
@@ -31,11 +21,22 @@ pub(super) fn budget_for_rows(rows: usize, dim: usize) -> usize {
     rows.saturating_mul(per_row(dim))
 }
 
-/// What every slot of a `dim`-wide row cache costs, occupied or not: the
-/// table is fixed-size at construction (`vec![None; n]`), so reporting its
-/// memory is `slots * per_row(dim)` regardless of how many are populated -
-/// the same reservation the admission side already charges.
+/// What one slot of a `dim`-wide row cache costs when occupied: its share of
+/// the table and the row it holds. The admission divides the budget by this,
+/// so a table full of rows fits the budget.
 pub(super) fn per_row(dim: usize) -> usize {
-    let shared = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Vec<f32>>();
-    dim * 4 + shared + std::mem::size_of::<RowCacheSlot>()
+    row_bytes(dim) + std::mem::size_of::<RowCacheSlot>()
+}
+
+/// What one cached row asks of the allocator: the `Arc`'s two counts, the
+/// `CachedRow` (the `Vec` header and its credit) and `dim` floats. Reserved
+/// before the row's buffer is allocated.
+pub(super) fn row_bytes(dim: usize) -> usize {
+    2 * std::mem::size_of::<usize>() + std::mem::size_of::<CachedRow>() + dim * 4
+}
+
+/// What the table of `slots` asks of the allocator, reserved before
+/// `vec![None; slots]`. `None` when it does not fit in a `usize`.
+pub(super) fn table_bytes(slots: usize) -> Option<usize> {
+    slots.checked_mul(std::mem::size_of::<RowCacheSlot>())
 }

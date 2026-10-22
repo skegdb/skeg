@@ -1889,7 +1889,9 @@ fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) 
         shards: n,
         value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
         segments,
-        row_cache_per_segment: skeg_vector::configured_rerank_cache_budget_bytes(),
+        // One segment may hold the whole process budget, so each is counted
+        // at it: an upper bound, over by the segment count.
+        row_cache_per_segment: skeg_vector::process_query_cache().stats().limit,
     };
     Some((floor, tables))
 }

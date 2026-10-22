@@ -103,6 +103,7 @@ use skeg_simd::{cosine_f32, dot_int8};
 use smallvec::SmallVec;
 
 use crate::VectorVersion;
+use crate::query_cache::{Credit, QueryCacheGovernor};
 use crate::ivf_router::IvfRouter;
 use crate::quant::{MAX_VECTOR_DIM, QuantKind, QuantizedVectors, Tq1ProxyMode};
 use crate::source::{InMemoryVectorSource, VectorSource};
@@ -1871,7 +1872,7 @@ fn open_segment(
             medoid,
             quant,
             vectors_file,
-            row_cache: new_row_cache(dim, n as usize, rerank_cache_budget()),
+            row_cache: new_row_cache(dim, n as usize, crate::query_cache::process_query_cache()),
             id: match ivf::base_generation_id(&bdir) {
                 Ok(Some(id)) => BaseId::Known(id),
                 Ok(None) => BaseId::Absent,
@@ -1885,17 +1886,49 @@ fn open_segment(
 
 mod row_cache_admission;
 
+/// A row as a cache shares it: the vector and the credit its bytes hold.
+/// The cache and its readers hold the same `Arc`, so the credit returns when
+/// the last of them drops it, not when its slot is overwritten. A row read
+/// without being cached carries no credit.
+struct CachedRow {
+    v: Vec<f32>,
+    credit: Option<Credit>,
+}
+
+impl std::ops::Deref for CachedRow {
+    type Target = Vec<f32>;
+
+    fn deref(&self) -> &Vec<f32> {
+        &self.v
+    }
+}
+
+impl CachedRow {
+    fn charged(&self) -> u64 {
+        self.credit.as_ref().map_or(0, Credit::bytes)
+    }
+}
+
 /// One-probe direct-mapped row cache: slot = row % capacity, eviction is
 /// overwrite. No recency bookkeeping on purpose - the hit pattern this
 /// exists for is hub rows recurring across queries, which a direct map
 /// captures, and the miss path is exactly one probe over the disk read it
 /// was already going to do.
+///
+/// Its bytes come from the process query-cache budget: the table's when it
+/// is made, each row's before the row is allocated.
 struct RowSlotCache {
     slots: Vec<row_cache_admission::RowCacheSlot>,
+    governor: Arc<QueryCacheGovernor>,
+    /// The table's bytes, held as long as the table.
+    table: Credit,
+    /// What the rows in the slots hold now.
+    held: u64,
 }
 
 impl RowSlotCache {
-    /// A cache that fits `budget_bytes`, or `None` when not one row does.
+    /// A cache of as many slots as `budget_bytes` pays for at `dim`, or `None`
+    /// when not one row fits, or when the governor refuses the table.
     ///
     /// The count is what the budget pays for and nothing more: a floor under
     /// it - sixteen rows, as this had - is a floor under the MEMORY too, and
@@ -1906,42 +1939,58 @@ impl RowSlotCache {
     /// A budget too small for a single row buys no cache rather than one
     /// slot of any size: the caller asked for a ceiling, and a cache that
     /// cannot hold a row under it is not a smaller cache, it is none.
-    fn new(budget_bytes: usize, dim: usize) -> Option<RowSlotCache> {
+    fn new(budget_bytes: usize, dim: usize, governor: &Arc<QueryCacheGovernor>) -> Option<RowSlotCache> {
         let n = row_cache_admission::row_cache_slots(budget_bytes, dim);
-        (n > 0).then(|| RowSlotCache {
+        if n == 0 {
+            return None;
+        }
+        let Some(table) = row_cache_admission::table_bytes(n).and_then(|b| QueryCacheGovernor::try_reserve(governor, b as u64)) else {
+            governor.skipped_table();
+            return None;
+        };
+        Some(RowSlotCache {
             slots: vec![None; n],
+            governor: Arc::clone(governor),
+            table,
+            held: 0,
         })
     }
 
-    /// What this cache costs, occupied slots or not: fixed at construction,
-    /// so this is the same admission formula run backwards over the slot
-    /// count rather than a walk of what happens to be populated.
-    fn heap_bytes(&self, dim: usize) -> u64 {
-        (self.slots.len() * row_cache_admission::per_row(dim)) as u64
+    /// The bytes this cache holds from the budget: its table and the rows in
+    /// its slots. A row a reader still holds after its eviction is charged
+    /// to the budget but no longer here.
+    fn heap_bytes(&self) -> u64 {
+        self.table.bytes() + self.held
     }
 
     /// The row, SHARED rather than copied: the caller borrows it to compute
     /// one cosine, and a copy of four kilobytes for that was most of what a
     /// hit cost. What the cache holds and what the reader holds are then the
     /// same bytes, so a row outlives its eviction until the last reader is
-    /// done with it - which is what it did before too, as a separate copy.
-    fn get(&self, row: VecId) -> Option<Arc<Vec<f32>>> {
+    /// done with it, and so does its credit.
+    fn get(&self, row: VecId) -> Option<Arc<CachedRow>> {
         match &self.slots[row as usize % self.slots.len()] {
             Some((r, v)) if *r == row => Some(Arc::clone(v)),
             _ => None,
         }
     }
 
-    fn put(&mut self, row: VecId, v: Arc<Vec<f32>>) {
+    fn put(&mut self, row: VecId, v: Arc<CachedRow>) {
         let n = self.slots.len();
-        self.slots[row as usize % n] = Some((row, v));
+        self.held += v.charged();
+        if let Some((old, gone)) = self.slots[row as usize % n].replace((row, v)) {
+            self.held -= gone.charged();
+            if old != row {
+                self.governor.overwrite();
+            }
+        }
     }
 
-    /// The bytes of the rows held now, at the admission formula's per-row
-    /// cost. Rows a reader still holds after their eviction are not here.
+    /// The bytes of the rows held now. Rows a reader still holds after their
+    /// eviction are not here.
     #[cfg(test)]
-    fn occupied_bytes(&self, dim: usize) -> u64 {
-        (self.slots.iter().filter(|s| s.is_some()).count() * row_cache_admission::per_row(dim)) as u64
+    fn occupied_bytes(&self) -> u64 {
+        self.held
     }
 }
 
@@ -1949,6 +1998,8 @@ impl RowSlotCache {
 mod cache_bench;
 #[cfg(test)]
 mod row_cache_audit;
+#[cfg(test)]
+mod query_cache_audit;
 
 #[cfg(test)]
 mod phase_audit;
@@ -1966,46 +2017,27 @@ mod ref_model;
 #[cfg(all(test, feature = "bench-jemalloc"))]
 mod cost_bench;
 
-/// Per-segment re-rank cache budget. `SKEG_RERANK_CACHE_MB` (default 8) is
-/// mebibytes per open segment; at dim 1024 the default holds ~2k rows per
-/// shard segment. `0` disables.
-///
-/// Read when a segment opens rather than once per process, which costs one
-/// environment lookup per open - a file was just opened, so it is not the
-/// expense there. Benchmarks inject budgets privately; they must not mutate
-/// the process environment after worker threads have started.
-fn rerank_cache_budget() -> usize {
-    let mib = std::env::var("SKEG_RERANK_CACHE_MB")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(8);
-    row_cache_admission::budget_bytes(mib)
-}
-
-/// [`rerank_cache_budget`], for a caller outside this module that wants to
-/// SHOW the configured ceiling (e.g. `VINDEX.INFO`'s `query_cache_budget`)
-/// rather than admit against it.
-#[must_use]
-pub fn configured_rerank_cache_budget_bytes() -> u64 {
-    rerank_cache_budget() as u64
-}
-
 /// The row out of its shared handle, copying it only if someone else still
 /// holds it - which, for a read that no cache kept, is nobody.
-fn owned(row: Arc<Vec<f32>>) -> Vec<f32> {
-    Arc::try_unwrap(row).unwrap_or_else(|shared| (*shared).clone())
+fn owned(row: Arc<CachedRow>) -> Vec<f32> {
+    Arc::try_unwrap(row).map_or_else(|shared| shared.v.clone(), |row| row.v)
 }
 
-/// The segment's cache: what the budget pays for, but never more slots than
-/// the segment has rows.
+/// The segment's cache: what the governor's budget pays for, but never more
+/// slots than the segment has rows.
 ///
 /// A slot per row is already every row this segment can ever be asked for, so
 /// anything past that is memory that can only stay empty - and a configured
 /// size far beyond the corpus asked for an allocation the process cannot
 /// make, which aborts it at open rather than serving anything.
-fn new_row_cache(dim: usize, rows: usize, budget: usize) -> Option<std::sync::Mutex<RowSlotCache>> {
+fn new_row_cache(
+    dim: usize,
+    rows: usize,
+    governor: &Arc<QueryCacheGovernor>,
+) -> Option<std::sync::Mutex<RowSlotCache>> {
+    let budget = usize::try_from(governor.stats().limit).unwrap_or(usize::MAX);
     let all_rows = row_cache_admission::budget_for_rows(rows, dim);
-    RowSlotCache::new(budget.min(all_rows), dim).map(std::sync::Mutex::new)
+    RowSlotCache::new(budget.min(all_rows), dim, governor).map(std::sync::Mutex::new)
 }
 
 /// A maintenance job's staging directory, removed when the guard goes: on a
@@ -3053,10 +3085,9 @@ pub struct IndexMemory {
 impl IndexMemory {
     /// Heap this index will not give back on its own: what admission needs
     /// to see. Does not include `query_cache_heap` on purpose - query caches
-    /// are admitted and released through their own budget
-    /// (`SKEG_RERANK_CACHE_MB`, and the process-wide governor A6a.3 tracks
-    /// separately), not through vector-index admission, and summing them
-    /// here would double-count against that budget.
+    /// are admitted and released through their own process budget
+    /// ([`crate::QueryCacheGovernor`]), not through vector-index admission,
+    /// and summing them here would double-count against that budget.
     #[must_use]
     pub fn estimated_heap_bytes(&self) -> u64 {
         self.graph_heap
@@ -3891,7 +3922,7 @@ impl DiskVamanaIndex {
             versions = (versions.0 + seg.versions.len(), versions.1 + seg.versions.capacity());
             map = (map.0 + seg.id_to_main_row.len(), map.1 + seg.id_to_main_row.capacity());
             if let Some(c) = &seg.row_cache {
-                row_cache += c.lock().expect("row cache poisoned").heap_bytes(self.dim) as usize;
+                row_cache += c.lock().expect("row cache poisoned").heap_bytes() as usize;
             }
         }
         v.extend([
@@ -3935,7 +3966,7 @@ impl DiskVamanaIndex {
                 mem.query_cache_heap += cache
                     .lock()
                     .expect("row cache poisoned")
-                    .heap_bytes(self.dim);
+                    .heap_bytes();
             }
         }
         if let Some(cache) = &self.entry_cache {
@@ -4839,7 +4870,12 @@ impl DiskVamanaIndex {
 
     /// Read one f32 vector from `vectors.bin` by positioned read, through the
     /// segment's row cache when one is configured.
-    fn read_vector(&self, seg: &Segment, id: VecId) -> io::Result<Arc<Vec<f32>>> {
+    ///
+    /// On a miss the row's bytes are reserved from the query-cache budget
+    /// before the row is allocated; refused, the row is read the same way and
+    /// returned without being cached.
+    fn read_vector(&self, seg: &Segment, id: VecId) -> io::Result<Arc<CachedRow>> {
+        let mut governor = None;
         if let Some(cache) = &seg.row_cache {
             // The guard lives for the `get` only, as before; the probe lines
             // exist in the test binary alone.
@@ -4849,6 +4885,9 @@ impl DiskVamanaIndex {
             #[cfg(test)]
             let t1 = Instant::now();
             let hit = guard.get(id);
+            if hit.is_none() {
+                governor = Some(Arc::clone(&guard.governor));
+            }
             drop(guard);
             #[cfg(test)]
             row_cache_probe::record(t0, t1, hit.is_some(), false);
@@ -4857,16 +4896,26 @@ impl DiskVamanaIndex {
                 return Ok(v);
             }
         }
+        let credit = governor.as_ref().and_then(|g| {
+            let credit = QueryCacheGovernor::try_reserve(g, row_cache_admission::row_bytes(self.dim) as u64);
+            if credit.is_none() {
+                g.skipped_row();
+            }
+            credit
+        });
         let offset = HEADER_LEN as u64 + u64::from(id) * self.dim as u64 * 4;
         let mut buf = vec![0u8; self.dim * 4];
         seg.vectors_file.read_exact_at(&mut buf, offset)?;
-        let v: Vec<f32> = buf
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let v = Arc::new(v);
-        if let Some(cache) = &seg.row_cache {
+        let mut v = Vec::with_capacity(self.dim);
+        v.extend(buf.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        // The credit paid for exactly `dim` floats; a larger buffer is not cached.
+        let credit = credit.filter(|_| v.capacity() == self.dim);
+        let cached = credit.is_some();
+        let v = Arc::new(CachedRow { v, credit });
+        if seg.row_cache.is_some() {
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::RerankCacheMisses);
+        }
+        if cached && let Some(cache) = &seg.row_cache {
             #[cfg(test)]
             let t0 = Instant::now();
             let mut guard = cache.lock().expect("row cache poisoned");
@@ -5150,42 +5199,37 @@ mod tests {
         assert_eq!(heap.query_cache_heap, mapped.query_cache_heap);
     }
 
-    /// The other half of the design's mutation check: a row cache that
-    /// exists reports exactly its slot count times the admission formula's
-    /// own per-row cost - not a walk of what happens to be populated, since
-    /// the slots are fixed at construction - and a disabled cache
-    /// contributes nothing at all.
+    /// A row cache reports the bytes it holds from the budget: its table from
+    /// the start, then each row it holds, a replaced row no longer; the
+    /// governor has the same figure. A zero budget makes no cache.
     #[test]
-    fn row_cache_heap_matches_the_admission_formula_and_zero_when_disabled() {
+    fn row_cache_heap_is_its_table_and_its_rows_and_the_governor_agrees() {
         let dim = 32;
-        let budget = row_cache_admission::budget_bytes(8);
-        let cache = RowSlotCache::new(budget, dim).expect("8 MiB fits rows at dim 32");
-        let slots = row_cache_admission::row_cache_slots(budget, dim);
-        assert_eq!(
-            cache.heap_bytes(dim),
-            (slots * row_cache_admission::per_row(dim)) as u64
-        );
+        let governor = QueryCacheGovernor::new(8 << 20);
+        let mut cache = RowSlotCache::new(8 << 20, dim, &governor).expect("8 MiB fits rows at dim 32");
+        let table = row_cache_admission::table_bytes(cache.slots.len()).unwrap() as u64;
+        assert_eq!(cache.heap_bytes(), table);
+        assert_eq!(cache.occupied_bytes(), 0);
+        let row = |g: &Arc<QueryCacheGovernor>| {
+            let credit = QueryCacheGovernor::try_reserve(g, row_cache_admission::row_bytes(dim) as u64);
+            Arc::new(CachedRow { v: vec![0.0; dim], credit })
+        };
+        let per_row = row_cache_admission::row_bytes(dim) as u64;
+        let n = cache.slots.len() as VecId;
+        cache.put(1, row(&governor));
+        assert_eq!(cache.heap_bytes(), table + per_row);
+        cache.put(1 + n, row(&governor));
+        assert_eq!(cache.occupied_bytes(), per_row, "an eviction added a row");
+        cache.put(2, row(&governor));
+        assert_eq!(cache.occupied_bytes(), 2 * per_row);
+        assert_eq!(governor.stats().used, cache.heap_bytes());
+        assert_eq!(governor.stats().overwrites, 1);
+        drop(cache);
+        assert_eq!(governor.stats().used, 0);
         assert!(
-            RowSlotCache::new(0, dim).is_none(),
+            RowSlotCache::new(0, dim, &governor).is_none(),
             "a zero budget must disable the cache"
         );
-    }
-
-    /// What the cache holds now, unlike its budget: occupied slots only, a
-    /// row that replaced another in its slot counted once.
-    #[test]
-    fn row_cache_occupied_bytes_counts_held_rows_not_the_budget() {
-        let dim = 32;
-        let per_row = row_cache_admission::per_row(dim) as u64;
-        let mut cache = RowSlotCache::new(row_cache_admission::budget_bytes(8), dim).unwrap();
-        let n = cache.slots.len() as VecId;
-        assert_eq!(cache.occupied_bytes(dim), 0);
-        cache.put(1, Arc::new(vec![0.0; dim]));
-        assert_eq!(cache.occupied_bytes(dim), per_row);
-        cache.put(1 + n, Arc::new(vec![0.0; dim]));
-        assert_eq!(cache.occupied_bytes(dim), per_row, "an eviction added a row");
-        cache.put(2, Arc::new(vec![0.0; dim]));
-        assert_eq!(cache.occupied_bytes(dim), 2 * per_row);
     }
 
     #[test]

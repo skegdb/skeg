@@ -1,19 +1,33 @@
 //! Allocation probes run on one thread; no RSS or timing claims.
 //! Admission arithmetic is also checked by the independent Kani harness.
 
-use super::RowSlotCache;
+use super::{CachedRow, RowSlotCache};
 use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak, total_bytes};
+use crate::query_cache::QueryCacheGovernor;
 use std::sync::Arc;
+
+/// A governor that never refuses: these probes measure the cache, not the
+/// budget. Made before a test's first measurement.
+fn unlimited() -> Arc<QueryCacheGovernor> {
+    QueryCacheGovernor::new(u64::MAX)
+}
+
+/// A row as a cache shares it, charged to nothing.
+fn cached(v: Vec<f32>) -> Arc<CachedRow> {
+    Arc::new(CachedRow { v, credit: None })
+}
 
 const DIM: usize = 1024;
 const ROW_BYTES: isize = 4096;
 
 #[test]
-fn environment_budget_reaches_each_opened_segment() {
-    const CHILD: &str = "SKEG_TEST_ROW_CACHE_CONFIG_BYTES";
-    if let Ok(expected) = std::env::var(CHILD) {
-        let expected: usize = expected.parse().unwrap();
-        assert_eq!(super::rerank_cache_budget(), expected);
+fn the_process_budget_reaches_each_opened_segment() {
+    const CHILD: &str = "SKEG_TEST_ROW_CACHE_PROCESS_BYTES";
+    if let Ok(budget) = std::env::var(CHILD) {
+        let budget: u64 = budget.parse().unwrap();
+        if budget != crate::DEFAULT_QUERY_CACHE_BYTES {
+            crate::install_query_cache_budget(budget).unwrap();
+        }
         let dir = tempfile::tempdir().unwrap();
         let tier = super::QuantKind::TurboQuant { bits: 2 };
         let mut index =
@@ -31,7 +45,7 @@ fn environment_budget_reaches_each_opened_segment() {
         let index = super::DiskVamanaIndex::open_with_tier(dir.path(), tier).unwrap();
         assert_eq!(index.runs.len(), 2, "exercise more than one real segment");
         for segment in &index.runs {
-            assert_eq!(segment.row_cache.is_some(), expected != 0);
+            assert_eq!(segment.row_cache.is_some(), budget != 0);
             if let Some(cache) = &segment.row_cache {
                 assert_eq!(cache.lock().unwrap().slots.len(), segment.ids.len());
             }
@@ -39,38 +53,25 @@ fn environment_budget_reaches_each_opened_segment() {
         for id in 0..2 {
             assert_eq!(index.get(id).unwrap().unwrap(), vec![1.; 16]);
         }
+        assert_eq!(crate::process_query_cache().stats().limit, budget);
         return;
     }
 
-    // Command::env changes the child's environment before startup, never ours.
-    let huge = usize::MAX.to_string();
-    for (value, expected) in [
-        (None, 8 << 20),
-        (Some("0"), 0),
-        (Some("1"), 1 << 20),
-        (Some("8"), 8 << 20),
-        (Some("32"), 32 << 20),
-        (Some("invalid"), 8 << 20),
-        (Some("-1"), 8 << 20),
-        (Some(huge.as_str()), usize::MAX),
-    ] {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
+    // Each budget in its own process: the process budget is set once.
+    for budget in [crate::DEFAULT_QUERY_CACHE_BYTES, 0, 1 << 20, u64::MAX] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "vamana::row_cache_audit::environment_budget_reaches_each_opened_segment",
+                "vamana::row_cache_audit::the_process_budget_reaches_each_opened_segment",
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(CHILD, expected.to_string())
-            .env_remove("SKEG_RERANK_CACHE_MB");
-        if let Some(value) = value {
-            command.env("SKEG_RERANK_CACHE_MB", value);
-        }
-        let output = command.output().unwrap();
+            .env(CHILD, budget.to_string())
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
-            "budget {value:?}: {}\n{}",
+            "budget {budget}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -107,8 +108,9 @@ fn cache_disabled_production_read_still_allocates_an_arc_wrapper() {
 
 #[test]
 fn reader_on_another_thread_survives_collision_and_cache_drop() {
-    let mut cache = RowSlotCache::new(8192, DIM).unwrap();
-    cache.put(0, Arc::new(vec![1.0; DIM]));
+    let governor = unlimited();
+    let mut cache = RowSlotCache::new(8192, DIM, &governor).unwrap();
+    cache.put(0, cached(vec![1.0; DIM]));
     let reader = cache.get(0).unwrap();
     let collision = u32::try_from(cache.slots.len()).unwrap();
     let (send, receive) = std::sync::mpsc::sync_channel(0);
@@ -116,7 +118,7 @@ fn reader_on_another_thread_survives_collision_and_cache_drop() {
         receive.recv().unwrap();
         assert!(reader.iter().all(|v| *v == 1.0));
     });
-    cache.put(collision, Arc::new(vec![2.0; DIM]));
+    cache.put(collision, cached(vec![2.0; DIM]));
     assert!(cache.get(0).is_none());
     drop(cache);
     send.send(()).unwrap();
@@ -125,23 +127,24 @@ fn reader_on_another_thread_survives_collision_and_cache_drop() {
 
 #[test]
 fn exact_admission_boundaries_match_actual_allocations_across_dimensions() {
+    let governor = unlimited();
     for dim in [1, 3, 16, 1024, 65536] {
         // Measure, rather than duplicate the constructor's overhead formula.
         let before = live_bytes();
-        let mut roomy = RowSlotCache::new(2 * 1024 * 1024, dim).unwrap();
+        let mut roomy = RowSlotCache::new(2 * 1024 * 1024, dim, &governor).unwrap();
         let slots = roomy.slots.len();
         for row in 0..slots {
-            roomy.put(u32::try_from(row).unwrap(), Arc::new(vec![1.0; dim]));
+            roomy.put(u32::try_from(row).unwrap(), cached(vec![1.0; dim]));
         }
         let owned = usize::try_from(live_bytes() - before).unwrap();
         assert_eq!(owned % slots, 0);
         let measured_per_row = owned / slots;
         drop(roomy);
         assert_eq!(live_bytes(), before);
-        assert!(RowSlotCache::new(measured_per_row - 1, dim).is_none());
-        let mut exact = RowSlotCache::new(measured_per_row, dim).unwrap();
+        assert!(RowSlotCache::new(measured_per_row - 1, dim, &governor).is_none());
+        let mut exact = RowSlotCache::new(measured_per_row, dim, &governor).unwrap();
         assert_eq!(exact.slots.len(), 1);
-        exact.put(0, Arc::new(vec![1.0; dim]));
+        exact.put(0, cached(vec![1.0; dim]));
         assert_eq!(
             usize::try_from(live_bytes() - before).unwrap(),
             measured_per_row
@@ -153,15 +156,16 @@ fn exact_admission_boundaries_match_actual_allocations_across_dimensions() {
 
 #[test]
 fn eviction_releases_the_old_row_only_after_the_last_reader() {
+    let governor = unlimited();
     let before = live_bytes();
-    let mut cache = RowSlotCache::new(8192, DIM).unwrap();
+    let mut cache = RowSlotCache::new(8192, DIM, &governor).unwrap();
     let empty = live_bytes();
-    cache.put(0, Arc::new(vec![1.0; DIM]));
+    cache.put(0, cached(vec![1.0; DIM]));
     let populated = live_bytes();
     let row_cost = populated - empty;
     let first = cache.get(0).unwrap();
     let second = cache.get(0).unwrap();
-    cache.put(0, Arc::new(vec![2.0; DIM]));
+    cache.put(0, cached(vec![2.0; DIM]));
     assert_eq!(live_bytes(), populated + row_cost);
     drop(first);
     assert_eq!(live_bytes(), populated + row_cost);
@@ -173,6 +177,7 @@ fn eviction_releases_the_old_row_only_after_the_last_reader() {
 
 #[test]
 fn production_reads_match_without_cache_after_flush_update_and_reopen() {
+    let governor = unlimited();
     use super::{DiskVamanaIndex, QuantKind};
     let tmp = tempfile::TempDir::new().unwrap();
     let mut index = DiskVamanaIndex::create_empty_with_tier(
@@ -193,7 +198,7 @@ fn production_reads_match_without_cache_after_flush_update_and_reopen() {
     );
     for run in &mut index.runs {
         run.row_cache = Some(std::sync::Mutex::new(
-            RowSlotCache::new(8192, 16).expect("a budget that fits rows"),
+            RowSlotCache::new(8192, 16, &governor).expect("a budget that fits rows"),
         ));
     }
     assert_eq!(index.get(7).unwrap(), Some(old.clone())); // Miss, fills cache.
@@ -224,16 +229,17 @@ fn production_reads_match_without_cache_after_flush_update_and_reopen() {
 
 #[test]
 fn miss_allocates_nothing_and_collision_is_not_identity() {
-    let mut cache = RowSlotCache::new(8192, DIM).expect("a budget that fits rows");
-    cache.put(0, std::sync::Arc::new(vec![1.0; DIM]));
+    let governor = unlimited();
+    let mut cache = RowSlotCache::new(8192, DIM, &governor).expect("a budget that fits rows");
+    cache.put(0, cached(vec![1.0; DIM]));
     let collision = u32::try_from(cache.slots.len()).unwrap();
     let before = live_bytes();
     reset_peak();
     assert!(cache.get(collision).is_none());
     assert_eq!(peak_bytes(), before);
-    cache.put(collision, std::sync::Arc::new(vec![2.0; DIM]));
+    cache.put(collision, cached(vec![2.0; DIM]));
     assert!(cache.get(0).is_none());
-    assert_eq!(*cache.get(collision).unwrap(), vec![2.0; DIM]);
+    assert_eq!(**cache.get(collision).unwrap(), vec![2.0; DIM]);
 }
 
 /// Was `put_moves_but_hit_copies_one_row_and_reader_survives_eviction`: the
@@ -242,8 +248,9 @@ fn miss_allocates_nothing_and_collision_is_not_identity() {
 /// still outlives the eviction, because the row is alive while it is held.
 #[test]
 fn put_moves_and_a_hit_shares_the_row_whose_reader_survives_eviction() {
-    let mut cache = RowSlotCache::new(8192, DIM).expect("a budget that fits rows");
-    let value = std::sync::Arc::new(vec![1.0; DIM]);
+    let governor = unlimited();
+    let mut cache = RowSlotCache::new(8192, DIM, &governor).expect("a budget that fits rows");
+    let value = cached(vec![1.0; DIM]);
     let pointer = value.as_ptr();
     let before = live_bytes();
     reset_peak();
@@ -254,7 +261,7 @@ fn put_moves_and_a_hit_shares_the_row_whose_reader_survives_eviction() {
     assert_eq!(held.as_ptr(), pointer, "a hit hands back the same buffer");
     assert_eq!(live_bytes(), before, "a hit allocates no row");
     assert_eq!(peak_bytes(), before);
-    cache.put(0, std::sync::Arc::new(vec![2.0; DIM]));
+    cache.put(0, cached(vec![2.0; DIM]));
     assert!(held.iter().all(|v| *v == 1.0));
     drop(cache);
     assert!(held.iter().all(|v| *v == 1.0));
@@ -262,12 +269,13 @@ fn put_moves_and_a_hit_shares_the_row_whose_reader_survives_eviction() {
 
 #[test]
 fn caches_are_segment_local_and_their_storage_adds_up() {
+    let governor = unlimited();
     let before = live_bytes();
-    let mut first = RowSlotCache::new(1024 * 1024, DIM).expect("a budget that fits rows");
-    first.put(0, std::sync::Arc::new(vec![1.0; DIM]));
+    let mut first = RowSlotCache::new(1024 * 1024, DIM, &governor).expect("a budget that fits rows");
+    first.put(0, cached(vec![1.0; DIM]));
     let one = live_bytes() - before;
-    let mut second = RowSlotCache::new(1024 * 1024, DIM).expect("a budget that fits rows");
-    second.put(0, std::sync::Arc::new(vec![2.0; DIM]));
+    let mut second = RowSlotCache::new(1024 * 1024, DIM, &governor).expect("a budget that fits rows");
+    second.put(0, cached(vec![2.0; DIM]));
     assert_eq!(live_bytes() - before, 2 * one);
     assert_eq!(first.get(0).unwrap()[0], 1.0);
     assert_eq!(second.get(0).unwrap()[0], 2.0);
@@ -277,13 +285,14 @@ fn caches_are_segment_local_and_their_storage_adds_up() {
 
 #[test]
 fn populated_default_cache_fits_at_dim_1024_and_drops_all_storage() {
+    let governor = unlimited();
     let budget = 8 * 1024 * 1024;
     let before = live_bytes();
-    let mut cache = RowSlotCache::new(budget, DIM).expect("a budget that fits rows");
+    let mut cache = RowSlotCache::new(budget, DIM, &governor).expect("a budget that fits rows");
     for row in 0..cache.slots.len() {
         cache.put(
             u32::try_from(row).unwrap(),
-            std::sync::Arc::new(vec![1.0; DIM]),
+            cached(vec![1.0; DIM]),
         );
     }
     let owned = live_bytes() - before;
@@ -299,14 +308,15 @@ fn populated_default_cache_fits_at_dim_1024_and_drops_all_storage() {
 
 #[test]
 fn configured_one_mib_must_bound_rows_at_a_supported_dimension() {
+    let governor = unlimited();
     let budget = 1024 * 1024;
     let before = live_bytes();
-    let mut cache = RowSlotCache::new(budget, crate::quant::MAX_VECTOR_DIM)
+    let mut cache = RowSlotCache::new(budget, crate::quant::MAX_VECTOR_DIM, &governor)
         .expect("a mebibyte fits three rows of the largest dimension");
     for row in 0..cache.slots.len() {
         cache.put(
             u32::try_from(row).unwrap(),
-            std::sync::Arc::new(vec![1.0; crate::quant::MAX_VECTOR_DIM]),
+            cached(vec![1.0; crate::quant::MAX_VECTOR_DIM]),
         );
     }
     let owned = live_bytes() - before;
@@ -362,15 +372,16 @@ fn arc_vec_moves_the_row_but_evicted_storage_lives_until_last_reader() {
 /// zero rows that fit.
 #[test]
 fn a_budget_smaller_than_one_row_buys_no_cache() {
+    let governor = unlimited();
     let row = DIM * 4;
-    assert!(RowSlotCache::new(row / 2, DIM).is_none());
-    assert!(RowSlotCache::new(0, DIM).is_none());
+    assert!(RowSlotCache::new(row / 2, DIM, &governor).is_none());
+    assert!(RowSlotCache::new(0, DIM, &governor).is_none());
     // One row, its shared allocation and its slot: the smallest cache there
     // is, and a byte less than that is none.
-    let shared = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Vec<f32>>();
-    let slot = std::mem::size_of::<Option<(crate::vamana::VecId, std::sync::Arc<Vec<f32>>)>>();
-    assert!(RowSlotCache::new(row + shared + slot - 1, DIM).is_none());
-    let one = RowSlotCache::new(row + shared + slot, DIM).expect("one row fits");
+    let shared = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<CachedRow>();
+    let slot = std::mem::size_of::<Option<(crate::vamana::VecId, std::sync::Arc<CachedRow>)>>();
+    assert!(RowSlotCache::new(row + shared + slot - 1, DIM, &governor).is_none());
+    let one = RowSlotCache::new(row + shared + slot, DIM, &governor).expect("one row fits");
     assert_eq!(one.slots.len(), 1);
 }
 
@@ -415,29 +426,16 @@ fn a_get_without_a_cache_hands_over_the_row_it_read() {
     );
 }
 
-/// The review's third point: the configured mebibytes become bytes without
-/// wrapping, whatever was configured.
-#[test]
-fn a_configured_size_that_does_not_fit_saturates_instead_of_wrapping() {
-    use super::row_cache_admission::budget_bytes;
-    assert_eq!(budget_bytes(0), 0);
-    assert_eq!(budget_bytes(8), 8 * 1024 * 1024);
-    assert_eq!(budget_bytes(usize::MAX), usize::MAX);
-    // The shape that wrapped to zero: a multiple of 2^44 mebibytes is a
-    // multiple of 2^64 bytes.
-    assert_eq!(budget_bytes(1 << 44), usize::MAX);
-}
-
 /// A budget past what the segment could ever use buys slots for its rows and
 /// no more - and asking for the slots the budget alone would allow is an
 /// allocation this process cannot make.
 #[test]
 fn a_budget_past_the_corpus_buys_one_slot_per_row() {
     // The same constructor open_segment calls, not admission repeated here.
-    let cache = super::new_row_cache(DIM, 3, 1024 * 1024).unwrap();
+    let cache = super::new_row_cache(DIM, 3, &QueryCacheGovernor::new(1024 * 1024)).unwrap();
     assert_eq!(cache.lock().unwrap().slots.len(), 3);
-    assert!(super::new_row_cache(DIM, 0, usize::MAX).is_none());
-    assert!(super::new_row_cache(DIM, 3, 0).is_none());
-    let huge = super::new_row_cache(DIM, 3, usize::MAX).unwrap();
+    assert!(super::new_row_cache(DIM, 0, &unlimited()).is_none());
+    assert!(super::new_row_cache(DIM, 3, &QueryCacheGovernor::new(0)).is_none());
+    let huge = super::new_row_cache(DIM, 3, &unlimited()).unwrap();
     assert_eq!(huge.lock().unwrap().slots.len(), 3);
 }

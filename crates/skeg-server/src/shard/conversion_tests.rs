@@ -1093,7 +1093,7 @@ fn the_credit_a_destination_holds_against_its_heap() {
                     shards: 3,
                     value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
                     segments: segments(3, [rows]).unwrap(),
-                    row_cache_per_segment: skeg_vector::configured_rerank_cache_budget_bytes(),
+                    row_cache_per_segment: skeg_vector::process_query_cache().stats().limit,
                 };
                 budget.charge("the engine's floor", floor_bytes(&f, &tables).unwrap()).unwrap()
             });

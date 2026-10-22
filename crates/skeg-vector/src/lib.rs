@@ -45,6 +45,7 @@ pub mod failpoint;
 mod flat;
 mod ivf_router;
 mod quant;
+pub mod query_cache;
 mod source;
 mod tq1_control;
 mod turboquant;
@@ -127,8 +128,12 @@ pub use vamana::{
     DiskVamanaIndex, EntryCache, FinishOutcome, FinishResult, FlushBuilt, FlushJob, IndexMemory,
     IvfBuilt, IvfJob, LiveSample, LiveWindow, MAX_L_BUILD, MAX_L_SEARCH, MaintenanceKind, PayloadRef,
     RunMergeBuilt, RunMergeJob, SearchPlan, SearchStats, SpeedAlreadySet, VamanaConfig,
-    VamanaIndex, build_phase_times_ns, configured_rerank_cache_budget_bytes, delta_log_records_versions,
+    VamanaIndex, build_phase_times_ns, delta_log_records_versions,
     insert_record_bytes, reset_build_phase_times, run_vacuum_debt, set_speed_enabled,
+};
+pub use query_cache::{
+    Credit, DEFAULT_QUERY_CACHE_BYTES, QueryCacheGovernor, QueryCacheStats, install_query_cache_budget,
+    process_query_cache,
 };
 pub use visited::VisitedBitset;
 

@@ -472,7 +472,9 @@ impl FloorCounts {
             shards,
             value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
             segments: super::budget::segments(shards, self.rows.iter().map(|(_, r)| *r))?,
-            row_cache_per_segment: skeg_vector::configured_rerank_cache_budget_bytes(),
+            // One segment may hold the whole process budget, so each is counted
+            // at it: an upper bound, over by the segment count.
+            row_cache_per_segment: skeg_vector::process_query_cache().stats().limit,
         };
         Some((floor, &self.tables))
     }

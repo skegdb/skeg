@@ -338,10 +338,13 @@ fn rerank_cache_matrix() {
     }
 }
 
+/// Each segment gets its own budget of `mib` mebibytes: the bench compares
+/// cache sizes per segment, not the process budget.
 fn configure_budget(index: &mut DiskVamanaIndex, mib: usize) {
-    let bytes = super::row_cache_admission::budget_bytes(mib);
+    let bytes = (mib as u64).saturating_mul(1 << 20);
     for segment in std::iter::once(&mut index.base).chain(index.runs.iter_mut()) {
-        segment.row_cache = super::new_row_cache(index.dim, segment.ids.len(), bytes);
+        let governor = crate::query_cache::QueryCacheGovernor::new(bytes);
+        segment.row_cache = super::new_row_cache(index.dim, segment.ids.len(), &governor);
     }
 }
 

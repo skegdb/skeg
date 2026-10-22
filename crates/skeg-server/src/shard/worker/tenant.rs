@@ -177,9 +177,11 @@ pub(in crate::shard) async fn on_stats(cx: WorkerCx<'_>) -> ShardResp {
     skeg_telemetry::set_gauge(Gauge::VindexHeapBytes, report.bytes_ram);
     skeg_telemetry::set_gauge(Gauge::VindexMappedBytes, report.bytes_mapped);
     skeg_telemetry::set_gauge(Gauge::VindexQueryCacheBytes, report.query_cache_bytes);
-    skeg_telemetry::set_gauge(
-        Gauge::VindexQueryCacheBudgetBytes,
-        report.query_cache_budget,
-    );
+    let caches = skeg_vector::process_query_cache().stats();
+    skeg_telemetry::set_gauge(Gauge::VindexQueryCacheBudgetBytes, caches.limit);
+    skeg_telemetry::set_gauge(Gauge::QueryCacheUsedBytes, caches.used);
+    skeg_telemetry::set_gauge(Gauge::QueryCacheSkippedTables, caches.skipped_tables);
+    skeg_telemetry::set_gauge(Gauge::QueryCacheSkippedRows, caches.skipped_rows);
+    skeg_telemetry::set_gauge(Gauge::QueryCacheOverwrites, caches.overwrites);
     ShardResp::Stats(bytes, evictions, n_keys, budget)
 }

@@ -625,7 +625,7 @@ impl ShardSet {
             acc.bytes_mapped = acc.bytes_mapped.saturating_add(row.bytes_mapped);
             acc.query_cache_heap = acc.query_cache_heap.saturating_add(row.query_cache_heap);
             // A process-wide configuration value, not a per-fragment one:
-            // every shard reads the same `SKEG_RERANK_CACHE_MB`, so summing
+            // every shard reads the same process budget, so summing
             // it would multiply one setting by the shard count. Kept as
             // `acc`'s own (the first shard's) rather than re-assigned, which
             // is already what it is by construction.

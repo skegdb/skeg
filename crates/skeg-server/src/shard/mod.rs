@@ -714,7 +714,7 @@ impl Vindex {
             payload_directory_heap,
             payload_postings_mapped,
             payload_delta_heap,
-            skeg_vector::configured_rerank_cache_budget_bytes(),
+            skeg_vector::process_query_cache().stats().limit,
         );
         index_lock::ResidentSnapshot {
             resident_bytes: report.legacy_resident_bytes,
@@ -2692,16 +2692,15 @@ pub struct VindexInfoRow {
     /// `--graph-mmap`/`--tier-mmap` promoted the backing.
     pub bytes_mapped: u64,
     /// Heap the re-rank row cache and the semantic entry cache hold on this
-    /// fragment, occupied slots or not - both are fixed-size at
-    /// construction. Not part of `bytes_ram`: query caches are admitted and
+    /// fragment: the row cache's table and the rows in it, as charged to the
+    /// process budget, and the entry cache's fixed size. Not part of `bytes_ram`: query caches are admitted and
     /// released through their own budget, and summing them here would
     /// double-count against it.
     pub query_cache_heap: u64,
-    /// The configured per-segment ceiling (`SKEG_RERANK_CACHE_MB`,
-    /// mebibytes-to-bytes) the row cache is built against - the SAME value
-    /// on every shard today, carried through unsummed rather than added
-    /// per fragment, which would multiply a single process setting by the
-    /// shard count.
+    /// The process budget every query cache draws from
+    /// (`memory.query_cache_bytes`) - the SAME value on every shard,
+    /// carried through unsummed rather than added per fragment, which would
+    /// multiply a single process setting by the shard count.
     pub query_cache_budget: u64,
     /// Unix milliseconds the index's generation was minted; 0 for a legacy
     /// generation recorded before generations existed.

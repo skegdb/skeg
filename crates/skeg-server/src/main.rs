@@ -96,6 +96,13 @@ OPTIONS:
                             the exporter it was asked for. Requires the
                             `metrics-http` cargo feature (on by default).
                             Default: off. Env: SKEG_METRICS_PORT.
+    --query-cache-bytes <N>
+                            Bytes every query cache of the process shares (the
+                            re-rank row caches of all indexes and segments).
+                            0 disables them. A full budget skips caching, never
+                            the query. Default: 64 MiB.
+                            Env: SKEG_QUERY_CACHE_BYTES, or the 0.8
+                            SKEG_RERANK_CACHE_MB, now a total in MiB.
     --tenant-auth <PATH>   Serve the multi-tenant profile against this auth.kdb.
                             Clients pick their tenant with HELLO 2|3 AUTH. The
                             RESP wire only, not the native one: with --protocol
@@ -475,6 +482,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    // Before anything opens an index: every segment's cache takes its credit
+    // from this one budget.
+    if let Err(held) = skeg_vector::install_query_cache_budget(cfg.query_cache_bytes) {
+        eprintln!("query cache budget: {held} bytes already in force, {} not applied", cfg.query_cache_bytes);
+        std::process::exit(1);
+    }
+    tracing::info!("query caches: {} bytes for the process", cfg.query_cache_bytes);
     if cfg.speed {
         // Latch the opt-in into skeg-vector's process-wide flag. Has to
         // happen before the first search, which is what `Server::bind*`
@@ -945,6 +959,8 @@ struct Config {
     shards: Option<usize>,
     /// Connections, pre-auth and the password queue.
     limits: Limits,
+    /// The process budget every query cache draws from, in bytes.
+    query_cache_bytes: u64,
 }
 
 /// What the command line said, and nothing else: every flag validated, no
@@ -954,7 +970,7 @@ struct Config {
 const VALUE_FLAGS: &[&str] = &[
     "--config", "--protocol", "--addr", "--data-dir", "--mode", "--tier", "--workers", "--metrics-port", "--tenant-auth", "--admin-tenant", "--admin-channel",
     "--max-connections", "--pre-auth-deadline-ms", "--password-waiters", "--password-waiters-per-source", "--password-wait-ms",
-    "--pre-auth-connections", "--pre-auth-connections-per-source",
+    "--pre-auth-connections", "--pre-auth-connections-per-source", "--query-cache-bytes",
 ];
 
 /// The connection, pre-auth and password-queue limits: key, flag, legacy
@@ -969,6 +985,27 @@ const LIMIT_KEYS: [(&str, &str, &[&str], u64, u64); 7] = [
     ("listener.pre_auth_connections", "--pre-auth-connections", &[], 1, u32::MAX as u64),
     ("listener.pre_auth_connections_per_source", "--pre-auth-connections-per-source", &[], 1, u32::MAX as u64),
 ];
+
+/// `memory.query_cache_bytes`: the flag, else the environment (its canonical
+/// name, `SKEG_QUERY_CACHE_BYTES`, or the 0.8 `SKEG_RERANK_CACHE_MB` read as a
+/// total in mebibytes, not one per segment), else the file, else the default.
+/// Zero disables the caches.
+fn query_cache_bytes(flag: Option<u64>, file: &FileLayer) -> Result<u64, String> {
+    if let Some(bytes) = flag {
+        return Ok(bytes);
+    }
+    let parse = |name: &str, v: String| -> Result<Option<u64>, String> {
+        let n: u64 = v.parse().map_err(|_| format!("{name}={v}: not a byte count"))?;
+        if name == "SKEG_RERANK_CACHE_MB" {
+            return n.checked_mul(1 << 20).map(Some).ok_or_else(|| format!("{name}={v}: more bytes than a u64 holds"));
+        }
+        Ok(Some(n))
+    };
+    if let Some(bytes) = env_layer("memory.query_cache_bytes", &["SKEG_QUERY_CACHE_BYTES", "SKEG_RERANK_CACHE_MB"], parse)? {
+        return Ok(bytes);
+    }
+    Ok(file.uint("memory.query_cache_bytes").unwrap_or(skeg_vector::DEFAULT_QUERY_CACHE_BYTES))
+}
 
 /// The limits as resolved, and the keys whose value was derived.
 #[derive(Clone, Debug, Default)]
@@ -1078,6 +1115,7 @@ struct Cli {
     admin_channel: Option<skeg_server::AdminChannel>,
     /// The limits' flags by key, as given.
     limits: std::collections::HashMap<&'static str, u64>,
+    query_cache_bytes: Option<u64>,
 }
 
 impl Cli {
@@ -1133,6 +1171,10 @@ impl Cli {
                         "--admin-channel" => {
                             cli.admin_channel =
                                 Some(value.parse().map_err(|why| format!("--admin-channel: {why}"))?);
+                        }
+                        "--query-cache-bytes" => {
+                            cli.query_cache_bytes =
+                                Some(value.parse().map_err(|_| format!("--query-cache-bytes {value}: not a byte count"))?);
                         }
                         limit => {
                             let (key, ..) = LIMIT_KEYS.iter().find(|k| k.1 == limit).expect("listed above");
@@ -1337,6 +1379,7 @@ impl Config {
                 other => other,
             },
             limits: Limits::resolve(&cli.limits, &file)?,
+            query_cache_bytes: query_cache_bytes(cli.query_cache_bytes, &file)?,
         };
 
         // The engine reads this diagnostic build knob when maintenance makes
@@ -1432,6 +1475,7 @@ const FILE_APPLIED: &[&str] = &[
     "storage.graph_mmap",
     "search.speed",
     "observability.metrics_port",
+    "memory.query_cache_bytes",
 ];
 
 impl FileLayer {
@@ -1662,6 +1706,7 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         ("storage.graph_mmap", "--graph-mmap", yes(cli.graph_mmap), &["SKEG_GRAPH_MMAP"], true, json!(cfg.graph_mmap)),
         ("search.speed", "--speed", yes(cli.speed), &["SKEG_SPEED"], true, json!(cfg.speed)),
         ("observability.metrics_port", "--metrics-port", cli.metrics_port.map(|p| p.to_string()), &["SKEG_METRICS_PORT"], false, cfg.metrics_port.map_or(Value::Null, Value::from)),
+        ("memory.query_cache_bytes", "--query-cache-bytes", cli.query_cache_bytes.map(|b| b.to_string()), &["SKEG_QUERY_CACHE_BYTES", "SKEG_RERANK_CACHE_MB"], false, json!(cfg.query_cache_bytes)),
     ];
     let l = &cfg.limits;
     let mut rows = rows;

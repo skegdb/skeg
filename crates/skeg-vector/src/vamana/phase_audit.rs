@@ -2768,7 +2768,7 @@ fn cell_access_concurrency() {
         std::thread::sleep(std::time::Duration::from_millis(wait_ms));
         quiet.push(skeg_platform::rss_bytes() as f64 / 1048576.0);
     }
-    let cache_held = disk.base.row_cache.as_ref().map_or(0, |c| c.lock().unwrap().occupied_bytes(dim));
+    let cache_held = disk.base.row_cache.as_ref().map_or(0, |c| c.lock().unwrap().occupied_bytes());
     println!(
         "  quiet RSS 0s {:.1} 1s {:.1} 3s {:.1} MiB | row cache held {:.2} MiB | process live heap not measured",
         quiet[0], quiet[1], quiet[2], cache_held as f64 / 1048576.0

@@ -161,6 +161,11 @@ pub const SETTINGS: &[Setting] = &[
         default: "null",
     },
     Setting {
+        path: "memory.query_cache_bytes",
+        kind: Uint(0, u64::MAX),
+        default: "67108864",
+    },
+    Setting {
         path: "memory.ingress_stall_ms",
         kind: Uint(0, u64::MAX),
         default: "500",

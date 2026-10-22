@@ -849,10 +849,18 @@ pub enum Gauge {
     PasswordJobsHolding = 14,
     /// Password verifications running on a blocking thread.
     PasswordVerificationsRunning = 15,
+    /// Bytes every query cache of the process holds from its budget.
+    QueryCacheUsedBytes = 16,
+    /// Caches not made because the budget could not hold their table.
+    QueryCacheSkippedTables = 17,
+    /// Rows read but not cached because the budget was full.
+    QueryCacheSkippedRows = 18,
+    /// Cached rows replaced by another row in their slot.
+    QueryCacheOverwrites = 19,
 }
 
 impl Gauge {
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 20;
     pub const ALL: [Gauge; Self::COUNT] = [
         Gauge::VlogSegmentsLive,
         Gauge::VlogSegmentsCompacting,
@@ -870,6 +878,10 @@ impl Gauge {
         Gauge::PasswordWaiters,
         Gauge::PasswordJobsHolding,
         Gauge::PasswordVerificationsRunning,
+        Gauge::QueryCacheUsedBytes,
+        Gauge::QueryCacheSkippedTables,
+        Gauge::QueryCacheSkippedRows,
+        Gauge::QueryCacheOverwrites,
     ];
 
     #[inline]
@@ -891,6 +903,10 @@ impl Gauge {
             Gauge::PasswordWaiters => "skeg_password_waiters",
             Gauge::PasswordJobsHolding => "skeg_password_jobs_holding",
             Gauge::PasswordVerificationsRunning => "skeg_password_verifications_running",
+            Gauge::QueryCacheUsedBytes => "skeg_query_cache_used_bytes",
+            Gauge::QueryCacheSkippedTables => "skeg_query_cache_skipped_tables",
+            Gauge::QueryCacheSkippedRows => "skeg_query_cache_skipped_rows",
+            Gauge::QueryCacheOverwrites => "skeg_query_cache_overwrites",
         }
     }
 }
