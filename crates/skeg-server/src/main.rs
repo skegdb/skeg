@@ -561,7 +561,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => server,
     };
-    let server = server.with_admin_channel(cfg.admin_channel.unwrap_or_default());
+    let l = &cfg.limits;
+    let server = server
+        .with_admin_channel(cfg.admin_channel.unwrap_or_default())
+        .with_max_connections(l.max_connections)
+        .with_pre_auth_deadline(std::time::Duration::from_millis(l.pre_auth_deadline_ms))
+        .with_pre_auth_limits(l.pre_auth_connections, l.pre_auth_connections_per_source)
+        .with_password_queue(l.password_waiters, l.password_waiters_per_source, std::time::Duration::from_millis(l.password_wait_ms));
     print_startup_summary(&server, &cfg).await;
     let run_result = match cfg.protocol {
         Protocol::Resp3 => server.run_resp3_until(skeg_server::shutdown_signal()).await,
@@ -937,6 +943,8 @@ struct Config {
     /// Shard count override for read-write mode; `None` is the
     /// performance-core count. Env var `SKEG_SHARDS`, at least 1.
     shards: Option<usize>,
+    /// Connections, pre-auth and the password queue.
+    limits: Limits,
 }
 
 /// What the command line said, and nothing else: every flag validated, no
@@ -945,7 +953,110 @@ struct Config {
 /// The server's options that take a value.
 const VALUE_FLAGS: &[&str] = &[
     "--config", "--protocol", "--addr", "--data-dir", "--mode", "--tier", "--workers", "--metrics-port", "--tenant-auth", "--admin-tenant", "--admin-channel",
+    "--max-connections", "--pre-auth-deadline-ms", "--password-waiters", "--password-waiters-per-source", "--password-wait-ms",
+    "--pre-auth-connections", "--pre-auth-connections-per-source",
 ];
+
+/// The connection, pre-auth and password-queue limits: key, flag, legacy
+/// environment names, and the range an explicit value must fall in. The
+/// ranges that depend on another key are checked once both are resolved.
+const LIMIT_KEYS: [(&str, &str, &[&str], u64, u64); 7] = [
+    ("server.max_connections", "--max-connections", &["SKEG_MAX_CONNECTIONS"], 1, u32::MAX as u64),
+    ("auth.pre_auth_deadline_ms", "--pre-auth-deadline-ms", &[], 100, 600_000),
+    ("auth.password_waiters", "--password-waiters", &[], 1, 4096),
+    ("auth.password_waiters_per_source", "--password-waiters-per-source", &[], 1, 4096),
+    ("auth.password_wait_ms", "--password-wait-ms", &[], 0, 600_000),
+    ("listener.pre_auth_connections", "--pre-auth-connections", &[], 1, u32::MAX as u64),
+    ("listener.pre_auth_connections_per_source", "--pre-auth-connections-per-source", &[], 1, u32::MAX as u64),
+];
+
+/// The limits as resolved, and the keys whose value was derived.
+#[derive(Clone, Debug, Default)]
+struct Limits {
+    max_connections: usize,
+    pre_auth_deadline_ms: u64,
+    password_waiters: usize,
+    password_waiters_per_source: usize,
+    password_wait_ms: u64,
+    pre_auth_connections: usize,
+    pre_auth_connections_per_source: usize,
+    /// Derived keys, each with the keys it was derived from.
+    derived: Vec<(&'static str, &'static str)>,
+}
+
+impl Limits {
+    /// Each key's explicit value, from the highest layer with an opinion
+    /// (flag, environment, file; never the auto file), checked against its
+    /// own range; then the absent ones derived, and every explicit value
+    /// checked against the ones it depends on, derived or not.
+    fn resolve(flags: &std::collections::HashMap<&'static str, u64>, file: &FileLayer) -> Result<Limits, String> {
+        let mut given: std::collections::HashMap<&'static str, u64> = std::collections::HashMap::new();
+        for (key, flag, legacy, lo, hi) in LIMIT_KEYS {
+            let (value, at) = match flags.get(key) {
+                Some(v) => (*v, format!("flag {flag}")),
+                None => match env_layer_named(key, legacy, parse_env::<u64>)? {
+                    Some((name, v)) => (v, format!("env {name}")),
+                    None => match file.uint(key) {
+                        Some(v) => (v, "the configuration file".to_owned()),
+                        None => continue,
+                    },
+                },
+            };
+            if !(lo..=hi).contains(&value) {
+                return Err(format!("{key}: {value} ({at}) is outside {lo}..={hi}"));
+            }
+            given.insert(key, value);
+        }
+        let mut derived = Vec::new();
+        let mut take = |key: &'static str, from: &'static str, default: u64| -> u64 {
+            given.get(key).copied().unwrap_or_else(|| {
+                derived.push((key, from));
+                default
+            })
+        };
+        let max_connections = take("server.max_connections", "", skeg_server::DEFAULT_MAX_CONNECTIONS as u64);
+        let deadline = take("auth.pre_auth_deadline_ms", "", skeg_server::DEFAULT_PRE_AUTH_DEADLINE.as_millis() as u64);
+        let waiters = take("auth.password_waiters", "", skeg_server::DEFAULT_PASSWORD_WAITERS as u64);
+        let waiters_per_source =
+            take("auth.password_waiters_per_source", "auth.password_waiters", skeg_server::derived_password_waiters_per_source(waiters as usize) as u64);
+        let wait = take(
+            "auth.password_wait_ms",
+            "auth.pre_auth_deadline_ms",
+            skeg_server::derived_password_wait(std::time::Duration::from_millis(deadline)).as_millis() as u64,
+        );
+        let pre_auth = take("listener.pre_auth_connections", "server.max_connections", skeg_server::derived_pre_auth_connections(max_connections as usize) as u64);
+        let pre_auth_per_source = take(
+            "listener.pre_auth_connections_per_source",
+            "listener.pre_auth_connections",
+            skeg_server::derived_pre_auth_connections_per_source(pre_auth as usize) as u64,
+        );
+        if skeg_server::valid_max_connections(max_connections as usize).is_none() {
+            return Err(format!("server.max_connections: {max_connections} is more than this platform can hold"));
+        }
+        for (key, value, bound, of) in [
+            ("auth.password_waiters_per_source", waiters_per_source, waiters, "auth.password_waiters"),
+            ("auth.password_wait_ms", wait, deadline, "auth.pre_auth_deadline_ms"),
+            ("listener.pre_auth_connections", pre_auth, max_connections, "server.max_connections"),
+            ("listener.pre_auth_connections_per_source", pre_auth_per_source, pre_auth, "listener.pre_auth_connections"),
+        ] {
+            if value > bound {
+                return Err(format!("{key}: {value} is more than {of} ({bound}); set them so they agree"));
+            }
+        }
+        // Default entries carry no dependency: only the derived ones are kept.
+        derived.retain(|(_, from)| !from.is_empty());
+        Ok(Limits {
+            max_connections: max_connections as usize,
+            pre_auth_deadline_ms: deadline,
+            password_waiters: waiters as usize,
+            password_waiters_per_source: waiters_per_source as usize,
+            password_wait_ms: wait,
+            pre_auth_connections: pre_auth as usize,
+            pre_auth_connections_per_source: pre_auth_per_source as usize,
+            derived,
+        })
+    }
+}
 
 #[derive(Default, Clone)]
 struct Cli {
@@ -965,6 +1076,8 @@ struct Cli {
     tenant_strict: bool,
     admin_tenant: Option<String>,
     admin_channel: Option<skeg_server::AdminChannel>,
+    /// The limits' flags by key, as given.
+    limits: std::collections::HashMap<&'static str, u64>,
 }
 
 impl Cli {
@@ -1021,7 +1134,11 @@ impl Cli {
                             cli.admin_channel =
                                 Some(value.parse().map_err(|why| format!("--admin-channel: {why}"))?);
                         }
-                        _ => unreachable!("listed above"),
+                        limit => {
+                            let (key, ..) = LIMIT_KEYS.iter().find(|k| k.1 == limit).expect("listed above");
+                            let n = value.parse().map_err(|_| format!("{limit} {value}: not a count ({key})"))?;
+                            cli.limits.insert(key, n);
+                        }
                     }
                     i += 2;
                 }
@@ -1219,6 +1336,7 @@ impl Config {
                 Some(0) => return Err("SKEG_SHARDS=0: at least one shard".to_owned()),
                 other => other,
             },
+            limits: Limits::resolve(&cli.limits, &file)?,
         };
 
         // The engine reads this diagnostic build knob when maintenance makes
@@ -1294,6 +1412,13 @@ struct FileLayer {
 /// designed in the schema but not yet applied here, is refused rather than
 /// ignored or applied process-wide in place of a per-index scope.
 const FILE_APPLIED: &[&str] = &[
+    "server.max_connections",
+    "auth.pre_auth_deadline_ms",
+    "auth.password_waiters",
+    "auth.password_waiters_per_source",
+    "auth.password_wait_ms",
+    "listener.pre_auth_connections",
+    "listener.pre_auth_connections_per_source",
     "server.protocol",
     "server.addr",
     "server.data_dir",
@@ -1492,11 +1617,17 @@ struct Origin {
     key: &'static str,
     value: serde_json::Value,
     chain: Vec<(String, String)>,
+    /// The key its value was derived from, when no layer gave one.
+    derived_from: Option<&'static str>,
 }
 
 impl Origin {
     fn source(&self) -> &str {
-        self.chain.first().map_or("default", |(s, _)| s.as_str())
+        match (self.chain.first(), self.derived_from) {
+            (Some((s, _)), _) => s.as_str(),
+            (None, Some(_)) => "derived",
+            (None, None) => "default",
+        }
     }
 }
 
@@ -1532,6 +1663,19 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         ("search.speed", "--speed", yes(cli.speed), &["SKEG_SPEED"], true, json!(cfg.speed)),
         ("observability.metrics_port", "--metrics-port", cli.metrics_port.map(|p| p.to_string()), &["SKEG_METRICS_PORT"], false, cfg.metrics_port.map_or(Value::Null, Value::from)),
     ];
+    let l = &cfg.limits;
+    let mut rows = rows;
+    for (key, flag, legacy, value) in [
+        ("server.max_connections", "--max-connections", &["SKEG_MAX_CONNECTIONS"][..], l.max_connections as u64),
+        ("auth.pre_auth_deadline_ms", "--pre-auth-deadline-ms", &[][..], l.pre_auth_deadline_ms),
+        ("auth.password_waiters", "--password-waiters", &[][..], l.password_waiters as u64),
+        ("auth.password_waiters_per_source", "--password-waiters-per-source", &[][..], l.password_waiters_per_source as u64),
+        ("auth.password_wait_ms", "--password-wait-ms", &[][..], l.password_wait_ms),
+        ("listener.pre_auth_connections", "--pre-auth-connections", &[][..], l.pre_auth_connections as u64),
+        ("listener.pre_auth_connections_per_source", "--pre-auth-connections-per-source", &[][..], l.pre_auth_connections_per_source as u64),
+    ] {
+        rows.push((key, flag, cli.limits.get(key).map(u64::to_string), legacy, false, json!(value)));
+    }
     rows.into_iter()
         .map(|(key, flag, flag_raw, legacy, boolean, value)| {
             let mut chain = Vec::new();
@@ -1560,7 +1704,8 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
             if !chain.is_empty() {
                 chain.push(("default".to_owned(), default.to_owned()));
             }
-            Origin { key, value, chain }
+            let derived_from = cfg.limits.derived.iter().find(|(k, _)| *k == key).map(|(_, from)| *from);
+            Origin { key, value, chain, derived_from }
         })
         .map(|o| match (&cfg.listeners, o.key) {
             (Some(l), "server.protocol") => listener_origin(o, &l.protocol, |p| format!("{p:?}").to_ascii_lowercase(), auto_label),
@@ -1720,13 +1865,20 @@ fn config_main(args: &[String]) -> i32 {
             .iter()
             .map(|o| {
                 let shadows: Vec<_> = o.chain.iter().skip(1).map(|(s, r)| serde_json::json!({ "source": s, "raw": r })).collect();
-                (o.key.to_owned(), serde_json::json!({ "value": o.value, "source": o.source(), "shadows": shadows }))
+                let mut entry = serde_json::json!({ "value": o.value, "source": o.source(), "shadows": shadows });
+                if let Some(from) = o.derived_from {
+                    entry["derived_from"] = serde_json::json!(from);
+                }
+                (o.key.to_owned(), entry)
             })
             .collect();
         println!("{}", serde_json::json!({ "data_dir": cfg.data_dir, "auto_revision": cfg.auto_revision, "settings": settings }));
     } else {
         for o in shown {
-            println!("{} = {} ({})", o.key, o.value, o.source());
+            match o.derived_from {
+                Some(from) if o.chain.is_empty() => println!("{} = {} (derived from {from})", o.key, o.value),
+                _ => println!("{} = {} ({})", o.key, o.value, o.source()),
+            }
             let lower = o.chain.iter().skip(1);
             for (s, r) in lower.take(if sources { usize::MAX } else { 1 }) {
                 println!("    shadows {r} ({s})");
@@ -1749,8 +1901,16 @@ const AUTO_APPLIED: &[&str] = &[
     "search.speed",
     "observability.metrics_port",
 ];
-/// Never from the auto file: who listens, where the store is, who is admin.
+/// Never from the auto file: who listens, where the store is, who is admin,
+/// and how much an unauthenticated client may hold.
 const SECURITY: &[&str] = &[
+    "server.max_connections",
+    "auth.pre_auth_deadline_ms",
+    "auth.password_waiters",
+    "auth.password_waiters_per_source",
+    "auth.password_wait_ms",
+    "listener.pre_auth_connections",
+    "listener.pre_auth_connections_per_source",
     "server.addr",
     "server.data_dir",
     "auth.tenant_auth",

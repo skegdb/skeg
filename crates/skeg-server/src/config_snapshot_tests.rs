@@ -19,6 +19,12 @@ fn process_defaults_are_the_builds() {
     assert_eq!(default("server.shutdown_timeout_ms"), json!(crate::DEFAULT_SHUTDOWN_TIMEOUT.as_millis() as u64));
     assert_eq!(default("memory.ingress_fraction"), json!(crate::ingress::DEFAULT_FRACTION));
     assert_eq!(default("memory.ingress_stall_ms"), json!(crate::ingress::DEFAULT_STALL.as_millis() as u64));
+    assert_eq!(default("auth.pre_auth_deadline_ms"), json!(crate::DEFAULT_PRE_AUTH_DEADLINE.as_millis() as u64));
+    assert_eq!(default("auth.password_waiters"), json!(crate::DEFAULT_PASSWORD_WAITERS));
+    // Derived when absent: the schema holds no figure of its own.
+    for derived in ["auth.password_waiters_per_source", "auth.password_wait_ms", "listener.pre_auth_connections", "listener.pre_auth_connections_per_source"] {
+        assert_eq!(default(derived), Value::Null, "{derived}");
+    }
 }
 
 #[test]

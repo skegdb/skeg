@@ -899,7 +899,7 @@ impl Refusal {
 const NOAUTH_STRICT: &str = "NOAUTH authentication required (server is in strict mode)";
 /// A login the connection's pre-auth deadline came before: not started, or
 /// ended on the deadline or after it. The listener closes the connection.
-const PRE_AUTH_EXPIRED: &str = "NOAUTH authentication deadline expired";
+use crate::auth_admission::PRE_AUTH_EXPIRED;
 
 /// The pre-authentication barrier, in front of BOTH execution paths: a
 /// frame is gated here, right after it parsed, before the pipelined arm
@@ -1417,6 +1417,8 @@ async fn run_command(
                             Arc::clone(shards.memory()),
                             user.to_owned(),
                             pass.as_bytes().to_vec(),
+                            peer_ip,
+                            pre_auth.as_ref().map(|p| p.deadline()),
                         )
                         .await;
                         match verified {

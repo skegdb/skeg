@@ -187,7 +187,8 @@ fn wait(what: &str, until: impl Fn() -> bool) {
 
 /// AU1-1. Two listeners in one process share its password slots: with both
 /// taken by logins whose clients then disconnected, a storm of new logins on
-/// either listener is answered busy without reaching the backend. Listener a
+/// either listener is answered busy, once its wait for a slot ends, without
+/// reaching the backend. Listener a
 /// is then stopped, which cancels its connection mid-verification: b still
 /// answers busy, and a's login memory stays held. Slots and memory come back
 /// when the parked verifications end, and a login goes through then.
@@ -325,7 +326,8 @@ async fn an_unauthenticated_connection_is_closed_at_the_pre_auth_deadline() {
 
 /// AU1-5. The deadline closes connections whose logins are still verifying,
 /// and leaves those verifications their password slots and memory until
-/// they end: a login meanwhile is answered busy, and goes through after.
+/// they end: a login meanwhile waits for a slot and is refused at its own
+/// pre-auth deadline, and goes through after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_pre_auth_deadline_mid_verification_keeps_the_password_slots() {
     let _serial = SERIAL.lock().await;
@@ -344,7 +346,7 @@ async fn the_pre_auth_deadline_mid_verification_keeps_the_password_slots() {
     .await
     .unwrap();
     assert!(both_closed, "connections verifying past the deadline were kept");
-    assert!(busy.starts_with("-BACKPRESSURE authentication workers busy"), "a closed login's slot was handed out: {busy:?}");
+    assert!(busy.starts_with("-NOAUTH authentication deadline expired"), "a closed login's slot was handed out: {busy:?}");
     assert_eq!(backend.most.load(Ordering::SeqCst), SLOTS);
     assert!(server.memory.reserved_bytes() >= rest + SLOTS as u64 * LOGIN_BYTES, "a closed login gave its memory back while verifying");
 

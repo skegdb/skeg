@@ -166,6 +166,19 @@ pub fn counter_value(c: Counter) -> u64 {
     }
 }
 
+/// Current value of one gauge; 0 when metrics are compiled out.
+pub fn gauge_value(g: Gauge) -> u64 {
+    #[cfg(any(feature = "stats", feature = "http"))]
+    {
+        metrics::gauge(g)
+    }
+    #[cfg(not(any(feature = "stats", feature = "http")))]
+    {
+        let _ = g;
+        0
+    }
+}
+
 /// Set the current value of a gauge metric (overwrites; not a counter).
 #[inline(always)]
 pub fn set_gauge(g: Gauge, value: u64) {
@@ -588,10 +601,28 @@ pub enum Counter {
     MemoryResidentOverBudget = 77,
     /// Bytes those reconciliations charged past the budget.
     MemoryResidentOverBudgetBytes = 78,
+    /// Connections to a strict backend closed at their pre-auth deadline
+    /// without having signed in.
+    PreAuthDeadlineCloses = 79,
+    /// Connections refused at accept: unauthenticated places all taken.
+    PreAuthRefusedGlobal = 80,
+    /// Connections refused at accept: their address holds its share of
+    /// unauthenticated places.
+    PreAuthRefusedSource = 81,
+    /// Logins whose wait for a password slot ended at its limit or at the
+    /// pre-auth deadline.
+    PasswordWaitExpired = 82,
+    /// Logins refused a place in the password queue: the queue is full.
+    PasswordWaitRefusedGlobal = 83,
+    /// Logins refused a place in the password queue: their address holds
+    /// its share of waiters.
+    PasswordWaitRefusedSource = 84,
+    /// Logins refused at once with both slots taken and no wait allowed.
+    PasswordWaitRefusedNoWait = 85,
 }
 
 impl Counter {
-    pub const COUNT: usize = 79;
+    pub const COUNT: usize = 86;
     pub const ALL: [Counter; Self::COUNT] = [
         Counter::CacheHits,
         Counter::CacheMisses,
@@ -672,6 +703,13 @@ impl Counter {
         Counter::PayloadBlobsKeptAtOpen,
         Counter::MemoryResidentOverBudget,
         Counter::MemoryResidentOverBudgetBytes,
+        Counter::PreAuthDeadlineCloses,
+        Counter::PreAuthRefusedGlobal,
+        Counter::PreAuthRefusedSource,
+        Counter::PasswordWaitExpired,
+        Counter::PasswordWaitRefusedGlobal,
+        Counter::PasswordWaitRefusedSource,
+        Counter::PasswordWaitRefusedNoWait,
     ];
 
     #[inline]
@@ -756,6 +794,13 @@ impl Counter {
             Counter::PayloadBlobsKeptAtOpen => "skeg_payload_blobs_kept_at_open_total",
             Counter::MemoryResidentOverBudget => "skeg_memory_resident_over_budget_total",
             Counter::MemoryResidentOverBudgetBytes => "skeg_memory_resident_over_budget_bytes_total",
+            Counter::PreAuthDeadlineCloses => "skeg_pre_auth_deadline_closes_total",
+            Counter::PreAuthRefusedGlobal => "skeg_pre_auth_refused_global_total",
+            Counter::PreAuthRefusedSource => "skeg_pre_auth_refused_source_total",
+            Counter::PasswordWaitExpired => "skeg_password_wait_expired_total",
+            Counter::PasswordWaitRefusedGlobal => "skeg_password_wait_refused_global_total",
+            Counter::PasswordWaitRefusedSource => "skeg_password_wait_refused_source_total",
+            Counter::PasswordWaitRefusedNoWait => "skeg_password_wait_refused_no_wait_total",
         }
     }
 }
@@ -795,10 +840,19 @@ pub enum Gauge {
     /// a persistently high one means folds are being produced faster than the
     /// budget lets them retire.
     FoldsWaiting = 7,
+    /// Unauthenticated places held by connections to strict backends.
+    PreAuthConnections = 12,
+    /// Logins waiting in the password queue.
+    PasswordWaiters = 13,
+    /// Password jobs holding a slot and their memory, including those not
+    /// yet given a blocking thread.
+    PasswordJobsHolding = 14,
+    /// Password verifications running on a blocking thread.
+    PasswordVerificationsRunning = 15,
 }
 
 impl Gauge {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 16;
     pub const ALL: [Gauge; Self::COUNT] = [
         Gauge::VlogSegmentsLive,
         Gauge::VlogSegmentsCompacting,
@@ -812,6 +866,10 @@ impl Gauge {
         Gauge::VindexQueryCacheBytes,
         Gauge::VindexQueryCacheBudgetBytes,
         Gauge::FoldsWaiting,
+        Gauge::PreAuthConnections,
+        Gauge::PasswordWaiters,
+        Gauge::PasswordJobsHolding,
+        Gauge::PasswordVerificationsRunning,
     ];
 
     #[inline]
@@ -829,6 +887,10 @@ impl Gauge {
             Gauge::VindexQueryCacheBytes => "skeg_vindex_query_cache_bytes",
             Gauge::VindexQueryCacheBudgetBytes => "skeg_vindex_query_cache_budget_bytes",
             Gauge::FoldsWaiting => "skeg_folds_waiting",
+            Gauge::PreAuthConnections => "skeg_pre_auth_connections",
+            Gauge::PasswordWaiters => "skeg_password_waiters",
+            Gauge::PasswordJobsHolding => "skeg_password_jobs_holding",
+            Gauge::PasswordVerificationsRunning => "skeg_password_verifications_running",
         }
     }
 }

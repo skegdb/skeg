@@ -96,6 +96,40 @@ pub const SETTINGS: &[Setting] = &[
         kind: Choice(&["none", "loopback"]),
         default: "\"none\"",
     },
+    // Pre-auth and the password queue (contract of 2026-10-21). `null`: the
+    // server derives the value when the key is absent, from the keys it
+    // depends on; an explicit value that disagrees with them is refused by
+    // the server's resolver, not here.
+    Setting {
+        path: "auth.pre_auth_deadline_ms",
+        kind: Uint(100, 600_000),
+        default: "10000",
+    },
+    Setting {
+        path: "auth.password_waiters",
+        kind: Uint(1, 4096),
+        default: "64",
+    },
+    Setting {
+        path: "auth.password_waiters_per_source",
+        kind: Uint(1, 4096),
+        default: "null",
+    },
+    Setting {
+        path: "auth.password_wait_ms",
+        kind: Uint(0, 600_000),
+        default: "null",
+    },
+    Setting {
+        path: "listener.pre_auth_connections",
+        kind: Uint(1, u32::MAX as u64),
+        default: "null",
+    },
+    Setting {
+        path: "listener.pre_auth_connections_per_source",
+        kind: Uint(1, u32::MAX as u64),
+        default: "null",
+    },
     Setting {
         path: "storage.tier_mmap",
         kind: Bool,

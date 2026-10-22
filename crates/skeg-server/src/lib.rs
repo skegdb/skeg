@@ -12,7 +12,13 @@
 
 pub mod admission;
 mod auth_admission;
+// `take`, `close` and `counts` serve the module's tests and the Loom and Kani
+// harnesses that compile the file on its own; shutdown here reaches waiters
+// through the server's own signal, not `close`.
+#[allow(dead_code)]
+mod password_queue;
 pub mod bind_policy;
+mod preauth_gate;
 mod capabilities;
 pub mod catalog_intent;
 pub mod convert;
@@ -90,6 +96,14 @@ pub struct Server {
     /// unauthenticated, from its accept: past it the connection is closed and
     /// its slot comes back. See [`Server::with_pre_auth_deadline`].
     pre_auth_deadline: std::time::Duration,
+    /// Places for connections to a strict backend that have not signed in
+    /// yet: a cap over all of them and one per peer address. Derived from
+    /// `max_connections` unless set with [`Server::with_pre_auth_limits`].
+    pre_auth_gate: Arc<preauth_gate::Gate<std::net::IpAddr>>,
+    pre_auth_limits_set: bool,
+    /// The process's password queue as this server asks for it: waiters,
+    /// waiters per source, wait. `None`: the contract's defaults.
+    password_queue: Option<(usize, usize, Duration)>,
     /// Optional multi-tenant backend. `None` keeps single-tenant
     /// semantics; wiring an `Arc<dyn TenantBackend>` enables RESP3
     /// AUTH + per-tenant key scoping on this listener.
@@ -188,8 +202,11 @@ impl Server {
             listener,
             shards,
             ingress,
-            max_connections: max_connections_from_env(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
             pre_auth_deadline: DEFAULT_PRE_AUTH_DEADLINE,
+            pre_auth_gate: pre_auth_gate(derived_pre_auth_limits(DEFAULT_MAX_CONNECTIONS)),
+            pre_auth_limits_set: false,
+            password_queue: None,
             tenant_backend: None,
             admin_channel: AdminChannel::None,
         })
@@ -242,23 +259,51 @@ impl Server {
         &self.ingress
     }
 
-    /// Serve at most `n` concurrent connections, instead of the figure
-    /// `SKEG_MAX_CONNECTIONS` supplies.
-    ///
-    /// A test seam, for the same reason as [`Server::with_ingress_budget`]:
-    /// the alternative is an environment variable, which is process-wide and
-    /// therefore shared by every test in the binary. Values outside the
-    /// semaphore's supported range are clamped to it.
+    /// Serve at most `n` concurrent connections instead of
+    /// [`DEFAULT_MAX_CONNECTIONS`]: the value `server.max_connections`
+    /// resolves to. Values outside the semaphore's supported range are
+    /// clamped to it; the resolver refuses them before they get here.
     #[must_use]
     pub fn with_max_connections(mut self, n: usize) -> Self {
         self.max_connections = bounded_max_connections(n);
+        if !self.pre_auth_limits_set {
+            self.pre_auth_gate = pre_auth_gate(derived_pre_auth_limits(self.max_connections));
+        }
         self
+    }
+
+    /// Hold at most `global` connections to a strict backend unauthenticated
+    /// at once, and at most `per_source` from one peer address, instead of
+    /// the figures derived from the connection limit: the values
+    /// `listener.pre_auth_connections` and its per-source cap resolve to.
+    #[must_use]
+    pub fn with_pre_auth_limits(mut self, global: usize, per_source: usize) -> Self {
+        self.pre_auth_gate = pre_auth_gate(preauth_gate::Limits { global, per_source });
+        self.pre_auth_limits_set = true;
+        self
+    }
+
+    /// Ask for the process's password queue with `waiters` in all, at most
+    /// `per_source` from one address, each waiting at most `wait`, instead of
+    /// the defaults derived from the pre-auth deadline. The queue is the
+    /// process's: while one with other settings is still in use, by a
+    /// listener, a waiter or a job, running this server is refused.
+    #[must_use]
+    pub fn with_password_queue(mut self, waiters: usize, per_source: usize, wait: Duration) -> Self {
+        self.password_queue = Some((waiters, per_source, wait));
+        self
+    }
+
+    /// The places this server's unauthenticated connections hold.
+    #[must_use]
+    pub fn pre_auth_connections(&self) -> PreAuthConnections {
+        PreAuthConnections(Arc::clone(&self.pre_auth_gate))
     }
 
     /// Close a connection to a strict tenant backend that has not
     /// authenticated within `d` of its accept, instead of
-    /// [`DEFAULT_PRE_AUTH_DEADLINE`]. A test seam, as
-    /// [`Server::with_max_connections`].
+    /// [`DEFAULT_PRE_AUTH_DEADLINE`]: the value `auth.pre_auth_deadline_ms`
+    /// resolves to.
     #[must_use]
     pub fn with_pre_auth_deadline(mut self, d: std::time::Duration) -> Self {
         self.pre_auth_deadline = d;
@@ -349,8 +394,11 @@ impl Server {
             listener,
             shards,
             ingress,
-            max_connections: max_connections_from_env(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
             pre_auth_deadline: DEFAULT_PRE_AUTH_DEADLINE,
+            pre_auth_gate: pre_auth_gate(derived_pre_auth_limits(DEFAULT_MAX_CONNECTIONS)),
+            pre_auth_limits_set: false,
+            password_queue: None,
             tenant_backend: None,
             admin_channel: AdminChannel::None,
         })
@@ -457,6 +505,9 @@ impl Server {
             ingress,
             max_connections,
             pre_auth_deadline,
+            pre_auth_gate,
+            pre_auth_limits_set: _,
+            password_queue,
             tenant_backend,
             admin_channel,
         } = self;
@@ -484,6 +535,23 @@ impl Server {
             let loaded = tenant_backend.as_ref().and_then(|b| b.loaded_files());
             crate::conversion_marker::check_backend(declared, loaded)?;
         }
+        // The process's password queue, taken before anything is served and
+        // held to the end of the run: refused, with nothing served, while one
+        // with other settings is still in use.
+        let password_settings = match password_queue {
+            Some((waiters, per_source, wait)) => auth_admission::PasswordSettings { waiters, per_source, wait },
+            None => auth_admission::PasswordSettings {
+                waiters: DEFAULT_PASSWORD_WAITERS,
+                per_source: derived_password_waiters_per_source(DEFAULT_PASSWORD_WAITERS),
+                wait: derived_password_wait(pre_auth_deadline),
+            },
+        };
+        let passwords = match (protocol, &tenant_backend) {
+            (WireProtocol::Resp3, Some(_)) => {
+                Some(auth_admission::passwords(password_settings).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?)
+            }
+            _ => None,
+        };
         let fds = raise_descriptor_limit();
         info!(
             addr = ?listener.local_addr()?,
@@ -491,6 +559,13 @@ impl Server {
             tenant = tenant_backend.is_some(),
             max_fds = fds,
             protocol = match protocol { WireProtocol::Native => "native", WireProtocol::Resp3 => "resp3" },
+            max_connections,
+            pre_auth_deadline_ms = pre_auth_deadline.as_millis() as u64,
+            pre_auth_connections = pre_auth_gate.limits().global,
+            pre_auth_connections_per_source = pre_auth_gate.limits().per_source,
+            password_waiters = password_settings.waiters,
+            password_waiters_per_source = password_settings.per_source,
+            password_wait_ms = password_settings.wait.as_millis() as u64,
             "server listening"
         );
         let conn_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections));
@@ -498,6 +573,7 @@ impl Server {
         let mut connections = tokio::task::JoinSet::new();
         let mut failures = Vec::new();
         tokio::pin!(shutdown);
+        let (closing_tx, closing_rx) = tokio::sync::watch::channel(false);
 
         'accept: loop {
             while let Some(done) = connections.try_join_next() {
@@ -524,7 +600,7 @@ impl Server {
             // a row, and nothing is kept: a storm costs a few lines, not
             // memory. Any other error ends the loop and fails the run.
             let mut failed_in_a_row = 0u32;
-            let (stream, _) = loop {
+            let (stream, peer) = loop {
                 let accepted = tokio::select! {
                     signal = &mut shutdown => {
                         if let Err(e) = signal { failures.push(format!("shutdown signal failed: {e}")); }
@@ -592,10 +668,35 @@ impl Server {
                     continue;
                 }
             };
+            // A connection to a strict backend takes its unauthenticated
+            // place here, before its task exists; the task owns it from then.
+            let strict = matches!(protocol, WireProtocol::Resp3)
+                && tenant_backend.as_ref().is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict));
+            let pre_auth = if strict {
+                match preauth_gate::Gate::admit(&pre_auth_gate, preauth_gate::source_of(peer)) {
+                    Ok(place) => Some(auth_admission::PreAuth::new(accepted_at + pre_auth_deadline, place)),
+                    Err(refused) => {
+                        skeg_telemetry::tick_counter(match refused {
+                            preauth_gate::Refused::Global => skeg_telemetry::Counter::PreAuthRefusedGlobal,
+                            preauth_gate::Refused::Source => skeg_telemetry::Counter::PreAuthRefusedSource,
+                        });
+                        drop(budget);
+                        connections.spawn(async move {
+                            let _permit = permit;
+                            answer_and_close(stream, format!("-{}\r\n", pre_auth_refusal(refused)).into_bytes()).await;
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             tune_socket(&stream);
             let shards = shards.clone();
             let backend = tenant_backend.clone();
             let fp_key = Arc::clone(&fp_key);
+            let closing = closing_rx.clone();
+            let passwords = passwords.clone();
             connections.spawn(async move {
                 let _permit = permit;
                 #[cfg(any(test, feature = "failpoints"))]
@@ -605,13 +706,12 @@ impl Server {
                         handle_connection(stream, shards, budget, fp_key, admin_channel).await;
                     }
                     WireProtocol::Resp3 => {
-                        let strict = backend.as_ref().is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict));
-                        let conn = resp3_handler::handle_connection_resp3(stream, shards, backend, budget, fp_key, admin_channel);
-                        if strict {
-                            let pre_auth = auth_admission::PreAuth::new(accepted_at + pre_auth_deadline);
-                            until_signed_in_or(auth_admission::under_pre_auth(Arc::clone(&pre_auth), conn), &pre_auth).await;
-                        } else {
-                            conn.await;
+                        let conn = auth_admission::under_server(closing, passwords, resp3_handler::handle_connection_resp3(stream, shards, backend, budget, fp_key, admin_channel));
+                        match pre_auth {
+                            Some(pre_auth) => {
+                                until_signed_in_or(auth_admission::under_pre_auth(Arc::clone(&pre_auth), conn), &pre_auth).await;
+                            }
+                            None => conn.await,
                         }
                     }
                 }
@@ -619,8 +719,10 @@ impl Server {
         }
 
         // Dropping the listener is the accept barrier. Existing tasks retain
-        // only their streams and shard handles.
+        // only their streams and shard handles; their logins admit nothing new
+        // and their waiting logins give up their places.
         drop(listener);
+        let _ = closing_tx.send(true);
         skeg_telemetry::tick_counter(skeg_telemetry::Counter::ShutdownStarted);
         let drain = async {
             while let Some(done) = connections.join_next().await {
@@ -671,6 +773,7 @@ async fn until_signed_in_or(conn: impl Future<Output = ()>, pre_auth: &auth_admi
             if pre_auth.signed_in() {
                 conn.await;
             } else {
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::PreAuthDeadlineCloses);
                 tracing::debug!("pre-auth deadline reached, closing the connection");
             }
         }
@@ -740,7 +843,6 @@ fn admit_or_refuse(
             warn!("ingress refused a connection: {e}");
             let admission = crate::admission::AdmissionError::from(e);
             Err(async move {
-                let mut stream = stream;
                 let bytes = match wire {
                     RefusalWire::Resp3 => format!("-{}\r\n", admission.wire_message()).into_bytes(),
                     // req_id 0: there is no request yet, and inventing one
@@ -753,14 +855,29 @@ fn admit_or_refuse(
                         skeg_proto::encode_err(0, admission.code(), &admission.to_string()).to_vec()
                     }
                 };
-                let write = async {
-                    use tokio::io::AsyncWriteExt;
-                    let _ = stream.write_all(&bytes).await;
-                    let _ = stream.shutdown().await;
-                };
-                let _ = tokio::time::timeout(Duration::from_secs(1), write).await;
+                answer_and_close(stream, bytes).await;
             })
         }
+    }
+}
+
+/// Send a refusal and close, giving up after a second: a peer that never
+/// reads cannot hold the answering task longer.
+async fn answer_and_close(mut stream: TcpStream, bytes: Vec<u8>) {
+    let write = async {
+        use tokio::io::AsyncWriteExt;
+        let _ = stream.write_all(&bytes).await;
+        let _ = stream.shutdown().await;
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), write).await;
+}
+
+/// The answer to a connection that found no unauthenticated place: NOAUTH,
+/// as for any connection refused before it signs in.
+fn pre_auth_refusal(refused: preauth_gate::Refused) -> &'static str {
+    match refused {
+        preauth_gate::Refused::Global => "NOAUTH too many unauthenticated connections",
+        preauth_gate::Refused::Source => "NOAUTH too many unauthenticated connections from this address",
     }
 }
 
@@ -787,6 +904,62 @@ impl Drop for RefusalAlive {
     }
 }
 
+/// What a server's unauthenticated connections hold: read by tests and
+/// counters, never by the admission itself.
+#[derive(Clone)]
+pub struct PreAuthConnections(Arc<preauth_gate::Gate<std::net::IpAddr>>);
+
+impl PreAuthConnections {
+    /// Places held by connections not signed in yet.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.0.counts().0
+    }
+
+    /// Peer addresses holding at least one place.
+    #[must_use]
+    pub fn sources(&self) -> usize {
+        self.0.counts().1
+    }
+}
+
+fn pre_auth_gate(limits: preauth_gate::Limits) -> Arc<preauth_gate::Gate<std::net::IpAddr>> {
+    Arc::new(preauth_gate::Gate::new(limits))
+}
+
+fn derived_pre_auth_limits(max_connections: usize) -> preauth_gate::Limits {
+    let global = derived_pre_auth_connections(max_connections);
+    preauth_gate::Limits { global, per_source: derived_pre_auth_connections_per_source(global) }
+}
+
+// The defaults the resolver derives when a key is absent, and a server built
+// without one: one computation for both.
+
+/// `listener.pre_auth_connections` when absent: half the connections, so
+/// signed-in clients keep room under a flood of logins.
+pub fn derived_pre_auth_connections(max_connections: usize) -> usize {
+    (max_connections / 2).max(1)
+}
+
+/// `listener.pre_auth_connections_per_source` when absent.
+pub fn derived_pre_auth_connections_per_source(pre_auth_connections: usize) -> usize {
+    pre_auth_connections.min(16)
+}
+
+/// `auth.password_waiters` when absent.
+pub const DEFAULT_PASSWORD_WAITERS: usize = 64;
+
+/// `auth.password_waiters_per_source` when absent.
+pub fn derived_password_waiters_per_source(password_waiters: usize) -> usize {
+    password_waiters.min(4)
+}
+
+/// `auth.password_wait_ms` when absent: two seconds, never past the
+/// pre-auth deadline.
+pub fn derived_password_wait(pre_auth_deadline: Duration) -> Duration {
+    pre_auth_deadline.min(Duration::from_millis(2000))
+}
+
 /// Concurrent connections a listener serves unless told otherwise.
 ///
 /// The default is a capacity decision, not a shell convention: each connection
@@ -797,17 +970,9 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 /// unauthenticated: room for a login's verification and its retries.
 pub const DEFAULT_PRE_AUTH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// `SKEG_MAX_CONNECTIONS`, or the default. An unparseable value or one outside
-/// the semaphore's supported range is "not set".
-fn max_connections_from_env() -> usize {
-    std::env::var("SKEG_MAX_CONNECTIONS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .and_then(valid_max_connections)
-        .unwrap_or(DEFAULT_MAX_CONNECTIONS)
-}
-
-fn valid_max_connections(n: usize) -> Option<usize> {
+/// The connection counts a semaphore can hold, the range of
+/// `server.max_connections`.
+pub fn valid_max_connections(n: usize) -> Option<usize> {
     (1..=tokio::sync::Semaphore::MAX_PERMITS)
         .contains(&n)
         .then_some(n)
