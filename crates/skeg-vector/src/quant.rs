@@ -2403,6 +2403,34 @@ mod tests {
         assert_eq!(code_pc, 3, "code popcount");
     }
 
+    /// The bit-plane score through this module's caller, at code sizes
+    /// where 16-bit lane accumulators wrap: every coordinate set in the
+    /// planes and in the code.
+    #[test]
+    fn bitplane_score_is_exact_on_large_codes() {
+        for bytes in [65_536usize, 262_144 + 37] {
+            let b = 3u8;
+            let planes = vec![0xFFu8; b as usize * bytes];
+            let code = vec![0xFFu8; bytes];
+            let bits = 8 * bytes as u64;
+            assert_eq!(tq1_bitplane_score(&planes, b, bytes, &code), (7 * bits, bits as u32), "{bytes} bytes");
+        }
+    }
+
+    /// A Binary set built at a dimension whose codes reach the lane bounds:
+    /// the opposite vector's proxy is minus every coordinate.
+    #[test]
+    fn binary_proxy_is_exact_on_large_codes() {
+        for dim in [524_288usize, 2_097_152 + 8 * 37] {
+            let mut data = vec![1.0f32; dim];
+            data.extend(std::iter::repeat_n(-1.0f32, dim));
+            let set = QuantizedVectors::build(&data, dim, QuantKind::Binary);
+            let q = set.quantize_query(&data[..dim]);
+            assert_eq!(set.proxy(0, &q), 0, "dim {dim}, same vector");
+            assert_eq!(set.proxy(1, &q), -i32::try_from(dim).unwrap(), "dim {dim}, opposite vector");
+        }
+    }
+
     /// Deterministic pseudo-random unit vectors, `n` of dimension `dim`.
     fn unit_rows(n: usize, dim: usize) -> Vec<f32> {
         let mut data = vec![0.0f32; n * dim];

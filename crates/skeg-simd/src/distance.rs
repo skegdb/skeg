@@ -18,9 +18,26 @@ pub fn cosine_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     if denom == 0.0 { 0.0 } else { dot / denom }
 }
 
+/// Longest input a popcount kernel answers exactly: the result is a u32 and
+/// each byte adds at most 8.
+pub const MAX_POPCOUNT_BYTES: usize = (u32::MAX / 8) as usize;
+
+/// Panics past [`MAX_POPCOUNT_BYTES`], before any byte is read.
+pub(crate) fn assert_popcount_domain(len: usize) {
+    assert!(
+        len <= MAX_POPCOUNT_BYTES,
+        "popcount over {len} bytes: the u32 result is exact up to {MAX_POPCOUNT_BYTES}"
+    );
+}
+
 /// Hamming distance (popcount of XOR) of two equal-length byte slices.
+///
+/// # Panics
+///
+/// Past [`MAX_POPCOUNT_BYTES`].
 #[must_use]
 pub fn hamming_binary_scalar(a: &[u8], b: &[u8]) -> u32 {
+    assert_popcount_domain(a.len());
     a.iter()
         .zip(b.iter())
         .map(|(x, y)| (x ^ y).count_ones())
@@ -141,9 +158,19 @@ pub unsafe fn cosine_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     if denom == 0.0 { 0.0 } else { sdot / denom }
 }
 
+/// Bytes per flush of the NEON popcount accumulators. A u16 lane gains at
+/// most 16 per 64-byte iteration (`vpadalq_u8` adds two byte counts of at
+/// most 8 each), so it stays exact for 4,095 iterations (65,520).
+#[cfg(target_arch = "aarch64")]
+const NEON_POPCOUNT_FLUSH: usize = 4095 * 64;
+
 /// Hamming distance, NEON. 64 bytes per iteration: `vcntq_u8` per-byte
-/// popcount, widening-accumulated into u16 lanes so the horizontal reduction
-/// runs once at the end rather than once per iteration.
+/// popcount, widening-accumulated into u16 lanes; each accumulator is widened
+/// on its own into the u32 sum every [`NEON_POPCOUNT_FLUSH`] bytes.
+///
+/// # Panics
+///
+/// On slices of different lengths, or past [`MAX_POPCOUNT_BYTES`].
 #[cfg(target_arch = "aarch64")]
 #[must_use]
 pub fn hamming_binary_neon(a: &[u8], b: &[u8]) -> u32 {
@@ -151,31 +178,51 @@ pub fn hamming_binary_neon(a: &[u8], b: &[u8]) -> u32 {
     // would be read past its end. The dispatcher checks this; a caller reaching
     // the kernel directly does not go through the dispatcher.
     assert_eq!(a.len(), b.len(), "dimension mismatch");
+    assert_popcount_domain(a.len());
+    // SAFETY: lengths are equal (asserted above).
+    unsafe { byte_popcount_neon(a, b, false) }
+}
+
+/// Count set bits after either XOR or AND, NEON.
+///
+/// # Safety
+///
+/// Both slices must have the same length. The result is exact up to
+/// [`MAX_POPCOUNT_BYTES`]; the callers check it.
+#[cfg(target_arch = "aarch64")]
+unsafe fn byte_popcount_neon(a: &[u8], b: &[u8], and: bool) -> u32 {
     use std::arch::aarch64::{
-        vaddlvq_u16, vaddq_u16, vcntq_u8, vdupq_n_u16, veorq_u8, vld1q_u8, vpadalq_u8,
+        vaddlvq_u16, vandq_u8, vcntq_u8, vdupq_n_u16, veorq_u8, vld1q_u8, vpadalq_u8,
     };
     let n = a.len();
     let block = n - (n % 64);
     let mut i = 0;
-    // SAFETY: each `vld1q_u8` reads 16 bytes at offset `i + k*16 < block <= n`,
-    // in bounds for both slices (`a.len() == b.len()`). Reads only. Each u16
-    // lane gains at most 32 per 64-byte iteration, so it cannot overflow for
-    // inputs below ~256 KiB (binary codes are far smaller).
-    let mut sum: u32 = unsafe {
-        let mut acc = [vdupq_n_u16(0); 4];
-        while i < block {
-            for (k, acc_k) in acc.iter_mut().enumerate() {
-                let va = vld1q_u8(a.as_ptr().add(i + k * 16));
-                let vb = vld1q_u8(b.as_ptr().add(i + k * 16));
-                *acc_k = vpadalq_u8(*acc_k, vcntq_u8(veorq_u8(va, vb)));
+    let mut sum = 0u32;
+    while i < block {
+        let end = block.min(i + NEON_POPCOUNT_FLUSH);
+        // SAFETY: each `vld1q_u8` reads 16 bytes at offset `i + k*16 < block
+        // <= n`, in bounds for both slices (equal lengths, the caller's
+        // contract). Reads only.
+        unsafe {
+            let mut acc = [vdupq_n_u16(0); 4];
+            while i < end {
+                for (k, acc_k) in acc.iter_mut().enumerate() {
+                    let va = vld1q_u8(a.as_ptr().add(i + k * 16));
+                    let vb = vld1q_u8(b.as_ptr().add(i + k * 16));
+                    let bits = if and { vandq_u8(va, vb) } else { veorq_u8(va, vb) };
+                    *acc_k = vpadalq_u8(*acc_k, vcntq_u8(bits));
+                }
+                i += 64;
             }
-            i += 64;
+            // Widened one accumulator at a time: two of them summed in u16
+            // could wrap.
+            for acc_k in acc {
+                sum += vaddlvq_u16(acc_k);
+            }
         }
-        let acc = vaddq_u16(vaddq_u16(acc[0], acc[1]), vaddq_u16(acc[2], acc[3]));
-        vaddlvq_u16(acc)
-    };
+    }
     for i in i..n {
-        sum += (a[i] ^ b[i]).count_ones();
+        sum += if and { (a[i] & b[i]).count_ones() } else { (a[i] ^ b[i]).count_ones() };
     }
     sum
 }
@@ -191,6 +238,7 @@ pub fn hamming_binary_neon(a: &[u8], b: &[u8]) -> u32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn byte_popcount_avx2(a: &[u8], b: &[u8], and: bool) -> u32 {
+    assert_popcount_domain(a.len());
     use std::arch::x86_64::{
         _mm256_add_epi8, _mm256_add_epi64, _mm256_and_si256, _mm256_loadu_si256, _mm256_sad_epu8,
         _mm256_set1_epi8, _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
@@ -284,6 +332,7 @@ pub(crate) unsafe fn and_popcnt_avx2(a: &[u8], b: &[u8]) -> u32 {
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vpopcntdq")]
 unsafe fn byte_popcount_avx512(a: &[u8], b: &[u8], and: bool) -> u32 {
+    assert_popcount_domain(a.len());
     use std::arch::x86_64::{
         _mm512_add_epi64, _mm512_and_si512, _mm512_loadu_si512, _mm512_popcnt_epi64,
         _mm512_setzero_si512, _mm512_storeu_si512, _mm512_xor_si512,
@@ -356,38 +405,19 @@ pub(crate) unsafe fn and_popcnt_avx512(a: &[u8], b: &[u8]) -> u32 {
     unsafe { byte_popcount_avx512(a, b, true) }
 }
 
-/// `popcount(a AND b)` over equal-length byte slices, NEON. Same shape as
-/// [`hamming_binary_neon`] with `vandq_u8` instead of `veorq_u8`.
+/// `popcount(a AND b)` over equal-length byte slices, NEON. Used by the TQ1
+/// bit-plane proxy.
+///
+/// # Panics
+///
+/// On slices of different lengths, or past [`MAX_POPCOUNT_BYTES`].
 #[cfg(target_arch = "aarch64")]
 #[must_use]
 pub(crate) fn and_popcnt_neon(a: &[u8], b: &[u8]) -> u32 {
-    use std::arch::aarch64::{
-        vaddlvq_u16, vaddq_u16, vandq_u8, vcntq_u8, vdupq_n_u16, vld1q_u8, vpadalq_u8,
-    };
-    let n = a.len();
-    let block = n - (n % 64);
-    let mut i = 0;
-    // SAFETY: each `vld1q_u8` reads 16 bytes at `i + k*16 < block <= n`, in
-    // bounds for both slices (`a.len() == b.len()`, asserted by the caller).
-    // Read-only. Each u16 lane gains <= 32 per 64-byte iter, no overflow for
-    // code sizes far below 256 KiB.
-    let mut sum: u32 = unsafe {
-        let mut acc = [vdupq_n_u16(0); 4];
-        while i < block {
-            for (k, acc_k) in acc.iter_mut().enumerate() {
-                let va = vld1q_u8(a.as_ptr().add(i + k * 16));
-                let vb = vld1q_u8(b.as_ptr().add(i + k * 16));
-                *acc_k = vpadalq_u8(*acc_k, vcntq_u8(vandq_u8(va, vb)));
-            }
-            i += 64;
-        }
-        let acc = vaddq_u16(vaddq_u16(acc[0], acc[1]), vaddq_u16(acc[2], acc[3]));
-        vaddlvq_u16(acc)
-    };
-    for i in i..n {
-        sum += (a[i] & b[i]).count_ones();
-    }
-    sum
+    assert_eq!(a.len(), b.len(), "dimension mismatch");
+    assert_popcount_domain(a.len());
+    // SAFETY: lengths are equal (asserted above).
+    unsafe { byte_popcount_neon(a, b, true) }
 }
 
 /// Dot product of i8 slices, NEON. 64 i8 per iteration over 4 independent
@@ -1058,6 +1088,23 @@ pub fn dot_int8(a: &[i8], b: &[i8]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_popcount_domain_ends_where_a_u32_can_hold_every_bit() {
+        assert_eq!(MAX_POPCOUNT_BYTES as u64 * 8, u64::from(u32::MAX) / 8 * 8);
+        assert!((MAX_POPCOUNT_BYTES as u64 + 1) * 8 > u64::from(u32::MAX));
+        assert_popcount_domain(0);
+        assert_popcount_domain(MAX_POPCOUNT_BYTES);
+        assert!(std::panic::catch_unwind(|| assert_popcount_domain(MAX_POPCOUNT_BYTES + 1)).is_err());
+    }
+
+    /// Refused before any byte is read: the zeroed buffers are never touched.
+    #[test]
+    #[should_panic(expected = "the u32 result is exact up to")]
+    fn hamming_past_the_domain_is_refused() {
+        let a = vec![0u8; MAX_POPCOUNT_BYTES + 1];
+        let _ = hamming_binary(&a, &a);
+    }
 
     #[test]
     fn cosine_identical_vectors() {

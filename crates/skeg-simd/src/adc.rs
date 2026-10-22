@@ -40,7 +40,8 @@ pub fn tq1_bitplane_score_neon(planes: &[u8], b: u8, bytes: usize, code: &[u8]) 
 ///
 /// # Panics
 ///
-/// Panics if `planes.len() != b as usize * bytes` or `code.len() != bytes`.
+/// Panics if `planes.len() != b as usize * bytes`, `code.len() != bytes`,
+/// `b > MAX_TQ1_PLANES` or `bytes > MAX_POPCOUNT_BYTES`.
 #[must_use]
 pub fn tq1_bitplane_score(planes: &[u8], b: u8, bytes: usize, code: &[u8]) -> (u64, u32) {
     assert_tq1_bitplane_layout(planes, b, bytes, code);
@@ -87,11 +88,20 @@ pub fn tq1_bitplane_score(planes: &[u8], b: u8, bytes: usize, code: &[u8]) -> (u
     }
 }
 
+/// Most bit-planes a tq1 bit-plane score accepts.
+pub const MAX_TQ1_PLANES: u8 = 32;
+
 /// Validate the bit-plane layout shared by the scalar, NEON and dispatched
 /// TQ1 navigation scores before any SIMD kernel uses one slice as another's
 /// loop bound.
 #[inline]
 fn assert_tq1_bitplane_layout(planes: &[u8], b: u8, bytes: usize, code: &[u8]) {
+    // Plane p adds its u32 popcount shifted by p: up to 32 planes the
+    // weighted sum stays below (2^32 - 1) * 2^32, inside the u64 result.
+    assert!(
+        b <= MAX_TQ1_PLANES,
+        "tq1_bitplane_score over {b} planes: the u64 weighted sum is exact up to {MAX_TQ1_PLANES}"
+    );
     let planes_len = usize::from(b)
         .checked_mul(bytes)
         .expect("tq1_bitplane_score plane layout overflows usize");
@@ -105,6 +115,8 @@ fn assert_tq1_bitplane_layout(planes: &[u8], b: u8, bytes: usize, code: &[u8]) {
         bytes,
         "tq1_bitplane_score code length / bytes mismatch"
     );
+    // The code popcount is a u32.
+    crate::distance::assert_popcount_domain(bytes);
 }
 
 /// The tq1 counterpart of [`assert_adc_layout`]: 1-bit codes pack 8 coordinates

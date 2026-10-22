@@ -52,7 +52,7 @@ pub use rotation::{bucketize_x8_neon, flip_signs_neon, fwht_f32_neon};
 pub mod distance;
 pub use distance::{
     cosine_f32, cosine_f32_normed, cosine_f32_normed_scalar, cosine_f32_scalar, dot_f32, dot_f32_scalar, dot_int8,
-    dot_int8_scalar, hamming_binary, hamming_binary_scalar, norm_f32, norm_f32_scalar,
+    dot_int8_scalar, hamming_binary, hamming_binary_scalar, norm_f32, norm_f32_scalar, MAX_POPCOUNT_BYTES,
 };
 #[cfg(target_arch = "x86_64")]
 pub use distance::{cosine_f32_avx2, dot_f32_avx2, dot_int8_avx2, hamming_binary_avx2};
@@ -65,7 +65,7 @@ pub use distance::{dot_int8_avx512, hamming_binary_avx512};
 
 pub mod adc;
 pub use adc::{
-    quantise_centroids_i8, tq1_bitplane_score, tq1_bitplane_score_scalar, tq1_masked_dot_qi8,
+    quantise_centroids_i8, MAX_TQ1_PLANES, tq1_bitplane_score, tq1_bitplane_score_scalar, tq1_masked_dot_qi8,
     tq1_masked_dot_qi8_scalar, tq1_masked_sum, tq1_masked_sum_scalar, tq2_adc_i8,
     tq2_adc_i8_scalar, tq2_adc_qi8, tq2_adc_qi8_scalar, tq4_adc_i8, tq4_adc_i8_scalar, tq4_adc_qi8,
 };
