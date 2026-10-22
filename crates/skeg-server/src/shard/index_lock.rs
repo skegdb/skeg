@@ -6,7 +6,7 @@
 //! guard's `Drop` rewrites the mirror, which no mutation site can bypass
 //! only while no sibling module reaches the `RwLock`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::time::Duration;
 
 use parking_lot::RwLock;
@@ -99,8 +99,13 @@ const FILLING: u64 = u64::MAX;
 impl ResidentCell {
     /// Fill the cell for publish `stamp`. The stamp goes to `FILLING`
     /// first, so a reader cannot take the pair while it is half written.
+    ///
+    /// The fence keeps the fields' stores after `FILLING`: a reader that
+    /// sees any new field then sees `FILLING` or later on its recheck. The
+    /// release store alone orders only what precedes it.
     fn store(&self, stamp: u64, snapshot: ResidentSnapshot) {
         self.stamp.store(FILLING, Ordering::Release);
+        fence(Ordering::Release);
         self.resident_bytes
             .store(snapshot.resident_bytes as u64, Ordering::Relaxed);
         self.bytes_ram.store(snapshot.bytes_ram, Ordering::Relaxed);
@@ -142,6 +147,10 @@ impl ResidentCell {
             query_cache_budget,
             vectors,
         };
+        // The fields' loads stay before the recheck: the fence pairs with
+        // the one in `store`, so a field from a refill makes the recheck see
+        // that refill. The acquire load alone orders only what follows it.
+        fence(Ordering::Acquire);
         // Still the same publish after reading both: nothing refilled the
         // cell underneath this read.
         (self.stamp.load(Ordering::Acquire) == want).then_some(snapshot)
