@@ -1386,6 +1386,7 @@ async fn run_command(
     read_admission: Option<&mut ReadAdmission<'_>>,
 ) -> Frame {
     let peer_ip = peer.ip;
+    let caller = Caller { tenant: *tenant, verified: *authenticated };
     match cmd {
         Command::Hello(args) => {
             // Verify credentials when AUTH is supplied. When AUTH is
@@ -1564,7 +1565,7 @@ async fn run_command(
         }
         Command::SkegSubjectErase { args } => skeg_subject_erase(&args, shards, *tenant).await,
         Command::SkegTenantErase { args } => {
-            skeg_tenant_erase(&args, shards, *tenant, tenant_backend).await
+            skeg_tenant_erase(&args, shards, caller, tenant_backend).await
         }
         // Serve mode: refused before the backend is called, whatever backend
         // is mounted - a custom one included, whose effects nobody here sees.
@@ -1572,13 +1573,13 @@ async fn run_command(
             serve_refuses_credentials()
         }
         Command::SkegTenantDelete { args } => {
-            skeg_tenant_delete(&args, shards, *tenant, tenant_backend).await
+            skeg_tenant_delete(&args, shards, caller, tenant_backend).await
         }
         Command::SkegReclaim => skeg_reclaim(shards, *tenant).await,
-        Command::SkegQuotaSet { args } => skeg_quota_set(&args, *tenant, tenant_backend),
-        Command::SkegQuotaGet { args } => skeg_quota_get(&args, *tenant, tenant_backend),
-        Command::SkegQosSet { args } => skeg_qos_set(&args, *tenant, tenant_backend),
-        Command::SkegQosGet { args } => skeg_qos_get(&args, *tenant, tenant_backend),
+        Command::SkegQuotaSet { args } => skeg_quota_set(&args, caller, tenant_backend),
+        Command::SkegQuotaGet { args } => skeg_quota_get(&args, caller, tenant_backend),
+        Command::SkegQosSet { args } => skeg_qos_set(&args, caller, tenant_backend),
+        Command::SkegQosGet { args } => skeg_qos_get(&args, caller, tenant_backend),
         Command::SkegVsearch { args } => skeg_vsearch(&args, shards, *tenant).await,
         Command::Unknown { name, .. } => unknown_command(&name.to_ascii_uppercase()),
     }
@@ -2093,7 +2094,7 @@ async fn skeg_subject_erase(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
 async fn skeg_tenant_erase(
     args: &[Bytes],
     shards: &ShardSet,
-    caller: TenantId,
+    caller: Caller,
     ctx: Option<&Arc<dyn TenantBackend>>,
 ) -> Frame {
     let (_backend, target) = match admin_target(&args[0], caller, ctx) {
@@ -2108,7 +2109,7 @@ async fn skeg_tenant_erase(
             Frame::Integer(vindexes as i64),
             Frame::Integer(keys as i64),
         ]),
-        Err(e) => shard_error(&e, caller),
+        Err(e) => shard_error(&e, caller.tenant),
     }
 }
 
@@ -2131,7 +2132,7 @@ async fn skeg_tenant_erase(
 async fn skeg_tenant_delete(
     args: &[Bytes],
     shards: &ShardSet,
-    caller: TenantId,
+    caller: Caller,
     ctx: Option<&Arc<dyn TenantBackend>>,
 ) -> Frame {
     tenant_delete_within(args, shards, caller, ctx, TENANT_DELETE_DRAIN).await
@@ -2143,7 +2144,7 @@ const TENANT_DELETE_DRAIN: std::time::Duration = std::time::Duration::from_secs(
 async fn tenant_delete_within(
     args: &[Bytes],
     shards: &ShardSet,
-    caller: TenantId,
+    caller: Caller,
     ctx: Option<&Arc<dyn TenantBackend>>,
     drain: std::time::Duration,
 ) -> Frame {
@@ -2152,7 +2153,7 @@ async fn tenant_delete_within(
         Ok(t) => t,
         Err(e) => return e,
     };
-    if target == caller {
+    if target == caller.tenant {
         // Its own command, admitted, would be waited on.
         return Frame::Error("ERR an admin cannot delete its own tenant".into());
     }
@@ -2178,7 +2179,7 @@ async fn tenant_delete_within(
     }
     let erased = match shards.erase_tenant(tenant_u128(target), DEFAULT_DURABILITY).await {
         Ok(counts) => Ok(counts),
-        Err(e) => Err(match shard_error(&e, caller) {
+        Err(e) => Err(match shard_error(&e, caller.tenant) {
             Frame::Error(m) => m,
             other => format!("ERR {other:?}"),
         }),
@@ -2726,11 +2727,27 @@ fn parse_quota_limit(b: &Bytes) -> Result<Option<u64>, Frame> {
         })
 }
 
-/// Admin-command preamble: require a backend, require the caller be an admin,
-/// then resolve the tenant-name arg to a tenant id.
+/// Who sends a command: the connection's tenant, and whether a backend
+/// verified the login that set it. An admin check reads both: a backend may
+/// call any id an admin, the anonymous one of a lenient server included.
+#[derive(Clone, Copy)]
+struct Caller {
+    tenant: TenantId,
+    verified: bool,
+}
+
+#[cfg(test)]
+impl Caller {
+    fn signed_in(tenant: TenantId) -> Self {
+        Self { tenant, verified: true }
+    }
+}
+
+/// Admin-command preamble: require a backend, require the caller be its
+/// verified admin, then resolve the tenant-name arg to a tenant id.
 fn admin_target<'a>(
     name_arg: &Bytes,
-    caller: TenantId,
+    caller: Caller,
     ctx: Option<&'a Arc<dyn TenantBackend>>,
 ) -> Result<(&'a Arc<dyn TenantBackend>, TenantId), Frame> {
     admin_target_by(name_arg, caller, ctx, |b, name| b.resolve_tenant(name))
@@ -2738,7 +2755,7 @@ fn admin_target<'a>(
 
 fn admin_target_by<'a>(
     name_arg: &Bytes,
-    caller: TenantId,
+    caller: Caller,
     ctx: Option<&'a Arc<dyn TenantBackend>>,
     resolve: impl FnOnce(&dyn TenantBackend, &str) -> Option<TenantId>,
 ) -> Result<(&'a Arc<dyn TenantBackend>, TenantId), Frame> {
@@ -2747,7 +2764,7 @@ fn admin_target_by<'a>(
             "ERR multi-tenant backend not configured".into(),
         ));
     };
-    if !backend.is_admin(caller) {
+    if !(caller.verified && backend.is_admin(caller.tenant)) {
         return Err(Frame::Error("ERR admin privileges required".into()));
     }
     let name = parse_utf8_arg(name_arg, "tenant")?;
@@ -2763,7 +2780,7 @@ fn serve_refuses_credentials() -> Frame {
 
 /// `SKEG.QUOTA.SET tenant max_vectors max_disk_bytes`. Admin only: sets a
 /// target tenant's hard quotas. Each limit is a `u64` or `*` (unlimited).
-fn skeg_quota_set(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantBackend>>) -> Frame {
+fn skeg_quota_set(args: &[Bytes], caller: Caller, ctx: Option<&Arc<dyn TenantBackend>>) -> Frame {
     let (backend, target) = match admin_target(&args[0], caller, ctx) {
         Ok(t) => t,
         Err(e) => return e,
@@ -2804,7 +2821,7 @@ fn quota_error(e: &crate::tenant::QuotaAdminError, what: &str) -> String {
 
 /// `SKEG.QUOTA.GET tenant`. Admin only: returns `[max_vectors, max_disk_bytes]`
 /// as bulk strings, with `*` for an unlimited field.
-fn skeg_quota_get(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantBackend>>) -> Frame {
+fn skeg_quota_get(args: &[Bytes], caller: Caller, ctx: Option<&Arc<dyn TenantBackend>>) -> Frame {
     let (backend, target) = match admin_target(&args[0], caller, ctx) {
         Ok(t) => t,
         Err(e) => return e,
@@ -2819,7 +2836,7 @@ fn skeg_quota_get(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantB
 
 /// `SKEG.QOS.SET tenant qps burst max_concurrent`. Admin only: sets a target
 /// tenant's QoS limits. Each field is a `u32` or `*` (unlimited).
-fn skeg_qos_set(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantBackend>>) -> Frame {
+fn skeg_qos_set(args: &[Bytes], caller: Caller, ctx: Option<&Arc<dyn TenantBackend>>) -> Frame {
     let (backend, target) = match admin_target(&args[0], caller, ctx) {
         Ok(t) => t,
         Err(e) => return e,
@@ -2852,7 +2869,7 @@ fn skeg_qos_set(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantBac
 
 /// `SKEG.QOS.GET tenant`. Admin only: returns `[qps, burst, max_concurrent]` as
 /// bulk strings, with `*` for an unlimited field.
-fn skeg_qos_get(args: &[Bytes], caller: TenantId, ctx: Option<&Arc<dyn TenantBackend>>) -> Frame {
+fn skeg_qos_get(args: &[Bytes], caller: Caller, ctx: Option<&Arc<dyn TenantBackend>>) -> Frame {
     let (backend, target) = match admin_target(&args[0], caller, ctx) {
         Ok(t) => t,
         Err(e) => return e,
@@ -9798,7 +9815,7 @@ mod command_qos_tests {
             admin: true,
             mutations: AtomicUsize::new(0),
         });
-        let reply = skeg_qos_get(&args(&["acme"]), id(), Some(&backend));
+        let reply = skeg_qos_get(&args(&["acme"]), Caller::signed_in(id()), Some(&backend));
         assert!(
             matches!(&reply, Frame::Error(message) if message.contains("support")),
             "unavailable QoS returned success: {reply:?}"
@@ -9811,7 +9828,7 @@ mod command_qos_tests {
             mutations: AtomicUsize::new(0),
         });
         let backend: Arc<dyn TenantBackend> = observed.clone();
-        let reply = skeg_qos_set(&args(&["acme", "1", "2", "3"]), id(), Some(&backend));
+        let reply = skeg_qos_set(&args(&["acme", "1", "2", "3"]), Caller::signed_in(id()), Some(&backend));
         assert!(
             matches!(&reply, Frame::Error(message) if message.contains("support")),
             "unavailable QoS SET returned success: {reply:?}"
@@ -9906,11 +9923,11 @@ mod command_qos_tests {
             mutations: AtomicUsize::new(0),
         });
         let backend: Arc<dyn TenantBackend> = observed.clone();
-        assert!(matches!(skeg_qos_set(&args(&["acme", "1", "*", "3"]), id(), Some(&backend)), Frame::Simple(_)));
+        assert!(matches!(skeg_qos_set(&args(&["acme", "1", "*", "3"]), Caller::signed_in(id()), Some(&backend)), Frame::Simple(_)));
         assert_eq!(observed.mutations.load(Ordering::SeqCst), 1);
         let bulk = |s: &str| Frame::Bulk(Bytes::copy_from_slice(s.as_bytes()));
         assert_eq!(
-            skeg_qos_get(&args(&["acme"]), id(), Some(&backend)),
+            skeg_qos_get(&args(&["acme"]), Caller::signed_in(id()), Some(&backend)),
             Frame::Array(vec![bulk("1"), bulk("*"), bulk("3")])
         );
     }
@@ -10023,13 +10040,13 @@ mod tenant_delete_commit_tests {
 
         let quotas = format!("{}.quotas", auth.display());
         arm_at(W::CredentialRename, &quotas);
-        let first = skeg_tenant_delete(&name, &shards, admin, Some(&backend)).await;
+        let first = skeg_tenant_delete(&name, &shards, Caller::signed_in(admin), Some(&backend)).await;
         disarm_at(W::CredentialRename, &quotas);
         assert!(fired_at(W::CredentialRename, &quotas));
         assert!(matches!(&first, Frame::Error(e) if e.contains("quota row left")), "{first:?}");
         assert!(!be.has_tenant(acme));
 
-        let again = skeg_tenant_delete(&name, &shards, admin, Some(&backend)).await;
+        let again = skeg_tenant_delete(&name, &shards, Caller::signed_in(admin), Some(&backend)).await;
         assert_eq!(again, Frame::Array(vec![int(0), int(0), int(0)]));
         assert_eq!(be.limits(acme), crate::quota::TenantLimits::default(), "row left after the retry");
         shards.shutdown().await.unwrap();
@@ -10083,7 +10100,7 @@ mod tenant_delete_commit_tests {
         assert_eq!(kv_set(&kv(&["early", "1"]), &s.shards, s.acme, Some(&s.backend)).await, Frame::ok());
         let held = admitted(&s);
         let name = [Bytes::from_static(b"acme")];
-        let delete = tenant_delete_within(&name, &s.shards, s.admin, Some(&s.backend), std::time::Duration::from_secs(10));
+        let delete = tenant_delete_within(&name, &s.shards, Caller::signed_in(s.admin), Some(&s.backend), std::time::Duration::from_secs(10));
         tokio::pin!(delete);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(200), &mut delete).await.is_err(),
@@ -10108,7 +10125,7 @@ mod tenant_delete_commit_tests {
         let s = setup();
         assert_eq!(kv_set(&kv(&["k", "v"]), &s.shards, s.acme, Some(&s.backend)).await, Frame::ok());
         let name = [Bytes::from_static(b"acme")];
-        let done = skeg_tenant_delete(&name, &s.shards, s.admin, Some(&s.backend)).await;
+        let done = skeg_tenant_delete(&name, &s.shards, Caller::signed_in(s.admin), Some(&s.backend)).await;
         assert!(matches!(&done, Frame::Array(_)), "{done:?}");
 
         let mut state = ConnectionState::new(0);
@@ -10137,12 +10154,12 @@ mod tenant_delete_commit_tests {
         let held = admitted(&s);
         let name = [Bytes::from_static(b"acme")];
         let short = std::time::Duration::from_millis(100);
-        let first = tenant_delete_within(&name, &s.shards, s.admin, Some(&s.backend), short).await;
+        let first = tenant_delete_within(&name, &s.shards, Caller::signed_in(s.admin), Some(&s.backend), short).await;
         assert!(matches!(&first, Frame::Error(e) if e.contains("still running")), "{first:?}");
         assert!(s.backend.admit(crate::tenant::Admission { tenant: s.acme, op: crate::tenant::CommandKind::KvRead, cost: 1 }).is_err());
         assert!(matches!(kv_get(&kv(&["k"]), &s.shards, s.acme, None).await, Frame::Bulk(_)), "erased under a running command");
         drop(held);
-        let again = tenant_delete_within(&name, &s.shards, s.admin, Some(&s.backend), short).await;
+        let again = tenant_delete_within(&name, &s.shards, Caller::signed_in(s.admin), Some(&s.backend), short).await;
         assert!(matches!(&again, Frame::Array(_)), "{again:?}");
         assert!(!matches!(kv_get(&kv(&["k"]), &s.shards, s.acme, None).await, Frame::Bulk(_)));
         s.shards.shutdown().await.unwrap();
@@ -10229,7 +10246,7 @@ mod tenant_delete_commit_tests {
         let name = [Bytes::from_static(b"acme")];
         let probe = Arc::as_ptr(&s.backend) as *const () as usize;
         let before = crate::failpoint::removal_waits(probe);
-        let delete = tenant_delete_within(&name, shards, s.admin, Some(&s.backend), drain);
+        let delete = tenant_delete_within(&name, shards, Caller::signed_in(s.admin), Some(&s.backend), drain);
         tokio::pin!(delete);
         let early = tokio::select! {
             f = &mut delete => Some(f),
@@ -10248,7 +10265,7 @@ mod tenant_delete_commit_tests {
     fn delete_again(s: &Setup, shards: &ShardSet) -> impl std::future::Future<Output = Frame> {
         let name = [Bytes::from_static(b"acme")];
         let (shards, admin, backend) = (shards.clone(), s.admin, Arc::clone(&s.backend));
-        async move { tenant_delete_within(&name, &shards, admin, Some(&backend), std::time::Duration::from_secs(5)).await }
+        async move { tenant_delete_within(&name, &shards, Caller::signed_in(admin), Some(&backend), std::time::Duration::from_secs(5)).await }
     }
 
     /// A real SET of the tenant, received by its shard and still running
@@ -10341,7 +10358,7 @@ mod tenant_delete_commit_tests {
             let name = [Bytes::from_static(b"acme")];
             let probe = Arc::as_ptr(&s.backend) as *const () as usize;
             let before = crate::failpoint::removal_waits(probe);
-            let delete = tenant_delete_within(&name, &shards, s.admin, Some(&s.backend), std::time::Duration::from_millis(300));
+            let delete = tenant_delete_within(&name, &shards, Caller::signed_in(s.admin), Some(&s.backend), std::time::Duration::from_millis(300));
             tokio::pin!(delete);
             let early = tokio::select! {
                 f = &mut delete => Some(f),
@@ -10489,7 +10506,7 @@ mod tenant_delete_commit_tests {
         let f = {
             let _a = failing_at(W::CredentialDirSync, &s.auth.display().to_string());
             let _q = failing_at(W::CredentialRename, &quotas);
-            tenant_delete_within(&[Bytes::from_static(b"acme")], &s.shards, s.admin, Some(&s.backend), std::time::Duration::from_millis(200)).await
+            tenant_delete_within(&[Bytes::from_static(b"acme")], &s.shards, Caller::signed_in(s.admin), Some(&s.backend), std::time::Duration::from_millis(200)).await
         };
         assert!(
             matches!(&f, Frame::Error(e) if e.starts_with("NOTDURABLE") && e.contains("quota row left") && e.contains("still running")),
@@ -10533,7 +10550,7 @@ mod tenant_delete_commit_tests {
     #[tokio::test]
     async fn an_admin_cannot_delete_its_own_tenant() {
         let s = setup();
-        let f = skeg_tenant_delete(&[Bytes::from_static(b"admin")], &s.shards, s.admin, Some(&s.backend)).await;
+        let f = skeg_tenant_delete(&[Bytes::from_static(b"admin")], &s.shards, Caller::signed_in(s.admin), Some(&s.backend)).await;
         assert!(matches!(&f, Frame::Error(e) if e.contains("own tenant")), "{f:?}");
         assert!(s.be.has_tenant(s.admin));
         s.shards.shutdown().await.unwrap();
@@ -10549,7 +10566,7 @@ mod tenant_delete_commit_tests {
         let auth = s.auth.display().to_string();
         arm_at(W::CredentialDirSync, &auth);
         arm_at(W::CredentialRename, &quotas);
-        let f = skeg_tenant_delete(&[Bytes::from_static(b"acme")], &s.shards, s.admin, Some(&s.backend)).await;
+        let f = skeg_tenant_delete(&[Bytes::from_static(b"acme")], &s.shards, Caller::signed_in(s.admin), Some(&s.backend)).await;
         disarm_at(W::CredentialDirSync, &auth);
         disarm_at(W::CredentialRename, &quotas);
         assert!(fired_at(W::CredentialDirSync, &auth) && fired_at(W::CredentialRename, &quotas));

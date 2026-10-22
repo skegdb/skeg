@@ -157,7 +157,9 @@ pub enum Command {
     },
     /// `SKEG.VDEL name id`. Arity 2.
     /// `SKEG.VINDEX.RESHARD name`: train the semantic router and physically
-    /// re-partition the vindex by it. Explicit admin op; returns rows moved.
+    /// re-partition the vindex by it. On the caller's own index, at a global
+    /// cost and under the store's one placement permit; not an admin
+    /// command. Returns rows moved.
     SkegVindexReshard {
         args: Vec<Bytes>,
     },
