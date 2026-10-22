@@ -206,19 +206,67 @@ pub fn open_fd_count() -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// Ends a loop that waits for CPU time the thread might never get.
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// CPU time of the calling thread by the kernel's own account
+    /// (`/proc/thread-self/schedstat`, time run), independent of
+    /// `CLOCK_THREAD_CPUTIME_ID`. It lags the running thread by up to one
+    /// scheduler tick.
+    #[cfg(target_os = "linux")]
+    fn schedstat_run_ns() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/schedstat")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse().ok())
+            .expect("/proc/thread-self/schedstat")
+    }
+
     #[test]
-    fn the_thread_clock_counts_work_not_sleep() {
+    fn sleep_is_not_charged_as_work() {
         let c0 = thread_cpu_ns();
         std::thread::sleep(std::time::Duration::from_millis(30));
         let slept = thread_cpu_ns() - c0;
-        let c1 = thread_cpu_ns();
-        let t = std::time::Instant::now();
-        while t.elapsed() < std::time::Duration::from_millis(30) {
+        assert!(slept < 5_000_000, "sleep charged {slept} ns of CPU");
+    }
+
+    /// The thread spins until the kernel's account says it ran 30 ms more:
+    /// however long that takes on the wall clock, the clock must count it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_threads_work_is_counted() {
+        // The account's lag, at each of its two reads: a tick, at most 10 ms
+        // for any HZ >= 100.
+        const TICK_NS: u64 = 10_000_000;
+        let deadline = std::time::Instant::now() + DEADLINE;
+        let r0 = schedstat_run_ns();
+        let c0 = thread_cpu_ns();
+        while schedstat_run_ns() - r0 < 30_000_000 {
+            assert!(std::time::Instant::now() < deadline, "the thread did not run 30 ms within {DEADLINE:?}");
             std::hint::spin_loop();
         }
-        let spun = thread_cpu_ns() - c1;
-        assert!(slept < 5_000_000, "sleep charged {slept} ns of CPU");
-        assert!(spun > 20_000_000, "30 ms of spinning charged only {spun} ns");
+        let counted = thread_cpu_ns() - c0;
+        let ran = schedstat_run_ns() - r0;
+        assert!(counted + TICK_NS >= ran, "the kernel ran this thread {ran} ns, the clock counted {counted} ns");
+    }
+
+    /// Another thread works until the process has run 30 ms more CPU; the
+    /// caller, which only waited for it, is charged next to nothing.
+    #[test]
+    fn another_threads_work_is_not_charged() {
+        let c0 = thread_cpu_ns();
+        let p0 = cpu_seconds();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + DEADLINE;
+            while cpu_seconds() - p0 < 0.030 {
+                assert!(std::time::Instant::now() < deadline, "the process did not run 30 ms within {DEADLINE:?}");
+                std::hint::spin_loop();
+            }
+        })
+        .join()
+        .unwrap();
+        let charged = thread_cpu_ns() - c0;
+        assert!(cpu_seconds() - p0 >= 0.030, "the process ran less than 30 ms");
+        assert!(charged < 5_000_000, "another thread's work charged {charged} ns to the caller");
     }
 
     #[test]
