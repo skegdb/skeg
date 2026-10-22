@@ -89,6 +89,7 @@ use blobs::{
 };
 mod health;
 mod index_lock;
+mod lock_queue;
 mod kv;
 mod maintenance;
 #[path = "../memory_report.rs"]
