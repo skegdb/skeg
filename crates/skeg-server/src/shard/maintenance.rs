@@ -496,6 +496,64 @@ where
     .await
 }
 
+thread_local! {
+    /// The value log of the shard this thread runs, and the shard: where the
+    /// payload blobs named by the rows a maintenance job publishes live.
+    static BLOB_LOG: std::cell::RefCell<Option<(skeg_core::VLog, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Make `vlog` the value log every maintenance job published on this thread
+/// syncs first. The shard's thread calls it once, after opening its log.
+pub(super) fn install_blob_log(vlog: &skeg_core::VLog, shard: usize) {
+    BLOB_LOG.with(|b| *b.borrow_mut() = Some((vlog.clone(), shard)));
+}
+
+/// The value log's barrier for a job on `name`, run before it publishes.
+/// A thread with no log installed refuses: only a test builds an index by
+/// hand with no shard around it.
+///
+/// The log stays on its thread: the barrier runs as a local task there, and
+/// the job only awaits its handle.
+async fn payload_barrier(name: &str) -> Result<(), String> {
+    let Some((vlog, _shard)) = BLOB_LOG.with(|b| b.borrow().clone()) else {
+        return if cfg!(test) { Ok(()) } else { Err("no value log on this thread".to_owned()) };
+    };
+    crate::fp_at!(crate::failpoint::WriteFailpoint::PayloadBarrier, name, Err("failpoint: payload barrier refused".to_owned()));
+    tokio::task::spawn_local(async move { vlog.flush().await.map_err(|e| e.to_string()) })
+        .await
+        .map_err(|e| format!("barrier task: {e}"))??;
+    #[cfg(test)]
+    note(name, "barrier", None);
+    Ok(())
+}
+
+/// One event of the payload durability probe: a blob staged (with its row
+/// and version), a job's begin, its barrier, its finish.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Noted {
+    pub(super) index: String,
+    pub(super) what: &'static str,
+    /// The shard whose value log this thread holds, if it holds one.
+    pub(super) shard: Option<usize>,
+    pub(super) row: Option<(u64, u64)>,
+}
+
+/// Test probe: each shard directory opened, with its value log's active
+/// segment, the key its commit failpoints are armed by.
+#[cfg(test)]
+pub(super) static VLOG_FILE_KEYS: parking_lot::Mutex<Vec<(std::path::PathBuf, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Test probe: the events, in the order they ran.
+#[cfg(test)]
+pub(super) static PUBLISH_ORDER: parking_lot::Mutex<Vec<Noted>> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn note(index: &str, what: &'static str, row: Option<(u64, u64)>) {
+    let shard = BLOB_LOG.with(|b| b.borrow().as_ref().map(|(_, s)| *s));
+    PUBLISH_ORDER.lock().push(Noted { index: index.to_owned(), what, shard, row });
+}
+
 pub(super) async fn try_off_thread_maintenance_with_abort_and_budget<T, B>(
     arc: &VectorEntry,
     label: &str,
@@ -602,6 +660,8 @@ where
                 }
             }
         };
+        #[cfg(test)]
+        note(arc.name(), "begin", None);
         let begun = match begin(&mut g.backend) {
             Ok(Some(j)) => (j, memory_permit),
             Ok(None) => {
@@ -666,6 +726,17 @@ where
             };
         }
     };
+    // The rows this job publishes were captured at `begin`, and each one's
+    // payload blob was staged before its WAL record, so before `begin`. The
+    // blobs are `Relaxed`: until this barrier the publication could make a
+    // row durable while its blob is still only in the page cache.
+    if let Err(e) = payload_barrier(arc.name()).await {
+        trace.end("failed");
+        arc.with_write(|idx| abort.take().expect("abort callback is consumed only on failure")(&mut idx.backend))
+            .await;
+        return Err(format!("{label}: payload blobs not made durable before publishing: {e}"));
+    }
+    crate::gate_at!(crate::failpoint::PlacementFailpoint::AfterPayloadBarrier, arc.name());
     let cleanup = {
         let mut g = arc.write_async().await;
         trace.finish_lock();
@@ -676,6 +747,8 @@ where
             trace.end("failed");
             return Err(format!("{label}: the index was dropped while it was built"));
         }
+        #[cfg(test)]
+        note(arc.name(), "finish", None);
         match finish(&mut g.backend, built) {
             Ok(outcome) => {
                 trace.finished();

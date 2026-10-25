@@ -954,6 +954,8 @@ async fn stage_payload_blob(
         .await
         .map(|()| {
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadBlobsStaged);
+            #[cfg(test)]
+            maintenance::note(scope.name, "blob", Some((id, version)));
             true
         })
         .map_err(|e| match e {
@@ -3216,13 +3218,16 @@ pub(crate) fn reserved_key_refused() -> ShardError {
 /// A restart sees the old row with the old payload, or the new row with the
 /// new payload, and never a mixture.
 ///
-/// **Power loss** can reach exactly ONE skew, and it is the survivable one.
-/// The device can commit neither half, the blob only, or both - "record only"
-/// is not an ordering the write path can produce. So the worst a power cut
-/// leaves is a vector whose payload blob did not survive: never a vector
-/// wearing the payload of the value it replaced, and never a payload with no
-/// vector. That row reads back with no payload, and the open-time reclamation
-/// has nothing to collect for it.
+/// **Power loss** before a checkpoint can leave either half without the
+/// other: the blob and the record are two files, unsynced. A blob alone is
+/// unreachable and collected at open. A record alone is a vector whose
+/// payload did not survive, and it reads back with no payload. Since keys are
+/// versioned, a vector never wears the payload of the value it replaced. A
+/// maintenance job runs the value log's barrier before it publishes, so the
+/// rows it captured at its begin have their blobs on stable storage first.
+/// A row written after the barrier is not covered, even when the
+/// publication's WAL rewrite makes its record durable: it keeps the
+/// pre-checkpoint contract until the next job.
 ///
 /// See `docs/adr-payload-transaction.md`.
 const PAYLOAD_DURABILITY: Durability = Durability::Relaxed;
@@ -6899,6 +6904,9 @@ mod snapshot_tick_audit;
 
 #[cfg(test)]
 mod payload_memory_tests;
+
+#[cfg(test)]
+mod payload_barrier_tests;
 
 #[cfg(test)]
 mod tests {

@@ -181,6 +181,11 @@ pub(super) struct ResidentSnapshot {
 }
 
 impl IndexLock {
+    /// The scoped index name.
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(super) fn new(name: &str, mut vindex: Vindex) -> Self {
         vindex.settle_memory();
         let evictable = matches!(vindex.backend, VectorBackend::Disk(_));

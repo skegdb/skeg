@@ -121,6 +121,9 @@ pub enum WriteFailpoint {
     /// A tenant's erase, refused before any shard is swept. Keyed by
     /// `ShardSet::erase_key`.
     TenantErase,
+    /// The shard's VLog barrier a maintenance job runs before it publishes.
+    /// Keyed by the scoped index name.
+    PayloadBarrier,
 }
 
 impl WriteFailpoint {
@@ -158,6 +161,7 @@ impl WriteFailpoint {
             WriteFailpoint::CredentialRename => 1 << 26,
             WriteFailpoint::CredentialDirSync => 1 << 27,
             WriteFailpoint::TenantErase => 1 << 28,
+            WriteFailpoint::PayloadBarrier => 1 << 29,
         }
     }
 }
@@ -622,6 +626,9 @@ pub enum PlacementFailpoint {
     /// A reshard's job with its router published and its moves not begun.
     /// Keyed by the scoped index name.
     ReshardMovesPending,
+    /// A maintenance job past its payload barrier and before the lock it
+    /// publishes under: writes can still land. Keyed by the scoped index name.
+    AfterPayloadBarrier,
     /// Inside the exclusive placement section of `rebuild_owner_maps`,
     /// immediately before the wholesale `owners.insert(name, map)`. Every
     /// shard has been scanned; nothing is published yet.
@@ -790,6 +797,7 @@ impl PlacementFailpoint {
             PlacementFailpoint::VsetHeld => 1 << 14,
             PlacementFailpoint::ReshardMovesPending => 1 << 15,
             PlacementFailpoint::ConnectionStarting => 1 << 16,
+            PlacementFailpoint::AfterPayloadBarrier => 1 << 17,
         }
     }
 }
@@ -816,6 +824,7 @@ const _: () = {
         VsetHeld,
         ReshardMovesPending,
         ConnectionStarting,
+        AfterPayloadBarrier,
     ];
     let mut seen = 0u64;
     let mut i = 0;

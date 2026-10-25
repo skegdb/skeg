@@ -984,6 +984,10 @@ fn an_index_s_fixed_bytes_are_promised_before_they_are_allocated() {
     let governor = budget.governor();
     let d = converting_store();
     let s = ShardSet::open_for_conversion(d.path(), 3, false, budget.governor()).unwrap();
+    // The readiness comes before each worker's last startup allocations:
+    // the watch starts once all three are in their request loops.
+    let dirs: Vec<_> = (0..3).map(|n| d.path().join(format!("shard-{n}"))).collect();
+    super::worker::serving::wait(&dirs, std::time::Duration::from_secs(30));
     let trace = std::env::var_os("SKEG_DEFICIT_TRACE").is_some();
     let seen = crate::convert::unrecorded(|| {
         rt.block_on(async {

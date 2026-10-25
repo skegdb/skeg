@@ -70,7 +70,7 @@ avx512 = ["skeg-vector/avx512"]
 # no branch. Turned on for this crate's own tests through the dev-dependency
 # below, which is how `tests/*.rs` - separate crates, so `cfg(test)` does not
 # reach the library - get to arm them.
-failpoints = ["skeg-vector/failpoints"]
+failpoints = ["skeg-vector/failpoints", "skeg-core/failpoints"]
 metrics-http = ["skeg-telemetry/http"]
 # OpenTelemetry tracing exporter. When this feature is on AND the env
 # var `SKEG_TRACE_OTLP_ENDPOINT` is set, spans flow to the configured

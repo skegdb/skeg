@@ -3201,6 +3201,17 @@ impl VLog {
         sealed_count.saturating_mul(self.inner.max_seg_size) + active_size
     }
 
+    /// The active segment's failpoint key, for a test of another crate
+    /// arming this log's commit failpoints.
+    #[cfg(any(test, feature = "failpoints"))]
+    #[must_use]
+    pub fn active_file_key(&self) -> u64 {
+        let id = self.inner.active.borrow().id;
+        let segments = self.inner.read_segments.borrow();
+        let segment = segments.iter().find(|s| s.id == id).expect("the active segment is readable");
+        crate::failpoint::file_key(&segment.file)
+    }
+
     /// Scope storage operations to `tenant` for per-tenant cache accounting.
     ///
     /// Returns a zero-cost [`TenantView`] (a `&VLog` plus the tenant id). Every

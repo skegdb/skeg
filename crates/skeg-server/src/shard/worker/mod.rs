@@ -98,6 +98,36 @@ pub(in crate::shard) async fn idle_maintenance_sweep(
     idle_maintenance_sweep_of(vindexes, dir, shard_id, prev, false).await;
 }
 
+/// Test probe: the shard directories whose worker has finished its startup
+/// and entered its request loop, past what it allocates once after its
+/// readiness. A test that watches allocations waits here, not on a timer.
+#[cfg(test)]
+pub(in crate::shard) mod serving {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex};
+
+    static ENTERED: (Mutex<Vec<PathBuf>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+
+    pub(in crate::shard) fn entered(dir: &Path) {
+        ENTERED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(dir.to_path_buf());
+        ENTERED.1.notify_all();
+    }
+
+    /// Block until every one of `dirs` has entered its loop.
+    ///
+    /// # Panics
+    ///
+    /// If one has not within `bound`: a shard that never starts.
+    pub(in crate::shard) fn wait(dirs: &[PathBuf], bound: std::time::Duration) {
+        let deadline = std::time::Instant::now() + bound;
+        let mut seen = ENTERED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !dirs.iter().all(|d| seen.contains(d)) {
+            let left = deadline.checked_duration_since(std::time::Instant::now()).expect("the shards did not start in time");
+            seen = ENTERED.1.wait_timeout(seen, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+}
+
 /// [`idle_maintenance_sweep`]; `flush_only` on a store a conversion writes.
 pub(in crate::shard) async fn idle_maintenance_sweep_of(
     vindexes: &RwLock<VindexSet>,
@@ -221,6 +251,11 @@ pub(super) fn run_shard(
                 return Err(msg);
             }
         };
+        // Every maintenance job on this thread syncs this log before it
+        // publishes: the rows it makes durable name payload blobs in it.
+        super::maintenance::install_blob_log(&vlog, shard_id);
+        #[cfg(test)]
+        super::maintenance::VLOG_FILE_KEYS.lock().push((dir.clone(), vlog.active_file_key()));
         // A conversion reads each value once: a cache would only hold memory
         // its budget charges.
         if converting {
@@ -529,6 +564,8 @@ pub(super) fn run_shard(
 
                 let mut requests = tokio::task::JoinSet::new();
                 let mut failures = Vec::new();
+                #[cfg(test)]
+                serving::entered(&dir);
                 loop {
                     // A finished task is reaped as soon as it ends, freed, and
                     // only then does a converted write's credit go back: it
