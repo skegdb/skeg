@@ -4272,22 +4272,52 @@ pub(in crate::shard) mod tests {
         searching.await.unwrap().unwrap();
     }
 
-    /// What the governor holds for `name`'s engine on a store with no
-    /// payload and no other index - all it holds less what the shard keeps
-    /// for the index beside its engine - with the heap it must cover: the
-    /// promise belongs in `[resident, chunked(resident)]`.
+    /// Read the index's reservation and the heap it covers under the same
+    /// index lock. Process-wide totals also contain maintenance working sets,
+    /// which belong to their jobs rather than to this resident index.
     async fn promise_and_resident(shards: &ShardSet, name: &str) -> (u64, u64) {
-        let (resident, _) = resident_of(shards, name).await;
-        let beside = match shards.call_for_test(0, ShardReq::Census { name: name.to_owned() }).await.unwrap() {
-            ShardResp::Census(v) => v.iter().filter(|e| e.0 == "catalog_memory" || e.0 == "catalogue_memory").map(|e| e.1).sum::<u64>(),
+        match shards.call_for_test(0, ShardReq::Census { name: name.to_owned() }).await.unwrap() {
+            ShardResp::Census(entries) => {
+                let field = |name| entries.iter().find(|e| e.0 == name).expect("missing census field").1;
+                (field("memory"), field("resident_bytes"))
+            }
             _ => panic!("not a census"),
-        };
-        (shards.memory().reserved_bytes() - beside, resident as u64)
+        }
     }
 
     fn covers(held: u64, resident: u64) -> bool {
         let chunk = crate::shard::MEMORY_CHUNK;
         resident <= held && held <= resident.div_ceil(chunk) * chunk
+    }
+
+    /// A maintenance job has its own working-set reservation. It must not
+    /// be mistaken for the resident index's promise, even while the job is
+    /// paused without holding the index lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_vector_promise_excludes_an_inflight_maintenance_reservation() {
+        use crate::failpoint::{PlacementFailpoint, arm_gate_at, release_gate_at, wait_reached};
+        let dir = tempfile::tempdir().unwrap();
+        let shards = one_pooled_shard(dir.path());
+        let name = "promise-owner";
+        shards.vindex_create(name, 8, 4, 1).await.unwrap();
+        for id in 0..64u64 {
+            shards.vset(name, id, cluster_vec(id), 0, None, None).await.unwrap();
+        }
+        let key = scope_key(0, name);
+        arm_gate_at(PlacementFailpoint::AfterPayloadBarrier, &key);
+        let fold = {
+            let shards = Arc::clone(&shards);
+            tokio::spawn(async move { shards.vindex_consolidate(name).await })
+        };
+        wait_reached(PlacementFailpoint::AfterPayloadBarrier, &key).await;
+        let pair = promise_and_resident(&shards, name).await;
+        let total = shards.memory().reserved_bytes();
+        // Release before judging: a failed assertion must not strand the job.
+        release_gate_at(PlacementFailpoint::AfterPayloadBarrier, &key);
+        fold.await.unwrap().unwrap();
+        shards.shutdown().await.unwrap();
+        assert!(total > pair.0, "the paused job must hold separate credit");
+        assert!(covers(pair.0, pair.1), "index promise includes maintenance's credit: pair={pair:?}, total={total}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

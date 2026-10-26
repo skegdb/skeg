@@ -258,7 +258,10 @@ pub struct Floor {
     pub shards: u64,
     pub value_cache_per_shard: u64,
     pub segments: u64,
-    pub row_cache_per_segment: u64,
+    /// One ceiling shared by all row-cache tables and values in the process,
+    /// including old generations still held during a publication. Not a
+    /// ceiling independently spendable by each segment.
+    pub query_cache_process: u64,
 }
 
 /// One shard's key index: its keys and their bytes.
@@ -320,7 +323,7 @@ pub fn floor_bytes(f: &Floor, tables: &[KeyTable]) -> Option<u64> {
     f.shards
         .checked_mul(f.value_cache_per_shard)?
         .checked_add(indexes)?
-        .checked_add(f.segments.checked_mul(f.row_cache_per_segment)?)
+        .checked_add(if f.segments == 0 { 0 } else { f.query_cache_process })
 }
 
 #[cfg(test)]

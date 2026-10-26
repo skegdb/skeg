@@ -66,7 +66,7 @@ fn decided(rt: &tokio::runtime::Runtime, root: &Path) -> Value {
             let counts = counts.map(|c| {
                 let floor = c.floor().map(|(f, _)| {
                     json!({ "shards": f.shards, "value_cache_per_shard": f.value_cache_per_shard,
-                            "segments": f.segments, "row_cache_per_segment": f.row_cache_per_segment })
+                            "segments": f.segments, "query_cache_process": f.query_cache_process })
                 });
                 json!({
                     "tables": c.tables.iter().map(|t| json!([t.keys, t.key_bytes])).collect::<Vec<_>>(),

@@ -5,6 +5,16 @@ use super::*;
 const MIB: u64 = 1 << 20;
 
 #[test]
+fn the_floor_counts_the_process_query_cache_once() {
+    // M2-A made the 64 MiB ceiling common to all segments. Adding another
+    // segment cannot create another independently spendable 64 MiB.
+    let f = Floor { shards: 8, value_cache_per_shard: 0, segments: 16, query_cache_process: 64 * MIB };
+    assert_eq!(floor_bytes(&f, &[]), Some(64 * MIB), "one process query-cache ceiling, not sixteen");
+    assert_eq!(floor_bytes(&Floor { segments: 32, ..f }, &[]), Some(64 * MIB));
+    assert_eq!(floor_bytes(&Floor { segments: 0, ..f }, &[]), Some(0), "no vector segment needs no row cache");
+}
+
+#[test]
 fn a_charge_within_the_cap_is_admitted_and_counted() {
     let b = Budget::new(10 * MIB).unwrap();
     let c = b.charge("read window", 4 * MIB).unwrap();
@@ -120,20 +130,19 @@ fn the_key_index_bound_covers_the_table_the_engine_builds() {
 
 #[test]
 fn the_floor_counts_every_engine_part_outside_its_promises() {
-    let f = Floor { shards: 8, value_cache_per_shard: 32 * MIB, segments: 16, row_cache_per_segment: 8 * MIB };
+    let f = Floor { shards: 8, value_cache_per_shard: 32 * MIB, segments: 16, query_cache_process: 8 * MIB };
     let tables: Vec<KeyTable> = (0..8).map(|_| KeyTable { keys: 337_500, key_bytes: 337_500 * 48 }).collect();
     let total = floor_bytes(&f, &tables).unwrap();
-    let parts = 8 * 32 * MIB + 8 * key_index_bytes(337_500, 337_500 * 48).unwrap() + 16 * 8 * MIB;
+    let parts = 8 * 32 * MIB + 8 * key_index_bytes(337_500, 337_500 * 48).unwrap() + 8 * MIB;
     assert_eq!(total, parts);
     // Each part counts: growing any one grows the floor.
-    for grow in 0..5 {
+    for grow in 0..4 {
         let (mut g, mut t) = (f, tables.clone());
         match grow {
             0 => g.shards += 1,
             1 => t[3].keys += 1_000_000,
             2 => t[5].key_bytes += 1000,
-            3 => g.segments += 1,
-            _ => g.row_cache_per_segment += 1,
+            _ => g.query_cache_process += 1,
         }
         assert!(floor_bytes(&g, &t).unwrap() > total, "part {grow} is not in the floor");
     }
@@ -146,7 +155,7 @@ fn the_floor_counts_every_engine_part_outside_its_promises() {
 fn the_floor_bounds_each_shard_s_key_table_not_one_table_of_them_all() {
     // Eight shards of one key each are eight tables, each rounded up on its
     // own: more than one table of eight keys.
-    let f = Floor { shards: 8, value_cache_per_shard: 0, segments: 0, row_cache_per_segment: 0 };
+    let f = Floor { shards: 8, value_cache_per_shard: 0, segments: 0, query_cache_process: 0 };
     let one_each: Vec<KeyTable> = (0..8).map(|_| KeyTable { keys: 1, key_bytes: 0 }).collect();
     let total = floor_bytes(&f, &one_each).unwrap();
     assert_eq!(total, 8 * key_index_bytes(1, 0).unwrap());

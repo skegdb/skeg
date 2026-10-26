@@ -1856,7 +1856,7 @@ pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) ->
 
 /// Engine memory outside its promises for this run's destination: each
 /// shard's value cache and key index (records and payload blobs), plus a row
-/// cache per segment the flushes can make. Opening is charged at each open
+/// cache ceiling shared by every segment the flushes can make. Opening is charged at each open
 /// ([`open_destination`]). `None` on overflow. Computed from the whole read:
 /// the oracle for the floor the verdict counts.
 #[cfg(test)]
@@ -1889,9 +1889,8 @@ fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) 
         shards: n,
         value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
         segments,
-        // One segment may hold the whole process budget, so each is counted
-        // at it: an upper bound, over by the segment count.
-        row_cache_per_segment: skeg_vector::process_query_cache().stats().limit,
+        // Every segment and generation draws from the same process ceiling.
+        query_cache_process: skeg_vector::process_query_cache().stats().limit,
     };
     Some((floor, tables))
 }
