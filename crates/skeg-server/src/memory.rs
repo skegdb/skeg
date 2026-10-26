@@ -222,16 +222,6 @@ fn default_reserve(limit: u64) -> u64 {
 /// the margin held back for exactly this.
 pub const MEMORY_CACHE_TTL: Duration = Duration::from_millis(100);
 
-/// Parse a byte count an operator set. Empty and unparseable are both "not
-/// set": a typo must not silently become a budget of zero, which would refuse
-/// every write while looking configured.
-fn parse_bytes(v: Option<&str>) -> Option<u64> {
-    v.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-}
-
 /// What the governor has to offer, in the same three states the platform
 /// reports and for the same reason: `Unlimited` and `Unreadable` are opposites,
 /// and an `Option` that collapses them lets an unreadable ceiling look like no
@@ -318,35 +308,21 @@ impl MemoryGovernor {
         })
     }
 
-    /// The one an operator gets: the platform, cached, with the overrides the
-    /// refusal messages promise.
-    ///
-    /// `SKEG_MEMORY_LIMIT_BYTES` is that promise. It was named in two error
-    /// strings and read by nobody, so the escape hatch the governor offered
-    /// when it could not see did not exist.
+    /// The one an operator gets: the platform, cached, under the ceiling and
+    /// reserve the configuration resolved (`memory.limit_bytes`,
+    /// `memory.reserve_bytes`). `None` is no opinion; the values are already
+    /// checked, so nothing here reads or parses the environment.
     ///
     /// # Errors
     /// Propagates [`MemoryGovernor::new`].
-    pub fn from_env() -> Result<Self, String> {
-        Self::from_settings(
-            std::env::var("SKEG_MEMORY_LIMIT_BYTES").ok().as_deref(),
-            std::env::var("SKEG_MEMORY_RESERVE_BYTES").ok().as_deref(),
-        )
-    }
-
-    /// [`MemoryGovernor::from_env`] with the values supplied, so the parsing
-    /// is testable without touching process-wide state.
-    ///
-    /// # Errors
-    /// Propagates [`MemoryGovernor::new`].
-    pub fn from_settings(limit: Option<&str>, reserve: Option<&str>) -> Result<Self, String> {
+    pub fn platform(limit: Option<u64>, reserve: Option<u64>) -> Result<Self, String> {
         Self::new(
             Arc::new(CachedMemory::new(
                 Arc::new(PlatformMemory),
                 MEMORY_CACHE_TTL,
             )),
-            parse_bytes(limit),
-            parse_bytes(reserve),
+            limit,
+            reserve,
         )
     }
 
@@ -694,18 +670,6 @@ mod tests {
             self.0.fetch_add(1, Ordering::AcqRel);
             self.1
         }
-    }
-
-    #[test]
-    fn an_operator_override_that_is_not_a_number_is_not_a_budget_of_zero() {
-        // A typo reaching the governor as `Some(0)` would refuse every write
-        // while looking configured - the placebo in reverse.
-        assert_eq!(parse_bytes(Some("1048576")), Some(1_048_576));
-        assert_eq!(parse_bytes(Some("  4096  ")), Some(4096));
-        for bad in ["", "   ", "banana", "-1", "1MiB", "0"] {
-            assert_eq!(parse_bytes(Some(bad)), None, "for {bad:?}");
-        }
-        assert_eq!(parse_bytes(None), None);
     }
 
     #[test]

@@ -187,10 +187,31 @@ impl Server {
         mmap_graph: bool,
         tier: QuantKind,
     ) -> std::io::Result<Self> {
+        let memory = Arc::new(memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?);
+        Self::bind_full_governed(addr, data_dir, n_shards, workers, mmap_tier, mmap_graph, tier, memory).await
+    }
+
+    /// [`bind_full_mmap`](Self::bind_full_mmap) under the governor the
+    /// configuration built (`memory.limit_bytes`, `memory.reserve_bytes`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the address cannot be bound or a shard cannot start.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_full_governed(
+        addr: impl tokio::net::ToSocketAddrs,
+        data_dir: &Path,
+        n_shards: usize,
+        workers: usize,
+        mmap_tier: bool,
+        mmap_graph: bool,
+        tier: QuantKind,
+        memory: Arc<memory::MemoryGovernor>,
+    ) -> std::io::Result<Self> {
         // Recover shards before binding so the port only opens once queries can
         // be served (see bind_serve_full_mmap for the phantom-stall rationale).
-        let shards = ShardSet::open_mode_full_mmap(
-            data_dir, n_shards, false, tier, workers, mmap_tier, mmap_graph,
+        let shards = ShardSet::open_mode_full_governed(
+            data_dir, n_shards, false, tier, workers, mmap_tier, mmap_graph, memory,
         )?;
         let listener = TcpListener::bind(addr).await?;
         let ingress = Arc::new(ingress::IngressBudget::from_env(
@@ -364,6 +385,25 @@ impl Server {
         mmap_tier: bool,
         mmap_graph: bool,
     ) -> std::io::Result<Self> {
+        let memory = Arc::new(memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?);
+        Self::bind_serve_governed(addr, data_dir, tier, workers, mmap_tier, mmap_graph, memory).await
+    }
+
+    /// [`bind_serve_full_mmap`](Self::bind_serve_full_mmap) under the
+    /// governor the configuration built.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the address cannot be bound or the shard cannot start.
+    pub async fn bind_serve_governed(
+        addr: impl tokio::net::ToSocketAddrs,
+        data_dir: &Path,
+        tier: QuantKind,
+        workers: usize,
+        mmap_tier: bool,
+        mmap_graph: bool,
+        memory: Arc<memory::MemoryGovernor>,
+    ) -> std::io::Result<Self> {
         // Open (and eagerly recover) the shard BEFORE binding, so the listen
         // port only comes up once the index is queryable. Otherwise the kernel
         // accepts connections into the backlog during the multi-second recover
@@ -382,7 +422,7 @@ impl Server {
             )?;
             let n = layout.shard_count().get();
             tracing::info!("serve mode: {n} shard(s) declared by the store");
-            ShardSet::open_mode_full_mmap(data_dir, n, true, tier, workers, mmap_tier, mmap_graph)?
+            ShardSet::open_mode_full_governed(data_dir, n, true, tier, workers, mmap_tier, mmap_graph, memory)?
         };
         let listener = TcpListener::bind(addr).await?;
         let ingress = Arc::new(ingress::IngressBudget::from_env(

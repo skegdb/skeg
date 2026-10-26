@@ -133,7 +133,7 @@ fn a_setting_this_build_does_not_apply_is_refused_before_anything_opens() {
     let d = tempfile::TempDir::new().unwrap();
     let data = d.path().join("data");
     for (text, key) in [
-        ("version: 1\nmemory:\n  limit_bytes: 1000000\n", "memory.limit_bytes is not applied by this build"),
+        ("version: 1\nmemory:\n  ingress_fraction: 30\n", "memory.ingress_fraction is not applied by this build"),
         ("version: 1\nindex_defaults:\n  code:\n    type: tq1\n", "index_defaults is not applied by this build"),
         ("version: 1\ntemplates:\n  small:\n    code:\n      type: tq1\n", "templates is not applied by this build"),
         ("version: 1\nserver:\n  shards:\n    count: 2\n", "server.shards.count is not applied by this build"),

@@ -136,6 +136,10 @@ OPTIONS:
     -V, --version          Print the version.
 
 ENV:      SKEG_SHARDS=<N> overrides the shard count (default: performance cores).
+          SKEG_MEMORY__LIMIT_BYTES=<N> (0.8: SKEG_MEMORY_LIMIT_BYTES) caps the memory
+          budget; SKEG_MEMORY__RESERVE_BYTES=<N> (0.8: SKEG_MEMORY_RESERVE_BYTES) is
+          the margin held back from it. File: memory.limit_bytes, reserve_bytes.
+          A value that does not parse, or a limit of 0, refuses the start.
 WIRES:    resp3 is the application API. native v1 supports f32, int8, binary;
           native v2 adds tq1, tq2, tq4 after NativeHello.
 DOCS:     https://github.com/skegdb/skeg
@@ -521,6 +525,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     let data_dir = std::path::Path::new(&cfg.data_dir);
+    let memory = std::sync::Arc::new(
+        skeg_server::memory::MemoryGovernor::platform(cfg.memory_limit, cfg.memory_reserve).map_err(std::io::Error::other)?,
+    );
     let server = if cfg.serve {
         tracing::info!(
             "{} serve mode (read-only) on {} over {}, tier {:?}",
@@ -529,13 +536,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.data_dir,
             cfg.tier
         );
-        Server::bind_serve_full_mmap(
+        Server::bind_serve_governed(
             &cfg.addr,
             data_dir,
             cfg.tier,
             cfg.workers,
             cfg.tier_mmap,
             cfg.graph_mmap,
+            memory,
         )
         .await?
     } else {
@@ -546,7 +554,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .shards
             .unwrap_or_else(skeg_platform::num_performance_cores);
         tracing::info!("shards: {n_shards}");
-        Server::bind_full_mmap(
+        Server::bind_full_governed(
             &cfg.addr,
             data_dir,
             n_shards,
@@ -554,6 +562,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.tier_mmap,
             cfg.graph_mmap,
             cfg.tier,
+            memory,
         )
         .await?
     };
@@ -961,6 +970,9 @@ struct Config {
     limits: Limits,
     /// The process budget every query cache draws from, in bytes.
     query_cache_bytes: u64,
+    /// `memory.limit_bytes` and `memory.reserve_bytes`: `None` is no opinion.
+    memory_limit: Option<u64>,
+    memory_reserve: Option<u64>,
 }
 
 /// What the command line said, and nothing else: every flag validated, no
@@ -1005,6 +1017,26 @@ fn query_cache_bytes(flag: Option<u64>, file: &FileLayer) -> Result<u64, String>
         return Ok(bytes);
     }
     Ok(file.uint("memory.query_cache_bytes").unwrap_or(skeg_vector::DEFAULT_QUERY_CACHE_BYTES))
+}
+
+/// `memory.limit_bytes` (`lo` 1) or `memory.reserve_bytes` (`lo` 0): the
+/// environment (its canonical name, then the 0.8 `legacy` one), else the
+/// file, else no opinion. A value that does not parse, or falls below `lo`,
+/// refuses the start: read as absent, a bad limit would leave the process
+/// with no ceiling at all.
+fn memory_bytes(key: &str, legacy: &str, lo: u64, file: &FileLayer) -> Result<Option<u64>, String> {
+    let parse = |name: &str, v: String| -> Result<Option<u64>, String> {
+        if v.is_empty() {
+            return Ok(None);
+        }
+        let n: u64 = v.parse().map_err(|_| format!("{name}={v}: not a byte count"))?;
+        if n < lo {
+            return Err(format!("{name}={v}: {key} is at least {lo}"));
+        }
+        Ok(Some(n))
+    };
+    // The file's value is checked against the schema's range when it loads.
+    Ok(env_layer(key, &[legacy], parse)?.or_else(|| file.uint(key)))
 }
 
 /// The limits as resolved, and the keys whose value was derived.
@@ -1380,7 +1412,14 @@ impl Config {
             },
             limits: Limits::resolve(&cli.limits, &file)?,
             query_cache_bytes: query_cache_bytes(cli.query_cache_bytes, &file)?,
+            memory_limit: memory_bytes("memory.limit_bytes", "SKEG_MEMORY_LIMIT_BYTES", 1, &file)?,
+            memory_reserve: memory_bytes("memory.reserve_bytes", "SKEG_MEMORY_RESERVE_BYTES", 0, &file)?,
         };
+        if let (Some(limit), Some(reserve)) = (cfg.memory_limit, cfg.memory_reserve)
+            && reserve >= limit
+        {
+            return Err(format!("memory.reserve_bytes {reserve} is not below memory.limit_bytes {limit}"));
+        }
 
         // The engine reads this diagnostic build knob when maintenance makes
         // a graph. Validate it at startup too: an enormous value sizes one
@@ -1476,6 +1515,8 @@ const FILE_APPLIED: &[&str] = &[
     "search.speed",
     "observability.metrics_port",
     "memory.query_cache_bytes",
+    "memory.limit_bytes",
+    "memory.reserve_bytes",
 ];
 
 impl FileLayer {
@@ -1707,6 +1748,8 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         ("search.speed", "--speed", yes(cli.speed), &["SKEG_SPEED"], true, json!(cfg.speed)),
         ("observability.metrics_port", "--metrics-port", cli.metrics_port.map(|p| p.to_string()), &["SKEG_METRICS_PORT"], false, cfg.metrics_port.map_or(Value::Null, Value::from)),
         ("memory.query_cache_bytes", "--query-cache-bytes", cli.query_cache_bytes.map(|b| b.to_string()), &["SKEG_QUERY_CACHE_BYTES", "SKEG_RERANK_CACHE_MB"], false, json!(cfg.query_cache_bytes)),
+        ("memory.limit_bytes", "", None, &["SKEG_MEMORY_LIMIT_BYTES"], false, json!(cfg.memory_limit)),
+        ("memory.reserve_bytes", "", None, &["SKEG_MEMORY_RESERVE_BYTES"], false, json!(cfg.memory_reserve)),
     ];
     let l = &cfg.limits;
     let mut rows = rows;

@@ -5693,10 +5693,32 @@ impl ShardSet {
         mmap_graph: bool,
     ) -> std::io::Result<Self> {
         let memory =
-            Arc::new(crate::memory::MemoryGovernor::from_env().map_err(std::io::Error::other)?);
-        // Both telemetry surfaces read the governor from here on. A test that
-        // supplies its own governor registers it itself, through the seam
-        // below.
+            Arc::new(crate::memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?);
+        Self::open_mode_full_governed(
+            base_dir, n_shards, read_only, tier, workers, mmap_tier, mmap_graph, memory,
+        )
+    }
+
+    /// [`ShardSet::open_mode_full_mmap`] under the governor the server's
+    /// configuration built, registered as the one both telemetry surfaces
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// As [`ShardSet::open_full_with_memory`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_mode_full_governed(
+        base_dir: &Path,
+        n_shards: usize,
+        read_only: bool,
+        tier: QuantKind,
+        workers: usize,
+        mmap_tier: bool,
+        mmap_graph: bool,
+        memory: Arc<crate::memory::MemoryGovernor>,
+    ) -> std::io::Result<Self> {
+        // A test that supplies its own governor through the seam below
+        // registers it itself.
         memory.register_metrics();
         Self::open_full_with_memory(
             base_dir, n_shards, read_only, tier, workers, mmap_tier, mmap_graph, memory,
