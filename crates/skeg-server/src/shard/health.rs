@@ -8,7 +8,6 @@
 //! every shard, and `control_handle`, which the vector and vindex planes use
 //! to read what is resident.
 
-use tokio::sync::oneshot;
 
 use super::{
     ControlHandle, CopiesVerdict, FanOut, IdentityAnswer, ShardError, ShardMsg, ShardReq,
@@ -107,7 +106,7 @@ impl ShardSet {
         }
         for sender in &senders {
             let req = self.admit(make_req())?;
-            let (tx, rx) = oneshot::channel();
+            let (tx, rx) = self.reply_channel(&req)?;
             sender
                 .send(ShardMsg::new(req, tx))
                 .await

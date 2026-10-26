@@ -8,7 +8,6 @@
 
 use bytes::Bytes;
 use skeg_core::Durability;
-use tokio::sync::oneshot;
 
 use super::{ShardError, ShardMsg, ShardReq, ShardResp, ShardSet, shard_for};
 
@@ -259,7 +258,7 @@ impl ShardSet {
                 continue;
             }
             let req = self.admit(ShardReq::MgetBatch(bucket, tenant))?;
-            let (tx, rx) = oneshot::channel();
+            let (tx, rx) = self.reply_channel(&req)?;
             self.sender(shard)?
                 .send(ShardMsg::new(req, tx))
                 .await
@@ -318,7 +317,7 @@ impl ShardSet {
                 continue;
             }
             let req = self.admit(ShardReq::ValueSizes(bucket, tenant))?;
-            let (tx, rx) = oneshot::channel();
+            let (tx, rx) = self.reply_channel(&req)?;
             self.sender(shard)?
                 .send(ShardMsg::new(req, tx))
                 .await
@@ -379,7 +378,7 @@ impl ShardSet {
                 continue;
             }
             let req = self.admit(ShardReq::MgetBounded(bucket, tenant))?;
-            let (tx, rx) = oneshot::channel();
+            let (tx, rx) = self.reply_channel(&req)?;
             self.sender(shard)?
                 .send(ShardMsg::new(req, tx))
                 .await

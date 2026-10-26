@@ -108,6 +108,10 @@ pub(in crate::shard) mod serving {
 
     static ENTERED: (Mutex<Vec<PathBuf>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
+    /// The credit a held request's task takes on this build: what a test
+    /// expects held while such a task runs.
+    pub(in crate::shard) static TASK_CREDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     pub(in crate::shard) fn entered(dir: &Path) {
         ENTERED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(dir.to_path_buf());
         ENTERED.1.notify_all();
@@ -663,6 +667,8 @@ pub(super) fn run_shard(
                     // Built, measured and dropped unpolled: nothing of it runs.
                     std::mem::size_of_val(&make_task(probe, permit))
                 };
+                #[cfg(test)]
+                serving::TASK_CREDIT.store(admitted_bytes(task_bytes), std::sync::atomic::Ordering::Relaxed);
                 let mut requests = tokio::task::JoinSet::new();
                 let mut failures = Vec::new();
                 #[cfg(test)]

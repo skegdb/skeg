@@ -1376,10 +1376,13 @@ fn a_request_s_task_is_covered_from_before_it_is_spawned() {
     super::worker::serving::wait(&[d.path().join("shard-0")], std::time::Duration::from_secs(30));
     let ask = || ShardReq::VindexExists { name: "r".into() };
     rt.block_on(s.call_for_test(0, ask())).unwrap();
+    // Built before the watch: a request's own fields are its caller's to
+    // charge, not the task's.
+    let asked = ask();
     let seen = crate::convert::unrecorded(|| {
         rt.block_on(async {
             let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
-            s.call_for_test(0, ask()).await.unwrap();
+            s.call_for_test(0, asked).await.unwrap();
             watch.finish()
         })
     });
@@ -1444,4 +1447,119 @@ fn a_task_s_bookkeeping_is_within_its_bound() {
         watched!(8192);
         watched!(65536);
     });
+}
+
+const REPLY_WATCH_CHILD: &str = "SKEG_TEST_REPLY_WATCH";
+
+/// A request's reply channel is freed by whichever end goes last. A caller
+/// that takes its answer only after the shard has reaped the request's task,
+/// and given back its credit, still holds a channel: covered on the caller's
+/// side until it goes. Watched alone, the caller held back until the reap.
+#[test]
+fn a_reply_taken_after_the_reap_is_still_covered() {
+    reply_after_the_reap("a_reply_taken_after_the_reap_is_still_covered", true);
+}
+
+/// The same caller giving up after the reap without taking its answer: the
+/// answer still in the channel, the channel goes with the caller's end, and
+/// the caller's promise only after it.
+#[test]
+fn a_reply_left_after_the_reap_is_still_covered() {
+    reply_after_the_reap("a_reply_left_after_the_reap_is_still_covered", false);
+}
+
+fn reply_after_the_reap(test: &str, take: bool) {
+    if std::env::var_os(REPLY_WATCH_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("shard::conversion_tests::{test}"), "--exact", "--nocapture", "--test-threads=1"])
+            .env(REPLY_WATCH_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let deficit: i64 = stdout
+            .lines()
+            .find_map(|l| l.split_once("REPLY-WATCH deficit=").map(|(_, d)| d.trim().parse().unwrap()))
+            .unwrap_or_else(|| panic!("no watch\n{stdout}"));
+        assert_eq!(deficit, 0, "the reply channel outlived the credit that covered it");
+        return;
+    }
+    use std::future::Future;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
+    let governor = budget.governor();
+    let d = converting_store();
+    let s = ShardSet::open_for_conversion(d.path(), 1, false, budget.governor()).unwrap();
+    super::worker::serving::wait(&[d.path().join("shard-0")], std::time::Duration::from_secs(30));
+    let ask = || ShardReq::VindexExists { name: "r".into() };
+    rt.block_on(s.call_for_test(0, ask())).unwrap();
+    let settled = || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while governor.reserved_bytes() != 0 {
+            assert!(std::time::Instant::now() < deadline, "a request was never reaped");
+            std::thread::yield_now();
+        }
+    };
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    // An attempt the shard answers within the caller's first poll holds
+    // nothing back and shows nothing: another is made, a bounded number.
+    let mut seen = None;
+    for _ in 0..10 {
+        // The warm-up's, or the last attempt's, task reaped and its credit
+        // back before the watch.
+        settled();
+        // The test's own box around the call, made before the watch: not the
+        // caller's to charge.
+        let mut call = Box::pin(s.call_for_test(0, ask()));
+        let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+        if call.as_mut().poll(&mut cx).is_ready() {
+            let _ = watch.finish();
+            continue;
+        }
+        // Held back until the shard has answered and reaped the task: every
+        // credit but the caller's own is back.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while governor.reserved_bytes() > super::reply_bytes() {
+            assert!(std::time::Instant::now() < deadline, "the shard never reaped the request");
+            std::thread::yield_now();
+        }
+        if take {
+            let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut cx) else { panic!("not answered after the reap") };
+            answer.unwrap();
+        }
+        drop(call);
+        seen = Some(watch.finish());
+        break;
+    }
+    let seen = seen.expect("every attempt was answered within its first poll");
+    rt.block_on(s.shutdown()).unwrap();
+    println!("REPLY-WATCH deficit={}", seen.deficit);
+}
+
+const REPLY_CHANNEL_CHILD: &str = "SKEG_TEST_REPLY_CHANNEL";
+
+/// `reply_bytes` holds for the runtime this build links: a reply channel made
+/// and dropped on exactly that credit leaves no heap past it.
+#[test]
+fn a_reply_channel_is_within_its_bound() {
+    if std::env::var_os(REPLY_CHANNEL_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["shard::conversion_tests::a_reply_channel_is_within_its_bound", "--exact", "--nocapture", "--test-threads=1"])
+            .env(REPLY_CHANNEL_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("REPLY-CHANNEL deficit=0"), "the reply channel is past reply_bytes: {stdout}");
+        return;
+    }
+    let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+    let credit = governor.try_reserve(super::reply_bytes()).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<ShardResp>();
+    drop(tx);
+    drop(rx);
+    drop(credit);
+    println!("REPLY-CHANNEL deficit={}", watch.finish().deficit);
 }

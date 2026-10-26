@@ -657,7 +657,11 @@ async fn a_reads_credit_outlives_a_caller_that_gave_up() {
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     assert!(fired_gate_at(ReadAnswered, &key));
-    assert_eq!(budget.reserved(), before + asked, "the read's credit left with its caller while the shard held the answer");
+    // The task the shard holds the answer in is not reaped yet: its own
+    // credit is held beside the read's.
+    let task = crate::shard::request_task_credit();
+    assert!(task > 0, "no task credit measured");
+    assert_eq!(budget.reserved(), before + asked + task, "the read's credit left with its caller while the shard held the answer");
     drop(gate);
     settles(&budget, before).await;
     s.shutdown().await.unwrap();

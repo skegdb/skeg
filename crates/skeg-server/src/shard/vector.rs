@@ -8,7 +8,6 @@
 //! per-shard workers beneath it.
 
 use bytes::Bytes;
-use tokio::sync::oneshot;
 
 use crate::payload::Filter;
 
@@ -752,7 +751,7 @@ impl ShardSet {
             };
             trace.sending(shard);
             let req = self.admit(req)?;
-            let (tx, rx) = oneshot::channel();
+            let (tx, rx) = self.reply_channel(&req)?;
             match tokio::time::timeout_at(deadline, sender.send(ShardMsg::new(req, tx))).await
             {
                 Ok(Ok(())) => trace.accepted(shard),
@@ -853,7 +852,7 @@ impl ShardSet {
                 let req = self.admit(ShardReq::VindexIdentity {
                     name: name.to_owned(),
                 })?;
-                let (tx, rx) = oneshot::channel();
+                let (tx, rx) = self.reply_channel(&req)?;
                 match tokio::time::timeout_at(deadline, sender.send(ShardMsg::new(req, tx)))
                     .await
                 {

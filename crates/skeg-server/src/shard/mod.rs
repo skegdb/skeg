@@ -82,6 +82,42 @@ pub(crate) use conversion::ShardContents;
 #[cfg(test)]
 pub(crate) use conversion::hold;
 pub(crate) use conversion::{Cursor, Next, Record, blob_key_bytes, payload_blob_of, kv_write_bytes, request_bytes, row_write_bytes, tombstone_write_bytes, window_bytes};
+
+/// The caller's end of a reply channel and the promise that covers the
+/// channel while it holds it. The receiver is declared first: it goes first,
+/// and the promise after it, whether the answer is taken or the caller gives
+/// up.
+struct Reply {
+    rx: oneshot::Receiver<ShardResp>,
+    _credit: Option<crate::memory::MemoryReservation>,
+}
+
+impl std::future::Future for Reply {
+    type Output = Result<ShardResp, oneshot::error::RecvError>;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.rx).poll(cx)
+    }
+}
+
+/// What a request's reply channel allocates: one block holding the answer's
+/// slot and the channel's state, freed by whichever end goes last. Measured on
+/// this build's tokio (a 336-byte [`ShardResp`] in a 400-byte block); checked
+/// by `conversion_tests::a_reply_channel_is_within_its_bound`.
+pub(crate) fn reply_bytes() -> u64 {
+    (std::mem::size_of::<ShardResp>() + REPLY_CHANNEL_STATE) as u64
+}
+
+/// The channel's own state beside the answer's slot: its flags, the two
+/// ends' wakers and the shared count.
+const REPLY_CHANNEL_STATE: usize = 64;
+
+/// The credit a held request's task takes, as the workers measured it at
+/// startup: zero before any worker has started.
+#[cfg(test)]
+pub(crate) fn request_task_credit() -> u64 {
+    worker::serving::TASK_CREDIT.load(std::sync::atomic::Ordering::Relaxed)
+}
 use std::collections::BTreeMap;
 
 use blobs::{
@@ -6246,9 +6282,30 @@ impl ShardSet {
         }
     }
 
+    /// The channel a request's answer comes back on. For a request that
+    /// carries credit, the caller's end comes with its own promise for the
+    /// channel's block: freed by whichever end goes last, the block is
+    /// covered by the worker's credit while the worker holds its end and by
+    /// this while the caller holds its own.
+    // ponytail: the block is promised twice while both ends live; one promise
+    // would need its last owner known in advance.
+    fn reply_channel(&self, req: &ShardReq) -> Result<(oneshot::Sender<ShardResp>, Reply), ShardError> {
+        let credit = match req {
+            ShardReq::Held { .. } => Some(
+                self.inner
+                    .memory
+                    .try_reserve(reply_bytes())
+                    .map_err(|e| ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(e)))?,
+            ),
+            _ => None,
+        };
+        let (tx, rx) = oneshot::channel();
+        Ok((tx, Reply { rx, _credit: credit }))
+    }
+
     async fn call(&self, shard: usize, req: ShardReq) -> Result<ShardResp, ShardError> {
         let req = self.admit(req)?;
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = self.reply_channel(&req)?;
         // A bounded `send` awaits if the shard inbox is full: backpressure.
         self.sender(shard)?
             .send(ShardMsg::new(req, tx))
