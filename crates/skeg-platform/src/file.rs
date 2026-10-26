@@ -292,12 +292,12 @@ impl PlatformFile {
     ) -> io::Result<Vec<u8>> {
         self.read_count.fetch_add(1, Ordering::Relaxed);
         let file = self.inner.clone();
-        tokio::task::spawn_blocking(move || {
-            let read = pread_sync(&file, offset, size);
-            drop(hold);
-            read
-        })
-        .await?
+        // Handed back beside the buffer, not dropped in the job: a read
+        // nobody awaits any more is dropped there as one value, the buffer
+        // first and only then what accounted for it.
+        let (read, hold) = tokio::task::spawn_blocking(move || (pread_sync(&file, offset, size), hold)).await?;
+        drop(hold);
+        read
     }
 
     /// Write all of `data` at `offset` using `pwrite` (seekless).
@@ -1259,6 +1259,73 @@ mod tests {
                 "diagnostic changed: revisit the worker-lifetime assessment"
             );
         });
+    }
+
+    /// A read awaited to its end hands its buffer back and has let go of its
+    /// hold by the time it returns.
+    #[tokio::test]
+    async fn a_delivered_read_returns_its_buffer_and_drops_its_hold() {
+        let dir = TempDir::new().unwrap();
+        let file = PlatformFile::create(&dir.path().join("delivered")).unwrap();
+        file.write_at(0, b"held bytes".to_vec()).await.unwrap();
+        let hold = Arc::new(());
+        let read = file.pread_holding(0, 10, Some(Box::new(Arc::clone(&hold)))).await.unwrap();
+        assert_eq!(read, b"held bytes");
+        assert_eq!(Arc::strong_count(&hold), 1, "the hold outlived a delivered read");
+    }
+
+    /// A read whose caller went away keeps its hold for as long as the job
+    /// runs, not the await: dropped only once the queued job has ended.
+    #[test]
+    fn a_read_nobody_awaits_keeps_its_hold_until_the_job_ends() {
+        use std::future::Future;
+        use std::sync::mpsc;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = TempDir::new().unwrap();
+            let file = PlatformFile::create(&dir.path().join("abandoned")).unwrap();
+            file.write_at(0, vec![7u8; 4096]).await.unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            // The pool's one thread, held so the read stays queued.
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let hold = Arc::new(());
+            let mut read = Box::pin(file.pread_holding(0, 4096, Some(Box::new(Arc::clone(&hold)))));
+            assert!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            drop(read);
+            assert_eq!(Arc::strong_count(&hold), 2, "the hold went with the await, not with the job");
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while Arc::strong_count(&hold) != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the abandoned read never let go of its hold");
+        });
+    }
+
+    /// A read that fails drops its hold and returns the error.
+    #[tokio::test]
+    async fn a_failed_read_returns_its_error_and_drops_its_hold() {
+        let dir = TempDir::new().unwrap();
+        // A directory opens for reading and refuses `pread`.
+        let file = PlatformFile::open_read_only(dir.path()).unwrap();
+        let hold = Arc::new(());
+        let read = file.pread_holding(0, 16, Some(Box::new(Arc::clone(&hold)))).await;
+        assert!(read.is_err(), "a read of a directory succeeded: {read:?}");
+        assert_eq!(Arc::strong_count(&hold), 1, "the hold outlived a failed read");
     }
 
     #[test]

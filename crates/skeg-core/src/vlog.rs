@@ -2054,7 +2054,7 @@ impl VLog {
     /// GET a key, charging any read-path cache insert to `tenant`. Tenant `0` is
     /// the unscoped default; reach this via [`VLog::tenant`] for a scoped view.
     async fn get_scoped(&self, key: &[u8], tenant: u128) -> Result<Option<Bytes>> {
-        self.get_scoped_full(key, tenant, true).await
+        self.get_scoped_full(key, tenant, true, None).await
     }
 
     /// The PADDED ON-DISK RECORD SIZE the index already holds for `key`,
@@ -2199,6 +2199,26 @@ impl VLog {
         Ok(BoundedGet::Found(value))
     }
 
+    /// The size `key`'s record is stored at: what a read of it is handed back,
+    /// before its key and value are copied out. `None` when the key is absent.
+    #[must_use]
+    pub fn record_bytes(&self, key: &[u8]) -> Option<u64> {
+        self.inner.index.borrow().get(key).map(|e| u64::from(e.size))
+    }
+
+    /// [`get_uncached`](Self::get_uncached) carrying `hold` until the read
+    /// itself is over, as [`TenantView::get_bounded_holding`]
+    /// does: dropping this future does not drop the queued read, which
+    /// allocates its buffer regardless. A cache hit or an absent key reads
+    /// nothing and drops it at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IO failure, CRC mismatch, or corrupt record.
+    pub async fn get_uncached_holding(&self, key: &[u8], hold: Box<dyn Send>) -> Result<Option<Bytes>> {
+        self.get_scoped_full(key, 0, false, Some(hold)).await
+    }
+
     /// GET a key without letting the read populate the hot-key cache.
     ///
     /// For bulk scans that read every value once. The cache exists to keep hot
@@ -2214,7 +2234,7 @@ impl VLog {
     ///
     /// Returns an error on IO failure, CRC mismatch, or corrupt record.
     pub async fn get_uncached(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        self.get_scoped_full(key, 0, false).await
+        self.get_scoped_full(key, 0, false, None).await
     }
 
     async fn get_scoped_full(
@@ -2222,6 +2242,7 @@ impl VLog {
         key: &[u8],
         tenant: u128,
         populate_cache: bool,
+        hold: Option<Box<dyn Send>>,
     ) -> Result<Option<Bytes>> {
         if let Some(value) = self.inner.cache.borrow_mut().get(key) {
             return Ok(Some(value));
@@ -2238,7 +2259,7 @@ impl VLog {
             msg: "index references missing segment",
         })?;
         let buf = file
-            .pread(u64::from(entry.offset), entry.size as usize)
+            .pread_holding(u64::from(entry.offset), entry.size as usize, hold)
             .await?;
         let rec = decode_record(&buf)?;
         let value = Bytes::from(rec.value);

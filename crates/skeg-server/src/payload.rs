@@ -373,15 +373,33 @@ impl PayloadIndex {
     /// rows deleted after it was stamped: they are no longer live, so nothing
     /// that walks the live rows ever meets them, and the file still lists
     /// them.
-    pub fn withdraw_disk_ids_not_in(&mut self, live: &std::collections::HashSet<u64>) -> usize {
+    ///
+    /// `count` is [`Self::disk_ids_not_in`]'s answer for the same `live`: the
+    /// list of them is sized to it once.
+    pub fn withdraw_disk_ids_not_in(&mut self, live: impl Fn(u64) -> bool, count: usize) -> usize {
         let Some(disk) = &self.disk else {
             return 0;
         };
-        let gone: Vec<u64> = disk.all_ids().filter(|id| !live.contains(id) && !self.shadowed.contains(id)).collect();
+        let mut gone = Vec::with_capacity(count);
+        gone.extend(disk.all_ids().filter(|&id| !live(id) && !self.shadowed.contains(&id)));
         for &id in &gone {
             self.remove(id);
         }
         gone.len()
+    }
+
+    /// How many ids [`Self::withdraw_disk_ids_not_in`] would withdraw for
+    /// `live`, counted without allocating.
+    #[must_use]
+    pub fn disk_ids_not_in(&self, live: impl Fn(u64) -> bool) -> usize {
+        self.disk.as_ref().map_or(0, |d| d.all_ids().filter(|&id| !live(id) && !self.shadowed.contains(&id)).count())
+    }
+
+    /// What `n` more shadowed ids add to the delta heap, at most: the same
+    /// per-entry figure [`Self::memory_bytes`] charges them.
+    #[must_use]
+    pub fn estimate_shadow_bytes(n: u64) -> u64 {
+        n.saturating_mul(HASH_ENTRY + 8)
     }
 
     pub fn remove(&mut self, id: u64) {
@@ -474,7 +492,10 @@ impl PayloadIndex {
     ///
     /// The lists come from the same merge the reads use, so a file written from
     /// an index that already had a disk part folds that part in rather than
-    /// layering another one: reopening never has to walk a chain.
+    /// layering another one: reopening never has to walk a chain. They are
+    /// merged one at a time into one buffer, sized once for the longest, and
+    /// streamed to the file: what this allocates is what
+    /// [`Self::persist_bytes_bound`] says, before any of it exists.
     ///
     /// # Errors
     ///
@@ -485,38 +506,83 @@ impl PayloadIndex {
         stamp: (u64, u64),
         generation: u128,
     ) -> std::io::Result<()> {
-        let mut keys: BTreeMap<&str, BTreeMap<Value, ()>> = BTreeMap::new();
+        let mut all = Vec::with_capacity(self.all_ids_bound());
         if let Some(d) = &self.disk {
-            for (f, vs) in d.directory() {
-                let e = keys.entry(f.as_str()).or_default();
-                for v in vs.keys() {
-                    e.insert(v.clone(), ());
-                }
-            }
+            all.extend(d.all_ids().filter(|id| !self.shadowed.contains(id)));
         }
-        for (f, vs) in &self.by_field {
-            let e = keys.entry(f.as_str()).or_default();
-            for v in vs.keys() {
-                e.insert(v.clone(), ());
-            }
-        }
-        let mut lists: Vec<(&str, Value, Vec<u64>)> = Vec::new();
-        for (f, vs) in &keys {
-            for v in vs.keys() {
-                let ids = self.postings(f, v);
-                if !ids.is_empty() {
-                    lists.push((f, v.clone(), ids));
-                }
-            }
-        }
-        let all = self.all_ids();
-        crate::payload_disk::write(
+        all.extend(self.by_id.keys().copied());
+        all.sort_unstable();
+        all.dedup();
+        crate::payload_disk::write_streamed(
             dir,
             stamp,
             generation,
             &all,
-            lists.iter().map(|(f, v, ids)| (*f, v, ids.as_slice())),
+            || self.persist_keys(),
+            |_, f, v, ids| self.postings_into(f, v, ids),
+            Vec::with_capacity(self.longest_list_bound()),
         )
+    }
+
+    /// An upper bound on what [`Self::persist`] allocates, from counts this
+    /// index already holds: the all-ids list, the one buffer every list is
+    /// merged into (sized for the longest, a disk list's count plus the
+    /// memory set's), the directory being written (charged as
+    /// the parsed directory of both halves, `node_floored` being
+    /// subadditive), and the write buffer.
+    #[must_use]
+    pub fn persist_bytes_bound(&self) -> u64 {
+        let ids = (self.all_ids_bound() + self.longest_list_bound()) as u64 * 8;
+        let directory = self.disk.as_ref().map_or(0, crate::payload_disk::DiskPostings::directory_heap_bytes)
+            + crate::payload_disk::directory_heap_bound(
+                self.by_field.iter().map(|(f, vs)| (f.len(), vs.keys())),
+            );
+        ids.saturating_add(directory).saturating_add(crate::payload_disk::WRITE_BUFFER as u64 + PERSIST_FIXED)
+    }
+
+    fn all_ids_bound(&self) -> usize {
+        self.disk.as_ref().map_or(0, crate::payload_disk::DiskPostings::len) + self.by_id.len()
+    }
+
+    fn longest_list_bound(&self) -> usize {
+        self.persist_keys()
+            .map(|(f, v)| {
+                let disk = self.disk.as_ref().map_or(0, |d| d.postings_len(f, v));
+                let mem = self.by_field.get(f).and_then(|vs| vs.get(v)).map_or(0, BTreeSet::len);
+                disk + mem
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Every `(field, value)` either half holds, in order, each once.
+    fn persist_keys(&self) -> impl Iterator<Item = (&str, &Value)> {
+        let disk = self.disk.as_ref().map(crate::payload_disk::DiskPostings::directory);
+        let fields = merge_sorted(
+            disk.into_iter().flat_map(|d| d.keys().map(String::as_str)),
+            self.by_field.keys().map(String::as_str),
+        );
+        fields.flat_map(move |f| {
+            let on_disk = disk.and_then(|d| d.get(f)).into_iter().flat_map(|vs| vs.keys());
+            let in_memory = self.by_field.get(f).into_iter().flat_map(|vs| vs.keys());
+            merge_sorted(on_disk, in_memory).map(move |v| (f, v))
+        })
+    }
+
+    /// [`Self::postings`] into `out`, which allocates nothing while it has
+    /// room for the disk list and the memory set together.
+    fn postings_into(&self, field: &str, value: &Value, out: &mut Vec<u64>) {
+        if let Some(d) = &self.disk {
+            d.postings_into(field, value, out);
+            if !self.shadowed.is_empty() {
+                out.retain(|id| !self.shadowed.contains(id));
+            }
+        }
+        if let Some(m) = self.by_field.get(field).and_then(|vs| vs.get(value)) {
+            out.extend(m.iter().copied());
+        }
+        out.sort_unstable();
+        out.dedup();
     }
 
     /// Merge a disk id list with the in-memory one for the same key.
@@ -607,6 +673,30 @@ impl PayloadIndex {
             None => mem.collect(),
         }
     }
+}
+
+/// What [`PayloadIndex::persist`] holds beside its lists and directory: the
+/// file's paths, and the stream's handle.
+const PERSIST_FIXED: u64 = 4 << 10;
+
+/// Two sorted iterators as one, each item once.
+fn merge_sorted<'a, T: Ord + ?Sized + 'a>(
+    a: impl Iterator<Item = &'a T>,
+    b: impl Iterator<Item = &'a T>,
+) -> impl Iterator<Item = &'a T> {
+    let (mut a, mut b) = (a.peekable(), b.peekable());
+    std::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some(x), Some(y)) => match x.cmp(y) {
+            std::cmp::Ordering::Less => a.next(),
+            std::cmp::Ordering::Greater => b.next(),
+            std::cmp::Ordering::Equal => {
+                b.next();
+                a.next()
+            }
+        },
+        (Some(_), None) => a.next(),
+        (None, _) => b.next(),
+    })
 }
 
 /// Sort + dedup an id list into the canonical sorted form the planner expects.

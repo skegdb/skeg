@@ -77,6 +77,30 @@ const FIELD_NODE_FLOOR: u64 = 552;
 /// unlike the `BTreeSet` `PayloadIndex`'s own inner map holds.
 const VALUE_NODE_FLOOR: u64 = 368;
 
+/// [`DiskPostings::directory_heap_bytes`] for a directory described by its
+/// fields, each with its name's length and its values: what one parsed or
+/// built from them costs, by the same formula.
+pub(crate) fn directory_heap_bound<'a, V: ExactSizeIterator<Item = &'a Value>>(
+    fields: impl Iterator<Item = (usize, V)>,
+) -> u64 {
+    let (mut n_fields, mut total) = (0u64, 0u64);
+    for (name_len, values) in fields {
+        n_fields += 1;
+        let n_values = values.len() as u64;
+        let value_text = values
+            .map(|value| match value {
+                Value::Int(_) => 8,
+                Value::Keyword(s) => s.len() as u64,
+            })
+            .fold(0, u64::saturating_add);
+        total = total
+            .saturating_add(name_len as u64)
+            .saturating_add(value_text)
+            .saturating_add(crate::payload::node_floored(n_values, VALUE_OVERHEAD, VALUE_NODE_FLOOR));
+    }
+    total.saturating_add(crate::payload::node_floored(n_fields, FIELD_OVERHEAD, FIELD_NODE_FLOOR))
+}
+
 /// The V2 directory stores every on-disk span and text length as a `u32`.
 /// Refuse rather than truncate: a final posting list used to evade the
 /// following entry's offset check, so its length could wrap after 4 GiB and
@@ -84,14 +108,6 @@ const VALUE_NODE_FLOOR: u64 = 368;
 fn u32_len(len: usize, what: &str) -> std::io::Result<u32> {
     u32::try_from(len)
         .map_err(|_| std::io::Error::other(format!("payload index {what} exceeds 4 GiB")))
-}
-
-fn put_varint(mut v: u64, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
 }
 
 /// Decode one varint at `p`, advancing it. `None` on a truncated or
@@ -126,7 +142,8 @@ pub type Directory = BTreeMap<String, BTreeMap<Value, Span>>;
 ///
 /// `lists` yields `(field, value, sorted ids)`. Ids must be sorted: the
 /// encoding is a delta chain and the reader hands them straight to a planner
-/// that assumes sorted input.
+/// that assumes sorted input. The lists are held for the call; a caller that
+/// must not hold them all at once streams them through [`write_streamed`].
 ///
 /// # Errors
 ///
@@ -141,110 +158,77 @@ pub fn write<'a, I>(
 where
     I: Iterator<Item = (&'a str, &'a Value, &'a [u64])>,
 {
-    let mut postings: Vec<u8> = Vec::new();
+    let lists: Vec<_> = lists.collect();
+    let longest = lists.iter().map(|(_, _, ids)| ids.len()).max().unwrap_or(0);
+    write_streamed(
+        dir,
+        stamp,
+        generation,
+        all_ids,
+        || lists.iter().map(|(f, v, _)| (*f, *v)),
+        |i, _, _, out| out.extend_from_slice(lists[i].2),
+        Vec::with_capacity(longest),
+    )
+}
+
+/// What [`write_streamed`] itself holds while it writes, beside the
+/// directory and the one list it is handed at a time: its write buffer.
+pub const WRITE_BUFFER: usize = 64 << 10;
+
+/// Serialise the lists `keys` names, each one asked of `fill` when it is
+/// written and let go before the next: `fill(i, field, value, ids)` appends
+/// the `i`-th key's sorted ids to `ids`, the caller's buffer, cleared between
+/// keys and never grown here. Each list is asked twice, once to size it
+/// and once to write it, so `keys` and `fill` must answer the same both
+/// times. A key whose list is empty is left out.
+///
+/// Nothing but the directory and [`WRITE_BUFFER`] is allocated here: the
+/// body is written in order (directory, all ids, postings) and its checksum
+/// carried along, the header written last. The file is written beside the
+/// one it replaces and renamed over it only once complete; on any failure the
+/// partial file is removed and the previous one is left as it was.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written, synced or renamed.
+pub fn write_streamed<'a, K, I, F>(
+    dir: &Path,
+    stamp: (u64, u64),
+    generation: u128,
+    all_ids: &[u64],
+    keys: K,
+    mut fill: F,
+    mut ids: Vec<u64>,
+) -> std::io::Result<()>
+where
+    K: Fn() -> I,
+    I: Iterator<Item = (&'a str, &'a Value)>,
+    F: FnMut(usize, &str, &Value, &mut Vec<u64>),
+{
+    // First pass: each list's encoded length, so the directory - written
+    // first - knows where every list will be.
     let mut directory: Directory = BTreeMap::new();
-    for (field, value, ids) in lists {
-        debug_assert!(
-            ids.windows(2).all(|w| w[0] < w[1]),
-            "id list must be sorted"
-        );
-        let off = u32::try_from(postings.len())
-            .map_err(|_| std::io::Error::other("payload index postings exceed 4 GiB"))?;
-        put_varint(ids.len() as u64, &mut postings);
-        let mut prev = 0u64;
-        for id in ids {
-            put_varint(id - prev, &mut postings);
-            prev = *id;
+    let mut off = 0usize;
+    for (i, (field, value)) in keys().enumerate() {
+        ids.clear();
+        fill(i, field, value, &mut ids);
+        if ids.is_empty() {
+            continue;
         }
-        let len = u32_len(postings.len() - off as usize, "posting list")?;
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]), "id list must be sorted");
+        let len = encoded_len(&ids);
         directory
             .entry(field.to_owned())
             .or_default()
-            .insert(value.clone(), Span { off, len });
+            .insert(value.clone(), Span { off: u32_len(off, "postings")?, len: u32_len(len, "posting list")? });
+        off = off.checked_add(len).ok_or_else(|| std::io::Error::other("payload index postings overflow"))?;
     }
-
-    // body = directory | all_ids | postings
-    //
-    // Sized exactly rather than grown: a `Vec` that doubles its way to a
-    // multi-megabyte body holds the old buffer alongside the new one at every
-    // step, and the last of those doublings is itself most of the body. The
-    // serialized directory's length is computable from what is already built,
-    // so nothing here is an estimate.
-    let directory_bytes: usize = 4 + directory
-        .iter()
-        .map(|(field, values)| {
-            4 + field.len()
-                + 4
-                + values
-                    .keys()
-                    .map(|value| {
-                        1 + match value {
-                            Value::Int(_) => 8,
-                            Value::Keyword(s) => 4 + s.len(),
-                        } + 8
-                    })
-                    .sum::<usize>()
-        })
-        .sum::<usize>();
-    let mut body = Vec::with_capacity(
-        directory_bytes
-            .saturating_add(all_ids.len().saturating_mul(8))
-            .saturating_add(postings.len()),
-    );
-    body.extend_from_slice(&u32_len(directory.len(), "directory")?.to_le_bytes());
-    for (field, values) in &directory {
-        body.extend_from_slice(&u32_len(field.len(), "field name")?.to_le_bytes());
-        body.extend_from_slice(field.as_bytes());
-        body.extend_from_slice(&u32_len(values.len(), "field values")?.to_le_bytes());
-        for (value, span) in values {
-            match value {
-                Value::Int(n) => {
-                    body.push(0);
-                    body.extend_from_slice(&n.to_le_bytes());
-                }
-                Value::Keyword(s) => {
-                    body.push(1);
-                    body.extend_from_slice(&u32_len(s.len(), "keyword")?.to_le_bytes());
-                    body.extend_from_slice(s.as_bytes());
-                }
-            }
-            body.extend_from_slice(&span.off.to_le_bytes());
-            body.extend_from_slice(&span.len.to_le_bytes());
-        }
-    }
-    let dir_len = body.len();
-    debug_assert_eq!(
-        dir_len, directory_bytes,
-        "the directory's serialized length and the capacity computed for it \
-         must agree, or one of the two is wrong"
-    );
-    for id in all_ids {
-        body.extend_from_slice(&id.to_le_bytes());
-    }
-    body.extend_from_slice(&postings);
-
-    // The header alone, written ahead of `body` rather than prepended to a
-    // copy of it. A fold persists while the payload it is folding is still
-    // fully resident AND the candidate it is about to parse still has to be
-    // admitted, so a second transient copy of the whole serialized index
-    // comes out of exactly the budget the fold then asks for: at 256 MiB it
-    // was the difference between a fold that admits its candidate and one
-    // refused for want of room it had just spent on itself.
-    let mut head = Vec::with_capacity(HEADER);
-    head.extend_from_slice(&MAGIC.to_le_bytes());
-    head.extend_from_slice(&VERSION.to_le_bytes());
-    head.extend_from_slice(&stamp.0.to_le_bytes());
-    head.extend_from_slice(&stamp.1.to_le_bytes());
-    head.extend_from_slice(&(all_ids.len() as u64).to_le_bytes());
-    head.extend_from_slice(&(dir_len as u64).to_le_bytes());
-    head.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
-    head.extend_from_slice(&generation.to_le_bytes());
-    debug_assert_eq!(head.len(), HEADER, "header must be exactly HEADER bytes");
+    u32_len(off, "postings")?;
 
     std::fs::create_dir_all(dir)?;
     let path = dir.join(FILE);
     let tmp = path.with_extension("idx.tmp");
-    {
+    let written = (|| {
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).truncate(true).write(true);
         #[cfg(unix)]
@@ -252,10 +236,73 @@ where
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp)?;
+        let mut body = Body { w: std::io::BufWriter::with_capacity(WRITE_BUFFER, opts.open(&tmp)?), crc: 0, len: 0 };
+        // The header's place; it is written once the checksum is known.
+        body.w.write_all(&[0u8; HEADER])?;
+        body.put(&u32_len(directory.len(), "directory")?.to_le_bytes())?;
+        for (field, values) in &directory {
+            body.put(&u32_len(field.len(), "field name")?.to_le_bytes())?;
+            body.put(field.as_bytes())?;
+            body.put(&u32_len(values.len(), "field values")?.to_le_bytes())?;
+            for (value, span) in values {
+                match value {
+                    Value::Int(n) => {
+                        body.put(&[0])?;
+                        body.put(&n.to_le_bytes())?;
+                    }
+                    Value::Keyword(s) => {
+                        body.put(&[1])?;
+                        body.put(&u32_len(s.len(), "keyword")?.to_le_bytes())?;
+                        body.put(s.as_bytes())?;
+                    }
+                }
+                body.put(&span.off.to_le_bytes())?;
+                body.put(&span.len.to_le_bytes())?;
+            }
+        }
+        let dir_len = body.len;
+        for id in all_ids {
+            body.put(&id.to_le_bytes())?;
+        }
+        // Second pass: the lists, in the order the first one placed them.
+        let postings_at = body.len;
+        for (i, (field, value)) in keys().enumerate() {
+            ids.clear();
+            fill(i, field, value, &mut ids);
+            if ids.is_empty() {
+                continue;
+            }
+            let mut buf = [0u8; 10];
+            let n = put_varint_into(ids.len() as u64, &mut buf);
+            body.put(&buf[..n])?;
+            let mut prev = 0u64;
+            for &id in &ids {
+                let n = put_varint_into(id - prev, &mut buf);
+                body.put(&buf[..n])?;
+                prev = id;
+            }
+        }
+        if body.len - postings_at != off {
+            return Err(std::io::Error::other("payload index lists changed between the two passes"));
+        }
+        let mut head = [0u8; HEADER];
+        head[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        head[4..8].copy_from_slice(&VERSION.to_le_bytes());
+        head[8..16].copy_from_slice(&stamp.0.to_le_bytes());
+        head[16..24].copy_from_slice(&stamp.1.to_le_bytes());
+        head[24..32].copy_from_slice(&(all_ids.len() as u64).to_le_bytes());
+        head[32..40].copy_from_slice(&(dir_len as u64).to_le_bytes());
+        head[40..44].copy_from_slice(&body.crc.to_le_bytes());
+        head[44..60].copy_from_slice(&generation.to_le_bytes());
+        let mut f = body.w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+        use std::io::Seek;
+        f.seek(std::io::SeekFrom::Start(0))?;
         f.write_all(&head)?;
-        f.write_all(&body)?;
-        f.sync_all()?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     std::fs::rename(&tmp, &path)?;
     skeg_platform::sync_dir(dir)?;
@@ -267,6 +314,44 @@ where
     // nothing downstream may assume it worked (see `release_page_cache`),
     // and a kernel that declines simply leaves the cache as it was.
     skeg_platform::release_page_cache(&path)
+}
+
+/// The body being written, and its checksum and length so far.
+struct Body {
+    w: std::io::BufWriter<std::fs::File>,
+    crc: u32,
+    len: usize,
+}
+
+impl Body {
+    fn put(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.crc = crc32c::crc32c_append(self.crc, bytes);
+        self.len += bytes.len();
+        self.w.write_all(bytes)
+    }
+}
+
+/// A sorted list's encoded length: its count, then its deltas, as varints.
+fn encoded_len(ids: &[u64]) -> usize {
+    let mut buf = [0u8; 10];
+    let mut prev = 0u64;
+    ids.iter().fold(put_varint_into(ids.len() as u64, &mut buf), |n, &id| {
+        let d = id - prev;
+        prev = id;
+        n + put_varint_into(d, &mut buf)
+    })
+}
+
+/// `v` as a varint into `buf`; its length.
+fn put_varint_into(mut v: u64, buf: &mut [u8; 10]) -> usize {
+    let mut n = 0;
+    while v >= 0x80 {
+        buf[n] = (v as u8) | 0x80;
+        v >>= 7;
+        n += 1;
+    }
+    buf[n] = v as u8;
+    n + 1
 }
 
 /// The id lists of one vindex, read back.
@@ -441,38 +526,7 @@ impl DiskPostings {
     /// no longer wrong in the direction that matters.
     #[must_use]
     pub fn directory_heap_bytes(&self) -> u64 {
-        let field_text: u64 = self
-            .directory
-            .keys()
-            .map(|f| f.len() as u64)
-            .fold(0, u64::saturating_add);
-        let fields_structural = crate::payload::node_floored(
-            self.directory.len() as u64,
-            FIELD_OVERHEAD,
-            FIELD_NODE_FLOOR,
-        );
-        let values_total: u64 = self
-            .directory
-            .values()
-            .map(|values| {
-                let value_text: u64 = values
-                    .keys()
-                    .map(|value| match value {
-                        Value::Int(_) => 8,
-                        Value::Keyword(s) => s.len() as u64,
-                    })
-                    .fold(0, u64::saturating_add);
-                let structural = crate::payload::node_floored(
-                    values.len() as u64,
-                    VALUE_OVERHEAD,
-                    VALUE_NODE_FLOOR,
-                );
-                value_text.saturating_add(structural)
-            })
-            .fold(0, u64::saturating_add);
-        field_text
-            .saturating_add(fields_structural)
-            .saturating_add(values_total)
+        directory_heap_bound(self.directory.iter().map(|(f, vs)| (f.len(), vs.keys())))
     }
 
     /// The ids of one `(field, value)` pair, sorted. Empty when absent.
@@ -541,32 +595,61 @@ impl DiskPostings {
     }
 
     fn decode(&self, span: Span) -> Vec<u64> {
+        let mut out = Vec::with_capacity(self.span_count(span));
+        self.decode_into(span, &mut out);
+        out
+    }
+
+    /// The ids a list says it holds, capped at the ids the file covers: its
+    /// count is a length field off disk.
+    fn span_count(&self, span: Span) -> usize {
+        let start = self.postings_at + span.off as usize;
+        let body = self.body();
+        let Some(buf) = body.get(start..(start + span.len as usize).min(body.len())) else {
+            return 0;
+        };
+        get_varint(buf, &mut 0).and_then(|c| usize::try_from(c).ok()).map_or(0, |c| c.min(self.n_ids))
+    }
+
+    fn decode_into(&self, span: Span, out: &mut Vec<u64>) {
         let start = self.postings_at + span.off as usize;
         let end = start + span.len as usize;
         let body = self.body();
         if end > body.len() {
-            return Vec::new();
+            return;
         }
         let buf = &body[start..end];
         let mut p = 0usize;
         let Some(count) = get_varint(buf, &mut p) else {
-            return Vec::new();
+            return;
         };
         // The count is a length field off disk. It cannot exceed the ids the
         // file claims to cover, and the decode below stops at the span anyway.
         let Ok(count) = usize::try_from(count) else {
-            return Vec::new();
+            return;
         };
-        let mut out = Vec::with_capacity(count.min(self.n_ids));
         let mut cur = 0u64;
-        for _ in 0..count {
+        for _ in 0..count.min(self.n_ids) {
             let Some(d) = get_varint(buf, &mut p) else {
-                return out;
+                return;
             };
             cur = cur.saturating_add(d);
             out.push(cur);
         }
-        out
+    }
+
+    /// How many ids `(field, value)`'s list holds, at most; zero when absent.
+    #[must_use]
+    pub fn postings_len(&self, field: &str, value: &Value) -> usize {
+        self.directory.get(field).and_then(|vs| vs.get(value)).map_or(0, |s| self.span_count(*s))
+    }
+
+    /// [`Self::postings`] appended to `out`, which allocates nothing while
+    /// `out` has room for [`Self::postings_len`] more.
+    pub fn postings_into(&self, field: &str, value: &Value, out: &mut Vec<u64>) {
+        if let Some(s) = self.directory.get(field).and_then(|vs| vs.get(value)) {
+            self.decode_into(*s, out);
+        }
     }
 }
 
@@ -677,6 +760,36 @@ mod tests {
 
     const STAMP: (u64, u64) = (7, 0);
     const GEN: u128 = 0xabc;
+
+    /// A write that fails once its file is open leaves the previous file
+    /// whole and readable, and no partial one beside it.
+    #[test]
+    fn a_failed_write_keeps_the_previous_file_and_removes_its_own() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let v = Value::Int(1);
+        write(dir.path(), STAMP, GEN, &[1, 2], std::iter::once(("f", &v, &[1u64, 2][..]))).unwrap();
+        let before = std::fs::read(dir.path().join(super::FILE)).unwrap();
+        // A list that answers differently the second time it is asked: the
+        // write finds out only after the body is under way.
+        let mut asked = 0;
+        let failed = super::write_streamed(
+            dir.path(),
+            (8, 0),
+            GEN,
+            &[1, 2, 3],
+            || std::iter::once(("f", &v)),
+            |_, _, _, ids| {
+                asked += 1;
+                ids.extend(if asked == 1 { &[1u64, 2][..] } else { &[1u64, 2, 3][..] });
+            },
+            Vec::with_capacity(3),
+        );
+        assert!(failed.is_err(), "lists that changed between the passes were written");
+        assert_eq!(std::fs::read(dir.path().join(super::FILE)).unwrap(), before, "the previous file was touched");
+        assert!(!dir.path().join("payload.idx.tmp").exists(), "the partial file was left behind");
+        let disk = DiskPostings::open(dir.path(), STAMP, GEN).expect("the previous file no longer opens");
+        assert_eq!(disk.postings("f", &v), vec![1, 2]);
+    }
 
     #[test]
     fn v2_length_fields_refuse_values_that_would_truncate() {

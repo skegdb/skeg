@@ -31,6 +31,10 @@ fn flat(memory: &Arc<crate::memory::MemoryGovernor>) -> Vindex {
     .with_persistence(super::Persistence::Durable)
 }
 
+/// Room for a one-row index's `payload.idx` write
+/// ([`PayloadIndex::persist_bytes_bound`]) and less than a chunk.
+const WRITE_ROOM: u64 = 128 << 10;
+
 /// A skipped fold must remain pending independently of a successful file write.
 /// Use the real periodic coordinator and its memo, not a copied fold sequence.
 #[tokio::test]
@@ -50,7 +54,9 @@ async fn fold_refused_at_full_budget_retries_when_room_returns() {
         "fold-retry-room".to_owned(),
         entry.clone(),
     )]));
-    let other = memory.try_reserve(MEMORY_CHUNK).unwrap();
+    // Room for the file's write, which is promised first, but not for the
+    // candidate's chunk.
+    let other = memory.try_reserve(MEMORY_CHUNK - WRITE_ROOM).unwrap();
     let mut written = HashMap::new();
     snapshot_and_payload_indexes(&vlog, &indexes, dir.path(), 0, &mut written, false).await;
     {
@@ -67,7 +73,7 @@ async fn fold_refused_at_full_budget_retries_when_room_returns() {
             "a refused candidate must not reduce the live reservation"
         );
     }
-    assert_eq!(memory.reserved_bytes(), 2 * MEMORY_CHUNK);
+    assert_eq!(memory.reserved_bytes(), 2 * MEMORY_CHUNK - WRITE_ROOM);
     assert!(
         dir.path()
             .join("vindex-fold-retry-room/payload.idx")
@@ -555,7 +561,7 @@ async fn a_pending_fold_is_not_adopted_after_a_write_overtakes_its_file() {
         "fold-stale-retry".to_owned(),
         entry.clone(),
     )]));
-    let other = memory.try_reserve(MEMORY_CHUNK).unwrap();
+    let other = memory.try_reserve(MEMORY_CHUNK - WRITE_ROOM).unwrap();
     let mut written = HashMap::new();
     snapshot_and_payload_indexes(&vlog, &indexes, dir.path(), 0, &mut written, false).await;
     assert!(

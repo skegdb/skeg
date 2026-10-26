@@ -253,6 +253,10 @@ use xxhash_rust::xxh3::xxh3_64;
 /// VSET updates both atomically and a filtered VSEARCH reads a consistent view.
 struct Vindex {
     backend: VectorBackend,
+    /// Declared, like `backend`, before the promises below that cover them:
+    /// fields drop in declaration order, and a heap must be freed before the
+    /// credit that covered it goes back.
+    payload: PayloadIndex,
     /// The same process-wide governor used by socket and delta admission.
     /// Maintenance reads it from the entry so every path through the shared
     /// scheduler is budgeted and a new call site cannot forget to pass it.
@@ -294,7 +298,6 @@ struct Vindex {
     /// `VINDEX.CREATE`, persisted in the registry, and part of every payload
     /// blob key this index writes.
     generation: IndexGeneration,
-    payload: PayloadIndex,
     /// True once the payload index reflects all stored blobs. A freshly created
     /// vindex starts loaded (VSETs fill the index directly); a recovered one
     /// starts unloaded and is rebuilt from the blobs on the first filtered
@@ -3444,7 +3447,7 @@ async fn ensure_payload_loaded(
     allow_cache: bool,
     memory: &Arc<crate::memory::MemoryGovernor>,
 ) -> Result<bool, String> {
-    let (scope_generation, payload_epoch, ids) = {
+    let (scope_generation, payload_epoch, mut rows) = {
         let g = arc.read_async().await;
         if g.payload_loaded {
             return Ok(false);
@@ -3454,15 +3457,9 @@ async fn ensure_payload_loaded(
                 "payload index rebuild for '{name}' is unavailable after epoch saturation"
             ));
         };
-        (
-            g.generation,
-            payload_epoch,
-            g.backend
-                .live_ids_with_versions()
-                .into_iter()
-                .map(|(id, v)| (id, v.get()))
-                .collect::<Vec<_>>(),
-        )
+        let rows = live_ids_admitted(&g.backend, memory)
+            .map_err(|e| format!("payload index rebuild for '{name}' ran out of memory: {e}"))?;
+        (g.generation, payload_epoch, rows)
     };
     let scope = BlobScope {
         tenant,
@@ -3523,7 +3520,7 @@ async fn ensure_payload_loaded(
                     ));
                 }
                 let mut refreshed = 0usize;
-                for &(id, version) in &ids {
+                for &(id, version) in &rows.ids {
                     // The keys the row could be under: its own, and - for an index
                     // that predates generations - the pre-generation one. A tail that
                     // touched EITHER is a tail that changed this row.
@@ -3534,48 +3531,38 @@ async fn ensure_payload_loaded(
                         continue;
                     }
                     refreshed += 1;
+                    // The read promised before it is issued, as the slow
+                    // rebuild's are, and held until its blob is parsed.
                     let mut found = None;
                     for key in &keys {
-                        match vlog.get_uncached(key).await {
-                            Ok(Some(blob)) => {
-                                found = Some(blob);
-                                break;
-                            }
-                            Ok(None) => {}
-                            Err(e) => return Err(format!("payload index rebuild failed: {e}")),
+                        if let (Some(blob), credit) = read_admitted(vlog, key, memory, name).await? {
+                            found = Some((blob, credit));
+                            break;
                         }
                     }
                     match found {
-                        Some(blob) => {
-                            let fields = parse_fields(&blob);
+                        Some((blob, _read)) => {
                             // One upsert's upper bound at a time, the same admission
                             // shape as the slow rebuild below - a tail refresh this
                             // large is refused before it grows the cache, not after.
-                            let want = payload
-                                .payload_heap_bytes()
-                                .saturating_add(PayloadIndex::estimate_upsert_bytes(&fields));
-                            let need = Vindex::chunked_memory(want);
-                            let claimed = match &mut credit {
-                                Some(r) if r.bytes() == need => Ok(()),
-                                Some(r) => r.resize(need),
-                                None => match memory.try_reserve(need) {
-                                    Ok(r) => {
-                                        credit = Some(r);
-                                        Ok(())
-                                    }
-                                    Err(e) => Err(e),
-                                },
-                            };
-                            if let Err(e) = claimed {
+                            if let Err(e) = parsed_upsert(&mut payload, &mut credit, memory, id, &blob) {
                                 return Err(format!(
                                     "payload index cache refresh for '{name}' ran out of memory: {e}"
                                 ));
                             }
-                            payload.upsert(id, fields);
+                            // The blob, then the credit that covered it.
+                            drop(blob);
+                            drop(_read);
                         }
                         // Written and then deleted after the stamp: the file may still
                         // list it, so say so explicitly rather than leaving it there.
-                        None => payload.remove(id),
+                        None => {
+                            let want = payload.payload_heap_bytes().saturating_add(PayloadIndex::estimate_shadow_bytes(1));
+                            claim_payload(&mut credit, memory, want).map_err(|e| {
+                                format!("payload index cache refresh for '{name}' ran out of memory: {e}")
+                            })?;
+                            payload.remove(id);
+                        }
                     }
                 }
                 // A row deleted after the stamp is no longer live: the loop above,
@@ -3583,13 +3570,24 @@ async fn ensure_payload_loaded(
                 // lists it. Every id the file lists that the index no longer holds
                 // is withdrawn, whatever the log still says about it.
                 let t_withdraw = std::time::Instant::now();
-                let live: std::collections::HashSet<u64> = ids.iter().map(|&(id, _)| id).collect();
-                let withdrawn = payload.withdraw_disk_ids_not_in(&live);
-                // What the check costs at open: every cached id visited once,
-                // and a set of the live ids held while it runs.
+                // The live rows sorted in place and searched: no second
+                // collection of them beside the admitted one.
+                rows.ids.sort_unstable();
+                let ids = &rows.ids;
+                let live = |id| ids.binary_search_by_key(&id, |&(i, _)| i).is_ok();
+                // Counted first, so the list of them and the shadow entries
+                // they become are promised before either exists.
+                let gone = payload.disk_ids_not_in(live);
+                let want = payload
+                    .payload_heap_bytes()
+                    .saturating_add(gone as u64 * 8)
+                    .saturating_add(PayloadIndex::estimate_shadow_bytes(gone as u64));
+                claim_payload(&mut credit, memory, want)
+                    .map_err(|e| format!("payload index cache for '{name}' ran out of memory: {e}"))?;
+                let withdrawn = payload.withdraw_disk_ids_not_in(live, gone);
+                // What the check costs at open: every cached id visited once.
                 let withdraw_us = t_withdraw.elapsed().as_micros();
-                let live_set_bytes = live.capacity() * (std::mem::size_of::<u64>() + 1);
-                drop(live);
+                drop(rows);
                 // Settle before publication, the same way the slow rebuild does: a
                 // tail refresh only ever shrinks or holds the directory-sized floor,
                 // so this is expected to succeed.
@@ -3632,8 +3630,7 @@ async fn ensure_payload_loaded(
                     );
                     tracing::info!(
                         "payload index for '{name}' read from disk: {covered} ids, {refreshed} re-read from the log, \
-                         {withdrawn} deleted since ({covered} cached ids checked against the live rows in {withdraw_us} us, \
-                         live set ~{live_set_bytes} bytes)"
+                         {withdrawn} deleted since ({covered} cached ids checked against the live rows in {withdraw_us} us)"
                     );
                 }
                 return Ok(false);
@@ -3674,18 +3671,32 @@ async fn ensure_payload_loaded(
     // fields in the payload index, so caching the blobs would store a second
     // copy of data we already hold, and past the cache's byte budget it would
     // evict whatever was genuinely hot to do it.
+    //
+    // Each read is promised before it is issued (see `read_admitted`), and
+    // the reader's share travels with the blob it read until the blob has
+    // been parsed and let go.
+    //
+    // The list moves into the stream; `rows`, declared first, keeps its
+    // credit until the stream is gone, whether the rebuild ends, fails or is
+    // dropped half-way.
+    let ids = std::mem::take(&mut rows.ids);
     let mut stream = futures_util::stream::iter(ids.into_iter().map(|(id, version)| {
         let key = scope.key(id, version);
         let legacy = scope.legacy_key(id);
         async move {
-            match vlog.get_uncached(&key).await {
-                Ok(Some(blob)) => Ok((id, Some(blob))),
-                Ok(None) => match legacy {
-                    Some(k) => vlog.get_uncached(&k).await.map(|blob| (id, blob)),
-                    None => Ok((id, None)),
+            let (read, credit) = match read_admitted(vlog, &key, memory, name).await? {
+                (None, _) => match &legacy {
+                    Some(k) => read_admitted(vlog, k, memory, name).await?,
+                    None => (None, None),
                 },
-                Err(e) => Err(e),
-            }
+                found => found,
+            };
+            // One value from here on, the blob first: dropped half-way, as
+            // a cancelled rebuild drops it, it is freed before its credit.
+            let held = read.map(|blob| (blob, credit));
+            #[cfg(test)]
+            read_hold::read().await;
+            Ok((id, held))
         }
     }))
     .buffer_unordered(PAYLOAD_READ_CONCURRENCY);
@@ -3696,51 +3707,36 @@ async fn ensure_payload_loaded(
     // from the SAME governor a VSET does, one upsert's upper bound at a time,
     // so a rebuild that would out-grow the budget is refused before it does -
     // never after, and never by evicting something else to make room.
-    let mut private = PayloadIndex::default();
-    let mut credit: Option<crate::memory::MemoryReservation> = None;
+    let mut private = PrivatePayload::default();
     while let Some(next) = futures_util::StreamExt::next(&mut stream).await {
         match next {
-            Ok((id, Some(blob))) => {
-                let fields = parse_fields(&blob);
-                let want = private
-                    .payload_heap_bytes()
-                    .saturating_add(PayloadIndex::estimate_upsert_bytes(&fields));
-                let need = Vindex::chunked_memory(want);
-                let claimed = match &mut credit {
-                    Some(r) if r.bytes() == need => Ok(()),
-                    Some(r) => r.resize(need),
-                    None => match memory.try_reserve(need) {
-                        Ok(r) => {
-                            credit = Some(r);
-                            Ok(())
-                        }
-                        Err(e) => Err(e),
-                    },
-                };
-                if let Err(e) = claimed {
-                    return Err(format!(
-                        "payload index rebuild for '{name}' ran out of memory: {e}"
-                    ));
-                }
-                private.upsert(id, fields);
+            Ok((id, Some(held))) => {
+                parsed_upsert(&mut private.index, &mut private.credit, memory, id, &held.0)
+                    .map_err(|e| format!("payload index rebuild for '{name}' ran out of memory: {e}"))?;
+                // The blob, then the credit that covered it.
+                drop(held);
             }
             Ok((_, None)) => {}
-            Err(e) => return Err(format!("payload index rebuild failed: {e}")),
+            Err(e) => return Err(e),
         }
     }
+
+    // The row list went with the stream; its credit goes after it.
+    drop(stream);
+    drop(rows);
 
     // Settle the private reservation before publication. It starts at a
     // conservative upper bound, so this normally only shrinks; if a future
     // estimator is ever wrong, refusing here leaves the old unloaded index
     // intact instead of publishing bytes the governor did not admit.
-    let want = Vindex::chunked_memory(private.payload_heap_bytes());
-    match &mut credit {
+    let want = Vindex::chunked_memory(private.index.payload_heap_bytes());
+    match &mut private.credit {
         Some(reservation) => reservation
             .resize(want)
             .map_err(|e| format!("payload index rebuild for '{name}' ran out of memory: {e}"))?,
         None if want == 0 => {}
         None => {
-            credit = Some(memory.try_reserve(want).map_err(|e| {
+            private.credit = Some(memory.try_reserve(want).map_err(|e| {
                 format!("payload index rebuild for '{name}' ran out of memory: {e}")
             })?);
         }
@@ -3762,12 +3758,14 @@ async fn ensure_payload_loaded(
             "payload index rebuild for '{name}' raced a mutation; retry the filtered search"
         ));
     }
-    g.payload = private;
+    // The index first: the one it replaces is freed while that one's
+    // promise is still held, and only then is the promise replaced.
+    g.payload = private.index;
     g.payload_loaded = true;
     // Move the exact same RAII promise into the vindex. Releasing it and
     // reacquiring under the write lock leaves a window in which another index
     // can take the budget and this published heap becomes unaccounted.
-    g.payload_memory = credit;
+    g.payload_memory = private.credit;
     debug_assert_eq!(
         Vindex::reservation_bytes(&g.payload_memory),
         want,
@@ -3777,6 +3775,148 @@ async fn ensure_payload_loaded(
     rebuild.finished();
     rebuild.end("ran");
     Ok(true)
+}
+
+/// A test seam on the payload rebuild's reads: each one, its blob in hand,
+/// waits until `n` of them are, so the reads in flight hold their blobs at
+/// once whatever the backend's latency. Set only by a test running alone in a
+/// child process; zero, the default, holds nothing.
+#[cfg(test)]
+pub(super) mod read_hold {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    static UNTIL: AtomicUsize = AtomicUsize::new(0);
+    static READ: AtomicUsize = AtomicUsize::new(0);
+
+    pub(in crate::shard) fn hold_until(n: usize) {
+        READ.store(0, SeqCst);
+        UNTIL.store(n, SeqCst);
+    }
+
+    pub(in crate::shard) async fn read() {
+        if UNTIL.load(SeqCst) == 0 {
+            return;
+        }
+        READ.fetch_add(1, SeqCst);
+        while READ.load(SeqCst) < UNTIL.load(SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// `key`'s blob from the log, each share of the read promised before it is
+/// issued: the job's buffer (the record as stored) on credit that travels
+/// with the job, which runs to its end even when nobody awaits it; the
+/// reader's copy of the record and of the value taken out of it on credit
+/// returned beside the blob, to be let go after it. An absent key reads and
+/// promises nothing.
+async fn read_admitted(
+    vlog: &VLog,
+    key: &[u8],
+    memory: &Arc<crate::memory::MemoryGovernor>,
+    name: &str,
+) -> Result<(Option<bytes::Bytes>, Option<crate::memory::MemoryReservation>), String> {
+    let Some(record) = vlog.record_bytes(key) else {
+        return Ok((None, None));
+    };
+    let refused = |e| format!("payload index rebuild for '{name}' ran out of memory: {e}");
+    let reader = memory.try_reserve(2 * record).map_err(refused)?;
+    let job = memory.try_reserve(record).map_err(refused)?;
+    let blob = vlog
+        .get_uncached_holding(key, Box::new(job))
+        .await
+        .map_err(|e| format!("payload index rebuild failed: {e}"))?;
+    Ok((blob, Some(reader)))
+}
+
+/// What `parse_fields` allocates for a blob of `len` bytes, at most: one
+/// field per two bytes (`k=` is the shortest token), the collected list at
+/// up to three times its entries while it grows, and every name and keyword
+/// copied out of the blob.
+fn parsed_bytes_bound(len: usize) -> u64 {
+    (3 * (len / 2 + 1) * std::mem::size_of::<(String, crate::payload::Value)>() + len) as u64
+}
+
+/// Bring `credit` to `want`, chunked: grown, shrunk or taken.
+fn claim_payload(
+    credit: &mut Option<crate::memory::MemoryReservation>,
+    memory: &Arc<crate::memory::MemoryGovernor>,
+    want: u64,
+) -> Result<(), crate::memory::MemoryRejected> {
+    let need = Vindex::chunked_memory(want);
+    match credit {
+        Some(r) if r.bytes() == need => Ok(()),
+        Some(r) => r.resize(need),
+        None => {
+            *credit = Some(memory.try_reserve(need)?);
+            Ok(())
+        }
+    }
+}
+
+/// `blob`'s fields into `payload` as `id`'s, each step promised before it
+/// allocates: the parse's output (bounded by the blob), then the upsert's
+/// growth (bounded by what the parse returned), the output still held.
+fn parsed_upsert(
+    payload: &mut PayloadIndex,
+    credit: &mut Option<crate::memory::MemoryReservation>,
+    memory: &Arc<crate::memory::MemoryGovernor>,
+    id: u64,
+    blob: &[u8],
+) -> Result<(), crate::memory::MemoryRejected> {
+    let parsed = parsed_bytes_bound(blob.len());
+    claim_payload(credit, memory, payload.payload_heap_bytes().saturating_add(parsed))?;
+    let fields = parse_fields(blob);
+    let grows = PayloadIndex::estimate_upsert_bytes(&fields);
+    claim_payload(credit, memory, payload.payload_heap_bytes().saturating_add(parsed).saturating_add(grows))?;
+    payload.upsert(id, fields);
+    Ok(())
+}
+
+/// A payload index built off to the side and the credit that covers it: one
+/// value, the index declared first, so on any way out before publication -
+/// refused, raced, failed or dropped half-way - its heap is freed before its
+/// credit goes back.
+#[derive(Default)]
+struct PrivatePayload {
+    index: PayloadIndex,
+    credit: Option<crate::memory::MemoryReservation>,
+}
+
+/// The live rows a payload load walks, and the credit they were listed on:
+/// one value, so the list cannot outlive its promise or the promise its list,
+/// on any way out. The list is declared first, so it is freed first.
+struct AdmittedRows {
+    ids: Vec<(u64, u64)>,
+    _credit: crate::memory::MemoryReservation,
+}
+
+/// The rows a payload load walks: every live id with its version, listed on
+/// credit taken before the list exists. The walk's length bounds the live
+/// count, so the list is sized once and never grows; the window it is read
+/// through is fixed.
+fn live_ids_admitted(
+    backend: &VectorBackend,
+    memory: &Arc<crate::memory::MemoryGovernor>,
+) -> Result<AdmittedRows, crate::memory::MemoryRejected> {
+    const WINDOW: usize = 4096;
+    let mut window = Vec::new();
+    let len = backend.live_window(0, 0, &mut window).len;
+    let bytes = len * std::mem::size_of::<(u64, u64)>() + WINDOW * std::mem::size_of::<(usize, u64, VectorVersion)>();
+    let credit = memory.try_reserve(bytes as u64)?;
+    let mut ids = Vec::with_capacity(len);
+    window.reserve_exact(WINDOW);
+    let mut from = 0;
+    loop {
+        window.clear();
+        let w = backend.live_window(from, WINDOW, &mut window);
+        ids.extend(window.iter().map(|&(_, id, v)| (id, v.get())));
+        if w.next >= w.len || w.next == from {
+            break;
+        }
+        from = w.next;
+    }
+    Ok(AdmittedRows { ids, _credit: credit })
 }
 
 /// Snapshot the vindex map as owned handles.
@@ -3929,7 +4069,19 @@ async fn snapshot_and_payload_indexes(
                     (vdir, None, generation, epoch_before)
                 }
                 _ => {
+                    // What the write allocates, promised before any of it
+                    // exists and held until it returns. Refused, the write
+                    // waits for a later tick: no file, no memo, the live
+                    // promise untouched.
+                    let bound = g.payload.persist_bytes_bound();
+                    let Ok(writing) = g.governor.try_reserve(bound) else {
+                        tracing::debug!(
+                            "shard {shard_id}: payload fold for '{scoped}' deferred: its write needs {bound} bytes"
+                        );
+                        continue;
+                    };
                     let persisted = g.payload.persist(&vdir, stamp, generation);
+                    drop(writing);
                     (vdir, Some(persisted), generation, epoch_before)
                 }
             }
@@ -6907,6 +7059,9 @@ mod payload_memory_tests;
 
 #[cfg(test)]
 mod payload_barrier_tests;
+
+#[cfg(test)]
+mod payload_heap_tests;
 
 #[cfg(test)]
 mod tests {
