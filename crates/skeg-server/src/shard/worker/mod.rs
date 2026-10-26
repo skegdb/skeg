@@ -562,38 +562,9 @@ pub(super) fn run_shard(
                     });
                 }
 
-                let mut requests = tokio::task::JoinSet::new();
-                let mut failures = Vec::new();
-                #[cfg(test)]
-                serving::entered(&dir);
-                loop {
-                    // A finished task is reaped as soon as it ends, freed, and
-                    // only then does a converted write's credit go back: it
-                    // covered the task. An idle shard keeps none.
-                    let msg = tokio::select! {
-                        msg = rx.recv() => match msg {
-                            Some(msg) => msg,
-                            None => break,
-                        },
-                        Some(done) = requests.join_next(), if !requests.is_empty() => {
-                            match done {
-                                Ok(credit) => drop(credit),
-                                Err(e) => {
-                                    let failure = format!("shard {shard_id}: request task failed: {e}");
-                                    error!("{failure}");
-                                    failures.push(failure);
-                                }
-                            }
-                            continue;
-                        }
-                    };
-                    // Block here once MAX_INFLIGHT_PER_SHARD tasks are running;
-                    // this stops draining the inbox and propagates backpressure.
-                    let permit = inflight
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("inflight semaphore is never closed");
+                // The request's task, built the same way for every request: one
+                // type, so its size is known before any request is admitted.
+                let make_task = |msg: ShardMsg, permit: tokio::sync::OwnedSemaphorePermit| {
                     let vlog = vlog.clone();
                     let vindexes = vindexes.clone();
                     let catalogue = catalogue.clone();
@@ -603,7 +574,7 @@ pub(super) fn run_shard(
                     let memory_task = memory.clone();
                     let vsearch_pool = vsearch_pool.clone();
                     let shard_id_u16 = shard_id as u16;
-                    requests.spawn_local(async move {
+                    async move {
                         // Telemetry: classify the op, time the work, record.
                         // `op_kind` is borrowed-only · no Send cost on the
                         // hot path (the enum is `Copy`).
@@ -683,7 +654,78 @@ pub(super) fn run_shard(
                         // reaped this task: the answer, the task and what it
                         // held are freed by then.
                         credit
-                    });
+                    }
+                };
+                let task_bytes = {
+                    let (reply, _) = tokio::sync::oneshot::channel();
+                    let probe = ShardMsg { req: ShardReq::VindexExists { name: String::new() }, reply, hold: None };
+                    let permit = inflight.clone().try_acquire_owned().expect("no request is in flight yet");
+                    // Built, measured and dropped unpolled: nothing of it runs.
+                    std::mem::size_of_val(&make_task(probe, permit))
+                };
+                let mut requests = tokio::task::JoinSet::new();
+                let mut failures = Vec::new();
+                #[cfg(test)]
+                serving::entered(&dir);
+                loop {
+                    // A finished task is reaped as soon as it ends, freed, and
+                    // only then does a converted write's credit go back: it
+                    // covered the task. An idle shard keeps none.
+                    let msg = tokio::select! {
+                        msg = rx.recv() => match msg {
+                            Some(msg) => msg,
+                            None => break,
+                        },
+                        Some(done) = requests.join_next(), if !requests.is_empty() => {
+                            match done {
+                                // Reaped: the task and its cell are freed, so
+                                // the request's credit, then the task's, go.
+                                Ok((credit, task)) => {
+                                    drop(credit);
+                                    drop(task);
+                                }
+                                Err(e) => {
+                                    let failure = format!("shard {shard_id}: request task failed: {e}");
+                                    error!("{failure}");
+                                    failures.push(failure);
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    // Block here once MAX_INFLIGHT_PER_SHARD tasks are running;
+                    // this stops draining the inbox and propagates backpressure.
+                    let permit = inflight
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("inflight semaphore is never closed");
+                    // A request that carries credit (a store being converted) has
+                    // its task promised before the task exists: the future, the
+                    // wrapper that holds the promise, and the runtime's own
+                    // bookkeeping. Refused, the request is answered and not run.
+                    let task_credit = if matches!(msg.req, ShardReq::Held { .. }) {
+                        match memory.try_reserve(admitted_bytes(task_bytes)) {
+                            Ok(credit) => Some(credit),
+                            Err(e) => {
+                                let _ = msg.reply.send(ShardResp::Refused(crate::shard::ShardError::Admission(
+                                    crate::admission::AdmissionError::MemoryAtWrite(e),
+                                )));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let task = make_task(msg, permit);
+                    match task_credit {
+                        Some(credit) => {
+                            requests.spawn_local(Admitted { task: Box::pin(task), credit: Some(credit) });
+                        }
+                        None => {
+                            requests.spawn_local(async move { (task.await, None) });
+                        }
+                    }
                 }
                 // Wake sleepers now. A loop already compacting, snapshotting
                 // or building maintenance completes and is joined below; it
@@ -871,6 +913,53 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::TenantCacheBytes(_)
         | ShardReq::Stats => None,
     }
+}
+
+/// A request's task and the credit promised for it before it was spawned:
+/// the task boxed once that promise was taken, and the promise handed back
+/// with the task's own output, to be let go once the set has reaped the task
+/// and freed its cell.
+struct Admitted<F> {
+    task: std::pin::Pin<Box<F>>,
+    credit: Option<crate::memory::MemoryReservation>,
+}
+
+impl<F: std::future::Future> std::future::Future for Admitted<F> {
+    type Output = (F::Output, Option<crate::memory::MemoryReservation>);
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        this.task.as_mut().poll(cx).map(|out| (out, this.credit.take()))
+    }
+}
+
+/// What the runtime allocates for one task spawned into a `JoinSet` beyond
+/// the future it runs: the task's cell around an [`Admitted`], and the set's
+/// entry for it. The runtime's, not ours to size: measured on this build's
+/// tokio as a 256-byte cell around a 24-byte [`Admitted`] and a 56-byte entry,
+/// and checked against the allocator by
+/// `conversion_tests::a_task_s_bookkeeping_is_within_its_bound`.
+pub(in crate::shard) const TASK_BOOKKEEPING: usize = 232 + 56;
+
+/// The credit an admitted request's task takes: its future of
+/// `future` bytes, boxed, the [`Admitted`] holding it, and the runtime's
+/// bookkeeping.
+pub(in crate::shard) fn admitted_bytes(future: usize) -> u64 {
+    (future + std::mem::size_of::<Admitted<std::future::Pending<()>>>() + TASK_BOOKKEEPING) as u64
+}
+
+/// [`Admitted`] spawned into `set` on `credit`: the production path, named for
+/// the test that checks its bookkeeping bound.
+#[cfg(test)]
+pub(in crate::shard) fn spawn_admitted<F>(
+    set: &mut tokio::task::JoinSet<(F::Output, Option<crate::memory::MemoryReservation>)>,
+    task: F,
+    credit: crate::memory::MemoryReservation,
+) where
+    F: std::future::Future + 'static,
+    F::Output: 'static,
+{
+    set.spawn_local(Admitted { task: Box::pin(task), credit: Some(credit) });
 }
 
 /// A converted write and its credit apart; any other request as it is.

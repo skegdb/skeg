@@ -158,10 +158,12 @@ pub(crate) fn window_bytes(records: usize, bytes: usize) -> Option<u64> {
     u64::try_from(total).ok()
 }
 
-/// What any request holds in flight besides its fields: the reply's oneshot
-/// and the worker's task (its future is all of `process`).
-// Allowance: both sizes are the compiler's. The process watch over converted
-// writes in flight fails if they outgrow it.
+/// What any request holds in flight besides its fields, on the caller's
+/// side: the box it travels in and the reply's oneshot. The worker's task is
+/// not in it: the worker takes that task's credit itself, from the task's own
+/// size, before it spawns it (`worker::admitted_bytes`).
+// ponytail: an allowance sized when it also covered the task, so it now
+// over-covers the caller's share; narrowing it needs its own measured bound.
 pub(crate) const REQUEST_IN_FLIGHT: usize = 6 << 10;
 
 /// What a request with no data of its own holds in flight on a store being

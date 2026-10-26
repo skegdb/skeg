@@ -1344,3 +1344,104 @@ fn an_answer_lets_what_it_holds_go_before_its_credit() {
     });
     assert!(swapped >= 256 << 10, "a credit released under live data, unseen: {swapped}");
 }
+
+const REQUEST_WATCH_CHILD: &str = "SKEG_TEST_REQUEST_WATCH";
+
+/// A request on a store being converted is covered, its task included, by
+/// credit taken before the task is spawned and held until it is freed. One
+/// request is watched alone, after one that warms the path, with no other
+/// credit in the process for a shortfall to hide in.
+#[test]
+fn a_request_s_task_is_covered_from_before_it_is_spawned() {
+    if std::env::var_os(REQUEST_WATCH_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["shard::conversion_tests::a_request_s_task_is_covered_from_before_it_is_spawned", "--exact", "--nocapture", "--test-threads=1"])
+            .env(REQUEST_WATCH_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let deficit: i64 = stdout
+            .lines()
+            .find_map(|l| l.split_once("REQUEST-WATCH deficit=").map(|(_, d)| d.trim().parse().unwrap()))
+            .unwrap_or_else(|| panic!("no watch\n{stdout}"));
+        assert_eq!(deficit, 0, "a request's task was allocated past the credit taken for it");
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
+    let governor = budget.governor();
+    let d = converting_store();
+    let s = ShardSet::open_for_conversion(d.path(), 1, false, budget.governor()).unwrap();
+    super::worker::serving::wait(&[d.path().join("shard-0")], std::time::Duration::from_secs(30));
+    let ask = || ShardReq::VindexExists { name: "r".into() };
+    rt.block_on(s.call_for_test(0, ask())).unwrap();
+    let seen = crate::convert::unrecorded(|| {
+        rt.block_on(async {
+            let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+            s.call_for_test(0, ask()).await.unwrap();
+            watch.finish()
+        })
+    });
+    rt.block_on(s.shutdown()).unwrap();
+    println!("REQUEST-WATCH deficit={}", seen.deficit);
+}
+
+const BOOKKEEPING_CHILD: &str = "SKEG_TEST_TASK_BOOKKEEPING";
+
+/// `worker::TASK_BOOKKEEPING` holds for the runtime this build links: tasks
+/// with futures of several sizes, each spawned through the worker's admitted
+/// path on exactly `admitted_bytes` of credit, run and reaped with no heap
+/// past that credit. A runtime whose bookkeeping outgrows the bound fails
+/// here, not in a conversion.
+#[test]
+fn a_task_s_bookkeeping_is_within_its_bound() {
+    if std::env::var_os(BOOKKEEPING_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["shard::conversion_tests::a_task_s_bookkeeping_is_within_its_bound", "--exact", "--nocapture", "--test-threads=1"])
+            .env(BOOKKEEPING_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let deficits: Vec<&str> = stdout.lines().filter(|l| l.contains("BOOKKEEPING ")).collect();
+        assert_eq!(deficits.len(), 4, "{stdout}");
+        for l in deficits {
+            assert!(l.ends_with(" deficit=0"), "the runtime's bookkeeping is past TASK_BOOKKEEPING: {l}");
+        }
+        return;
+    }
+    async fn holding<const N: usize>() -> usize {
+        let held = std::hint::black_box([0u8; N]);
+        tokio::task::yield_now().await;
+        std::hint::black_box(&held).len()
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let local = tokio::task::LocalSet::new();
+    let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+    local.block_on(&rt, async {
+        let mut set = tokio::task::JoinSet::new();
+        // A first task outside the watch: the set's and the runtime's own
+        // first-use allocations are not a task's.
+        let warm = governor.try_reserve(1 << 20).unwrap();
+        super::worker::spawn_admitted(&mut set, holding::<8>(), warm);
+        set.join_next().await.unwrap().unwrap();
+        macro_rules! watched {
+            ($n:literal) => {{
+                let task = holding::<$n>();
+                let bytes = std::mem::size_of_val(&task);
+                let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+                let credit = governor.try_reserve(super::worker::admitted_bytes(bytes)).unwrap();
+                super::worker::spawn_admitted(&mut set, task, credit);
+                let done = set.join_next().await.unwrap().unwrap();
+                drop(done);
+                let seen = watch.finish();
+                println!("BOOKKEEPING future={bytes} deficit={}", seen.deficit);
+            }};
+        }
+        watched!(8);
+        watched!(1024);
+        watched!(8192);
+        watched!(65536);
+    });
+}
