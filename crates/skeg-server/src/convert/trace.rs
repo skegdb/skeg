@@ -80,7 +80,7 @@ pub(crate) struct Phase<'a> {
 /// diagnosis only.
 #[cfg(test)]
 fn traced(name: &str) -> bool {
-    on() && std::env::var("SKEG_SITE_TRACE").is_ok_and(|v| v == name)
+    on() && std::env::var("SKEG_SITE_TRACE").is_ok_and(|v| v.split(',').any(|phase| phase == name))
 }
 
 /// Open a phase, with the run's authority when it has one.

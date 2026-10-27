@@ -542,7 +542,11 @@ fn the_counts_live_within_their_credit_and_leave_none() {
         }
     }
     // The decided verdict: the counts held past it, holding exactly their
-    // buffers' credit, then dropped, the credit going after them.
+    // buffers' credit, then dropped, the credit going after them. The
+    // process query-cache authority is fixture state, like the budget's
+    // governor: construct it before watching the counts' own allocations.
+    // Its first Arc allocation is not a buffer owned by FloorCounts.
+    let _ = skeg_vector::process_query_cache();
     {
         let budget = Budget::new(1 << 30).unwrap();
         let governor = budget.governor();

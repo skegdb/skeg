@@ -646,6 +646,11 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
     use crate::counting_allocator::{ProcessWatch, process_peak_bytes, process_reset_peak};
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     for (sorts, rows) in WRITE_RUNS {
+        // A diagnostic child may trace only the two compared scales. The
+        // ordinary test still runs all three declared workloads.
+        if std::env::var_os("SKEG_ROUTED_REVIEW_SITES").is_some() && sorts == "production" {
+            continue;
+        }
         crate::convert::classify::SMALL_SORTS.store(sorts == "small", std::sync::atomic::Ordering::Release);
         {
             let src = tempfile::TempDir::new().unwrap();

@@ -492,32 +492,55 @@ pub(crate) fn injected(what: &'static str) -> std::io::Error {
     std::io::Error::other(format!("commit failpoint: {what}"))
 }
 
-/// Test probe: store directories whose open reached their data (first read
-/// of the segments). A check that must precede data access is proven by its
-/// directory staying absent here; an error message alone would not prove it.
+/// An explicitly observed open reaching its data. Unobserved opens must
+/// allocate and retain nothing for the probe: memory-accounting tests run
+/// with failpoints enabled too.
 #[cfg(any(test, feature = "failpoints"))]
-static DATA_REACHED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+static DATA_REACHED: std::sync::Mutex<Vec<(usize, std::path::PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(any(test, feature = "failpoints"))]
+static DATA_WATCH_IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Record that an open of `dir` is about to read its data.
+/// A scoped observation, registered by the test before it opens the store.
+/// Dropping it removes its path and count from the registry.
+#[cfg(any(test, feature = "failpoints"))]
+pub struct DataReachedWatch(usize);
+
+#[cfg(any(test, feature = "failpoints"))]
+impl Drop for DataReachedWatch {
+    fn drop(&mut self) {
+        DATA_REACHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(id, _, _)| *id != self.0);
+    }
+}
+
+/// Observe future opens of `dir` until the returned guard is dropped.
+#[cfg(any(test, feature = "failpoints"))]
+#[must_use]
+pub fn watch_data_reached(dir: &std::path::Path) -> DataReachedWatch {
+    let id = DATA_WATCH_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DATA_REACHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((id, dir.to_path_buf(), 0));
+    DataReachedWatch(id)
+}
+
+/// Record an open only for observations explicitly registered beforehand.
 #[inline]
 pub fn note_data_reached(dir: &std::path::Path) {
     #[cfg(any(test, feature = "failpoints"))]
-    DATA_REACHED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(dir.to_path_buf());
+    for (_, path, reached) in DATA_REACHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut() {
+        if path == dir {
+            *reached = reached.saturating_add(1);
+        }
+    }
     #[cfg(not(any(test, feature = "failpoints")))]
     let _ = dir;
 }
 
-/// How many opens of `dir` have reached its data (see [`note_data_reached`]).
+/// Opens seen by the first active observation of `dir`, or zero when there
+/// is none. Register with [`watch_data_reached`] before opening the store.
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn data_reached(dir: &std::path::Path) -> usize {
-    DATA_REACHED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .filter(|d| *d == dir)
-        .count()
+    DATA_REACHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter().find(|(_, path, _)| path == dir).map_or(0, |(_, _, n)| *n)
 }
