@@ -623,6 +623,10 @@ impl ShardSet {
             };
             acc.bytes_ram = acc.bytes_ram.saturating_add(row.bytes_ram);
             acc.bytes_mapped = acc.bytes_mapped.saturating_add(row.bytes_mapped);
+            acc.graph_heap = acc.graph_heap.saturating_add(row.graph_heap);
+            acc.graph_mapped = acc.graph_mapped.saturating_add(row.graph_mapped);
+            acc.codes_heap = acc.codes_heap.saturating_add(row.codes_heap);
+            acc.codes_mapped = acc.codes_mapped.saturating_add(row.codes_mapped);
             acc.query_cache_heap = acc.query_cache_heap.saturating_add(row.query_cache_heap);
             // A process-wide configuration value, not a per-fragment one:
             // every shard reads the same process budget, so summing

@@ -2732,6 +2732,13 @@ pub struct VindexInfoRow {
     /// not owned RAM, reclaimable by the kernel under pressure. Zero unless
     /// `--graph-mmap`/`--tier-mmap` promoted the backing.
     pub bytes_mapped: u64,
+    /// The graph's and the codes' bytes on this fragment, by where they
+    /// live: what each component's backing is read from. The codes are the
+    /// code buffers alone, not the tables beside them that stay on the heap.
+    pub graph_heap: u64,
+    pub graph_mapped: u64,
+    pub codes_heap: u64,
+    pub codes_mapped: u64,
     /// Heap the re-rank row cache and the semantic entry cache hold on this
     /// fragment: the row cache's table and the rows in it, as charged to the
     /// process budget, and the entry cache's fixed size. Not part of `bytes_ram`: query caches are admitted and
@@ -7141,6 +7148,9 @@ mod payload_barrier_tests;
 
 #[cfg(test)]
 mod payload_heap_tests;
+
+#[cfg(test)]
+mod placement_tests;
 
 #[cfg(test)]
 mod tests {

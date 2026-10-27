@@ -113,6 +113,7 @@ pub(in crate::shard) async fn on_vindex_info(
             VectorBackend::Flat(_) => (0, 0, Ok(None)),
         };
         let memory = idx.memory_snapshot();
+        let engine = backend.memory_breakdown();
         let row = VindexInfoRow {
             dim: backend.dim() as u32,
             kind: idx.kind,
@@ -130,6 +131,10 @@ pub(in crate::shard) async fn on_vindex_info(
             bytes_disk: None,
             bytes_ram: memory.bytes_ram,
             bytes_mapped: memory.bytes_mapped,
+            graph_heap: engine.graph_heap,
+            graph_mapped: engine.graph_mapped,
+            codes_heap: engine.codes_heap,
+            codes_mapped: engine.codes_mapped,
             query_cache_heap: memory.query_cache_bytes,
             query_cache_budget: memory.query_cache_budget,
             created_ms: generation_millis(idx.generation),
