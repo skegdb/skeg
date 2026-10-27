@@ -156,3 +156,46 @@ impl SourceKv {
     }
 }
 
+
+#[cfg(test)]
+mod credit_tests {
+    use super::*;
+
+    #[test]
+    fn a_source_open_and_drop_keeps_its_bookkeeping_on_credit() {
+        const CHILD: &str = "SKEG_TEST_SOURCE_OPEN_CREDIT";
+        const NAME: &str = "convert::source_kv::credit_tests::a_source_open_and_drop_keeps_its_bookkeeping_on_credit";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").output().unwrap();
+            println!("{}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.status.success(), "source open bookkeeping escaped credit\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        crate::convert::test_store::write(root.path(), 1, &[]);
+        rt.block_on(async {
+            let log = VLog::open(&root.path().join("shard-0")).await.unwrap();
+            log.set(b"key", b"value", skeg_core::Durability::Kernel).await.unwrap();
+            log.flush().await.unwrap();
+        });
+        let locks = crate::convert::lock_source(root.path()).unwrap();
+        let budget = Budget::new(1 << 30).unwrap();
+        let governor = budget.governor();
+        let seen = crate::convert::unrecorded(|| rt.block_on(async {
+            crate::counting_allocator::deficit_trace::arm();
+            let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+            crate::counting_allocator::site_trace::open();
+            let kv = SourceKv::open(&locks, 0, &budget).await.unwrap();
+            drop(kv);
+            watch.finish()
+        }));
+        crate::counting_allocator::site_trace::close("source-open");
+        crate::counting_allocator::deficit_trace::print();
+        println!("SOURCE-OPEN deficit={} reserved={}", seen.deficit, budget.reserved());
+        assert_eq!(budget.reserved(), 0);
+        assert_eq!(seen.deficit, 0, "source open bookkeeping escaped credit");
+    }
+}
