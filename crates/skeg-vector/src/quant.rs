@@ -1781,6 +1781,20 @@ impl QuantizedVectors {
         }
     }
 
+    /// The code buffers alone, by where they live: the part of
+    /// [`heap_mapped_bytes`](Self::heap_mapped_bytes) that is codes, without
+    /// the auxiliary tables that stay on the heap whatever the codes do. What
+    /// says whether a tier's codes are mapped.
+    #[must_use]
+    pub fn code_bytes(&self) -> (u64, u64) {
+        match &self.repr {
+            QuantRepr::Int8 { data, .. } => (data.len() as u64, 0),
+            QuantRepr::Binary { data, .. } => (data.len() as u64, 0),
+            QuantRepr::Pq { codes, .. } => (codes.len() as u64, 0),
+            QuantRepr::TurboQuant { codes, .. } => codes.heap_mapped_bytes(),
+        }
+    }
+
     /// Swap TurboQuant codes for a mapped view of a validated cache payload.
     ///
     /// `payload_offset` skips the cache header. Persistence belongs to the

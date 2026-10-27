@@ -3071,6 +3071,11 @@ pub struct IndexMemory {
     pub graph_mapped: u64,
     pub quant_heap: u64,
     pub quant_mapped: u64,
+    /// The code buffers within `quant_heap` / `quant_mapped`, without the
+    /// tables that stay on the heap regardless: what tells whether a tier's
+    /// codes are mapped.
+    pub codes_heap: u64,
+    pub codes_mapped: u64,
     pub ids_versions_maps_heap: u64,
     pub mutable_heap: u64,
     pub query_cache_heap: u64,
@@ -3962,6 +3967,9 @@ impl DiskVamanaIndex {
             mem.graph_mapped += g_mapped;
             mem.quant_heap += q_heap;
             mem.quant_mapped += q_mapped;
+            let (c_heap, c_mapped) = seg.quant.code_bytes();
+            mem.codes_heap += c_heap;
+            mem.codes_mapped += c_mapped;
             if let Some(cache) = &seg.row_cache {
                 mem.query_cache_heap += cache
                     .lock()
