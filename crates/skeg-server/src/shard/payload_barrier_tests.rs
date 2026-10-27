@@ -9,7 +9,7 @@ use skeg_core::{Durability, VLog};
 use skeg_vector::{DiskVamanaIndex, QuantKind};
 use tempfile::TempDir;
 
-use super::maintenance::{MaintenanceOutcome, PUBLISH_ORDER, install_blob_log, try_off_thread_maintenance_with_abort_and_budget};
+use super::maintenance::{MaintenanceOutcome, PUBLISH_ORDER, watch_publish, install_blob_log, try_off_thread_maintenance_with_abort_and_budget};
 use super::tests::tvec;
 use super::{FLUSH_ROWS, VectorBackend, VectorEntry, Vindex, index_lock};
 
@@ -62,6 +62,7 @@ async fn a_checkpoint_publishes_only_after_the_payload_barrier() {
 }
 
 async fn checkpoint_after_barrier() {
+    let _observing = watch_publish("barrier-order");
     let dir = TempDir::new().unwrap();
     let arc = index(&dir, "barrier-order").await;
     assert_eq!(flush(&arc, &dir).await, Ok(MaintenanceOutcome::Ran));
@@ -74,6 +75,7 @@ async fn a_failed_payload_barrier_publishes_nothing() {
 }
 
 async fn failed_barrier_publishes_nothing() {
+    let _observing = watch_publish("barrier-fails");
     let dir = TempDir::new().unwrap();
     let arc = index(&dir, "barrier-fails").await;
     let rows = arc.with_read(|idx| idx.backend.len()).await;
@@ -96,7 +98,7 @@ use crate::failpoint::{PlacementFailpoint, arm_gate_at, release_gate_at, wait_re
 
 /// The probe's events for `index`, from `from` on.
 fn events(index: &str, from: usize) -> Vec<Noted> {
-    PUBLISH_ORDER.lock()[from..].iter().filter(|e| e.index == index).cloned().collect()
+    PUBLISH_ORDER.lock().iter().filter(|e| e.index == index).skip(from).cloned().collect()
 }
 
 /// The persistence model over the probe's events: a row whose blob was staged
@@ -122,7 +124,8 @@ async fn a_row_written_after_the_barrier_is_outside_the_checkpoint() {
     let s = ShardSet::open(dir.path(), 1).unwrap();
     s.vindex_create("frontier", 64, 1, 1).await.unwrap();
     let scoped = scope_key(0, "frontier");
-    let from = PUBLISH_ORDER.lock().len();
+    let _observing = watch_publish(&scoped);
+    let from = events(&scoped, 0).len();
     for id in 1..=8 {
         s.vset("frontier", id, tvec(id), 0, None, Some(Bytes::from_static(b"colour=red"))).await.unwrap();
     }
@@ -157,6 +160,7 @@ async fn a_failed_value_log_sync_publishes_nothing_on_its_own_shard() {
     let s = ShardSet::open(dir.path(), 2).unwrap();
     s.vindex_create("sync", 64, 1, 1).await.unwrap();
     let scoped = scope_key(0, "sync");
+    let _observing = watch_publish(&scoped);
     for id in 1..=16 {
         s.vset("sync", id, tvec(id), 0, None, Some(Bytes::from(format!("row={id}")))).await.unwrap();
     }
@@ -165,7 +169,7 @@ async fn a_failed_value_log_sync_publishes_nothing_on_its_own_shard() {
         VLOG_FILE_KEYS.lock().iter().rev().find(|(d, _)| *d == sdir).map(|&(_, k)| k).expect("the shard's log was opened")
     };
     let failing = key(1);
-    let from = PUBLISH_ORDER.lock().len();
+    let from = events(&scoped, 0).len();
     arm_at(CommitFailpoint::PerFileBatchSync, failing);
     let failed = s.vindex_consolidate("sync").await;
     disarm_at(CommitFailpoint::PerFileBatchSync, failing);
@@ -178,7 +182,7 @@ async fn a_failed_value_log_sync_publishes_nothing_on_its_own_shard() {
     assert!(on(1, "begin") && !on(1, "finish"), "shard 1 published over its failed sync: {seen:?}");
     assert!(on(0, "barrier") && on(0, "finish"), "shard 0 did not publish: {seen:?}");
 
-    let from = PUBLISH_ORDER.lock().len();
+    let from = events(&scoped, 0).len();
     s.vindex_consolidate("sync").await.unwrap();
     let seen = events(&scoped, from);
     assert!(seen.iter().any(|e| e.shard == Some(1) && e.what == "finish"), "the retry did not publish: {seen:?}");
@@ -189,4 +193,46 @@ async fn a_failed_value_log_sync_publishes_nothing_on_its_own_shard() {
     }
     s.shutdown().await.unwrap();
     skeg_platform::durability::reset_durability_model_cache_for_tests();
+}
+
+/// An inactive durability probe must not keep a history of unrelated
+/// writes and make a conversion's bounded writer appear to retain rows.
+#[test]
+fn unobserved_payload_events_allocate_nothing() {
+    const NAME: &str = "shard::payload_barrier_tests::unobserved_payload_events_allocate_nothing";
+    const CHILD: &str = "SKEG_TEST_UNOBSERVED_PAYLOAD_EVENTS";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1").output().unwrap();
+        println!("{}", String::from_utf8_lossy(&out.stdout));
+        assert!(out.status.success(), "unobserved payload events escaped credit\n{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    let memory = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let watch = crate::counting_allocator::ProcessWatch::arm(&memory);
+    for id in 0..10_000 {
+        super::maintenance::note("unobserved-payload-events", "blob", Some((id, 0)));
+    }
+    let seen = watch.finish();
+    println!("UNOBSERVED-PAYLOAD deficit={}", seen.deficit);
+    assert_eq!(seen.deficit, 0, "unobserved payload events escaped credit");
+}
+
+/// Histories are scoped by index, and positions count that index's own
+/// events even while other tests add and remove their observations.
+#[test]
+fn publication_observation_is_scoped() {
+    let a = watch_publish("probe-a");
+    let b = watch_publish("probe-b");
+    super::maintenance::note("probe-b", "before", None);
+    super::maintenance::note("probe-a", "first", None);
+    let from = events("probe-a", 0).len();
+    super::maintenance::note("probe-a", "second", None);
+    assert_eq!(events("probe-a", from).iter().map(|e| e.what).collect::<Vec<_>>(), ["second"]);
+    drop(b);
+    super::maintenance::note("probe-a", "third", None);
+    assert_eq!(events("probe-a", from).iter().map(|e| e.what).collect::<Vec<_>>(), ["second", "third"]);
+    drop(a);
+    assert!(events("probe-a", 0).is_empty());
 }

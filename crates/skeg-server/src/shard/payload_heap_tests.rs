@@ -3,6 +3,11 @@
 //! Each case runs alone in a child process under a process watch. A few
 //! fixed-size allocations stay outside any credit, so a case is run at two
 //! sizes: what the credit does not cover must not grow with the corpus.
+// `watched` deliberately awaits fixture setup, arms the allocator, then
+// awaits the returned measurement future. Awaiting it at the call site
+// would move the measured work outside that boundary.
+#![allow(clippy::async_yields_async)]
+
 use super::*;
 use crate::payload::Value;
 

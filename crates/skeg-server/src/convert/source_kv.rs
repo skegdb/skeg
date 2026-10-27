@@ -187,12 +187,10 @@ mod credit_tests {
         let seen = crate::convert::unrecorded(|| rt.block_on(async {
             crate::counting_allocator::deficit_trace::arm();
             let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
-            crate::counting_allocator::site_trace::open();
             let kv = SourceKv::open(&locks, 0, &budget).await.unwrap();
             drop(kv);
             watch.finish()
         }));
-        crate::counting_allocator::site_trace::close("source-open");
         crate::counting_allocator::deficit_trace::print();
         println!("SOURCE-OPEN deficit={} reserved={}", seen.deficit, budget.reserved());
         assert_eq!(budget.reserved(), 0);

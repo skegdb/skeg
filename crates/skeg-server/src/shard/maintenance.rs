@@ -549,7 +549,40 @@ pub(super) static VLOG_FILE_KEYS: parking_lot::Mutex<Vec<(std::path::PathBuf, u6
 pub(super) static PUBLISH_ORDER: parking_lot::Mutex<Vec<Noted>> = parking_lot::Mutex::new(Vec::new());
 
 #[cfg(test)]
+static PUBLISH_WATCHES: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// Events belong to an explicitly observed index, not to every write in
+/// the process. The last observer removes that index's history on drop.
+#[cfg(test)]
+#[must_use]
+pub(super) struct PublishWatch(String);
+
+#[cfg(test)]
+pub(super) fn watch_publish(index: &str) -> PublishWatch {
+    PUBLISH_WATCHES.lock().push(index.to_owned());
+    PublishWatch(index.to_owned())
+}
+
+#[cfg(test)]
+impl Drop for PublishWatch {
+    fn drop(&mut self) {
+        // Always lock watches before events, as note does, so a late event
+        // cannot be appended after the last observer has removed its data.
+        let mut watches = PUBLISH_WATCHES.lock();
+        let at = watches.iter().position(|name| name == &self.0).expect("registered observer");
+        watches.swap_remove(at);
+        if !watches.iter().any(|name| name == &self.0) {
+            PUBLISH_ORDER.lock().retain(|event| event.index != self.0);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn note(index: &str, what: &'static str, row: Option<(u64, u64)>) {
+    let watches = PUBLISH_WATCHES.lock();
+    if !watches.iter().any(|name| name == index) {
+        return;
+    }
     let shard = BLOB_LOG.with(|b| b.borrow().as_ref().map(|(_, s)| *s));
     PUBLISH_ORDER.lock().push(Noted { index: index.to_owned(), what, shard, row });
 }
