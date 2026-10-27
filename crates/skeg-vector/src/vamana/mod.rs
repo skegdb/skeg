@@ -2172,6 +2172,7 @@ pub struct ConsolidateJob {
     /// The index's own `L`, written into the header of what this builds.
     l_search: usize,
     tier: QuantKind,
+    placement: Placement,
     run_seq_high: u64,
     wal_epoch: u64,
     wal_offset: u64,
@@ -2257,6 +2258,7 @@ impl ConsolidateJob {
             dim,
             l_search,
             tier,
+            placement,
             run_seq_high,
             wal_epoch,
             wal_offset,
@@ -2338,7 +2340,7 @@ impl ConsolidateJob {
         // returned segment stays valid after the file moves into place. The
         // segment only: opening the staging as a whole index would start a WAL
         // in it, and the install would publish that file with the base.
-        let (base, _, _) = open_segment(&tmp, tier, false, false, true)?;
+        let (base, _, _) = open_segment(&tmp, tier, placement.mmap_tier, placement.mmap_graph, true)?;
         // Where a fold's seconds actually go. Without this the only lever anyone
         // can reason about is the graph build, which may not be the biggest part.
         tracing::info!(
@@ -2432,6 +2434,7 @@ pub struct RunMergeJob {
     /// The index's own `L`, written into the header of what this builds.
     l_search: usize,
     tier: QuantKind,
+    placement: Placement,
     merged_seq: u64,
     n_merged: usize,
     /// Reuse route: the largest non-flat run donates its graph (adjacency
@@ -2479,6 +2482,7 @@ impl RunMergeJob {
             dim,
             l_search,
             tier,
+            placement,
             merged_seq,
             n_merged,
             patch,
@@ -2521,7 +2525,7 @@ impl RunMergeJob {
         save_segment(&rebuilt, &dir, &versions)?;
         // Open the merged run HERE (off-thread): the quant-tier build for the
         // merged run happens now, not on the shard thread in finish.
-        let merged = DiskVamanaIndex::open_with_tier(&dir, tier)?.base;
+        let merged = DiskVamanaIndex::open_placed(&dir, tier, placement)?.base;
         Ok(RunMergeBuilt {
             lease,
             vacuum_of,
@@ -2621,6 +2625,7 @@ pub struct FlushJob {
     /// The index's own `L`, written into the header of what this builds.
     l_search: usize,
     tier: QuantKind,
+    placement: Placement,
     seq: u64,
 }
 
@@ -2709,6 +2714,7 @@ impl FlushJob {
             dim,
             l_search,
             tier,
+            placement,
             seq,
         } = self;
         let dir = staging.start(index_dir)?.to_path_buf();
@@ -2722,7 +2728,7 @@ impl FlushJob {
             None => build_disk_graph(tier, vectors, ids, dim, &cfg),
         };
         save_segment(&rebuilt, &dir, &versions)?;
-        let run = DiskVamanaIndex::open_with_tier(&dir, tier)?.base;
+        let run = DiskVamanaIndex::open_placed(&dir, tier, placement)?.base;
         Ok(FlushBuilt { lease, run, seq, staging })
     }
 }
@@ -2754,6 +2760,7 @@ pub struct DeletePatchJob {
     dim: usize,
     l_search: usize,
     tier: QuantKind,
+    placement: Placement,
 }
 
 /// Output of [`DeletePatchJob::build`]: the patched base graph in a sidecar
@@ -2788,6 +2795,7 @@ impl DeletePatchJob {
             dim,
             l_search,
             tier,
+            placement,
         } = self;
         let tmp = staging.start(index_dir)?.to_path_buf();
         let base_file = seg_file.try_clone()?;
@@ -2816,7 +2824,7 @@ impl DeletePatchJob {
         // Open the patched base HERE (off-thread): the O(live) tier rebuild
         // happens off the shard thread, not in finish. The segment only, as
         // the consolidate build does: no WAL in the staging.
-        let (base, _, _) = open_segment(&tmp, tier, false, false, true)?;
+        let (base, _, _) = open_segment(&tmp, tier, placement.mmap_tier, placement.mmap_graph, true)?;
         Ok(DeletePatchBuilt { lease, base, staging, base_file })
     }
 }
@@ -2854,6 +2862,17 @@ fn next_write_stamp() -> u64 {
     WRITE_STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Where a disk index keeps its graph and its TurboQuant codes: on the heap,
+/// or mapped from their files, which the kernel can page out. A property of
+/// the index, applied to every segment it opens, writes or rebuilds, so that
+/// no maintenance job silently brings a mapped index back onto the heap.
+/// Codes of a tier with no mapped form stay on the heap whatever this says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Placement {
+    pub mmap_tier: bool,
+    pub mmap_graph: bool,
+}
+
 pub struct DiskVamanaIndex {
     dim: usize,
     l_search: usize,
@@ -2881,6 +2900,8 @@ pub struct DiskVamanaIndex {
     /// Tier-1 quantiser, kept so a `flush` builds runs with the same tier as
     /// the base (and so `consolidate` reopens with it).
     tier: QuantKind,
+    /// Where every segment of this index is kept: see [`Placement`].
+    placement: Placement,
     /// Monotonic run-directory counter, so flushed run dirs never collide.
     run_seq: u64,
     /// `run_seq` at the last vacuum: one rewrite per generation of runs,
@@ -3310,6 +3331,18 @@ impl DiskVamanaIndex {
         Self::open_with_tier_full_mode(dir, tier, mmap_tier, mmap_graph, true)
     }
 
+    /// A writable open under `placement`: what every rebuild and reopen of
+    /// an index uses, so the index keeps its placement through them.
+    pub(crate) fn open_placed(dir: &Path, tier: QuantKind, placement: Placement) -> io::Result<DiskVamanaIndex> {
+        Self::open_with_tier_full_mode(dir, tier, placement.mmap_tier, placement.mmap_graph, false)
+    }
+
+    /// Where this index keeps its graph and codes: see [`Placement`].
+    #[must_use]
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+
     #[allow(clippy::cast_possible_truncation)] // row < n, and n was read as a u32
     fn open_with_tier_full_mode(
         dir: &Path,
@@ -3336,8 +3369,8 @@ impl DiskVamanaIndex {
             let (seg, rdim, _) = open_segment(
                 &dir.join(format!("run-{seq}")),
                 tier,
-                false,
-                false,
+                mmap_tier,
+                mmap_graph,
                 !read_only,
             )?;
             if rdim != dim {
@@ -3411,6 +3444,7 @@ impl DiskVamanaIndex {
             runs,
             run_dirs: run_seqs,
             tier,
+            placement: Placement { mmap_tier, mmap_graph },
             run_seq: run_seq_next,
             last_vacuum_seq: u64::MAX,
             dir: dir.to_path_buf(),
@@ -3584,6 +3618,22 @@ impl DiskVamanaIndex {
         l_search: usize,
         tier: QuantKind,
     ) -> io::Result<DiskVamanaIndex> {
+        Self::create_empty_placed(dir, dim, l_search, tier, Placement::default())
+    }
+
+    /// [`create_empty_with_tier`](Self::create_empty_with_tier), the index
+    /// kept under `placement` from its first segment on.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_empty_with_tier`](Self::create_empty_with_tier).
+    pub fn create_empty_placed(
+        dir: &Path,
+        dim: usize,
+        l_search: usize,
+        tier: QuantKind,
+        placement: Placement,
+    ) -> io::Result<DiskVamanaIndex> {
         check_l_search(l_search, false)?;
         if dim == 0 {
             return Err(io::Error::new(
@@ -3658,7 +3708,7 @@ impl DiskVamanaIndex {
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             fsx::sync_dir(parent)?;
         }
-        DiskVamanaIndex::open(dir)
+        DiskVamanaIndex::open_placed(dir, read_tier(dir)?, placement)
     }
 
     /// Vector dimension.

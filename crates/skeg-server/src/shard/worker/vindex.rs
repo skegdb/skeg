@@ -290,6 +290,8 @@ pub(in crate::shard) async fn on_vindex_create(
         provenance,
         dir,
         memory,
+        mmap_tier,
+        mmap_graph,
         ..
     } = cx;
 
@@ -350,7 +352,7 @@ pub(in crate::shard) async fn on_vindex_create(
                     // bytes once it is made.
                     let making = (skeg_vector::entry_cache_bytes() + skeg_vector::create_scratch_bytes()) as u64;
                     let fixed = memory.try_reserve(making);
-                    match fixed.map(|fixed| (fixed, DiskVamanaIndex::create_empty_with_tier(&vdir, dim, l_search, tier))) {
+                    match fixed.map(|fixed| (fixed, DiskVamanaIndex::create_empty_placed(&vdir, dim, l_search, tier, skeg_vector::Placement { mmap_tier, mmap_graph }))) {
                         Err(refused) => Err(format!(
                             "vindex '{}': making it needs {making} bytes the memory budget refused: {refused:?}",
                             e.key()

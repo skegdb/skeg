@@ -75,7 +75,7 @@ impl DiskVamanaIndex {
         self.publish_run(&staging.path, seq)?;
         // Open the run with this index's tier and keep only its base segment; the
         // rest of the opened index (an empty delta/WAL over the run dir) is dropped.
-        let run = DiskVamanaIndex::open_with_tier(&run_dir, self.tier)?;
+        let run = DiskVamanaIndex::open_placed(&run_dir, self.tier, self.placement)?;
         self.runs.push(run.base);
         self.run_dirs.push(seq);
         self.delta.clear();
@@ -481,7 +481,7 @@ impl DiskVamanaIndex {
         let carried = self.entry_cache.take().map(|c| c.into_inner().expect("entry cache poisoned"));
         let old_epoch = self.base_epoch;
         let seeds = carried.as_ref().map(|c| super::ivf::entry_seed_ids(c, &self.base.ids, old_epoch));
-        *self = DiskVamanaIndex::open_with_tier(&dir, tier)?;
+        *self = DiskVamanaIndex::open_placed(&dir, tier, self.placement)?;
         self.retiring = retiring;
         self.base_uncertified = base_uncertified;
         self.base_epoch = old_epoch + 1;
@@ -604,6 +604,7 @@ impl DiskVamanaIndex {
             dim: self.dim,
             l_search: self.l_search,
             tier: self.tier,
+            placement: self.placement,
             run_seq_high: self.run_seq,
             wal_epoch: self.wal_epoch,
             wal_offset,
@@ -1106,6 +1107,7 @@ impl DiskVamanaIndex {
                 dim: self.dim,
                 l_search: self.l_search,
                 tier: self.tier,
+                placement: self.placement,
                 merged_seq: self.run_seq,
                 n_merged,
                 patch: None,
@@ -1176,6 +1178,7 @@ impl DiskVamanaIndex {
             dim: self.dim,
             l_search: self.l_search,
             tier: self.tier,
+            placement: self.placement,
             merged_seq,
             n_merged,
             patch,
@@ -1318,6 +1321,7 @@ impl DiskVamanaIndex {
             dim: self.dim,
             l_search: self.l_search,
             tier: self.tier,
+            placement: self.placement,
             seq,
         }))
     }
@@ -1734,6 +1738,7 @@ impl DiskVamanaIndex {
             dim: self.dim,
             l_search: self.l_search,
             tier: self.tier,
+            placement: self.placement,
         }))
     }
 
