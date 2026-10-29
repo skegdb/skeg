@@ -141,6 +141,11 @@ pub const SETTINGS: &[Setting] = &[
         default: "false",
     },
     Setting {
+        path: "memory.profile",
+        kind: Choice(&["latency", "balanced", "capacity"]),
+        default: "\"latency\"",
+    },
+    Setting {
         path: "memory.limit_bytes",
         kind: Uint(1, u64::MAX),
         default: "null",
@@ -209,6 +214,11 @@ pub const SETTINGS: &[Setting] = &[
         path: "search.deadline_ms",
         kind: Uint(1, u64::MAX),
         default: "30000",
+    },
+    Setting {
+        path: "search.payload_read_slots",
+        kind: Uint(1, 1024),
+        default: "8",
     },
     Setting {
         path: "filters.scan_max",

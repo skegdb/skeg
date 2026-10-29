@@ -7,7 +7,7 @@ use std::path::Path;
 
 use super::*;
 use crate::convert::test_store::{self, Index};
-use crate::convert::{create_destination, lock_source};
+use crate::convert::{create_destination, lock_reopened};
 
 const N: usize = 2;
 const ALICE: u128 = 0x0a11ce;
@@ -71,7 +71,7 @@ async fn store(root: &Path, extra: &[(usize, Vec<u8>, Vec<u8>)]) {
 }
 
 async fn convert_at(root: &Path, out: &Path) -> Converted {
-    let locks = lock_source(root).unwrap();
+    let locks = lock_reopened(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
     convert(&locks, &dest, PrefixedKeys::Tenant, &crate::convert::budget::test_budget()).await.unwrap()
 }
@@ -263,7 +263,7 @@ async fn a_tenants_current_payload_a_get_reaches_is_one_record_and_the_rows_payl
     test_store::put_within(src.path(), own, &[(blob(id), b"payload".to_vec())], 1 << 20).await;
     let out = tempfile::TempDir::new().unwrap();
     let to = out.path().join("converted");
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
     let c = convert(&locks, &dest, PrefixedKeys::Tenant, &crate::convert::budget::test_budget()).await.unwrap();
     let Converted::Verified(carried) = c else { panic!("{c:?}") };

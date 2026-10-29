@@ -1072,6 +1072,11 @@ fn tune_socket(stream: &TcpStream) {
 mod config_snapshot_tests;
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/child.rs"]
+pub(crate) mod test_child;
+
+#[cfg(test)]
 mod configuration_tests {
     use super::{DEFAULT_MAX_CONNECTIONS, bounded_max_connections, valid_max_connections};
 
@@ -1107,6 +1112,12 @@ pub(crate) mod counting_allocator {
     /// that test alone.
     static PROCESS_LIVE: AtomicIsize = AtomicIsize::new(0);
     static PROCESS_PEAK: AtomicIsize = AtomicIsize::new(0);
+    /// What open source stores hold, set aside from the workspace's count.
+    static SET_ASIDE: AtomicIsize = AtomicIsize::new(0);
+    /// Source stores opening now: the workspace's count stands still meanwhile.
+    static OPENING: AtomicIsize = AtomicIsize::new(0);
+    /// The most the process held at once past what was set aside.
+    static WORK_PEAK: AtomicIsize = AtomicIsize::new(0);
 
     thread_local! {
         static LIVE: Cell<isize> = const { Cell::new(0) };
@@ -1239,6 +1250,9 @@ pub(crate) mod counting_allocator {
     fn add(delta: isize) {
         let now = PROCESS_LIVE.fetch_add(delta, Ordering::AcqRel) + delta;
         PROCESS_PEAK.fetch_max(now, Ordering::AcqRel);
+        if OPENING.load(Ordering::Acquire) == 0 {
+            WORK_PEAK.fetch_max(now - SET_ASIDE.load(Ordering::Acquire), Ordering::AcqRel);
+        }
         if delta > 0 {
             site_trace::high(now);
         }
@@ -1899,6 +1913,47 @@ pub(crate) mod counting_allocator {
     /// reset it.
     pub fn process_raise_peak(to: isize) {
         PROCESS_PEAK.fetch_max(to, Ordering::AcqRel);
+    }
+
+    /// The process's heap less what open source stores hold: what a
+    /// verification works in beside them.
+    #[must_use]
+    pub fn process_work_bytes() -> isize {
+        PROCESS_LIVE.load(Ordering::Acquire) - SET_ASIDE.load(Ordering::Acquire)
+    }
+
+    /// Start a workspace window at what it holds now.
+    pub fn process_reset_work_peak() {
+        WORK_PEAK.store(process_work_bytes(), Ordering::Release);
+    }
+
+    /// The most the workspace held at once since [`process_reset_work_peak`],
+    /// counted at every allocation and free.
+    #[must_use]
+    pub fn process_work_peak_bytes() -> isize {
+        WORK_PEAK.load(Ordering::Acquire)
+    }
+
+    /// A source store begins to open: what the process holds now. Until
+    /// [`source_opened`], the workspace's count stands still.
+    #[must_use]
+    pub fn source_opening() -> isize {
+        OPENING.fetch_add(1, Ordering::AcqRel);
+        PROCESS_LIVE.load(Ordering::Acquire)
+    }
+
+    /// The store opened since `mark` holds what the process gained: set
+    /// aside until [`source_closed`] gives it back. Returns it.
+    pub fn source_opened(mark: isize) -> isize {
+        let resident = PROCESS_LIVE.load(Ordering::Acquire) - mark;
+        SET_ASIDE.fetch_add(resident, Ordering::AcqRel);
+        OPENING.fetch_sub(1, Ordering::AcqRel);
+        resident
+    }
+
+    /// A store that held `resident` closed: the workspace counts what it left.
+    pub fn source_closed(resident: isize) {
+        SET_ASIDE.fetch_sub(resident, Ordering::AcqRel);
     }
 
     /// Bytes this thread has allocated and not freed, as the allocator saw it.

@@ -281,6 +281,17 @@ pub(crate) fn trim_idle(buf: &mut BytesMut) {
     }
 }
 
+/// A component's backing, from where its bytes are: `heap` when none are
+/// mapped (no bytes at all included), `pageable` when all are, `mixed` when
+/// its segments are some of each.
+fn backing(heap: u64, mapped: u64) -> &'static str {
+    match (heap, mapped) {
+        (_, 0) => "heap",
+        (0, _) => "pageable",
+        _ => "mixed",
+    }
+}
+
 const SKEG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The capabilities map of this process, built from the constants the
@@ -297,6 +308,9 @@ fn server_capabilities(shards: &ShardSet, tenant_backend: Option<&dyn TenantBack
         auth_supported: tenant_backend.is_some(),
         auth_required: tenant_backend
             .is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict)),
+        memory_profile: shards.memory_profile(),
+        graph_pageable: shards.placement().mmap_graph,
+        codes_pageable: shards.placement().mmap_tier,
     })
 }
 
@@ -336,6 +350,11 @@ const FRAME_NODE_OVERHEAD: usize = 32;
 /// key count) - a mutation's bound additionally has to precede its commit,
 /// a read's does not, but both need it before the store call, not after.
 fn frame_upper_bound(frame: &Frame) -> usize {
+    frame_bound(frame).unwrap_or(usize::MAX)
+}
+
+/// [`frame_upper_bound`] in checked arithmetic: `None` past `usize`.
+fn frame_bound(frame: &Frame) -> Option<usize> {
     let payload = match frame {
         Frame::Simple(s) => s.len(),
         Frame::Error(s) => s.len(),
@@ -343,19 +362,18 @@ fn frame_upper_bound(frame: &Frame) -> usize {
         Frame::Bulk(b) => b.len(),
         Frame::Null => 0,
         Frame::Array(items) | Frame::Set(items) | Frame::Push(items) => {
-            items.iter().map(frame_upper_bound).sum()
+            items.iter().try_fold(0usize, |sum, f| sum.checked_add(frame_bound(f)?))?
         }
-        Frame::BlobError { code, message } => code.len() + message.len() + 1,
+        Frame::BlobError { code, message } => code.len().checked_add(message.len())?.checked_add(1)?,
         Frame::Boolean(_) => 1,
         Frame::Double(_) => 32,
         Frame::Map(pairs) => pairs
             .iter()
-            .map(|(k, v)| frame_upper_bound(k) + frame_upper_bound(v))
-            .sum(),
-        Frame::Verbatim { data, .. } => data.len() + 4,
+            .try_fold(0usize, |sum, (k, v)| sum.checked_add(frame_bound(k)?)?.checked_add(frame_bound(v)?))?,
+        Frame::Verbatim { data, .. } => data.len().checked_add(4)?,
         Frame::BigNumber(s) => s.len(),
     };
-    payload.saturating_add(FRAME_NODE_OVERHEAD)
+    payload.checked_add(FRAME_NODE_OVERHEAD)
 }
 
 /// Encode one reply into `out`, write it, and account for what it cost.
@@ -417,6 +435,118 @@ async fn flush_reply(
     ok
 }
 
+/// Test probe: the listener key of every connection whose pipelined command
+/// has its reply ready, pushed once per command as its task ends.
+#[cfg(test)]
+pub(crate) static REPLY_READY: parking_lot::Mutex<Vec<Arc<str>>> = parking_lot::Mutex::new(Vec::new());
+
+/// A reply that owns what it answers with: the frame, whose payloads carry
+/// their own credit, and the credit of its containers. Dropped frame first,
+/// so the containers' credit outlives them.
+#[derive(Debug)]
+pub(crate) struct Reply {
+    pub(crate) frame: Frame,
+    #[expect(dead_code, reason = "held for its drop, after the frame's")]
+    pub(crate) overhead: Option<crate::memory::MemoryReservation>,
+}
+
+/// What a pipelined command answers: a frame written as every reply is, or
+/// a reply holding payloads, written by [`flush_answer`].
+#[derive(Debug)]
+pub(crate) enum Answered {
+    Plain(Frame),
+    Payload(Reply),
+}
+
+impl From<Frame> for Answered {
+    fn from(frame: Frame) -> Self {
+        Self::Plain(frame)
+    }
+}
+
+impl Answered {
+    /// The frame alone, for a caller that writes it itself: the payloads
+    /// keep their own credit, the containers' is given back here. An
+    /// adapter, not the socket route: its one caller is [`skeg_vsearch`],
+    /// which serves `run_command`'s VSEARCH arm - never reached from a
+    /// connection, where VSEARCH is pipelined ([`is_pipelineable`]) and
+    /// written by [`flush_answer`] - and this module's tests.
+    pub(crate) fn into_frame(self) -> Frame {
+        match self {
+            Self::Plain(frame) => frame,
+            Self::Payload(reply) => reply.frame,
+        }
+    }
+}
+
+/// An id's decimal text in a reply, at most: a `u64` and its allocation.
+const FRAME_ID_TEXT: u64 = 32;
+
+/// The error a refused payload reply is answered with is written into the
+/// connection's idle buffer, whose room its floor already holds: never more
+/// than this.
+const REFUSED_REPLY_MAX: usize = 1024;
+
+/// Write `reply` and drop it: [`flush_reply`] for a reply that holds
+/// payloads.
+///
+/// The encoding is admitted on the connection's budget before the buffer
+/// that holds it exists: a fresh buffer of exactly [`frame_bound`] bytes,
+/// which bounds what `encode_frame` writes, so it never grows and nothing is
+/// reallocated - the peak is the payloads (their own credit), the idle `out`
+/// (the floor) and this buffer (this charge). Freed, and the charge given
+/// back, once the write is over, written or failed.
+///
+/// A read committed nothing, so a reply whose encoding the class cannot
+/// cover is refused: the reply is dropped - payloads and credit with it -
+/// and an error is written in its place into the idle `out`, within its
+/// capacity and so within the floor. If even that does not fit, nothing is
+/// written and the connection ends. Never a partial frame, never a byte the
+/// budget did not cover.
+async fn flush_answer(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    out: &mut BytesMut,
+    reply: Reply,
+    version: skeg_resp3::ProtoVersion,
+    budget: &mut ConnectionBudget,
+    other_capacity: usize,
+) -> bool {
+    let admitted = frame_bound(&reply.frame).and_then(|bound| {
+        let want = other_capacity.checked_add(out.capacity())?.checked_add(bound)?;
+        Some(budget.grow_to(want).map(|()| bound))
+    });
+    match admitted {
+        Some(Ok(bound)) => {
+            let mut encoded = BytesMut::with_capacity(bound);
+            let reserved = encoded.capacity();
+            encode_frame(&reply.frame, version, &mut encoded);
+            debug_assert_eq!(encoded.capacity(), reserved, "the encoding outgrew its bound");
+            let ok = stream.write_all(&encoded).await.is_ok();
+            drop(encoded);
+            drop(reply);
+            budget.shrink_to(other_capacity.saturating_add(out.capacity()));
+            ok
+        }
+        refused => {
+            drop(reply);
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::IngressRefusedGrowth);
+            let why = match refused {
+                Some(Err(e)) => crate::admission::AdmissionError::from(e).wire_message(),
+                _ => "ERR a reply larger than this server can count".to_owned(),
+            };
+            let error = Frame::Error(why.chars().take(REFUSED_REPLY_MAX / 2).collect());
+            if frame_bound(&error).is_none_or(|b| b > out.capacity().min(REFUSED_REPLY_MAX)) {
+                return false;
+            }
+            out.clear();
+            encode_frame(&error, version, out);
+            let ok = stream.write_all(out).await.is_ok();
+            out.clear();
+            ok
+        }
+    }
+}
+
 /// Per-connection driver. Loops until EOF / write error / fatal parse error.
 ///
 /// `budget` is this connection's share of the ingress class, taken at accept
@@ -461,7 +591,7 @@ pub async fn handle_connection_resp3(
     // slots in the window would be free to fan out unreserved fan-out
     // replies - the multiplication the per-connection ceiling exists to stop,
     // moved one level down, from connections to one connection's pipeline.
-    let mut inflight: VecDeque<(tokio::task::JoinHandle<crate::shard::Held<Frame>>, u64)> =
+    let mut inflight: VecDeque<(tokio::task::JoinHandle<crate::shard::Held<Answered>>, u64)> =
         VecDeque::new();
     let mut reply_reserved: u64 = 0;
     // Await the oldest in-flight command, release its share of
@@ -475,18 +605,17 @@ pub async fn handle_connection_resp3(
                 // The hold bound first, so it is dropped after the reply.
                 let (_hold, resp) = match h.await {
                     Ok(done) => (Some(done.hold), done.value),
-                    Err(_) => (None, Frame::Error("ERR internal task failure".into())),
+                    Err(_) => (None, Answered::Plain(Frame::Error("ERR internal task failure".into()))),
                 };
                 let held = decoder.capacity().saturating_add(reply_reserved as usize);
-                ok = flush_reply(
-                    &mut stream,
-                    &mut out,
-                    &resp,
-                    state.version,
-                    &mut budget,
-                    held,
-                )
-                .await;
+                ok = match resp {
+                    Answered::Plain(frame) => {
+                        flush_reply(&mut stream, &mut out, &frame, state.version, &mut budget, held).await
+                    }
+                    Answered::Payload(reply) => {
+                        flush_answer(&mut stream, &mut out, reply, state.version, &mut budget, held).await
+                    }
+                };
             }
             ok
         }};
@@ -527,8 +656,12 @@ pub async fn handle_connection_resp3(
                             // The reply leaves the task with the hold: a
                             // cancelled connection's task drops both, the
                             // reply first.
+                            #[cfg(test)]
+                            let ready = Arc::clone(&fp_key);
                             let work = async move {
                                 let value = crate::shard::holding(hold.clone(), exec_pipelined(cmd, t, sh, be)).await;
+                                #[cfg(test)]
+                                REPLY_READY.lock().push(ready);
                                 crate::shard::Held { value, hold }
                             };
                             (tokio::spawn(work), this_bound)
@@ -539,7 +672,7 @@ pub async fn handle_connection_resp3(
                             );
                             let msg = crate::admission::AdmissionError::from(e).wire_message();
                             let hold = budget.token();
-                            (tokio::spawn(async move { crate::shard::Held { value: Frame::Error(msg), hold } }), 0)
+                            (tokio::spawn(async move { crate::shard::Held { value: Answered::Plain(Frame::Error(msg)), hold } }), 0)
                         }
                     };
                     inflight.push_back(handle);
@@ -1270,7 +1403,7 @@ async fn exec_pipelined(
     tenant: TenantId,
     shards: ShardSet,
     backend: Option<Arc<dyn TenantBackend>>,
-) -> Frame {
+) -> Answered {
     let admit = match backend.as_ref() {
         None => None,
         Some(ctx) => match ctx.admit(Admission {
@@ -1280,9 +1413,9 @@ async fn exec_pipelined(
         }) {
             Ok(guard) => Some(guard),
             Err(rejected) => {
-                return Frame::Error(
+                return Answered::Plain(Frame::Error(
                     crate::admission::AdmissionError::from_backend(rejected).wire_message(),
-                );
+                ));
             }
         },
     };
@@ -1295,12 +1428,12 @@ async fn exec_admitted(
     tenant: TenantId,
     shards: ShardSet,
     backend: Option<Arc<dyn TenantBackend>>,
-) -> Frame {
+) -> Answered {
     let be = backend.as_ref();
-    match cmd {
+    let frame = match cmd {
         Command::SkegVset { args } => skeg_vset(&args, &shards, tenant, be).await,
         Command::SkegVmset { args } => skeg_vmset(&args, &shards, tenant, be).await,
-        Command::SkegVsearch { args } => skeg_vsearch(&args, &shards, tenant).await,
+        Command::SkegVsearch { args } => return skeg_vsearch_answer(&args, &shards, tenant).await,
         Command::SkegVdel { args } => skeg_vdel(&args, &shards, tenant).await,
         Command::SkegVget { args } => skeg_vget(&args, &shards, tenant).await,
         Command::SkegVgraph { args } => skeg_vgraph(&args, &shards, tenant).await,
@@ -1313,7 +1446,8 @@ async fn exec_admitted(
         // Unreachable: the connection loop only routes `is_pipelineable` commands
         // here, and this match covers exactly that set.
         _ => Frame::Error("ERR command not pipelineable".into()),
-    }
+    };
+    Answered::Plain(frame)
 }
 
 async fn dispatch_command(
@@ -1580,6 +1714,8 @@ async fn run_command(
         Command::SkegQuotaGet { args } => skeg_quota_get(&args, caller, tenant_backend),
         Command::SkegQosSet { args } => skeg_qos_set(&args, caller, tenant_backend),
         Command::SkegQosGet { args } => skeg_qos_get(&args, caller, tenant_backend),
+        // Pipelined on the connection; a caller of this path writes the
+        // frame itself.
         Command::SkegVsearch { args } => skeg_vsearch(&args, shards, *tenant).await,
         Command::Unknown { name, .. } => unknown_command(&name.to_ascii_uppercase()),
     }
@@ -2921,30 +3057,36 @@ fn parse_qos_limit(b: &Bytes) -> Result<Option<u32>, Frame> {
         hits = tracing::field::Empty,
     ),
 )]
+/// [`skeg_vsearch_answer`] as a frame alone, for a caller that writes it
+/// itself.
 async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
+    skeg_vsearch_answer(args, shards, tenant).await.into_frame()
+}
+
+async fn skeg_vsearch_answer(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Answered {
     let started = Instant::now();
     if !(4..=8).contains(&args.len()) {
-        return Frame::Error(
+        return Answered::Plain(Frame::Error(
             "ERR wrong number of arguments for 'SKEG.VSEARCH'; want name k l_search vector \
              [WITHPAYLOAD] [FILTER expr] [EXPLAIN]"
                 .into(),
-        );
+        ));
     }
     let raw_name = match parse_utf8_arg(&args[0], "name") {
         Ok(s) => s,
-        Err(e) => return e,
+        Err(e) => return Answered::Plain(e),
     };
     let k = match parse_usize_arg(&args[1], "k") {
         Ok(v) => v,
-        Err(e) => return e,
+        Err(e) => return Answered::Plain(e),
     };
     let l_search = match parse_u32_arg(&args[2], "l_search") {
         Ok(v) => v,
-        Err(e) => return e,
+        Err(e) => return Answered::Plain(e),
     };
     let query = match parse_vector(&args[3]) {
         Ok(v) => v,
-        Err(e) => return Frame::Error(format!("ERR {e}")),
+        Err(e) => return Answered::Plain(Frame::Error(format!("ERR {e}"))),
     };
     // Optional tail: `WITHPAYLOAD`, `FILTER <expr>` and/or `EXPLAIN`, in
     // any order. `EXPLAIN` twice is refused here, like every other argument
@@ -2959,29 +3101,29 @@ async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fr
             i += 1;
         } else if args[i].eq_ignore_ascii_case(b"EXPLAIN") {
             if explain {
-                return Frame::Error("ERR SKEG.VSEARCH EXPLAIN given twice".into());
+                return Answered::Plain(Frame::Error("ERR SKEG.VSEARCH EXPLAIN given twice".into()));
             }
             explain = true;
             i += 1;
         } else if args[i].eq_ignore_ascii_case(b"FILTER") {
             let Some(expr) = args.get(i + 1) else {
-                return Frame::Error("ERR SKEG.VSEARCH FILTER needs an expression".into());
+                return Answered::Plain(Frame::Error("ERR SKEG.VSEARCH FILTER needs an expression".into()));
             };
             let expr = match parse_utf8_arg(expr, "filter") {
                 Ok(s) => s,
-                Err(e) => return e,
+                Err(e) => return Answered::Plain(e),
             };
             match parse_filter(expr) {
                 Ok(f) => filter = Some(f),
-                Err(e) => return Frame::Error(format!("ERR bad FILTER: {e}")),
+                Err(e) => return Answered::Plain(Frame::Error(format!("ERR bad FILTER: {e}"))),
             }
             i += 2;
         } else {
-            return Frame::Error(format!(
+            return Answered::Plain(Frame::Error(format!(
                 "ERR unexpected SKEG.VSEARCH argument; want WITHPAYLOAD, FILTER or EXPLAIN, got \
                  '{}'",
                 String::from_utf8_lossy(&args[i])
-            ));
+            )));
         }
     }
     let span = tracing::Span::current();
@@ -2991,11 +3133,11 @@ async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fr
     span.record("vector_dim", query.len());
     let scoped = match scope_vindex_or_reject(tenant, raw_name) {
         Ok(s) => s,
-        Err(e) => return e,
+        Err(e) => return Answered::Plain(e),
     };
     let searched = if explain {
         shards
-            .vsearch_explain(
+            .vsearch_explain_held(
                 &scoped,
                 query,
                 k,
@@ -3005,10 +3147,10 @@ async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fr
                 filter,
             )
             .await
-            .map(|(hits, explained)| (hits, Some(explained)))
+            .map(|(answer, explained)| (answer, Some(explained)))
     } else {
         shards
-            .vsearch(
+            .vsearch_held(
                 &scoped,
                 query,
                 k,
@@ -3018,41 +3160,79 @@ async fn skeg_vsearch(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Fr
                 filter,
             )
             .await
-            .map(|hits| (hits, None))
+            .map(|answer| (answer, None))
     };
-    match searched {
-        Ok((hits, explained)) => {
-            span.record("hits", hits.len());
-            // Default: flat [id, score, ...] pairs (unchanged). WITHPAYLOAD:
-            // [id, score, payload, ...] triples, where payload is a bulk string
-            // (empty blobs included) or Null when the id has no stored payload.
-            let stride = if want_payload { 3 } else { 2 };
-            let mut out = Vec::with_capacity(hits.len() * stride);
-            for (id, score, payload) in hits {
-                out.push(Frame::Bulk(Bytes::from(id.to_string())));
-                out.push(Frame::Double(f64::from(score)));
-                if want_payload {
-                    out.push(payload.map_or(Frame::Null, Frame::Bulk));
-                }
+    // The answer stays whole - its hits and their containers' credit in one
+    // owner - until the frame's nodes are admitted: a refusal below frees
+    // the hits before their credit.
+    let (mut answer, explained) = match searched {
+        Ok(searched) => searched,
+        Err(e) => return Answered::Plain(shard_error(&e, tenant)),
+    };
+    span.record("hits", answer.hits.len());
+    // Default: flat [id, score, ...] pairs (unchanged). WITHPAYLOAD:
+    // [id, score, payload, ...] triples, where payload is a bulk string
+    // (empty blobs included) or Null when the id has no stored payload.
+    let stride = if want_payload { 3 } else { 2 };
+    // The frame's nodes and each id's text, on the answer's credit before
+    // they exist: a payload reply is refused whole rather than built past it.
+    if want_payload {
+        let nodes = (answer.hits.len() as u64)
+            .checked_mul(stride as u64 * std::mem::size_of::<Frame>() as u64 + FRAME_ID_TEXT)
+            .and_then(|n| n.checked_add(2 * std::mem::size_of::<Frame>() as u64));
+        let held = match nodes.map(|n| shards.memory().try_reserve(n)) {
+            Some(Ok(held)) => held,
+            Some(Err(e)) => {
+                return Answered::Plain(shard_error(
+                    &crate::shard::ShardError::Admission(crate::admission::AdmissionError::MemoryAtRead(e)),
+                    tenant,
+                ));
             }
-            let hits = Frame::Array(out);
-            match explained {
-                // EXPLAIN: the hits exactly as above, then the text. An
-                // Array and not a Map so a client that reads hits today
-                // takes element 0 and changes nothing else.
-                Some(explained) => Frame::Array(vec![
-                    hits,
-                    Frame::Bulk(Bytes::from(render_explain(
-                        raw_name,
-                        l_search,
-                        &explained,
-                        started.elapsed(),
-                    ))),
-                ]),
-                None => hits,
+            None => {
+                return Answered::Plain(shard_error(
+                    &crate::shard::ShardError::Admission(crate::admission::AdmissionError::MemoryAtRead(
+                        crate::memory::MemoryRejected::ArithmeticOverflow { requested: u64::MAX },
+                    )),
+                    tenant,
+                ));
             }
+        };
+        match answer.overhead.as_mut() {
+            Some(acc) => {
+                let merged = acc.merge(held);
+                debug_assert!(merged.is_ok(), "a reply's credits on two governors");
+            }
+            None => answer.overhead = Some(held),
         }
-        Err(e) => shard_error(&e, tenant),
+    }
+    let mut out = Vec::with_capacity(answer.hits.len() * stride);
+    for (id, score, payload) in answer.hits.drain(..) {
+        out.push(Frame::Bulk(Bytes::from(id.to_string())));
+        out.push(Frame::Double(f64::from(score)));
+        if want_payload {
+            out.push(payload.map_or(Frame::Null, Frame::Bulk));
+        }
+    }
+    let hits = Frame::Array(out);
+    let frame = match explained {
+        // EXPLAIN: the hits exactly as above, then the text. An
+        // Array and not a Map so a client that reads hits today
+        // takes element 0 and changes nothing else.
+        Some(explained) => Frame::Array(vec![
+            hits,
+            Frame::Bulk(Bytes::from(render_explain(
+                raw_name,
+                l_search,
+                &explained,
+                started.elapsed(),
+            ))),
+        ]),
+        None => hits,
+    };
+    if want_payload {
+        Answered::Payload(Reply { frame, overhead: answer.overhead.take() })
+    } else {
+        Answered::Plain(frame)
     }
 }
 
@@ -3432,6 +3612,8 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
         (key("bytes_disk"), row.bytes_disk.map_or(Frame::Null, int)),
         (key("bytes_ram"), int(row.bytes_ram)),
         (key("bytes_mapped"), int(row.bytes_mapped)),
+        (key("graph_backing"), key(backing(row.graph_heap, row.graph_mapped))),
+        (key("codes_backing"), key(backing(row.codes_heap, row.codes_mapped))),
         (key("query_cache_bytes"), int(row.query_cache_heap)),
         (key("query_cache_budget"), int(row.query_cache_budget)),
         (key("created_at"), optional_ms(row.created_ms)),
@@ -4349,6 +4531,10 @@ async fn incr_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: u128) ->
 #[cfg(test)]
 #[path = "resp3_keyspace_tests.rs"]
 mod keyspace_tests;
+
+#[cfg(test)]
+#[path = "resp3_payload_credit_tests.rs"]
+mod payload_credit_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8324,11 +8510,14 @@ mod tests {
                 "access_mode",
                 "auth",
                 "backends",
+                "codes_placement",
                 "create_default_kind",
                 "features",
+                "graph_placement",
                 "kind_constraints",
                 "kinds",
                 "limits",
+                "memory_profile",
                 "persistence",
                 "resp_versions",
                 "server",
@@ -8342,6 +8531,10 @@ mod tests {
             .collect::<Vec<_>>(),
             "exactly the contract's keys: {caps:?}"
         );
+        // The target placement of a server opened with no profile and no flag.
+        assert_eq!(text(&caps["memory_profile"]), "latency");
+        assert_eq!(text(&caps["graph_placement"]), "heap");
+        assert_eq!(text(&caps["codes_placement"]), "heap");
         assert_eq!(text(&caps["server"]), "skeg");
         assert_eq!(text(&caps["version"]), env!("CARGO_PKG_VERSION"));
         assert_eq!(text(&caps["wire"]), "resp");

@@ -1985,7 +1985,7 @@ fn out_of_budget(e: io::Error, phase: &mut super::trace::Phase<'_>) -> io::Resul
 /// source is never held whole: the verdict counts, the writer and the
 /// verification each stream it again.
 pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: PrefixedKeys, budget: &Budget) -> io::Result<Converted> {
-    let n = locks.shards().len();
+    let n = locks.shard_count();
     let governor = budget.governor();
     let mut read = super::trace::phase("read-source", Some(&governor));
     // The sort the replays spill to lives beside the destination.

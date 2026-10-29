@@ -5,7 +5,7 @@
 //! run's refusal, typed, so `convert` ends it out of budget.
 
 use super::*;
-use crate::convert::{create_destination, lock_source};
+use crate::convert::{create_destination, lock_reopened, lock_source};
 use crate::failpoint::WriteFailpoint::{self, VerifyEnumerationError, VerifyEnumerationInterrupted, VerifyEnumerationRefused};
 use crate::failpoint::{arm_at, disarm_at, fired_at};
 
@@ -123,7 +123,7 @@ async fn the_conversion_ends_out_of_budget_on_a_refusal_in_its_verification() {
     for (fp, refused) in [(VerifyEnumerationRefused, true), (VerifyEnumerationError, false)] {
         let out = tempfile::TempDir::new().unwrap();
         let to = out.path().join("converted");
-        let locks = lock_source(&src.path().join("data")).unwrap();
+        let locks = lock_reopened(&src.path().join("data")).unwrap();
         let dest = create_destination(&locks, &to).unwrap();
         let key = format!("{}:0", to.join("shard-0").display());
         let armed = Armed::new(fp, key);
@@ -182,7 +182,7 @@ async fn a_record_larger_than_the_window_widens_it_within_the_budget() {
     crate::convert::test_store::put(src.path(), row, &[(crate::convert::test_store::payload_key("docs", 7), payload)]).await;
     let out = tempfile::TempDir::new().unwrap();
     let to = out.path().join("converted");
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let budget = crate::convert::budget::test_budget();
@@ -277,7 +277,7 @@ async fn scaled(scale: u64, root: &std::path::Path) -> (crate::convert::destinat
     let src = root.join("src");
     scaled_source(scale, &src, false).await;
     let to = root.join("converted");
-    let locks = lock_source(&src).unwrap();
+    let locks = lock_reopened(&src).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let budget = crate::convert::budget::test_budget();
@@ -332,24 +332,59 @@ async fn scaled_source(scale: u64, src: &std::path::Path, altered: bool) {
     }
 }
 
+/// Under `SKEG_TEST_SITE_TRACE=<phase>`, the site trace opened for that
+/// phase of the gate: every allocating site, printed when it closes.
+fn site_traced(phase: &str) -> bool {
+    let on = std::env::var("SKEG_TEST_SITE_TRACE").is_ok_and(|p| p == phase);
+    if on {
+        crate::counting_allocator::site_trace::open();
+    }
+    on
+}
+
+/// The source stores opened since [`source_kv::watched::reset`]: how many,
+/// the most at once, the most an open passed its admission, a store held
+/// past its index's credit, a store held, and a closed one left.
+fn source_stores() -> String {
+    use std::sync::atomic::Ordering::Acquire;
+
+    use crate::convert::source_kv::watched as w;
+    format!(
+        "source_opens={} source_live_most={} source_open_over={} source_held_over={} source_held_most={} source_left_most={}",
+        w::OPENS.load(Acquire),
+        w::LIVE_MOST.load(Acquire),
+        w::OPEN_OVER.load(Acquire),
+        w::HELD_OVER.load(Acquire),
+        w::HELD_MOST.load(Acquire),
+        w::LEFT_MOST.load(Acquire)
+    )
+}
+
 /// In the child: the destination open on a governor of its own, its
 /// enumeration on a fresh budget under a process watch, from the first
 /// window to the drain. What the old whole read held, measured the same
 /// way, beside it.
 fn measure_verification(scale: u64) {
-    use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
+    use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak, process_reset_work_peak, process_work_bytes, process_work_peak_bytes};
     // Every sort spilled at any scale: what is held is the windows' and
-    // the sorts' credit, never the records.
+    // the sorts' credit, never the records. One charge at both scales: the
+    // least that merges runs of the widest keys.
+    let small = &crate::convert::classify::SMALL_SORT;
+    let sort = crate::convert::spill::least_charge(WIDE_KEY as u64).unwrap().max(small.load(std::sync::atomic::Ordering::Acquire));
+    small.store(sort, std::sync::atomic::Ordering::Release);
     crate::convert::classify::SMALL_SORTS.store(true, std::sync::atomic::Ordering::Release);
+    // What a test notes and keeps for the process (each source file opened,
+    // each worker's loop and log) is no memory of the verification.
+    crate::shard::TEST_REGISTRIES.store(false, std::sync::atomic::Ordering::Relaxed);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(async {
+    crate::convert::unrecorded(|| rt.block_on(async {
         let root = tempfile::TempDir::new().unwrap();
         let (_dest, to, content, kv) = scaled(scale, root.path()).await;
         drop(content);
-        let locks = lock_source(&root.path().join("src")).unwrap();
+        let locks = lock_reopened(&root.path().join("src")).unwrap();
         let altered = root.path().join("src-altered");
         scaled_source(scale, &altered, true).await;
-        let locks_altered = lock_source(&altered).unwrap();
+        let locks_altered = lock_reopened(&altered).unwrap();
         let scratch = root.path().to_path_buf();
         // The reopen itself, on a budget of its own: what it allocates
         // against what it was admitted for, to its close.
@@ -366,11 +401,15 @@ fn measure_verification(scale: u64) {
             if traced {
                 crate::counting_allocator::deficit_trace::arm();
             }
+            let sites = site_traced("reopen");
             let watch = ProcessWatch::arm(&budget.governor());
             let (s, open) = open_destination(&to, 8, true, &budget).await.unwrap();
             s.shutdown().await.unwrap();
             drop((s, open));
             let seen = watch.finish();
+            if sites {
+                crate::counting_allocator::site_trace::close("reopen");
+            }
             if traced {
                 crate::counting_allocator::deficit_trace::print();
             }
@@ -391,10 +430,21 @@ fn measure_verification(scale: u64) {
         if traced {
             crate::counting_allocator::deficit_trace::arm();
         }
+        let spilled = crate::convert::spill::RUNS_SPILLED.load(std::sync::atomic::Ordering::Relaxed);
+        let sites = site_traced("enumeration");
+        crate::convert::source_kv::watched::reset();
+        let work_before = process_work_bytes();
+        process_reset_work_peak();
         let watch = ProcessWatch::arm(&budget.governor());
         let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
         verify_open_streamed(&s, &locks, &scratch, 8, PrefixedKeys::Undeclared, &budget, &mut wrong).await.unwrap();
         let seen = watch.finish();
+        let work = process_work_peak_bytes() - work_before;
+        let sources = source_stores();
+        if sites {
+            crate::counting_allocator::site_trace::close("enumeration");
+        }
+        let spilled = crate::convert::spill::RUNS_SPILLED.load(std::sync::atomic::Ordering::Relaxed) - spilled;
         if traced {
             crate::counting_allocator::deficit_trace::print();
         }
@@ -410,11 +460,15 @@ fn measure_verification(scale: u64) {
             if traced {
                 crate::counting_allocator::deficit_trace::arm();
             }
+            let sites = site_traced(&format!("{fp:?}"));
             let watch = ProcessWatch::arm(&budget.governor());
             let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
             let r = verify_open_streamed(&s, &locks, &scratch, 8, PrefixedKeys::Undeclared, &budget, &mut wrong).await;
             drop(wrong);
             let seen = watch.finish();
+            if sites {
+                crate::counting_allocator::site_trace::close(&format!("{fp:?}"));
+            }
             if traced {
                 crate::counting_allocator::deficit_trace::print();
             }
@@ -439,16 +493,23 @@ fn measure_verification(scale: u64) {
             if traced {
                 crate::counting_allocator::deficit_trace::arm();
             }
+            let sites = site_traced("mismatch");
+            let work_before = process_work_bytes();
+            process_reset_work_peak();
             let watch = ProcessWatch::arm(&budget.governor());
             let mut wrong = crate::convert::diagnostics::Diagnostics::new(&budget).unwrap();
             verify_open_streamed(&s, &locks_altered, &scratch, 8, PrefixedKeys::Undeclared, &budget, &mut wrong).await.unwrap();
             let (total, kept) = (wrong.total(), wrong.examples().len());
             drop(wrong);
             let seen = watch.finish();
+            let work = process_work_peak_bytes() - work_before;
+            if sites {
+                crate::counting_allocator::site_trace::close("mismatch");
+            }
             if traced {
                 crate::counting_allocator::deficit_trace::print();
             }
-            (seen.deficit, process_peak_bytes() - before, total, kept)
+            (seen.deficit, process_peak_bytes() - before, total, kept, work)
         };
         let before = process_live_bytes();
         process_reset_peak();
@@ -457,7 +518,7 @@ fn measure_verification(scale: u64) {
         drop(whole);
         s.shutdown().await.unwrap();
         println!(
-            "VERIFY-MEMORY scale={scale} deficit={} credit_peak={} heap_peak={peak} heap_after={after} contents_peak={contents_peak} error_deficit={} error_after={} error_held={} refused_deficit={} refused_after={} refused_held={} reopen_deficit={} reopen_credit={} reopen_heap={} reopen_after={} mismatch_deficit={} mismatch_heap={} mismatch_total={} mismatch_kept={} records={}",
+            "VERIFY-MEMORY scale={scale} deficit={} credit_peak={} heap_peak={peak} heap_after={after} contents_peak={contents_peak} error_deficit={} error_after={} error_held={} refused_deficit={} refused_after={} refused_held={} reopen_deficit={} reopen_credit={} reopen_heap={} reopen_after={} mismatch_deficit={} mismatch_heap={} mismatch_total={} mismatch_kept={} records={} sort={sort} spilled={spilled} work={work} mismatch_work={} {sources}",
             seen.deficit,
             budget.peak(),
             cut[0].0,
@@ -474,10 +535,11 @@ fn measure_verification(scale: u64) {
             mismatch.1,
             mismatch.2,
             mismatch.3,
-            scaled_records(scale)
+            scaled_records(scale),
+            mismatch.4
         );
         drop(kv);
-    });
+    }));
 }
 
 fn measured(scale: u64) -> BTreeMap<String, i64> {
@@ -494,13 +556,18 @@ fn measured(scale: u64) -> BTreeMap<String, i64> {
     line.split(' ').map(|f| f.split_once('=').unwrap()).map(|(k, v)| (k.to_owned(), v.parse().unwrap())).collect()
 }
 
-/// The enumeration's memory, measured outside the ledger: at one and ten
-/// times the destination, the process holds no more than the window's
-/// credit at any allocation (the watch's deficit), the heap it adds peaks at
-/// a size that does not grow with the destination, and is given back at the
-/// drain. The old whole read grows with it. The reopen before it, on a
-/// budget of its own, allocates nothing past what it was admitted for, its
-/// indexes and key index included, to its close.
+/// The verification's memory, measured outside the ledger, at one and ten
+/// times the destination. The whole run holds no more than its credit at
+/// any allocation (the watch's deficit) and gives it back at the drain; its
+/// heap includes one source shard's store at a time, admitted before it
+/// opens, which grows with the source. Apart from it, measured with the
+/// store's bytes set aside at every allocation, the workspace (windows,
+/// sorts, buffers) peaks at a size that does not grow with the destination.
+/// Each store opens within what it was admitted for, holds no more than its
+/// index's credit, one at a time, and leaves nothing once closed. The old
+/// whole read grows with the destination. The reopen before it, on a budget
+/// of its own, allocates nothing past what it was admitted for, its indexes
+/// and key index included, to its close.
 #[test]
 #[ignore = "integral memory gate of the verification, measured in a child process; run serially: cargo test -p skeg-server --features failpoints --lib convert::copy::verify_fault_tests::the_verifications_memory_is_its_window_at_any_scale -- --exact --include-ignored --nocapture --test-threads=1"]
 fn the_verifications_memory_is_its_window_at_any_scale() {
@@ -509,7 +576,14 @@ fn the_verifications_memory_is_its_window_at_any_scale() {
         return;
     }
     let (one, ten) = (measured(1), measured(10));
+    assert_eq!(one["sort"], ten["sort"], "the sorts' charge differs between the scales");
     for m in [&one, &ten] {
+        assert!(m["spilled"] > 0, "the enumeration's sorts held their records, no run spilled: {m:?}");
+        assert!(m["source_opens"] > 0, "no source store watched: {m:?}");
+        assert_eq!(m["source_live_most"], 1, "source stores open together: {m:?}");
+        assert!(m["source_open_over"] <= 0, "a source store's open past what it was admitted for: {m:?}");
+        assert!(m["source_held_over"] <= 0, "a source store holds past its index's credit: {m:?}");
+        assert!(m["source_left_most"] <= 64 << 10, "a source store left its bytes once closed: {m:?}");
         assert_eq!(m["deficit"], 0, "an allocation past the window's credit: {m:?}");
         assert_eq!(m["reopen_deficit"], 0, "the reopen allocates past what it was admitted for: {m:?}");
         assert!(m["reopen_after"] <= 64 << 10, "held after the reopen closed: {m:?}");
@@ -522,8 +596,8 @@ fn the_verifications_memory_is_its_window_at_any_scale() {
             assert!(m[&format!("{cut}_after")] <= 64 << 10, "{cut} after a prefix: held after: {m:?}");
         }
     }
-    assert!(ten["heap_peak"] - one["heap_peak"] <= 64 << 10, "the enumeration's heap grows with the destination: {one:?} {ten:?}");
-    assert!(ten["mismatch_heap"] - one["mismatch_heap"] <= 64 << 10, "the findings' heap grows with their number: {one:?} {ten:?}");
+    assert!(ten["work"] - one["work"] <= 64 << 10, "the verification's workspace grows with the destination: {one:?} {ten:?}");
+    assert!(ten["mismatch_work"] - one["mismatch_work"] <= 64 << 10, "the findings' workspace grows with their number: {one:?} {ten:?}");
     // For contrast, the whole read grows by many windows' worth.
     assert!(ten["contents_peak"] - one["contents_peak"] > 16 * (64 << 10), "the whole read, for contrast, should grow: {one:?} {ten:?}");
 }
@@ -555,7 +629,7 @@ async fn payload_on_shard_0(root: &std::path::Path) -> (std::path::PathBuf, Sour
     crate::convert::test_store::ensure_logs(&src, 8).await;
     crate::convert::test_store::put(&src, 0, &[(crate::convert::test_store::payload_key("docs", id), vec![0x5a; PAYLOAD])]).await;
     let to = root.join("converted");
-    let locks = lock_source(&src).unwrap();
+    let locks = lock_reopened(&src).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let budget = crate::convert::budget::test_budget();
@@ -575,7 +649,7 @@ async fn a_windows_credit_outlives_a_caller_that_gave_up() {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     let root = tempfile::TempDir::new().unwrap();
     let (to, _content, _kv) = payload_on_shard_0(root.path()).await;
-    let locks = lock_source(&root.path().join("src")).unwrap();
+    let locks = lock_reopened(&root.path().join("src")).unwrap();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let (s, open) = open_destination(&to, 8, true, &budget).await.unwrap();
     let before = budget.reserved();

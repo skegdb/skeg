@@ -113,6 +113,9 @@ pub(in crate::shard) mod serving {
     pub(in crate::shard) static TASK_CREDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     pub(in crate::shard) fn entered(dir: &Path) {
+        if !super::super::TEST_REGISTRIES.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         ENTERED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(dir.to_path_buf());
         ENTERED.1.notify_all();
     }
@@ -259,7 +262,9 @@ pub(super) fn run_shard(
         // publishes: the rows it makes durable name payload blobs in it.
         super::maintenance::install_blob_log(&vlog, shard_id);
         #[cfg(test)]
-        super::maintenance::VLOG_FILE_KEYS.lock().push((dir.clone(), vlog.active_file_key()));
+        if super::TEST_REGISTRIES.load(std::sync::atomic::Ordering::Relaxed) {
+            super::maintenance::VLOG_FILE_KEYS.lock().push((dir.clone(), vlog.active_file_key()));
+        }
         // A conversion reads each value once: a cache would only hold memory
         // its budget charges.
         if converting {

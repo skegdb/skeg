@@ -131,6 +131,7 @@ mod maintenance;
 #[path = "../memory_report.rs"]
 pub(crate) mod memory_report;
 mod payload_budget;
+pub use payload_budget::{DEFAULT_READ_SLOTS as DEFAULT_PAYLOAD_READ_SLOTS, install_read_slots as install_payload_read_slots};
 #[cfg(test)]
 use maintenance::Rung;
 use maintenance::{MaintenanceOutcome, maintenance_tick_of, try_off_thread_maintenance};
@@ -139,7 +140,7 @@ use maintenance::maintenance_tick;
 // Seen by the tests through `use super::*`.
 #[cfg(test)]
 use maintenance::{
-    LsmState, is_budgeted, ladder_plan, maintenance_tick_at, off_thread_maintenance,
+    LsmState, fold_budget_for_tests, is_budgeted, ladder_plan, maintenance_tick_at, maintenance_tick_waiting, off_thread_maintenance,
     try_off_thread_maintenance_with_abort, try_off_thread_maintenance_with_abort_and_budget,
 };
 #[cfg(test)]
@@ -3044,8 +3045,10 @@ enum ShardResp {
     /// encodes identically. The stats are `Some` only when the request asked
     /// for `explain`.
     /// The hits, the stats when asked, and the identity of the copy that
-    /// produced the hits, read under the same guard as their versions.
-    Vsearch(Vec<VsearchHit>, Option<ShardSearchStats>, IndexIdentity),
+    /// produced the hits, read under the same guard as their versions. Last,
+    /// with payloads, the credit of the containers the hits came in: each
+    /// payload carries its own.
+    Vsearch(Vec<VsearchHit>, Option<ShardSearchStats>, IndexIdentity, Option<crate::memory::MemoryReservation>),
     /// A search refused by the copy it resolved (the query's dimension is
     /// not the copy's): the refusal, and the identity of the copy that
     /// refused, so the verdict can tell "this copy refused" from "the
@@ -4345,16 +4348,103 @@ fn search_vindex(
     Ok((hits, stats))
 }
 
+/// The owner of a payload's `Bytes` in an answer: the blob and the credit of
+/// its bytes. Fields drop in order, the bytes first and the credit second, so
+/// wherever the last reference to the payload ends - placed in an answer, cut
+/// by the merge, written, failed, cancelled - the credit outlives the bytes
+/// and never them.
+struct Charged {
+    bytes: Bytes,
+    _credit: Arc<crate::memory::MemoryReservation>,
+}
+
+impl AsRef<[u8]> for Charged {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Test probe: for every payload freed, its governor, its length and what
+/// that governor held at that moment, its own credit still included.
+#[cfg(test)]
+pub(crate) static CHARGED_DROPS: parking_lot::Mutex<Vec<(usize, usize, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+impl Drop for Charged {
+    fn drop(&mut self) {
+        let governor = self._credit.governor();
+        CHARGED_DROPS.lock().push((Arc::as_ptr(governor) as usize, self.bytes.len(), governor.reserved_bytes()));
+    }
+}
+
+/// `blob` owning `credit`: the same bytes, no copy, whose last reference
+/// frees the bytes first and the credit second, wherever it ends.
+pub(crate) fn charged(blob: Bytes, credit: crate::memory::MemoryReservation) -> Bytes {
+    charged_shared(blob, Arc::new(credit))
+}
+
+/// [`charged`] with a credit the read that produced `blob` shares until it
+/// ends.
+fn charged_shared(blob: Bytes, credit: Arc<crate::memory::MemoryReservation>) -> Bytes {
+    Bytes::from_owner(Charged { bytes: blob, _credit: credit })
+}
+
+/// What a payload search allocates per hit past the payload's own bytes:
+/// its entry in the attach and in the shard's reply, and the payload's
+/// owner with its shared credit. A read's job is on a credit of its own
+/// (`payload_budget::READ_JOB`), held by the job.
+const HIT_OVERHEAD: u64 = (std::mem::size_of::<(u64, f32, u64, Option<Bytes>)>()
+    + std::mem::size_of::<VsearchHit>()
+    + std::mem::size_of::<Charged>()
+    + 64
+    + 32) as u64;
+
+/// The reorder map's room per entry of the window.
+const REORDER_SLOT: u64 = 128;
+
+/// A task of the overlapped reads, past the read future it holds.
+const TASK_OVERHEAD: u64 = 64;
+
+/// What happened to a payload read, for the tests that watch the moment a
+/// read starts: its credit refused, the value-log read begun, or ended.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadEvent {
+    Refused,
+    Started,
+    Ended,
+}
+
+/// Test probe: every payload read's events, by row id, in the order they
+/// happened.
+#[cfg(test)]
+pub(crate) static READ_EVENTS: parking_lot::Mutex<Vec<(u64, ReadEvent)>> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn read_event(id: u64, event: ReadEvent) {
+    READ_EVENTS.lock().push((id, event));
+}
+
+/// A refusal of the credit a payload read or its containers need: the
+/// whole search is refused with it.
+fn refused_for_memory(e: crate::memory::MemoryRejected) -> ShardError {
+    ShardError::Admission(crate::admission::AdmissionError::MemoryAtRead(e))
+}
+
 /// Attach each hit's stored payload when `want_payload`, else leave it `None`.
 /// Shared by the inline and worker-pool VSEARCH paths. Payloads ride as `Bytes`
 /// (refcounted vLog reads) so no blob is copied on the way to the response.
 ///
-/// The reads overlap, under the process-wide limits in [`payload_budget`]: a
+/// Every payload carries its own credit on `governor` (see [`Charged`]), and
+/// the containers the attach allocates are on the returned overhead credit,
+/// reserved before they exist. A credit the governor refuses refuses the
+/// whole search: no partial answer.
+///
+/// The reads overlap, within the read slots of [`payload_budget`]: a
 /// search for `k` hits used to wait for each blob before asking for the next,
 /// which is `k` round trips to the value log for `k` independent reads. They
 /// may now complete in any order; the answer is in the order of the hits
-/// either way, and a blob is charged to the budget from the moment it is read
-/// until the moment it is placed in that answer.
+/// either way.
 ///
 /// The keys are the ones the sequential version built: the same `scope` - the
 /// tenant and the generation captured under the guard that produced the hits -
@@ -4366,35 +4456,41 @@ fn search_vindex(
 /// the zip was correct; it was correct by a coincidence of ordering that
 /// nothing checked, in the one function whose job is to let the reads finish
 /// in any order they like.
+#[allow(clippy::type_complexity)]
 async fn attach_payloads(
     vlog: &VLog,
     scope: BlobScope<'_>,
     hits: Vec<(u64, f32, u64)>,
     want_payload: bool,
     wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>,
-) -> Result<Vec<(u64, f32, u64, Option<Bytes>)>, String> {
+    governor: &Arc<crate::memory::MemoryGovernor>,
+) -> Result<(Vec<(u64, f32, u64, Option<Bytes>)>, Option<crate::memory::MemoryReservation>), ShardError> {
     if !want_payload {
-        return Ok(hits
-            .into_iter()
-            .map(|(id, score, version)| (id, score, version, None))
-            .collect());
+        return Ok((
+            hits.into_iter()
+                .map(|(id, score, version)| (id, score, version, None))
+                .collect(),
+            None,
+        ));
     }
+    let containers = (hits.len() as u64)
+        .checked_mul(HIT_OVERHEAD)
+        .and_then(|h| h.checked_add(LOOKAHEAD as u64 * REORDER_SLOT))
+        .ok_or_else(|| refused_for_memory(crate::memory::MemoryRejected::ArithmeticOverflow { requested: u64::MAX }))?;
+    let mut overhead = governor.try_reserve(containers).map_err(refused_for_memory)?;
     let mut out: Vec<(u64, f32, u64, Option<Bytes>)> = Vec::with_capacity(hits.len());
     // Reads that the page cache answers cost less than the machinery to
     // overlap them - about 0,15 us against 0,6 for admission, a place in the
     // pipeline and its accounting - so the first of them are read plainly,
     // and the overlap starts at the first pair of reads slow enough to hide
-    // another behind them. They are admitted to the same budget either way:
-    // one query's plain prefix is another query's pressure.
+    // another behind them. They are admitted the same way either way.
     let mut read_at = 0;
     let mut slow = 0;
     while read_at < hits.len() {
         abandoned(wanted)?;
         let (id, score, version) = hits[read_at];
         let started = std::time::Instant::now();
-        let blob = read_payload_admitted(vlog, scope, id, version)
-            .await
-            .map_err(|e| format!("vsearch payload failed: {e}"))?;
+        let blob = read_payload_admitted(vlog, scope, id, version, governor).await?;
         let took = started.elapsed();
         out.push((id, score, version, blob));
         read_at += 1;
@@ -4408,9 +4504,9 @@ async fn attach_payloads(
         }
     }
     if read_at < hits.len() {
-        attach_overlapped(vlog, scope, &hits[read_at..], &mut out, wanted).await?;
+        attach_overlapped(vlog, scope, &hits[read_at..], &mut out, wanted, governor, &mut overhead).await?;
     }
-    Ok(out)
+    Ok((out, Some(overhead)))
 }
 
 /// Whether the answer still has somewhere to go.
@@ -4419,9 +4515,9 @@ async fn attach_payloads(
 /// go of the channel this reply travels on. The reads already in flight run to
 /// their end - a queued read is not cancellable and its admission says so -
 /// but no further read is STARTED for an answer nobody is waiting for.
-fn abandoned(wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>) -> Result<(), String> {
+fn abandoned(wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>) -> Result<(), ShardError> {
     match wanted {
-        Some(reply) if reply.is_closed() => Err("vsearch abandoned by its caller".to_owned()),
+        Some(reply) if reply.is_closed() => Err(ShardError::Storage("vsearch abandoned by its caller".to_owned())),
         _ => Ok(()),
     }
 }
@@ -4431,37 +4527,37 @@ const CHEAP_READ: std::time::Duration = std::time::Duration::from_micros(2);
 
 /// How far ahead of the answer the overlapped path may work.
 ///
-/// The reads in flight are limited by the budget, but a hit whose payload is
+/// The reads in flight are limited by the slots, but a hit whose payload is
 /// absent needs no read and finishes at once - so without this, a search
 /// whose first blob is slow walks the whole rest of its hits, holding a
 /// reorder entry for each, and does work a cancellation would throw away. The
 /// window is what may be outstanding, read or not.
 pub(crate) const LOOKAHEAD: usize = 32;
 
-/// The rest of the hits, read together under the process-wide limits in
+/// The rest of the hits, read together within the read slots of
 /// [`payload_budget`], appended to `out` in the order they appear in `hits`
-/// whatever order their reads finish in.
+/// whatever order their reads finish in. The read tasks' room is added to
+/// `overhead` before the first of them exists.
 async fn attach_overlapped(
     vlog: &VLog,
     scope: BlobScope<'_>,
     hits: &[(u64, f32, u64)],
     out: &mut Vec<(u64, f32, u64, Option<Bytes>)>,
     wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>,
-) -> Result<(), String> {
+    governor: &Arc<crate::memory::MemoryGovernor>,
+    overhead: &mut crate::memory::MemoryReservation,
+) -> Result<(), ShardError> {
     let mut reading = futures_util::stream::FuturesUnordered::new();
-    // Blobs that arrived before their turn. Each carries the admission for
-    // its own bytes, given back when it is placed below.
-    let mut arrived: BTreeMap<usize, (Option<Bytes>, Option<Arc<payload_budget::Held>>)> =
-        BTreeMap::new();
+    // Blobs that arrived before their turn, each owning its credit.
+    let mut arrived: BTreeMap<usize, Option<Bytes>> = BTreeMap::new();
+    let mut tasks_admitted = false;
     let mut next_start = 0usize;
     let mut placed = 0usize;
     loop {
-        while let Some((blob, held)) = arrived.remove(&placed) {
+        while let Some(blob) = arrived.remove(&placed) {
             let (id, score, version) = hits[placed];
             out.push((id, score, version, blob));
             placed += 1;
-            // The blob is the answer now, not a buffer waiting to become one.
-            drop(held);
         }
         if placed == hits.len() {
             return Ok(());
@@ -4477,24 +4573,24 @@ async fn attach_overlapped(
             // Nothing to race the admission against: an empty stream answers
             // at once, and racing against that answer is a spin.
             let (id, _, version) = hits[next_start];
-            let prepared = prepare_payload_read(vlog, scope, id, version).await;
-            reading.push(read_payload_admitted_at(
-                vlog, scope, id, version, next_start, prepared,
-            ));
+            let prepared = prepare_payload_read(vlog, scope, id, version, governor).await?;
+            let read = read_payload_admitted_at(vlog, scope, id, version, next_start, prepared, governor);
+            admit_tasks(&mut tasks_admitted, overhead, &read)?;
+            reading.push(read);
             next_start += 1;
             None
         } else if may_start {
             // Starting a read and finishing one are raced against each other:
-            // the budget can only be freed by a read that is allowed to run,
-            // so waiting for room without polling the reads already in flight
-            // is a wait nothing can end.
+            // a slot can only be freed by a read that is allowed to run, so
+            // waiting for one without polling the reads already in flight is
+            // a wait nothing can end.
             let (id, _, version) = hits[next_start];
             tokio::select! {
                 biased;
-                prepared = prepare_payload_read(vlog, scope, id, version) => {
-                    reading.push(read_payload_admitted_at(
-                        vlog, scope, id, version, next_start, prepared,
-                    ));
+                prepared = prepare_payload_read(vlog, scope, id, version, governor) => {
+                    let read = read_payload_admitted_at(vlog, scope, id, version, next_start, prepared?, governor);
+                    admit_tasks(&mut tasks_admitted, overhead, &read)?;
+                    reading.push(read);
                     next_start += 1;
                     None
                 }
@@ -4506,58 +4602,81 @@ async fn attach_overlapped(
             futures_util::StreamExt::next(&mut reading).await
         };
         if let Some((at, read)) = done {
-            let (blob, held) = read.map_err(|e| format!("vsearch payload failed: {e}"))?;
-            arrived.insert(at, (blob, held));
+            arrived.insert(at, read?);
         }
     }
 }
 
+/// The room of the window's read tasks, added to `overhead` once, before the
+/// first task exists: each holds a future the size of `read`.
+fn admit_tasks<F>(admitted: &mut bool, overhead: &mut crate::memory::MemoryReservation, read: &F) -> Result<(), ShardError> {
+    if !*admitted {
+        let tasks = LOOKAHEAD as u64 * (std::mem::size_of_val(read) as u64 + TASK_OVERHEAD);
+        let grown = overhead.bytes().checked_add(tasks).ok_or_else(|| {
+            refused_for_memory(crate::memory::MemoryRejected::ArithmeticOverflow { requested: u64::MAX })
+        })?;
+        overhead.resize(grown).map_err(refused_for_memory)?;
+        *admitted = true;
+    }
+    Ok(())
+}
+
 /// One finished payload read: which hit it belongs to, and what came back.
-type PayloadRead = (
-    usize,
-    Result<(Option<Bytes>, Option<Arc<payload_budget::Held>>), skeg_core::Error>,
-);
+type PayloadRead = (usize, Result<Option<Bytes>, ShardError>);
 
 /// What a payload read needs before it can happen.
 enum Prepared {
-    /// The hot-key cache already holds it: no read, and nothing new to
-    /// account for - the buffer exists and is counted where it is.
-    Cached(Bytes),
+    /// The hot-key cache already holds it: no read, the blob charged anew
+    /// for this answer (the cache still holds it too).
+    Ready(Bytes),
     /// The row has no blob under either key.
     Absent,
-    /// A read of this size is admitted; the admission lives until both the
+    /// A read of this size is admitted; its credit lives until both the
     /// read and the answer are done with it.
-    Admitted(Arc<payload_budget::Held>),
+    Admitted(payload_budget::Admitted),
 }
 
 /// Decide what one hit's payload costs, before anything is allocated for it.
 ///
 /// The size comes from the index, which is what the read would allocate from,
-/// so the budget is charged before any buffer exists rather than after. An
-/// absent payload allocates nothing and waits for nobody; neither does a
-/// cached one, which is why neither asks for credit.
+/// so the credit is taken before any buffer exists rather than after. An
+/// absent payload allocates nothing; a cached one is charged for what the
+/// answer holds of it.
 async fn prepare_payload_read(
     vlog: &VLog,
     scope: BlobScope<'_>,
     id: u64,
     version: u64,
-) -> Prepared {
+    governor: &Arc<crate::memory::MemoryGovernor>,
+) -> Result<Prepared, ShardError> {
     let store = vlog.tenant(scope.tenant);
     let key = scope.key(id, version);
-    if let Some(blob) = store.get_cached(&key) {
-        return Prepared::Cached(blob);
-    }
     let legacy = scope.legacy_key(id);
-    if let Some(blob) = legacy.as_ref().and_then(|k| store.get_cached(k)) {
-        return Prepared::Cached(blob);
+    let cached = store
+        .get_cached(&key)
+        .or_else(|| legacy.as_ref().and_then(|k| store.get_cached(k)));
+    if let Some(blob) = cached {
+        let credit = governor.try_reserve(blob.len() as u64).map_err(|e| {
+            #[cfg(test)]
+            read_event(id, ReadEvent::Refused);
+            refused_for_memory(e)
+        })?;
+        return Ok(Prepared::Ready(charged(blob, credit)));
     }
     let Some(size) = store
         .record_size(&key)
         .or_else(|| legacy.and_then(|k| store.record_size(&k)))
     else {
-        return Prepared::Absent;
+        return Ok(Prepared::Absent);
     };
-    Prepared::Admitted(Arc::new(payload_budget::admit(size as usize).await))
+    payload_budget::admit(governor, u64::from(size))
+        .await
+        .map(Prepared::Admitted)
+        .map_err(|e| {
+            #[cfg(test)]
+            read_event(id, ReadEvent::Refused);
+            refused_for_memory(e)
+        })
 }
 
 /// One payload read, admitted for the size the index reports and bound to it.
@@ -4572,27 +4691,14 @@ async fn read_payload_admitted(
     scope: BlobScope<'_>,
     id: u64,
     version: u64,
-) -> Result<Option<Bytes>, skeg_core::Error> {
-    let mut prepared = prepare_payload_read(vlog, scope, id, version).await;
-    loop {
-        let held = match prepared {
-            Prepared::Cached(blob) => return Ok(Some(blob)),
-            Prepared::Absent => return Ok(None),
-            Prepared::Admitted(held) => held,
-        };
-        match read_within(vlog, scope, id, version, &held).await? {
-            Some(blob) => return Ok(blob),
-            // It grew: the admission it was given is not the one it needs.
-            None => {
-                drop(held);
-                prepared = prepare_payload_read(vlog, scope, id, version).await;
-            }
-        }
-    }
+    governor: &Arc<crate::memory::MemoryGovernor>,
+) -> Result<Option<Bytes>, ShardError> {
+    let prepared = prepare_payload_read(vlog, scope, id, version, governor).await?;
+    read_payload_admitted_at(vlog, scope, id, version, 0, prepared, governor).await.1
 }
 
 /// [`read_payload_admitted`] for the overlapped path, which places the blob
-/// and the admission together and so keeps them together here.
+/// by the position `at` it carries back.
 async fn read_payload_admitted_at(
     vlog: &VLog,
     scope: BlobScope<'_>,
@@ -4600,34 +4706,39 @@ async fn read_payload_admitted_at(
     version: u64,
     at: usize,
     prepared: Prepared,
+    governor: &Arc<crate::memory::MemoryGovernor>,
 ) -> PayloadRead {
     let mut prepared = prepared;
     loop {
-        let held = match prepared {
-            Prepared::Cached(blob) => return (at, Ok((Some(blob), None))),
-            Prepared::Absent => return (at, Ok((None, None))),
-            Prepared::Admitted(held) => held,
+        let admitted = match prepared {
+            Prepared::Ready(blob) => return (at, Ok(Some(blob))),
+            Prepared::Absent => return (at, Ok(None)),
+            Prepared::Admitted(admitted) => admitted,
         };
-        match read_within(vlog, scope, id, version, &held).await {
-            Ok(Some(blob)) => return (at, Ok((blob, Some(held)))),
+        match read_within(vlog, scope, id, version, &admitted).await {
+            Ok(Some(blob)) => return (at, Ok(blob)),
+            // It grew: the admission it was given is not the one it needs.
             Ok(None) => {
-                drop(held);
-                prepared = prepare_payload_read(vlog, scope, id, version).await;
+                drop(admitted);
+                prepared = match prepare_payload_read(vlog, scope, id, version, governor).await {
+                    Ok(p) => p,
+                    Err(e) => return (at, Err(e)),
+                };
             }
-            Err(e) => return (at, Err(e)),
+            Err(e) => return (at, Err(ShardError::Storage(format!("vsearch payload failed: {e}")))),
         }
     }
 }
 
 /// The read itself, refused if the record outgrew what was admitted for it:
 /// `Ok(None)` means exactly that, and `Ok(Some(None))` means the row has no
-/// blob under either key.
+/// blob under either key. A blob found owns the read's credit.
 async fn read_within(
     vlog: &VLog,
     scope: BlobScope<'_>,
     id: u64,
     version: u64,
-    held: &Arc<payload_budget::Held>,
+    admitted: &payload_budget::Admitted,
 ) -> Result<Option<Option<Bytes>>, skeg_core::Error> {
     // A test parks one row's read here to make the others finish first: reads
     // that always complete in the order they started prove nothing about an
@@ -4637,27 +4748,43 @@ async fn read_within(
         crate::failpoint::SearchFailpoint::PayloadReadHolds,
         &id.to_string()
     );
+    #[cfg(test)]
+    read_event(id, ReadEvent::Started);
+    let read = read_bounded(vlog, scope, id, version, admitted).await;
+    #[cfg(test)]
+    read_event(id, ReadEvent::Ended);
+    read
+}
+
+/// [`read_within`] past its gate: the value-log read itself.
+async fn read_bounded(
+    vlog: &VLog,
+    scope: BlobScope<'_>,
+    id: u64,
+    version: u64,
+    admitted: &payload_budget::Admitted,
+) -> Result<Option<Option<Bytes>>, skeg_core::Error> {
     let store = vlog.tenant(scope.tenant);
-    let bound = u32::try_from(held.bytes()).unwrap_or(u32::MAX);
-    // The admission goes WITH the read, not just with this future: a queued
-    // read allocates its buffer whether or not anyone is still waiting for
-    // it, and the budget has to know that buffer exists until it does not.
-    match store
-        .get_bounded_holding(&scope.key(id, version), bound, Box::new(Arc::clone(held)))
-        .await?
-    {
-        skeg_core::BoundedGet::Found(blob) => return Ok(Some(Some(blob))),
+    let bound = u32::try_from(admitted.bound()).unwrap_or(u32::MAX);
+    // The record's credit, the job's and the slot go WITH the read, not just
+    // with this future: a queued read allocates its buffer, and keeps its
+    // job, whether or not anyone is still waiting for it, and the governor
+    // has to know they exist until they do not. The slot and the job's
+    // credit come back when the read ends; the record's stays with the blob.
+    // The decode's is this future's: the decode runs only when it is polled.
+    let hold = || -> Box<dyn Send> {
+        Box::new((Arc::clone(&admitted.credit), Arc::clone(&admitted.job), Arc::clone(&admitted.slot)))
+    };
+    match store.get_bounded_holding(&scope.key(id, version), bound, hold()).await? {
+        skeg_core::BoundedGet::Found(blob) => return Ok(Some(Some(charged_shared(blob, Arc::clone(&admitted.credit))))),
         skeg_core::BoundedGet::Oversize { .. } => return Ok(None),
         skeg_core::BoundedGet::Missing => {}
     }
     let Some(legacy) = scope.legacy_key(id) else {
         return Ok(Some(None));
     };
-    match store
-        .get_bounded_holding(&legacy, bound, Box::new(Arc::clone(held)))
-        .await?
-    {
-        skeg_core::BoundedGet::Found(blob) => Ok(Some(Some(blob))),
+    match store.get_bounded_holding(&legacy, bound, hold()).await? {
+        skeg_core::BoundedGet::Found(blob) => Ok(Some(Some(charged_shared(blob, Arc::clone(&admitted.credit))))),
         skeg_core::BoundedGet::Oversize { .. } => Ok(None),
         skeg_core::BoundedGet::Missing => Ok(Some(None)),
     }
@@ -5254,6 +5381,124 @@ enum LiveIdsAnswer {
 /// owner map cannot, when it is the thing that is out of date.
 type VsearchHit = (u64, f32, Option<Bytes>, u64);
 
+/// Containers and the credit that covers them, in one owner: the containers
+/// are freed first and the credit after, however the owner ends.
+pub(crate) struct Credited<T> {
+    pub(crate) value: T,
+    pub(crate) credit: Option<crate::memory::MemoryReservation>,
+}
+
+/// A search's answer. Each payload in `hits` carries its own credit (see
+/// [`charged`]); `overhead` is the credit of the answer's containers, apart
+/// from any payload's.
+///
+/// It reads as its hits (`Deref` to them, compared with a vector of them),
+/// and iterating it by value carries the overhead along until the last hit
+/// is taken: whoever holds the answer or its iterator holds the credit of
+/// what it allocated.
+///
+/// ```
+/// let answer = skeg_server::shard::PayloadAnswer::default();
+/// assert!(answer.is_empty());
+/// assert_eq!((&answer).into_iter().count(), 0);
+/// assert_eq!(answer.into_iter().count(), 0);
+/// ```
+///
+/// The hits cannot be taken out apart from their credit:
+///
+/// ```compile_fail,E0616
+/// let answer = skeg_server::shard::PayloadAnswer::default();
+/// let _hits = answer.hits;
+/// ```
+///
+/// ```compile_fail,E0451
+/// let skeg_server::shard::PayloadAnswer { hits: _hits, .. } = skeg_server::shard::PayloadAnswer::default();
+/// ```
+///
+/// nor the credit taken away from them, here or from the iterator:
+///
+/// ```compile_fail,E0616
+/// let mut answer = skeg_server::shard::PayloadAnswer::default();
+/// drop(answer.overhead.take());
+/// ```
+///
+/// ```compile_fail,E0616
+/// let mut hits = skeg_server::shard::PayloadAnswer::default().into_iter();
+/// drop(hits._overhead.take());
+/// ```
+#[derive(Debug)]
+pub struct PayloadAnswer {
+    pub(crate) hits: Vec<(u64, f32, Option<Bytes>)>,
+    pub(crate) overhead: Option<crate::memory::MemoryReservation>,
+}
+
+impl std::ops::Deref for PayloadAnswer {
+    type Target = Vec<(u64, f32, Option<Bytes>)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.hits
+    }
+}
+
+impl Default for PayloadAnswer {
+    fn default() -> Self {
+        Self { hits: Vec::new(), overhead: None }
+    }
+}
+
+/// Two answers are equal when their hits are: the credit is not an answer.
+impl PartialEq for PayloadAnswer {
+    fn eq(&self, other: &Self) -> bool {
+        self.hits == other.hits
+    }
+}
+
+impl PartialEq<Vec<(u64, f32, Option<Bytes>)>> for PayloadAnswer {
+    fn eq(&self, other: &Vec<(u64, f32, Option<Bytes>)>) -> bool {
+        &self.hits == other
+    }
+}
+
+/// [`PayloadAnswer`]'s hits by value, with its overhead: dropped after the
+/// hits it has not yet handed out.
+#[derive(Debug)]
+pub struct PayloadHits {
+    hits: std::vec::IntoIter<(u64, f32, Option<Bytes>)>,
+    _overhead: Option<crate::memory::MemoryReservation>,
+}
+
+impl Iterator for PayloadHits {
+    type Item = (u64, f32, Option<Bytes>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.hits.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.hits.size_hint()
+    }
+}
+
+impl ExactSizeIterator for PayloadHits {}
+
+impl IntoIterator for PayloadAnswer {
+    type Item = (u64, f32, Option<Bytes>);
+    type IntoIter = PayloadHits;
+
+    fn into_iter(self) -> PayloadHits {
+        PayloadHits { hits: self.hits.into_iter(), _overhead: self.overhead }
+    }
+}
+
+impl<'a> IntoIterator for &'a PayloadAnswer {
+    type Item = &'a (u64, f32, Option<Bytes>);
+    type IntoIter = std::slice::Iter<'a, (u64, f32, Option<Bytes>)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.hits.iter()
+    }
+}
+
 /// id -> (primary shard, optional replica shard, version) for one routed
 /// vindex.
 ///
@@ -5276,6 +5521,12 @@ enum Activation {
 struct ShardSetInner {
     /// Opened by the converter on its destination.
     converting: bool,
+    /// Where this process asks its disk indexes to keep their graph and
+    /// codes: the target, not any index's backing.
+    memory_placement: skeg_vector::Placement,
+    /// The memory profile that target came from, set once by the server
+    /// that resolved it; `latency` when nobody did.
+    memory_profile: std::sync::OnceLock<&'static str>,
     /// The store's keys are owner-prefixed (its `LAYOUT` says so). A store
     /// without it opens only read-only, and its KV keys are not read at all.
     owner_prefixed_keys: bool,
@@ -5573,6 +5824,13 @@ fn lock_existing_shards(
 pub(crate) type OpenProbe = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
 pub(crate) static OPEN_PROBES: Mutex<Vec<OpenProbe>> = Mutex::new(Vec::new());
+
+/// Whether the workers note themselves in the test registries (each loop
+/// entered, each log's active segment), which keep what they note for the
+/// process: a gate of the whole process's heap, in a process of its own,
+/// turns them off.
+#[cfg(test)]
+pub(crate) static TEST_REGISTRIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 #[cfg(test)]
 pub(crate) fn open_probe(at: &Path) {
@@ -6132,6 +6390,8 @@ impl ShardSet {
         let set = Self {
             inner: Arc::new(ShardSetInner {
                 converting: activation == Activation::Converting,
+                memory_placement: skeg_vector::Placement { mmap_tier, mmap_graph },
+                memory_profile: std::sync::OnceLock::new(),
                 owner_prefixed_keys,
                 senders: Mutex::new(senders),
                 handles: Mutex::new(handles),
@@ -6234,6 +6494,23 @@ impl ShardSet {
     #[must_use]
     pub fn is_read_only(&self) -> bool {
         self.inner.read_only
+    }
+
+    /// Where this process asks its disk indexes to keep graph and codes.
+    #[must_use]
+    pub fn placement(&self) -> skeg_vector::Placement {
+        self.inner.memory_placement
+    }
+
+    /// Name the memory profile [`placement`](Self::placement) came from, once.
+    pub fn set_memory_profile(&self, profile: &'static str) {
+        let _ = self.inner.memory_profile.set(profile);
+    }
+
+    /// The memory profile in force: `latency` unless one was named.
+    #[must_use]
+    pub fn memory_profile(&self) -> &'static str {
+        self.inner.memory_profile.get().copied().unwrap_or("latency")
     }
 
     /// Number of shards.
@@ -7148,6 +7425,9 @@ mod payload_barrier_tests;
 
 #[cfg(test)]
 mod payload_heap_tests;
+
+#[cfg(test)]
+mod payload_credit_tests;
 
 #[cfg(test)]
 mod placement_tests;
@@ -8873,9 +9153,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             release_search_gate_at(SearchFailpoint::PayloadReadHolds, "5");
         });
-        let out = tokio::time::timeout(
+        let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
+        let (out, _overhead) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            attach_payloads(&vlog, scope, hits, true, None),
+            attach_payloads(&vlog, scope, hits, true, None, &governor),
         )
         .await
         .expect("the attach answered")

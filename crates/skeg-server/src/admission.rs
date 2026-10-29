@@ -81,6 +81,9 @@ pub enum AdmissionError {
     /// The memory governor refused the heap a write would take, at the
     /// admission step of the write itself.
     MemoryAtWrite(MemoryRejected),
+    /// The memory governor refused the credit a search's payloads, or the
+    /// containers that carry them, would take: the search is refused whole.
+    MemoryAtRead(MemoryRejected),
     /// The tenant already holds every vector its limit allows.
     QuotaExceeded { tenant: u128, limit: u64 },
     /// The tenant is already at its `max_disk_bytes` and this write's bytes
@@ -182,7 +185,7 @@ impl AdmissionError {
             Self::Ingress(IngressRejected::OverConnectionAllowance { .. }) => Permanent,
             // The governor, reached either through ingress or at the write
             // itself: one classification, written once, for both routes.
-            Self::Ingress(IngressRejected::Governor(m)) | Self::MemoryAtWrite(m) => match m {
+            Self::Ingress(IngressRejected::Governor(m)) | Self::MemoryAtWrite(m) | Self::MemoryAtRead(m) => match m {
                 MemoryRejected::NoHeadroom { .. } => Retryable,
                 MemoryRejected::Unknown | MemoryRejected::ArithmeticOverflow { .. } => Permanent,
             },
@@ -238,6 +241,7 @@ impl AdmissionError {
             Self::Backend { .. } => 8,
             Self::ValueChangedUnderRead { .. } => 9,
             Self::PlacementJobBusy => 10,
+            Self::MemoryAtRead(_) => 11,
         }
     }
 
@@ -261,6 +265,7 @@ impl AdmissionError {
             Self::CrossSlot => "CROSSSLOT",
             Self::Ingress(_)
             | Self::MemoryAtWrite(_)
+            | Self::MemoryAtRead(_)
             | Self::QuotaExceeded { .. }
             | Self::DiskQuota { .. }
             | Self::RequestTooLarge { .. }
@@ -322,6 +327,7 @@ impl AdmissionError {
             // been perfectly fine.
             Self::Ingress(IngressRejected::Governor(MemoryRejected::Unknown))
             | Self::MemoryAtWrite(MemoryRejected::Unknown)
+            | Self::MemoryAtRead(MemoryRejected::Unknown)
             | Self::Backend { .. } => ErrCode::Internal,
             // Everything else permanent is about the request: it is too big,
             // or the tenant it belongs to is full.
@@ -334,6 +340,9 @@ impl AdmissionError {
                 ),
             )
             | Self::MemoryAtWrite(
+                MemoryRejected::NoHeadroom { .. } | MemoryRejected::ArithmeticOverflow { .. },
+            )
+            | Self::MemoryAtRead(
                 MemoryRejected::NoHeadroom { .. } | MemoryRejected::ArithmeticOverflow { .. },
             )
             | Self::QuotaExceeded { .. }
@@ -424,12 +433,12 @@ impl Default for WarnSampler {
 
 /// Kinds the sampler keeps a clock for: one per [`AdmissionError`] variant,
 /// plus [`KIND_INVALID_REQUEST`].
-pub const REFUSAL_KINDS: usize = 12;
+pub const REFUSAL_KINDS: usize = 13;
 
 /// The slot for [`crate::shard::ShardError::InvalidRequest`], which is not an
 /// admission refusal but is the same THING for this purpose: permanent, and
 /// decided entirely by what the client sent.
-pub const KIND_INVALID_REQUEST: usize = 11;
+pub const KIND_INVALID_REQUEST: usize = 12;
 
 static REFUSAL_WARNS: WarnSampler = WarnSampler::new();
 static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -658,6 +667,7 @@ impl fmt::Display for AdmissionError {
             // `MemoryRejected` already opens with "memory budget:", so this
             // says where the refusal happened and lets the governor say why.
             Self::MemoryAtWrite(e) => write!(f, "out of budget at the write: {e}"),
+            Self::MemoryAtRead(e) => write!(f, "out of budget at the read: {e}"),
             Self::QuotaExceeded { tenant, limit } => write!(
                 f,
                 "tenant vector quota exceeded: tenant {tenant:#034x} may hold {limit} vectors"
@@ -768,6 +778,22 @@ mod tests {
                 Retryability::Permanent,
             ),
             (
+                AdmissionError::MemoryAtRead(MemoryRejected::NoHeadroom {
+                    reserved: 1,
+                    requested: 2,
+                    usable: 3,
+                }),
+                Retryability::Retryable,
+            ),
+            (
+                AdmissionError::MemoryAtRead(MemoryRejected::Unknown),
+                Retryability::Permanent,
+            ),
+            (
+                AdmissionError::MemoryAtRead(MemoryRejected::ArithmeticOverflow { requested: 9 }),
+                Retryability::Permanent,
+            ),
+            (
                 AdmissionError::QuotaExceeded {
                     tenant: 7,
                     limit: 100,
@@ -827,6 +853,7 @@ mod tests {
         match e {
             AdmissionError::Ingress(_) => "ingress",
             AdmissionError::MemoryAtWrite(_) => "memory_at_write",
+            AdmissionError::MemoryAtRead(_) => "memory_at_read",
             AdmissionError::QuotaExceeded { .. } => "quota_exceeded",
             AdmissionError::DiskQuota { .. } => "disk_quota",
             AdmissionError::RequestTooLarge { .. } => "request_too_large",
@@ -856,6 +883,7 @@ mod tests {
                 "disk_quota",
                 "ingress",
                 "maintenance_busy",
+                "memory_at_read",
                 "memory_at_write",
                 "placement_job_busy",
                 "quota_exceeded",
@@ -1177,11 +1205,11 @@ mod tests {
         seen.dedup();
         assert_eq!(
             seen,
-            (0..11).collect::<Vec<_>>(),
+            (0..12).collect::<Vec<_>>(),
             "each variant needs its own clock, and KIND_INVALID_REQUEST owns \
              the slot after them"
         );
-        assert_eq!(KIND_INVALID_REQUEST, 11);
+        assert_eq!(KIND_INVALID_REQUEST, 12);
         assert_eq!(REFUSAL_KINDS, KIND_INVALID_REQUEST + 1);
     }
 

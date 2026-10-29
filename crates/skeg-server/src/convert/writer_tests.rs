@@ -24,7 +24,7 @@ fn run(src: &Path, prefixed: PrefixedKeys) -> crate::convert::run::Report {
 
 /// What the whole read of `src` says is carried, or why it is undecided.
 fn whole(src: &Path, prefixed: PrefixedKeys) -> Result<crate::convert::Carried, crate::convert::NotDecided> {
-    let locks = crate::convert::lock_source(src).unwrap();
+    let locks = crate::convert::lock_reopened(src).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(crate::convert::copy::carried_by_whole_read(&locks, &crate::convert::budget::test_budget(), scratch.path(), prefixed)).unwrap()
@@ -57,6 +57,9 @@ fn decided(store: &str) -> (tempfile::TempDir, PathBuf) {
 /// payload.
 #[test]
 fn every_qualified_store_streamed_is_verified_and_carries_what_the_whole_read_does() {
+    if crate::convert::alone_in_a_child("convert::writer::tests::every_qualified_store_streamed_is_verified_and_carries_what_the_whole_read_does") {
+        return;
+    }
     let mut stores: Vec<(String, tempfile::TempDir, PathBuf, PrefixedKeys)> = Vec::new();
     let d = unpack("store-0.7.2.tgz");
     let data = d.path().join("data");
@@ -95,7 +98,7 @@ fn every_qualified_store_streamed_is_verified_and_carries_what_the_whole_read_do
 async fn a_source_shard_whose_index_does_not_fit_is_refused_before_it_is_opened() {
     let d = unpack("store-0.7.2-history.tgz");
     let locks = crate::convert::lock_source(&d.path().join("data")).unwrap();
-    let shard = locks.shards()[0];
+    let shard = locks.shards().next().unwrap();
     // The most the open ever charges, measured on a budget with room: the
     // open's charge is taken while the measure's is still held.
     let roomy = Budget::new(1 << 30).unwrap();
@@ -396,7 +399,7 @@ fn opening_a_source_shard_and_reading_it_stays_inside_its_charge() {
             std::fs::write(shard0.join("index.snapshot"), b).unwrap();
         }
         let read_values = scenario != "many-named";
-        let locks = crate::convert::lock_source(&data).unwrap();
+        let locks = crate::convert::lock_reopened(&data).unwrap();
         for shard in locks.shards() {
             let (path, lock) = locks.shard_held(shard).unwrap();
             // The keys, from a read of the shard outside the watch.
@@ -416,9 +419,9 @@ fn opening_a_source_shard_and_reading_it_stays_inside_its_charge() {
                 let kv = super::super::source_kv::SourceKv::open(&locks, shard, &budget).await.map_err(|_| "open").unwrap();
                 let mut n = 0u64;
                 for k in keys.iter().filter(|_| read_values) {
-                    if let Some((v, charge)) = kv.value(k, &budget).map_err(|_| "read").unwrap() {
-                        n += v.len() as u64;
-                        drop((v, charge));
+                    if let Some(held) = kv.value(k, &budget).map_err(|_| "read").unwrap() {
+                        n += held.bytes().len() as u64;
+                        drop(held);
                     }
                 }
                 drop(kv);
@@ -489,7 +492,7 @@ fn an_engine_refusal_of_memory_stays_a_refusal() {
 /// or `None` if it has not returned within five seconds - an open that
 /// waits on a FIFO. Such a thread is left behind, holding its locks.
 fn open_in_time(data: &Path, shard: usize, before: impl FnOnce(&Path)) -> Option<Result<(), String>> {
-    let locks = crate::convert::lock_source(data).unwrap();
+    let locks = crate::convert::lock_reopened(data).unwrap();
     // The locks are taken; only now is the shard tampered with.
     before(&data.join(format!("shard-{shard}")));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -643,7 +646,7 @@ async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
     let shards = (0..8u64).map(|s| (0..64u64).map(|i| (s * 64 + i, vec![i as f32, 1.0, 0.5, 0.25])).collect()).collect();
     crate::convert::test_store::write(src.path(), 8, &[crate::convert::test_store::Index { name: &name, dim: 4, shards }]);
     crate::convert::test_store::ensure_logs(src.path(), 8).await;
-    let locks = crate::convert::lock_source(src.path()).unwrap();
+    let locks = crate::convert::lock_reopened(src.path()).unwrap();
     let plan = super::super::source072::plan::plan_vectors(&locks, &Budget::new(64 << 20).unwrap()).unwrap();
     let out = tempfile::TempDir::new().unwrap();
     let dest = out.path().join("converted");
@@ -706,7 +709,7 @@ async fn a_record_whose_scan_window_does_not_fit_refuses_the_open_before_it_is_r
         v.set(b"a-large-record", &vec![5u8; 3 << 20], skeg_core::Durability::Kernel).await.unwrap();
         v.flush().await.unwrap();
     }
-    let locks = crate::convert::lock_source(&d.path().join("data")).unwrap();
+    let locks = crate::convert::lock_reopened(&d.path().join("data")).unwrap();
     let budget = Budget::new(2 << 20).unwrap();
     match super::super::source_kv::SourceKv::open(&locks, 0, &budget).await {
         Err(StreamError::Refused(r)) => assert!(r.to_string().contains("measuring"), "{r}"),
@@ -773,7 +776,7 @@ fn producer_spills_in_this_process() {
     let rows = vec![(0..4000u64).map(|i| (i, vec![i as f32, 1.0])).collect()];
     crate::convert::test_store::write(src.path(), 1, &[crate::convert::test_store::Index { name, dim: 2, shards: rows }]);
     tokio::runtime::Runtime::new().unwrap().block_on(crate::convert::test_store::ensure_logs(src.path(), 1));
-    let locks = crate::convert::lock_source(src.path()).unwrap();
+    let locks = crate::convert::lock_reopened(src.path()).unwrap();
     let budget = Budget::new(64 << 20).unwrap();
     let plan = super::super::source072::plan::plan_vectors(&locks, &budget).unwrap();
     let ix = &plan.indexes[0];
@@ -807,7 +810,7 @@ async fn a_held_pipeline_fills_to_its_bound_and_drains() {
     let shard_rows = vec![(0..rows).map(|i| (i, vec![i as f32, 1.0])).collect()];
     crate::convert::test_store::write(src.path(), 1, &[crate::convert::test_store::Index { name, dim: 2, shards: shard_rows }]);
     crate::convert::test_store::ensure_logs(src.path(), 1).await;
-    let locks = crate::convert::lock_source(src.path()).unwrap();
+    let locks = crate::convert::lock_reopened(src.path()).unwrap();
     let plan = super::super::source072::plan::plan_vectors(&locks, &Budget::new(64 << 20).unwrap()).unwrap();
     let ix = &plan.indexes[0];
     let out = tempfile::TempDir::new().unwrap();

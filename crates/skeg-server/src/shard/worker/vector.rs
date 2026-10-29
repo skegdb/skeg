@@ -844,8 +844,8 @@ async fn vsearch_on_shard(
             // attach: WITHPAYLOAD on a search with no hit reads no blob.
             let attaching = want_payload && !hits.is_empty();
             let t_payload = std::time::Instant::now();
-            match attach_payloads(vlog, scope, hits, want_payload, wanted).await {
-                Ok(out) => {
+            match attach_payloads(vlog, scope, hits, want_payload, wanted, memory).await {
+                Ok((out, overhead)) => {
                     stats.payload_ns = attaching.then(|| t_payload.elapsed().as_nanos() as u64);
                     ShardResp::Vsearch(
                         out.into_iter()
@@ -853,9 +853,11 @@ async fn vsearch_on_shard(
                             .collect(),
                         explain.then_some(stats),
                         identity,
+                        overhead,
                     )
                 }
-                Err(e) => ShardResp::Err(e),
+                Err(ShardError::Storage(e)) => ShardResp::Err(e),
+                Err(e) => ShardResp::Refused(e),
             }
         }
     }

@@ -26,8 +26,9 @@ const SORT: u64 = 16 << 20;
 /// verdict's memory then do not depend on how full a buffer is.
 #[cfg(test)]
 pub(crate) static SMALL_SORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The small sort's charge; a test whose records need more sets it.
 #[cfg(test)]
-const SMALL_SORT: u64 = 64 << 10;
+pub(crate) static SMALL_SORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(64 << 10);
 
 /// What a classifier was handed, recorded on this thread while a test
 /// asks for it: what a bridge compares with an independent specification.
@@ -58,7 +59,7 @@ fn handed(f: impl FnOnce() -> Handed) {
 pub(crate) fn sort_charge() -> u64 {
     #[cfg(test)]
     if SMALL_SORTS.load(std::sync::atomic::Ordering::Acquire) {
-        return SMALL_SORT;
+        return SMALL_SORT.load(std::sync::atomic::Ordering::Acquire);
     }
     SORT
 }
@@ -67,7 +68,7 @@ pub(crate) fn sort_charge() -> u64 {
 pub(crate) fn replay_memory() -> super::source072::plan::ReplayMemory {
     #[cfg(test)]
     if SMALL_SORTS.load(std::sync::atomic::Ordering::Acquire) {
-        return super::source072::plan::ReplayMemory { sort: SMALL_SORT, ..super::writer::REPLAY };
+        return super::source072::plan::ReplayMemory { sort: SMALL_SORT.load(std::sync::atomic::Ordering::Acquire), ..super::writer::REPLAY };
     }
     super::writer::REPLAY
 }
@@ -630,7 +631,7 @@ impl<'a> Classifier<'a> {
                         // one read under credit for its digest, none kept.
                         let digest = if meta.routed.contains(name) {
                             match kv.value(key, budget) {
-                                Ok(Some((value, _charge))) => Some(super::copy::payload_digest(name, &value)),
+                                Ok(Some(held)) => Some(super::copy::payload_digest(name, held.bytes())),
                                 Ok(None) => return Err(io::Error::other("a listed key has no value")),
                                 Err(super::source072::stream::StreamError::Refused(r)) => return Err(refused(r)),
                                 Err(super::source072::stream::StreamError::Io(e)) => return Err(e),

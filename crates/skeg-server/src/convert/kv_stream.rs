@@ -129,10 +129,12 @@ pub(crate) async fn write_kv(
             // before the key is made: the key goes with the request.
             let mut credit = budget.charge_size("a converted record in flight", kv_write_bytes(to_len, 0))?;
             let to = Bytes::from(destination_key(key, prefixed).expect("measured above"));
-            let (value, value_charge) = kv.value(key, budget)?.ok_or_else(|| io::Error::other("a listed key has no value"))?;
-            let whole = kv_write_bytes(to_len, value.len()).and_then(|b| b.checked_sub(value_charge.bytes()));
+            let held = kv.value(key, budget)?.ok_or_else(|| io::Error::other("a listed key has no value"))?;
+            // Sized while the value still holds its own credit: a refusal
+            // here drops the two together.
+            let whole = kv_write_bytes(to_len, held.bytes().len()).and_then(|b| b.checked_sub(held.credit()));
             credit.resize(whole.ok_or_else(|| io::Error::other("a record's size overflows"))?)?;
-            credit.absorb(value_charge);
+            let value = held.hand_to(&mut credit);
             stats.records.fetch_add(1, Ordering::Relaxed);
             stats.key_bytes.fetch_add(to_len as u64, Ordering::Relaxed);
             stats.value_bytes.fetch_add(value.len() as u64, Ordering::Relaxed);

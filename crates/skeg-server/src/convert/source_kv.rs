@@ -67,6 +67,9 @@ pub(crate) struct SourceKv {
     /// The shard, and its values read so far: where a test makes a read fail.
     #[cfg(any(test, feature = "failpoints"))]
     at: (usize, std::sync::atomic::AtomicUsize),
+    /// Last: what the store left once it and its credit are gone.
+    #[cfg(test)]
+    _watched: watched::Opened,
 }
 
 impl SourceKv {
@@ -75,6 +78,8 @@ impl SourceKv {
     /// # Errors
     /// Budget refusal, or I/O measuring or opening it.
     pub(crate) async fn open(locks: &SourceLocks, shard: usize, budget: &Budget) -> Result<Self, StreamError> {
+        #[cfg(test)]
+        let watching = watched::Opening::begin();
         // The measurement's window covers the path and the lock taken for
         // it too; the open's charge is taken before it is let go.
         let mut measuring = budget.charge("measuring a source shard", MEASURING_FIXED).map_err(StreamError::Refused)?;
@@ -102,15 +107,21 @@ impl SourceKv {
             None => return Err(StreamError::Refused(super::budget::Refusal::Overflow { what: "a source shard's key index".into() })),
         };
         let mut charge = budget.charge("a source shard's key index and its recovery", opening).map_err(StreamError::Refused)?;
+        #[cfg(test)]
+        let admitted = charge.bytes() + measuring.bytes();
         drop(measuring);
         let vlog = VLog::open_read_only_beneath(dir, &path, lock).await.map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
         vlog.set_cache_budget(1);
         charge.resize(index).map_err(StreamError::Refused)?;
+        #[cfg(test)]
+        let held = charge.bytes();
         Ok(Self {
             vlog,
             _index: charge,
             #[cfg(any(test, feature = "failpoints"))]
             at: (shard, std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            _watched: watching.opened(admitted, held),
         })
     }
 
@@ -130,7 +141,7 @@ impl SourceKv {
     ///
     /// # Errors
     /// Budget refusal, I/O, or a damaged record.
-    pub(crate) fn value(&self, key: &[u8], budget: &Budget) -> Result<Option<(Bytes, Charge)>, StreamError> {
+    pub(crate) fn value(&self, key: &[u8], budget: &Budget) -> Result<Option<SourceValue>, StreamError> {
         #[cfg(any(test, feature = "failpoints"))]
         {
             let k = self.at.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -152,7 +163,53 @@ impl SourceKv {
             }
         };
         charge.resize(value.len() as u64).map_err(StreamError::Refused)?;
-        Ok(Some((value, charge)))
+        Ok(Some(SourceValue { value, charge }))
+    }
+}
+
+/// Its close measured from its first step: what the store held and did not
+/// free is told apart from what others allocated while it was open.
+#[cfg(test)]
+impl Drop for SourceKv {
+    fn drop(&mut self) {
+        self._watched.closing();
+    }
+}
+
+/// A source value and the credit covering it, released after it however
+/// the holder drops it: the fields drop in order, and none is bound apart.
+#[derive(Debug)]
+pub(crate) struct SourceValue {
+    value: Bytes,
+    charge: Charge,
+}
+
+impl SourceValue {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.value
+    }
+
+    /// The credit covering the value.
+    pub(crate) fn credit(&self) -> u64 {
+        self.charge.bytes()
+    }
+
+    /// The value handed on, its credit merged into `into`'s, nothing
+    /// released between: once `into` is sized, the last step of a handoff.
+    pub(crate) fn hand_to(self, into: &mut impl Absorbs) -> Bytes {
+        into.absorb(self.charge);
+        self.value
+    }
+}
+
+/// A holder that takes a credit into its own, releasing none of it.
+pub(crate) trait Absorbs {
+    fn absorb(&mut self, credit: Charge);
+}
+
+impl Absorbs for Charge {
+    fn absorb(&mut self, credit: Charge) {
+        Charge::absorb(self, credit);
     }
 }
 
@@ -181,7 +238,7 @@ mod credit_tests {
             log.set(b"key", b"value", skeg_core::Durability::Kernel).await.unwrap();
             log.flush().await.unwrap();
         });
-        let locks = crate::convert::lock_source(root.path()).unwrap();
+        let locks = crate::convert::lock_reopened(root.path()).unwrap();
         let budget = Budget::new(1 << 30).unwrap();
         let governor = budget.governor();
         let seen = crate::convert::unrecorded(|| rt.block_on(async {
@@ -195,5 +252,99 @@ mod credit_tests {
         println!("SOURCE-OPEN deficit={} reserved={}", seen.deficit, budget.reserved());
         assert_eq!(budget.reserved(), 0);
         assert_eq!(seen.deficit, 0, "source open bookkeeping escaped credit");
+    }
+}
+
+/// Each source store opened while a test watches the process: what its
+/// open was admitted for against what it held, measured apart from the
+/// workspace beside it. Counters only: watching allocates nothing.
+#[cfg(test)]
+pub(crate) mod watched {
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+    use crate::counting_allocator as alloc;
+
+    /// Stores opened.
+    pub(crate) static OPENS: AtomicU64 = AtomicU64::new(0);
+    /// The most an open's heap passed what it was admitted for.
+    pub(crate) static OPEN_OVER: AtomicI64 = AtomicI64::new(i64::MIN);
+    /// The most an open store held past its index's credit.
+    pub(crate) static HELD_OVER: AtomicI64 = AtomicI64::new(i64::MIN);
+    /// The most an open store held.
+    pub(crate) static HELD_MOST: AtomicI64 = AtomicI64::new(0);
+    /// The most of what a store held that its close did not free.
+    pub(crate) static LEFT_MOST: AtomicI64 = AtomicI64::new(i64::MIN);
+    /// Stores open now, and the most at once.
+    pub(crate) static LIVE: AtomicI64 = AtomicI64::new(0);
+    pub(crate) static LIVE_MOST: AtomicI64 = AtomicI64::new(0);
+
+    pub(crate) fn reset() {
+        OPENS.store(0, Ordering::Release);
+        for (c, v) in [(&OPEN_OVER, i64::MIN), (&HELD_OVER, i64::MIN), (&HELD_MOST, 0), (&LEFT_MOST, i64::MIN), (&LIVE_MOST, 0)] {
+            c.store(v, Ordering::Release);
+        }
+    }
+
+    /// An open from its first charge; dropped unfinished, it sets nothing aside.
+    pub(crate) struct Opening {
+        mark: isize,
+        outer: isize,
+        done: bool,
+    }
+
+    impl Opening {
+        pub(crate) fn begin() -> Self {
+            let outer = alloc::process_peak_bytes();
+            let mark = alloc::source_opening();
+            alloc::process_reset_peak();
+            Self { mark, outer, done: false }
+        }
+
+        /// Opened, admitted for `admitted` at most at once and `held` once open.
+        pub(crate) fn opened(mut self, admitted: u64, held: u64) -> Opened {
+            self.done = true;
+            let peak = alloc::process_peak_bytes() - self.mark;
+            alloc::process_raise_peak(self.outer);
+            OPEN_OVER.fetch_max(peak as i64 - admitted as i64, Ordering::AcqRel);
+            let resident = alloc::source_opened(self.mark);
+            HELD_OVER.fetch_max(resident as i64 - held as i64, Ordering::AcqRel);
+            HELD_MOST.fetch_max(resident as i64, Ordering::AcqRel);
+            OPENS.fetch_add(1, Ordering::AcqRel);
+            let live = LIVE.fetch_add(1, Ordering::AcqRel) + 1;
+            LIVE_MOST.fetch_max(live, Ordering::AcqRel);
+            Opened { resident, closing: std::sync::atomic::AtomicIsize::new(0) }
+        }
+    }
+
+    impl Drop for Opening {
+        fn drop(&mut self) {
+            if !self.done {
+                alloc::process_raise_peak(self.outer);
+                alloc::source_closed(alloc::source_opened(self.mark));
+            }
+        }
+    }
+
+    /// An open store: what it set aside, given back when it closes.
+    #[derive(Debug)]
+    pub(crate) struct Opened {
+        resident: isize,
+        /// The process's heap as the store began to close.
+        closing: std::sync::atomic::AtomicIsize,
+    }
+
+    impl Opened {
+        pub(crate) fn closing(&self) {
+            self.closing.store(alloc::process_live_bytes(), Ordering::Release);
+        }
+    }
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            let freed = self.closing.load(Ordering::Acquire) - alloc::process_live_bytes();
+            LEFT_MOST.fetch_max((self.resident - freed) as i64, Ordering::AcqRel);
+            alloc::source_closed(self.resident);
+            LIVE.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }

@@ -1080,6 +1080,11 @@ struct Segment {
     /// this segment is bound to this id, never to whatever the directory
     /// holds when the router is published.
     id: BaseId,
+    /// Asked to map its TurboQuant codes, this segment holds them on the heap
+    /// instead: its tier cache could not be written (a failed write, or a
+    /// read-only open that rebuilt it in memory). Taken once by whoever
+    /// reports it, see [`DiskVamanaIndex::take_code_fallbacks`].
+    codes_fallback: std::sync::atomic::AtomicBool,
 }
 
 /// A base generation's id as the segment was opened with it.
@@ -1838,6 +1843,12 @@ fn open_segment(
     // TurboQuant tier only, opt-in. The cache is a framed file; map its
     // payload after the validated header instead of overwriting that header
     // with raw codes. A read-only cache miss deliberately remains owned.
+    // Asked for, possible for this tier, and something to map, yet not
+    // mapped: what the server must say.
+    let codes_fallback = mmap_tier
+        && matches!(tier, QuantKind::TurboQuant { .. })
+        && !cache_ready
+        && quant.code_bytes().0 > 0;
     if mmap_tier && cache_ready {
         let (payload_len, codes_offset) = quant.tier_payload_code_window().ok_or_else(|| {
             io::Error::new(
@@ -1878,6 +1889,7 @@ fn open_segment(
                 Ok(None) => BaseId::Absent,
                 Err(_) => BaseId::Unreadable,
             },
+            codes_fallback: std::sync::atomic::AtomicBool::new(codes_fallback),
         },
         dim,
         l_search,
@@ -3335,6 +3347,17 @@ impl DiskVamanaIndex {
     /// an index uses, so the index keeps its placement through them.
     pub(crate) fn open_placed(dir: &Path, tier: QuantKind, placement: Placement) -> io::Result<DiskVamanaIndex> {
         Self::open_with_tier_full_mode(dir, tier, placement.mmap_tier, placement.mmap_graph, false)
+    }
+
+    /// How many of this index's segments, asked to map their TurboQuant
+    /// codes, hold them on the heap and have not been reported yet. Each is
+    /// counted once: the caller that takes it says so.
+    #[must_use]
+    pub fn take_code_fallbacks(&self) -> usize {
+        std::iter::once(&self.base)
+            .chain(self.runs.iter())
+            .filter(|seg| seg.codes_fallback.swap(false, std::sync::atomic::Ordering::Relaxed))
+            .count()
     }
 
     /// Where this index keeps its graph and codes: see [`Placement`].

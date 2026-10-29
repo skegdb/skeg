@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::convert::budget::Refusal;
 use crate::counting_allocator::{ProcessWatch, Watched, process_live_bytes, process_peak_bytes, process_reset_peak};
 use crate::failpoint::PlacementFailpoint::ConvertedRecordAcked as ACKED;
 use crate::failpoint::WriteFailpoint::ConvertedRecordWrite;
@@ -79,7 +80,7 @@ fn watched(ending: &str) -> (Watched, u64, u64, u64, String) {
         })
         .collect();
     rt.block_on(crate::convert::test_store::put(&data, 0, &records));
-    let locks = crate::convert::lock_source(&data).unwrap();
+    let locks = crate::convert::lock_reopened(&data).unwrap();
     let dest = crate::convert::create_destination(&locks, &d.path().join("converted")).unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let governor = budget.governor();
@@ -131,4 +132,74 @@ fn watched(ending: &str) -> (Watched, u64, u64, u64, String) {
     crate::failpoint::disarm_at(ConvertedRecordWrite, &failing);
     rt.block_on(s.shutdown()).unwrap();
     (seen, u64::try_from(heap_peak).unwrap(), budget.peak(), budget.reserved(), outcome)
+}
+
+const HANDOFF_CHILD: &str = "SKEG_TEST_KV_HANDOFF";
+
+/// Past the sort's whole charge, which the writer holds meanwhile: a value
+/// left uncovered for an instant cannot hide in its spare credit.
+const HANDOFF_VALUE: usize = 24 << 20;
+
+/// One record whose value is read and whose write's credit is then refused,
+/// before anything is sent: the value stays covered until it is freed,
+/// nothing reaches the destination, and nothing is held once it is closed.
+/// Each ask for credit is refused in turn until the refused one is that
+/// credit's growth by the value's record, after the value's read.
+#[test]
+fn a_value_read_then_its_write_refused_stays_covered_and_is_not_sent() {
+    if std::env::var_os(HANDOFF_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::kv_stream::tests::a_value_read_then_its_write_refused_stays_covered_and_is_not_sent", "--exact", "--nocapture", "--test-threads=1"])
+            .env(HANDOFF_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let line = stdout.lines().find_map(|l| l.split_once("KV-HANDOFF ").map(|(_, m)| m.to_owned())).unwrap_or_else(|| panic!("no handoff refused\n{stdout}"));
+        println!("KV-HANDOFF {line}");
+        let field = |name: &str| -> u64 { line.split(' ').find_map(|f| f.strip_prefix(&format!("{name}="))).unwrap().parse().unwrap() };
+        assert_eq!(field("deficit"), 0, "the value outlived its credit: {line}");
+        assert_eq!(field("sent"), 0, "a write sent after its credit was refused: {line}");
+        assert_eq!(field("reserved"), 0, "{line}");
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let d = tempfile::TempDir::new().unwrap();
+    let data = d.path().join("data");
+    let key = b"k-handoff".to_vec();
+    rt.block_on(crate::convert::test_store::put(&data, 0, &[(key.clone(), vec![7u8; HANDOFF_VALUE])]));
+    let locks = crate::convert::lock_reopened(&data).unwrap();
+    let to_len = destination_key_len(&key, PrefixedKeys::Anonymous).unwrap();
+    let first = kv_write_bytes(to_len, 0).unwrap();
+    // The growth the write's credit asks once the value is read, its own
+    // credit carried along.
+    let growth = kv_write_bytes(to_len, HANDOFF_VALUE).unwrap() - HANDOFF_VALUE as u64 - first;
+    for refuse in 0u64.. {
+        let dest = crate::convert::create_destination(&locks, &d.path().join(format!("converted-{refuse}"))).unwrap();
+        let budget = Budget::new(1 << 30).unwrap();
+        let governor = budget.governor();
+        let s = ShardSet::open_for_conversion(dest.path(), 1, false, Arc::clone(&governor)).unwrap();
+        let stats = KvStats::default();
+        budget.asks().refuse.store(refuse, std::sync::atomic::Ordering::Release);
+        let (seen, r) = rt.block_on(async {
+            let watch = ProcessWatch::arm(&governor);
+            let r = write_kv(&s, &locks, &budget, PrefixedKeys::Anonymous, d.path(), &stats).await;
+            (watch.finish(), r)
+        });
+        budget.asks().refuse.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        rt.block_on(s.shutdown()).unwrap();
+        match r {
+            Ok(()) => panic!("every ask up to {refuse} refused in turn, and none was the write's growth"),
+            Err(WriteError::Refused(Refusal::Exceeds { what, requested, .. })) if what == "a converted record in flight" && requested == growth => {
+                println!(
+                    "KV-HANDOFF refuse={refuse} requested={requested} deficit={} sent={} reserved={}",
+                    seen.deficit,
+                    stats.records.load(std::sync::atomic::Ordering::Relaxed),
+                    budget.reserved()
+                );
+                return;
+            }
+            Err(_) => {}
+        }
+    }
 }

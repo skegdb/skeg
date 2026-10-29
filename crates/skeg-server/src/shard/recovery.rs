@@ -287,6 +287,7 @@ pub(super) fn recover_vindexes(
             )
         })?;
         idx.set_auto_flush(false); // flushed off-thread by the maintenance loop
+        warn_code_fallbacks(&idx, &entry.name);
         let generation = entry.generation;
         let vindex = match engine {
             Some((need, promise)) => {
@@ -398,7 +399,10 @@ pub(super) async fn get_or_reopen(
     })
     .await;
     let mut idx = match opened {
-        Ok(Ok(idx)) => idx,
+        Ok(Ok(idx)) => {
+            warn_code_fallbacks(&idx, name);
+            idx
+        }
         Ok(Err(e)) => {
             return Err(ReopenFailure::unreadable(
                 name,
@@ -435,4 +439,18 @@ pub(super) async fn get_or_reopen(
     entry.touch();
     w.insert(name.to_owned(), entry.clone());
     Ok(Some(entry))
+}
+
+/// Say so when segments of an index asked to keep its TurboQuant codes
+/// mapped hold them on the heap: a tier cache that was missing or damaged and
+/// could not be written back (a serving open writes nothing), or whose write
+/// failed, at an open or in a maintenance job. Each segment is reported once.
+/// `VINDEX.INFO` shows the same as `codes_backing`.
+pub(super) fn warn_code_fallbacks(idx: &DiskVamanaIndex, name: &str) {
+    let segments = idx.take_code_fallbacks();
+    if segments > 0 {
+        tracing::warn!(
+            "vindex '{name}': the tier cache of {segments} segment(s) could not be written or mapped; their TurboQuant codes are on the heap"
+        );
+    }
 }

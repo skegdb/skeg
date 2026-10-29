@@ -168,14 +168,11 @@ async fn a_cache_from_an_older_stamp_is_refused_not_trusted() {
     assert!(used.iter().all(|&u| !u), "a cache older than the log's snapshot was taken");
 }
 
-#[tokio::test]
-async fn deletes_whose_tombstones_a_delete_patch_reclaimed_leave_the_cached_sets() {
-    // The case the withdrawal is built for: after a delete-patch the
-    // tombstones are gone, so nothing records the deletes but their absence
-    // from the live rows. One shard with a base large enough for the ladder
-    // to choose a delete-patch (base >= 4096, dead >= 1/16, dead <= 1/4).
-    let d = TempDir::new().unwrap();
-    let s = ShardSet::open(d.path(), 1).unwrap();
+/// One shard with a base large enough for the ladder to choose a
+/// delete-patch (base >= 4096, dead >= 1/16, dead <= 1/4), its deletes
+/// tombstones, and its index opened as recovery opens it.
+async fn ready_for_a_patch(dir: &Path) -> (super::VectorEntry, std::path::PathBuf) {
+    let s = ShardSet::open(dir, 1).unwrap();
     s.vindex_create("idx", DIM, 1, 1).await.unwrap();
     for id in 0..6_000u64 {
         let p: &'static [u8] = if id % 2 == 0 { b"g=1" } else { b"g=2" };
@@ -187,30 +184,41 @@ async fn deletes_whose_tombstones_a_delete_patch_reclaimed_leave_the_cached_sets
         assert!(s.vdel("idx", id, 0).await.unwrap());
     }
     s.shutdown().await.unwrap();
-
-    // The shard's index, opened as recovery opens it, and the maintenance
-    // ladder's own rung.
-    {
-        let shard = d.path().join("shard-0");
-        let entry = super::read_registry(&shard).unwrap().into_iter().find(|e| e.name == "idx").unwrap();
-        let tier = entry.kind.and_then(skeg_vector::QuantKind::from_wire).unwrap();
-        let vdir = shard.join("vindex-idx");
-        let idx = skeg_vector::DiskVamanaIndex::open_with_tier_full(&vdir, tier, false, false).unwrap();
-        assert_eq!(idx.tombstone_count(), 600, "fixture: the deletes are tombstones");
-        let arc = std::sync::Arc::new(super::index_lock::IndexLock::new(
+    let shard = dir.join("shard-0");
+    let entry = super::read_registry(&shard).unwrap().into_iter().find(|e| e.name == "idx").unwrap();
+    let tier = entry.kind.and_then(skeg_vector::QuantKind::from_wire).unwrap();
+    let vdir = shard.join("vindex-idx");
+    let idx = skeg_vector::DiskVamanaIndex::open_with_tier_full(&vdir, tier, false, false).unwrap();
+    assert_eq!(idx.tombstone_count(), 600, "fixture: the deletes are tombstones");
+    let arc = std::sync::Arc::new(super::index_lock::IndexLock::new(
+        "idx",
+        super::Vindex::recovered(
             "idx",
-            super::Vindex::recovered(
-                "idx",
-                super::VectorBackend::Disk(Box::new(idx)),
-                entry.kind.unwrap(),
-                entry.generation,
-                crate::memory::MemoryGovernor::unlimited_for_tests(),
-            ),
-        ));
-        let rung = super::maintenance_tick_at(&arc, &vdir, 0, true, 4096).await;
+            super::VectorBackend::Disk(Box::new(idx)),
+            entry.kind.unwrap(),
+            entry.generation,
+            crate::memory::MemoryGovernor::unlimited_for_tests(),
+        ),
+    ));
+    (arc, vdir)
+}
+
+#[tokio::test]
+async fn deletes_whose_tombstones_a_delete_patch_reclaimed_leave_the_cached_sets() {
+    // The case the withdrawal is built for: after a delete-patch the
+    // tombstones are gone, so nothing records the deletes but their absence
+    // from the live rows. One shard with a base large enough for the ladder
+    // to choose a delete-patch (base >= 4096, dead >= 1/16, dead <= 1/4).
+    let d = TempDir::new().unwrap();
+    let (arc, vdir) = ready_for_a_patch(d.path()).await;
+    {
+        // Admitted as the ladder is when the fold budget is free, whatever
+        // else in this process is folding.
+        let rung = super::maintenance_tick_waiting(&arc, &vdir, 0, true, 4096).await;
         assert_eq!(rung, Some(super::Rung::DeletePatch), "fixture: the ladder chose a delete-patch");
         assert_eq!(arc.read().backend.tombstone_count(), 0, "the delete-patch reclaimed the tombstones");
     }
+    drop(arc);
 
     let tagged = |g: u64| -> Vec<u64> { (0..6_000u64).filter(|id| id % 10 != 0 && id % 2 == g).collect() };
     let expected: BTreeMap<String, Vec<u64>> =
@@ -349,3 +357,48 @@ async fn stale_cache_effect_probe() {
         );
     }
 }
+
+const BUDGET_CHILD: &str = "SKEG_TEST_FOLD_BUDGET_CASE";
+
+/// What an occupied fold budget does to the ladder, alone in a child since
+/// it holds the process's whole budget: the tick that does not wait chooses
+/// no rung and leaves every tombstone; the tick that waits is held back for
+/// as long as the budget is, then chooses and runs the delete-patch.
+#[test]
+fn an_occupied_fold_budget_holds_the_patch_until_it_is_free() {
+    if std::env::var_os(BUDGET_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["shard::payload_cache_tests::an_occupied_fold_budget_holds_the_patch_until_it_is_free", "--exact", "--nocapture", "--test-threads=1"])
+            .env(BUDGET_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("FOLD-BUDGET-CASE held back, then patched"), "{stdout}");
+        return;
+    }
+    use std::future::Future;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let d = TempDir::new().unwrap();
+    let (arc, vdir) = rt.block_on(ready_for_a_patch(d.path()));
+    rt.block_on(async {
+        let budget = super::fold_budget_for_tests();
+        let held = budget.acquire_many(u32::try_from(budget.available_permits()).unwrap()).await.unwrap();
+        assert_eq!(budget.available_permits(), 0, "the whole budget held");
+        assert_eq!(super::maintenance_tick_at(&arc, &vdir, 0, true, 4096).await, None, "a busy budget chose a rung");
+        assert_eq!(arc.read().backend.tombstone_count(), 600, "a busy budget reclaimed tombstones");
+        let mut waiting = Box::pin(super::maintenance_tick_waiting(&arc, &vdir, 0, true, 4096));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        for _ in 0..100 {
+            assert!(waiting.as_mut().poll(&mut cx).is_pending(), "the waiting tick ran on a held budget");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(arc.read().backend.tombstone_count(), 600, "the waiting tick reclaimed while held back");
+        drop(held);
+        assert_eq!(waiting.await, Some(super::Rung::DeletePatch), "the freed budget did not admit the patch");
+        assert_eq!(arc.read().backend.tombstone_count(), 0, "the patch did not reclaim the tombstones");
+    });
+    println!("FOLD-BUDGET-CASE held back, then patched");
+}
+

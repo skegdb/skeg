@@ -12,8 +12,8 @@ use bytes::Bytes;
 use crate::payload::Filter;
 
 use super::{
-    FanOut, ShardError, ShardMsg, ShardReq, ShardResp, ShardSearchStats, ShardSet, VMSET_INFLIGHT,
-    probe_default, shard_for, vmset_inflight,
+    FanOut, PayloadAnswer, ShardError, ShardMsg, ShardReq, ShardResp, ShardSearchStats, ShardSet,
+    VMSET_INFLIGHT, probe_default, shard_for, vmset_inflight,
 };
 
 /// Dense vectors enter distance kernels, quantizers and graph routing. Their
@@ -538,7 +538,7 @@ impl ShardSet {
         tenant: u128,
         want_payload: bool,
         filter: Option<Filter>,
-    ) -> Result<Vec<(u64, f32, Option<Bytes>)>, ShardError> {
+    ) -> Result<PayloadAnswer, ShardError> {
         self.vsearch_with_probe(
             name,
             query,
@@ -550,6 +550,30 @@ impl ShardSet {
             probe_default(),
         )
         .await
+    }
+
+    /// [`vsearch`](Self::vsearch) answered with the credit of its payloads:
+    /// the governor's reservation for every blob the hits hold, given back
+    /// as the answer is dropped or handed on.
+    ///
+    /// # Errors
+    ///
+    /// As [`vsearch`](Self::vsearch); a payload the credit cannot cover
+    /// refuses the whole search.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn vsearch_held(
+        &self,
+        name: &str,
+        query: Vec<f32>,
+        k: usize,
+        l_search: u32,
+        tenant: u128,
+        want_payload: bool,
+        filter: Option<Filter>,
+    ) -> Result<PayloadAnswer, ShardError> {
+        self.vsearch_explained_held(name, query, k, l_search, tenant, want_payload, filter, probe_default(), false)
+            .await
+            .map(|(answer, _)| answer)
     }
 
     /// [`vsearch`](Self::vsearch) with an explicit probe width. With a
@@ -580,7 +604,7 @@ impl ShardSet {
         want_payload: bool,
         filter: Option<Filter>,
         probe: usize,
-    ) -> Result<Vec<(u64, f32, Option<Bytes>)>, ShardError> {
+    ) -> Result<PayloadAnswer, ShardError> {
         self.vsearch_explained(
             name,
             query,
@@ -593,7 +617,7 @@ impl ShardSet {
             false,
         )
         .await
-        .map(|(hits, _)| hits)
+        .map(|(answer, _)| answer)
     }
 
     /// [`vsearch`](Self::vsearch) with the probes back: the hits and one
@@ -611,7 +635,7 @@ impl ShardSet {
         tenant: u128,
         want_payload: bool,
         filter: Option<Filter>,
-    ) -> Result<(Vec<(u64, f32, Option<Bytes>)>, SearchExplain), ShardError> {
+    ) -> Result<(PayloadAnswer, SearchExplain), ShardError> {
         self.vsearch_explained(
             name,
             query,
@@ -648,7 +672,47 @@ impl ShardSet {
         filter: Option<Filter>,
         probe: usize,
         explain: bool,
-    ) -> Result<(Vec<(u64, f32, Option<Bytes>)>, SearchExplain), ShardError> {
+    ) -> Result<(PayloadAnswer, SearchExplain), ShardError> {
+        self.vsearch_explained_held(name, query, k, l_search, tenant, want_payload, filter, probe, explain)
+            .await
+    }
+
+    /// [`vsearch_explain`](Self::vsearch_explain) answered with the credit
+    /// of its containers, as [`vsearch_held`](Self::vsearch_held) is.
+    ///
+    /// # Errors
+    ///
+    /// As [`vsearch_held`](Self::vsearch_held).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn vsearch_explain_held(
+        &self,
+        name: &str,
+        query: Vec<f32>,
+        k: usize,
+        l_search: u32,
+        tenant: u128,
+        want_payload: bool,
+        filter: Option<Filter>,
+    ) -> Result<(PayloadAnswer, SearchExplain), ShardError> {
+        self.vsearch_explained_held(name, query, k, l_search, tenant, want_payload, filter, probe_default(), true)
+            .await
+    }
+
+    /// [`vsearch_explained`](Self::vsearch_explained) with the answer's
+    /// container credit.
+    #[allow(clippy::too_many_arguments)]
+    async fn vsearch_explained_held(
+        &self,
+        name: &str,
+        query: Vec<f32>,
+        k: usize,
+        l_search: u32,
+        tenant: u128,
+        want_payload: bool,
+        filter: Option<Filter>,
+        probe: usize,
+        explain: bool,
+    ) -> Result<(PayloadAnswer, SearchExplain), ShardError> {
         let mut trace = crate::diag_timing::SearchTrace::start(name);
         let out = self
             .vsearch_traced(name, query, k, l_search, tenant, want_payload, filter, probe, explain, &mut trace)
@@ -670,7 +734,7 @@ impl ShardSet {
         probe: usize,
         explain: bool,
         trace: &mut crate::diag_timing::SearchTrace,
-    ) -> Result<(Vec<(u64, f32, Option<Bytes>)>, SearchExplain), ShardError> {
+    ) -> Result<(PayloadAnswer, SearchExplain), ShardError> {
         // Armed only by a test. Saturating the real pool from a socket test
         // means racing its semaphore against the search that is supposed to
         // find it full, which is not a thing a deterministic test can do.
@@ -769,7 +833,12 @@ impl ShardSet {
         // Hits carry the shard that produced them, so the dedup below can
         // prefer the COMMITTED copy rather than the best-scoring one.
         // (id, cosine, payload, answering shard, version)
-        let mut merged: Vec<(u64, f32, Option<Bytes>, usize, u64)> = Vec::new();
+        // Each shard's hits as they come, and the credit of the containers
+        // they came in, in one owner: whatever ends this search - a shard's
+        // refusal, the deadline, the caller going away - frees the hits
+        // first and their credit after. Merged once every shard has answered.
+        let mut fragments: super::Credited<Vec<(usize, Vec<super::VsearchHit>)>> =
+            super::Credited { value: Vec::with_capacity(pending.len()), credit: None };
         let mut per_shard: Vec<(usize, ShardSearchStats)> = Vec::new();
         let mut fan_out = FanOut::new(name);
         // Same deadline on the replies. Fail closed on expiry, for the reason
@@ -791,9 +860,12 @@ impl ShardSet {
                 }
             };
             match reply {
-                ShardResp::Vsearch(hits, stats, identity) => {
+                ShardResp::Vsearch(hits, stats, identity, held) => {
                     fan_out.served_as(identity);
-                    merged.extend(hits.into_iter().map(|(id, s, p, v)| (id, s, p, shard, v)));
+                    fragments.value.push((shard, hits));
+                    if let Some(held) = held {
+                        absorb(&mut fragments.credit, held);
+                    }
                     if let Some(stats) = stats {
                         per_shard.push((shard, stats));
                     }
@@ -888,6 +960,31 @@ impl ShardSet {
         fan_out.verdict_index_op()?;
         let t_merge = std::time::Instant::now();
         trace.merging();
+        let total: usize = fragments.value.iter().map(|(_, hits)| hits.len()).sum();
+        if want_payload {
+            // The merge's containers, before any of them exists: the merged
+            // hits, the set the dedup keeps, the owner map's answer and the
+            // answer itself.
+            let containers = (total as u64)
+                .checked_mul(MERGE_HIT_OVERHEAD)
+                .and_then(|m| m.checked_add(k.min(total) as u64 * std::mem::size_of::<(u64, f32, Option<Bytes>)>() as u64))
+                .ok_or(ShardError::Admission(crate::admission::AdmissionError::MemoryAtRead(
+                    crate::memory::MemoryRejected::ArithmeticOverflow { requested: u64::MAX },
+                )))?;
+            let held = self
+                .inner
+                .memory
+                .try_reserve(containers)
+                .map_err(|e| ShardError::Admission(crate::admission::AdmissionError::MemoryAtRead(e)))?;
+            absorb(&mut fragments.credit, held);
+        }
+        // The credit passes to the merged hits with nothing fallible left
+        // between them and the answer.
+        let mut held = super::Credited { value: Vec::with_capacity(total), credit: fragments.credit.take() };
+        let merged: &mut Vec<(u64, f32, Option<Bytes>, usize, u64)> = &mut held.value;
+        for (shard, hits) in fragments.value.drain(..) {
+            merged.extend(hits.into_iter().map(|(id, s, p, v)| (id, s, p, shard, v)));
+        }
         // Dedup by id, preferring the copy the OWNER MAP calls live.
         //
         // Best-score-wins was not enough. A duplicate exists on purpose
@@ -943,7 +1040,7 @@ impl ShardSet {
         // id survives: the pass above only chose WHICH copy of an id to keep.
         merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         merged.truncate(k);
-        let merged: Vec<(u64, f32, Option<Bytes>)> = merged
+        let merged: Vec<(u64, f32, Option<Bytes>)> = std::mem::take(&mut held.value)
             .into_iter()
             .map(|(id, s, p, _, _)| (id, s, p))
             .collect();
@@ -957,7 +1054,23 @@ impl ShardSet {
             wall_ns: started.elapsed().as_nanos() as u64,
             probe,
         };
-        Ok((merged, explained))
+        Ok((PayloadAnswer { hits: merged, overhead: held.credit.take() }, explained))
+    }
+}
+
+/// What the merge of a payload search allocates per hit merged: its entry,
+/// its place in the dedup's set and in the owner map's answer.
+const MERGE_HIT_OVERHEAD: u64 = std::mem::size_of::<(u64, f32, Option<Bytes>, usize, u64)>() as u64 + 32 + 32;
+
+/// `held` added to the search's container credit. The shards' workers are
+/// given the set's own governor, so the two always merge.
+fn absorb(into: &mut Option<crate::memory::MemoryReservation>, held: crate::memory::MemoryReservation) {
+    match into {
+        None => *into = Some(held),
+        Some(acc) => {
+            let merged = acc.merge(held);
+            debug_assert!(merged.is_ok(), "a search's credits on two governors");
+        }
     }
 }
 
@@ -4063,7 +4176,7 @@ pub(in crate::shard) mod tests {
     }
 
     /// A search parked on the pool thread; awaited after its gate is released.
-    type ParkedWalk = tokio::task::JoinHandle<Result<Vec<(u64, f32, Option<Bytes>)>, ShardError>>;
+    type ParkedWalk = tokio::task::JoinHandle<Result<crate::shard::PayloadAnswer, ShardError>>;
 
     /// Park a search of `name` on the pool thread with the index's write
     /// lock held; returns the task to await after the gate is released.

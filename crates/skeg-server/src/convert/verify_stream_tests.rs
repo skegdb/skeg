@@ -7,7 +7,7 @@ use bytes::Bytes;
 use skeg_core::keyspace::stored;
 
 use super::*;
-use crate::convert::{SourceLocks, create_destination, lock_source, test_store};
+use crate::convert::{SourceLocks, create_destination, lock_reopened, lock_source, test_store};
 use crate::shard::shard_for;
 
 const N: usize = 8;
@@ -24,7 +24,7 @@ struct Converted2 {
 async fn converted(data: &std::path::Path) -> Converted2 {
     let out = tempfile::TempDir::new().unwrap();
     let to = out.path().join("converted");
-    let locks = lock_source(data).unwrap();
+    let locks = lock_reopened(data).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
     let done = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap();
     assert!(matches!(done, Converted::Verified(_)), "{done:?}");
@@ -343,7 +343,7 @@ async fn a_key_colliding_with_a_payload_blob_is_caught_whatever_the_counts() {
     assert_eq!(destination_key(&source_key, PrefixedKeys::Anonymous).as_deref(), Some(&blob[..]));
     c.locks = None;
     test_store::put(&data, shard_for(&source_key, N), &[(source_key, value.to_vec())]).await;
-    c.locks = Some(lock_source(&data).unwrap());
+    c.locks = Some(lock_reopened(&data).unwrap());
     let wrong = verified(&c, PrefixedKeys::Anonymous).await.unwrap();
     assert_eq!(wrong.total(), 1, "the collision alone: {wrong:?}");
     let report = wrong.into_report();
@@ -564,7 +564,7 @@ async fn a_source_its_verdict_could_not_take_whole_is_an_error() {
         s.shutdown().await.unwrap();
         c.locks = None;
         test_store::put(&data, own, &[(key(g, version), b"v".to_vec())]).await;
-        c.locks = Some(lock_source(&data).unwrap());
+        c.locks = Some(lock_reopened(&data).unwrap());
         match verified(&c, PrefixedKeys::Undeclared).await {
             Err(e) if e.to_string().contains("reads otherwise than its verdict decided") => {}
             other => missed.push(format!("{what}: {other:?}")),
@@ -589,14 +589,14 @@ async fn routed_copies_that_differ_are_an_error() {
     let (home, copy) = (4 % n, (4 % n + 1) % n);
     let key = test_store::payload_key("r", 4);
     c.locks = None;
-    let (locks, budget) = (lock_source(src.path()).unwrap(), crate::convert::budget::test_budget());
+    let (locks, budget) = (lock_reopened(src.path()).unwrap(), crate::convert::budget::test_budget());
     for shard in [home, copy] {
         let held = crate::convert::source_kv::SourceKv::open(&locks, shard, &budget).await.unwrap();
-        assert_eq!(held.value(&key, &budget).unwrap().map(|(v, _)| v.to_vec()), Some(4u64.to_le_bytes().to_vec()), "row 4's payload on shard-{shard}");
+        assert_eq!(held.value(&key, &budget).unwrap().map(|v| v.bytes().to_vec()), Some(4u64.to_le_bytes().to_vec()), "row 4's payload on shard-{shard}");
     }
     drop(locks);
     test_store::put(src.path(), copy, &[(key, 5u64.to_le_bytes().to_vec())]).await;
-    c.locks = Some(lock_source(src.path()).unwrap());
+    c.locks = Some(lock_reopened(src.path()).unwrap());
     let e = verified(&c, PrefixedKeys::Undeclared).await.expect_err("two copies taken for one row");
     assert!(e.to_string().contains("copies of row 4 of r differ"), "{e}");
 }

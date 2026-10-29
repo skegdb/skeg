@@ -247,6 +247,26 @@ pub(super) async fn maintenance_tick_of(
     flush_rows: usize,
     flush_only: bool,
 ) -> Option<Rung> {
+    maintenance_tick_admitted(arc, vdir, shard_id, idle, flush_rows, flush_only, false).await
+}
+
+/// [`maintenance_tick_at`], each rung waiting for the fold budget instead of
+/// giving up the tick when another job holds it: the ladder's own choice,
+/// taken whatever else is folding.
+#[cfg(test)]
+pub(super) async fn maintenance_tick_waiting(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle: bool, flush_rows: usize) -> Option<Rung> {
+    maintenance_tick_admitted(arc, vdir, shard_id, idle, flush_rows, false, true).await
+}
+
+async fn maintenance_tick_admitted(
+    arc: &VectorEntry,
+    vdir: &Path,
+    shard_id: usize,
+    idle: bool,
+    flush_rows: usize,
+    flush_only: bool,
+    wait: bool,
+) -> Option<Rung> {
     // Every lock this function and its callees take on the shard's runtime
     // is taken asynchronously: a search walk holding it on the pool keeps
     // this task waiting and the runtime free for every other request.
@@ -263,10 +283,11 @@ pub(super) async fn maintenance_tick_of(
         let d = vdir.to_path_buf();
         match rung {
             Rung::RunsMerge => {
-                let outcome = off_thread_maintenance(
+                let outcome = off_thread_maintenance_admitted(
                     arc,
                     "runs-merge",
                     shard_id,
+                    wait,
                     |b| b.merge_runs_begin(),
                     move |job| job.build(&d),
                     |b, built| b.merge_runs_finish(built),
@@ -292,10 +313,11 @@ pub(super) async fn maintenance_tick_of(
                 // No abort: the engine gives a failed flush's rows back itself
                 // - from its finish before the commit, or at the next begin
                 // when the job was dropped (failed build, cancelled caller).
-                let outcome = off_thread_maintenance(
+                let outcome = off_thread_maintenance_admitted(
                     arc,
                     "flush",
                     shard_id,
+                    wait,
                     |b| b.flush_begin(),
                     move |job| job.build(&d),
                     |b, built| b.flush_finish(built),
@@ -310,10 +332,11 @@ pub(super) async fn maintenance_tick_of(
                 return (outcome == MaintenanceOutcome::Ran).then_some(Rung::Flush);
             }
             Rung::DeletePatch => {
-                let outcome = off_thread_maintenance(
+                let outcome = off_thread_maintenance_admitted(
                     arc,
                     "delete-patch",
                     shard_id,
+                    wait,
                     |b| b.delete_patch_begin(),
                     move |job| job.build(&d),
                     |b, built| b.delete_patch_finish(built),
@@ -331,10 +354,11 @@ pub(super) async fn maintenance_tick_of(
                 } else {
                     skeg_vector::ConsolidatePace::Serving
                 };
-                let ran = off_thread_maintenance(
+                let ran = off_thread_maintenance_admitted(
                     arc,
                     "consolidate",
                     shard_id,
+                    wait,
                     |b| b.consolidate_begin(),
                     move |job| job.build_with_threads(&d, pace),
                     |b, built| b.consolidate_finish(built),
@@ -346,10 +370,11 @@ pub(super) async fn maintenance_tick_of(
                     // Base changed: rebuild the IVF router off the request path
                     // AND off the write lock. `begin` dups the fd, `build` runs
                     // k-means off-thread, `finish` swaps under a short lock.
-                    off_thread_maintenance(
+                    off_thread_maintenance_admitted(
                         arc,
                         "ivf",
                         shard_id,
+                        wait,
                         |b| b.ivf_begin(),
                         |job| job.build(),
                         |b, built| b.ivf_finish(built),
@@ -383,6 +408,12 @@ pub(super) async fn maintenance_tick_of(
 /// and in exchange the queries keep most of the machine. Waiting is safe here
 /// because both concurrency permits are acquired before `begin`, while no
 /// vindex lock or snapshot is held.
+/// The process-wide fold budget, for a test that holds it.
+#[cfg(test)]
+pub(super) fn fold_budget_for_tests() -> &'static tokio::sync::Semaphore {
+    fold_budget()
+}
+
 fn fold_budget() -> &'static tokio::sync::Semaphore {
     static BUDGET: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     BUDGET.get_or_init(|| {
@@ -785,6 +816,9 @@ where
         match finish(&mut g.backend, built) {
             Ok(outcome) => {
                 trace.finished();
+                if let VectorBackend::Disk(d) = &g.backend {
+                    super::recovery::warn_code_fallbacks(d, arc.name());
+                }
                 outcome
             }
             // BEFORE the commit point: nothing took effect, so undoing is
@@ -840,7 +874,9 @@ fn maintenance_counter(label: &str) -> Option<skeg_telemetry::Counter> {
 /// logged, not propagated. Returns true if an op actually ran.
 ///
 /// No lock is held across the `.await` (the guards are confined to the sync
-/// blocks), so the shard thread is free during the build.
+/// blocks), so the shard thread is free during the build. The ladder goes
+/// through [`off_thread_maintenance_admitted`]; this is its tests' form.
+#[cfg(test)]
 pub(super) async fn off_thread_maintenance<T, B>(
     arc: &VectorEntry,
     label: &str,
@@ -853,13 +889,32 @@ where
     T: Send + 'static,
     B: Send + 'static,
 {
-    off_thread_maintenance_with_abort(arc, label, shard_id, begin, build, finish, |_| {}).await
+    off_thread_maintenance_with_abort(arc, label, shard_id, false, begin, build, finish, |_| {}).await
+}
+
+/// [`off_thread_maintenance`], waiting for the fold budget when `wait`
+/// instead of reporting it busy.
+async fn off_thread_maintenance_admitted<T, B>(
+    arc: &VectorEntry,
+    label: &str,
+    shard_id: usize,
+    wait: bool,
+    begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
+    build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
+    finish: impl FnOnce(&mut VectorBackend, B) -> skeg_vector::FinishResult,
+) -> MaintenanceOutcome
+where
+    T: Send + 'static,
+    B: Send + 'static,
+{
+    off_thread_maintenance_with_abort(arc, label, shard_id, wait, begin, build, finish, |_| {}).await
 }
 
 async fn off_thread_maintenance_with_abort<T, B>(
     arc: &VectorEntry,
     label: &str,
     shard_id: usize,
+    wait_for_budget: bool,
     begin: impl FnOnce(&mut VectorBackend) -> std::io::Result<Option<T>>,
     build: impl FnOnce(T) -> std::io::Result<B> + Send + 'static,
     finish: impl FnOnce(&mut VectorBackend, B) -> skeg_vector::FinishResult,
@@ -871,7 +926,7 @@ where
 {
     match crate::diag_timing::with_shard(
         shard_id,
-        try_off_thread_maintenance_with_abort(arc, label, false, begin, build, finish, abort),
+        try_off_thread_maintenance_with_abort(arc, label, wait_for_budget, begin, build, finish, abort),
     )
     .await
     {

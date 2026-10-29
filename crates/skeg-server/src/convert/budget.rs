@@ -221,9 +221,8 @@ pub fn rows_bytes(rows: u64, dim: u32) -> Option<u64> {
 
 /// One slot of the index table: the key's `Vec` and its entry.
 const SLOT: u64 = 40;
-/// What a size class can add to one key's allocation.
-const KEY_SLACK: u64 = 16;
-/// The control bytes hashbrown keeps past the slots.
+/// The control bytes hashbrown keeps past the slots: one group, the widest
+/// of the supported targets (16 with SSE2, 8 with NEON).
 const GROUP: u64 = 16;
 
 /// Buckets of a table that holds `n` without growing: hashbrown's rule.
@@ -243,12 +242,21 @@ fn table(buckets: u64) -> Option<u64> {
 
 /// An upper bound on the heap of a value-log key index of `keys` keys whose
 /// lengths sum to `key_bytes`, growth included.
+///
+/// Every builder of the index (writes, recovery's winners, a snapshot's
+/// entries) grows it one insertion at a time and moves in keys whose
+/// capacity is their length. Its last growth holds the new table and the one
+/// it replaces at once, and with the longest keys inserted first, all the
+/// key bytes: the bound is reached. An empty index allocates nothing, and
+/// its first table replaces none.
 #[must_use]
 pub fn key_index_bytes(keys: u64, key_bytes: u64) -> Option<u64> {
-    // A growth holds the old table and the new one at once.
+    if keys == 0 {
+        return Some(key_bytes);
+    }
     let b = buckets(keys)?;
-    let tables = table(b)?.checked_add(table(b / 2)?)?;
-    tables.checked_add(key_bytes)?.checked_add(keys.checked_mul(KEY_SLACK)?)
+    let replaced = if b > 4 { table(b / 2)? } else { 0 };
+    table(b)?.checked_add(replaced)?.checked_add(key_bytes)
 }
 
 /// What the engine opened for a conversion holds outside its own promises,

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::*;
-use crate::convert::lock_source;
+use crate::convert::lock_reopened;
 
 /// The stores written by 0.7.2 and by 0.7.0, with the forms of log and
 /// registry each writes.
@@ -38,7 +38,7 @@ fn unpack(store: &str) -> tempfile::TempDir {
 }
 
 fn read(data: &Path) -> VectorSource {
-    let locks = lock_source(data).unwrap();
+    let locks = lock_reopened(data).unwrap();
     read_vectors(&locks).unwrap()
 }
 

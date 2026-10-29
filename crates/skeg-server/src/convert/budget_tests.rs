@@ -112,7 +112,13 @@ fn the_key_index_bound_covers_the_table_the_engine_builds() {
     // The bound against the allocator's own count of a real index table,
     // keys of several lengths, at sizes on both sides of a growth.
     use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
-    for (n, len) in [(1usize, 8usize), (7, 16), (1000, 24), (4097, 40), (20_000, 70)] {
+    // The hasher's seeds are made once per process, at its first table, and
+    // kept: not a cost of any one table.
+    drop(ahash::AHashMap::<u8, u8>::new());
+    let before = live_bytes();
+    drop(ahash::AHashMap::<u8, u8>::new());
+    assert_eq!(live_bytes(), before, "a table's hasher allocates once per process, not per table");
+    for (n, len) in [(1usize, 8usize), (3, 8), (4, 8), (7, 16), (1000, 24), (3585, 25), (4097, 40), (20_000, 70), (300, 2048)] {
         let before = live_bytes();
         reset_peak();
         let mut map: ahash::AHashMap<Vec<u8>, skeg_core::IndexEntry> = ahash::AHashMap::new();
@@ -126,6 +132,29 @@ fn the_key_index_bound_covers_the_table_the_engine_builds() {
         assert!(peak <= bound, "{n} keys of {len} B: the table reached {peak} B, bound {bound} B");
         drop(map);
     }
+}
+
+#[test]
+fn the_key_index_term_is_the_table_the_one_its_growth_replaces_and_the_keys() {
+    // A table of b buckets: 40-byte slots, a control byte each, a group past them.
+    let table = |b: u64| b * 41 + 16;
+    for (keys, key_bytes, want) in [
+        // Empty: no table is allocated.
+        (0u64, 0u64, 0u64),
+        // The first allocation replaces none.
+        (1, 25, table(4) + 25),
+        (3, 75, table(4) + 75),
+        (4, 100, table(8) + table(4) + 100),
+        // Just grown, full, one past full.
+        (3585, 3585 * 25, table(8192) + table(4096) + 3585 * 25),
+        (7168, 7168 * 25, table(8192) + table(4096) + 7168 * 25),
+        (7169, 7169 * 25, table(16384) + table(8192) + 7169 * 25),
+        // Long keys add their bytes and nothing per key.
+        (3585, 3585 * 2048, table(8192) + table(4096) + 3585 * 2048),
+    ] {
+        assert_eq!(key_index_bytes(keys, key_bytes), Some(want), "{keys} keys, {key_bytes} B");
+    }
+    assert_eq!(key_index_bytes(u64::MAX, 0), None);
 }
 
 #[test]

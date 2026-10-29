@@ -971,7 +971,7 @@ fn measure_scale(rows: u64) {
     // The source's shards, each opened as the writer opens one for its index
     // rows (one at a time): the most one of them holds once open.
     let src_kv = rt.block_on(async {
-        let locks = super::lock_source(src.path()).unwrap();
+        let locks = super::lock_reopened(src.path()).unwrap();
         let budget = super::budget::Budget::new(1 << 32).unwrap();
         let mut most = 0;
         let mut at_checkpoint = 0;

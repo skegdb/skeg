@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::*;
-use crate::convert::{create_destination, lock_source, test_store};
+use crate::convert::{create_destination, lock_reopened, lock_source, test_store};
 use skeg_core::keyspace::stored;
 
 fn fixture(name: &str) -> PathBuf {
@@ -23,7 +23,7 @@ fn unhex(s: &str) -> Vec<u8> {
 
 /// Convert `data` into `out`, the row conversion only (no publication).
 async fn converted(data: &Path, out: &Path) -> Converted {
-    let locks = lock_source(data).unwrap();
+    let locks = lock_reopened(data).unwrap();
     let dest = create_destination(&locks, out).unwrap();
     convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap()
 }
@@ -218,7 +218,7 @@ async fn the_verification_catches_an_index_one_shard_does_not_declare() {
     test_store::ensure_logs(src.path(), 8).await;
     let out = tempfile::TempDir::new().unwrap();
     let to = out.path().join("converted");
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let content = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap().unwrap();
@@ -281,7 +281,7 @@ async fn an_index_name_this_build_cannot_hold_is_undecided_before_anything_is_wr
         test_store::ensure_logs(src.path(), 8).await;
         let source = tree(src.path());
         let out = tempfile::TempDir::new().unwrap();
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
         let skeleton = tree(out.path());
         let converted = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap();
@@ -327,7 +327,7 @@ async fn an_index_kind_the_disk_backend_does_not_build_is_undecided_before_anyth
         test_store::ensure_logs(src.path(), 8).await;
         let source = tree(src.path());
         let out = tempfile::TempDir::new().unwrap();
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
         let skeleton = tree(out.path());
         let converted = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap();
@@ -604,7 +604,7 @@ async fn the_verifying_reopen_is_refused_by_its_name_before_it_opens() {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     let src = small_source().await;
     let out = tempfile::TempDir::new().unwrap();
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     let roomy = Budget::new(1 << 30).unwrap();
     write(&locks, &dest, 2, &roomy, PrefixedKeys::Undeclared).await.unwrap();
@@ -644,7 +644,7 @@ async fn a_run_refused_at_its_verifying_reopen_is_resources() {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     let src = small_source().await;
     let out = tempfile::TempDir::new().unwrap();
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let outcome = {

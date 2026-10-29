@@ -65,6 +65,18 @@ pub(crate) struct ServerProfile<'a> {
     /// That backend is strict: nothing but `HELLO` runs before a verified
     /// `AUTH`.
     pub auth_required: bool,
+    /// The memory profile in force, and the placement it and the flags ask
+    /// of disk indexes: an intent, not any index's backing (`VINDEX.INFO`
+    /// says that).
+    pub memory_profile: &'a str,
+    pub graph_pageable: bool,
+    pub codes_pageable: bool,
+}
+
+/// A placement's word: `pageable`, never `cold`, since an open may have
+/// touched every page.
+pub(crate) fn backing_word(pageable: bool) -> &'static str {
+    if pageable { "pageable" } else { "heap" }
 }
 
 fn bulk(s: &str) -> Frame {
@@ -147,6 +159,9 @@ pub(crate) fn capabilities(profile: ServerProfile<'_>) -> Frame {
                 "read-write"
             }),
         ),
+        (bulk_static("memory_profile"), bulk(profile.memory_profile)),
+        (bulk_static("graph_placement"), bulk_static(backing_word(profile.graph_pageable))),
+        (bulk_static("codes_placement"), bulk_static(backing_word(profile.codes_pageable))),
         (
             bulk_static("auth"),
             Frame::Map(vec![

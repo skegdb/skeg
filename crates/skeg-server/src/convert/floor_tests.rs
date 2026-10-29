@@ -10,7 +10,7 @@ use super::*;
 use crate::convert::budget::{KeyTable, segments};
 use crate::convert::classify::FloorCounts;
 use crate::convert::test_store::{self, Index};
-use crate::convert::{create_destination, lock_source};
+use crate::convert::{create_destination, lock_reopened};
 
 const N: usize = 3;
 const NAME: &str = "docs";
@@ -111,7 +111,7 @@ fn tables(keys: &[Vec<u8>], payloads: &[(&str, u64)]) -> Vec<KeyTable> {
 }
 
 async fn counted(root: &Path, prefixed: PrefixedKeys) -> (SourceContent, FloorCounts, Arc<Budget>) {
-    let locks = lock_source(root).unwrap();
+    let locks = lock_reopened(root).unwrap();
     let budget = crate::convert::budget::test_budget();
     let scratch = tempfile::TempDir::new().unwrap();
     match read_counted(&locks, &budget, scratch.path(), prefixed).await.unwrap() {
@@ -160,14 +160,14 @@ async fn an_undeclared_prefixed_key_leaves_no_floor() {
 async fn a_conversion_without_a_declaration_asks_no_floor() {
     let src = tempfile::TempDir::new().unwrap();
     store(src.path(), &[]).await;
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let read = Budget::new(1 << 30).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     drop(counted_verdict(&locks, &read, scratch.path(), PrefixedKeys::Undeclared).await.unwrap().unwrap());
     let reading = read.asks().seen.load(std::sync::atomic::Ordering::Acquire);
     drop(locks);
     let out = tempfile::TempDir::new().unwrap();
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     match convert(&locks, &dest, PrefixedKeys::Undeclared, &budget).await.unwrap() {
@@ -202,7 +202,7 @@ async fn an_excluded_replay_counts_no_row() {
     use crate::convert::classify::{Classifier, Meta};
     let src = tempfile::TempDir::new().unwrap();
     store(src.path(), &[]).await;
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let budget = crate::convert::budget::test_budget();
     let scratch = tempfile::TempDir::new().unwrap();
     let routed = std::collections::BTreeSet::new();
@@ -494,7 +494,7 @@ fn the_counts_live_within_their_credit_and_leave_none() {
     drop(map);
     let src = tempfile::TempDir::new().unwrap();
     rt.block_on(named_store(src.path()));
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let read = |budget: &Budget, want: &str| -> (bool, isize, crate::counting_allocator::Watched) {
         let governor = budget.governor();
         let scratch = tempfile::TempDir::new().unwrap();
@@ -569,7 +569,7 @@ fn the_counts_live_within_their_credit_and_leave_none() {
     assert!(seg.exists(), "no segment to spoil");
     std::fs::set_permissions(&seg, std::fs::Permissions::from_mode(0o000)).unwrap();
     let unreadable = std::fs::File::open(&seg).is_err();
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let governor = budget.governor();
     let scratch = tempfile::TempDir::new().unwrap();
@@ -666,7 +666,7 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
             } else {
                 super::classify_tests::routed_rows(src.path(), rows, false);
             }
-            let locks = lock_source(src.path()).unwrap();
+            let locks = lock_reopened(src.path()).unwrap();
             let n = locks.shard_count();
             let budget = Budget::new(1 << 32).unwrap();
             let governor = budget.governor();
@@ -805,7 +805,7 @@ fn a_conversion_runs_within_the_threads_it_declares() {
         } else {
             super::classify_tests::routed_rows(src.path(), 2_000, false);
         }
-        let n = lock_source(src.path()).unwrap().shard_count();
+        let n = lock_reopened(src.path()).unwrap().shard_count();
         let declared = crate::convert::budget::conversion_threads(n).unwrap();
         let out = tempfile::TempDir::new().unwrap();
         let before = process_threads().unwrap();
@@ -833,5 +833,134 @@ fn a_conversion_runs_within_the_threads_it_declares() {
         println!("THREADS source={source} before={before} peak={peak} after={after} declared={declared} within={within} outcome={:?}", report.stopped.0);
         println!("THREADS-AT-PEAK {names:?}");
         println!("THREADS-AFTER {:?}", thread_names());
+    }
+}
+
+const FLOOR_ENDING_CHILD: &str = "SKEG_TEST_FLOOR_ENDINGS";
+
+/// How the watched run ends.
+const FLOOR_ENDINGS: [&str; 3] = ["converted", "failed", "cancelled"];
+
+/// The floor against the destination's key index it covers, through a whole
+/// run whose keys make that index far larger than any other charge: the run
+/// converted and verified, failed on one record's write, or dropped with its
+/// records parked at their shard's answer. However it ends, every thread is
+/// watched to the release of the floor's last byte: given back while the
+/// destination's set, and with it the index, still lived, the watch would
+/// see the index past the run's credit.
+#[test]
+fn the_floor_outlives_the_key_index_it_covers_however_the_run_ends() {
+    // Each key far wider than a record's own charge: the index is the run's
+    // largest holding once the records are written.
+    const RECORDS: usize = 64;
+    const KEY: usize = 128 << 10;
+    if std::env::var_os(FLOOR_ENDING_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["convert::copy::floor_tests::the_floor_outlives_the_key_index_it_covers_however_the_run_ends", "--exact", "--nocapture", "--test-threads=1"])
+            .env(FLOOR_ENDING_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("FLOOR-ENDING ").map(|(_, m)| m)).collect();
+        assert_eq!(seen.len(), FLOOR_ENDINGS.len(), "{stdout}");
+        for line in &seen {
+            println!("FLOOR-ENDING {line}");
+        }
+        for (line, ending) in seen.iter().zip(FLOOR_ENDINGS) {
+            assert!(line.starts_with(&format!("{ending} outcome={ending} ")), "{line}");
+            assert!(line.ends_with(" reserved=0"), "{line}");
+            // The index alive past the floor is every key, 8 MiB: past the
+            // last credit only what a test keeps (its records of opened
+            // files, its runtime's blocking threads) is left, far below one.
+            let deficit: u64 = line.split(' ').find_map(|f| f.strip_prefix("deficit=")).unwrap().parse().unwrap();
+            assert!(deficit < KEY as u64, "the index outlived the floor's credit: {line}");
+        }
+        return;
+    }
+    use crate::counting_allocator::ProcessWatch;
+    use crate::failpoint::PlacementFailpoint::ConvertedRecordAcked as ACKED;
+    use crate::failpoint::WriteFailpoint::ConvertedRecordWrite;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    // One run unwatched first: what a process makes once and keeps (the
+    // hasher's seeds, the process query cache, the runtime's blocking
+    // threads) is there before any watch. SKEG_TEST_FLOOR_COLD leaves it
+    // out, for a probe of what the first run makes; the parent never sets it.
+    if std::env::var_os("SKEG_TEST_FLOOR_COLD").is_none() {
+        let d = tempfile::TempDir::new().unwrap();
+        let data = d.path().join("data");
+        rt.block_on(test_store::put(&data, 0, &[(b"warm".to_vec(), b"v".to_vec())]));
+        let locks = lock_reopened(&data).unwrap();
+        let dest = create_destination(&locks, &d.path().join("converted")).unwrap();
+        let budget = Budget::new(1 << 30).unwrap();
+        assert!(matches!(rt.block_on(convert(&locks, &dest, PrefixedKeys::Anonymous, &budget)), Ok(Converted::Verified(_))));
+    }
+    for ending in FLOOR_ENDINGS {
+        let d = tempfile::TempDir::new().unwrap();
+        let data = d.path().join("data");
+        let records: Vec<(Vec<u8>, Vec<u8>)> = (0..RECORDS)
+            .map(|i| {
+                let mut k = format!("k{i:06}").into_bytes();
+                k.resize(KEY, b'x');
+                (k, b"v".to_vec())
+            })
+            .collect();
+        rt.block_on(test_store::put(&data, 0, &records));
+        let locks = lock_reopened(&data).unwrap();
+        let dest = create_destination(&locks, &d.path().join("converted")).unwrap();
+        let failing = String::from_utf8_lossy(&skeg_core::keyspace::stored(0, &records[RECORDS - 1].0)).into_owned();
+        drop(records);
+        if ending == "failed" {
+            crate::failpoint::arm_at(ConvertedRecordWrite, &failing);
+        }
+        if ending == "cancelled" {
+            crate::failpoint::arm_gate_at(ACKED, "");
+        }
+        let budget = Budget::new(1 << 30).unwrap();
+        let governor = budget.governor();
+        let trace = std::env::var_os("SKEG_DEFICIT_TRACE").is_some_and(|only| only.is_empty() || only == ending);
+        let (seen, outcome) = crate::convert::unrecorded(|| rt.block_on(async {
+            if trace {
+                crate::counting_allocator::deficit_trace::arm();
+            }
+            let sites = std::env::var_os("SKEG_SITE_TRACE").is_some_and(|only| only == ending);
+            if sites {
+                crate::counting_allocator::site_trace::open();
+            }
+            let watch = ProcessWatch::arm(&governor);
+            let run = convert(&locks, &dest, PrefixedKeys::Anonymous, &budget);
+            let outcome = if ending == "cancelled" {
+                let parked = crate::failpoint::wait_entries_at(ACKED, "", RECORDS as u64);
+                tokio::select! {
+                    r = run => panic!("the run ended with every record parked: {:?}", r.err()),
+                    () = parked => {}
+                }
+                crate::failpoint::release_gate_at(ACKED, "");
+                "cancelled"
+            } else {
+                match run.await {
+                    Ok(Converted::Verified(_)) => "converted",
+                    Err(_) => "failed",
+                    Ok(other) => panic!("{ending}: {other:?}"),
+                }
+            };
+            let seen = watch.finish();
+            if sites {
+                crate::counting_allocator::site_trace::close(ending);
+            }
+            (seen, outcome)
+        }));
+        crate::failpoint::disarm_at(ConvertedRecordWrite, &failing);
+        if trace {
+            crate::counting_allocator::deficit_trace::print();
+        }
+        println!(
+            "FLOOR-ENDING {ending} outcome={outcome} deficit={} unwatched={} credit={} credit_peak={} reserved={}",
+            seen.deficit,
+            seen.unwatched,
+            seen.credit,
+            budget.peak(),
+            budget.reserved()
+        );
     }
 }

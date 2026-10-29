@@ -18,7 +18,7 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::convert::{create_destination, lock_source, test_store};
+use crate::convert::{create_destination, lock_reopened, test_store};
 
 const CASES: &str = "SKEG_F5_BRIDGE_CASES";
 const OUT: &str = "SKEG_F5_BRIDGE_OUT";
@@ -250,7 +250,7 @@ async fn run_case(case: &Value, physical: &[Value], fault: Option<&Value>, copie
     write_source(src.path(), &expected, copies).await;
     let out = tempfile::TempDir::new().unwrap();
     let to = out.path().join("converted");
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
     // The expected side's placement, from the lab's routing, is the engine's.
     for r in of(&expected, "row") {

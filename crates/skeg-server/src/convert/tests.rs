@@ -158,7 +158,7 @@ fn locking_reads_nothing_and_a_failure_midway_releases_what_it_took() {
     // And with every shard free: all locked, still nothing read.
     let root = d.path().to_path_buf();
     let locks = within(d.path(), move || lock_source(&root)).expect("every shard locked");
-    assert_eq!(locks.shards(), (0..SHARDS).collect::<Vec<_>>());
+    assert_eq!(locks.shards().collect::<Vec<_>>(), (0..SHARDS).collect::<Vec<_>>());
 }
 
 /// Two properties of one failure: a lock that cannot be had midway leaves no
@@ -207,7 +207,7 @@ async fn every_file_is_opened_after_the_last_lock() {
     let d = tempfile::TempDir::new().unwrap();
     made(d.path()).await;
     let locks = lock_source(d.path()).unwrap();
-    assert_eq!(locks.shards(), (0..SHARDS).collect::<Vec<_>>());
+    assert_eq!(locks.shards().collect::<Vec<_>>(), (0..SHARDS).collect::<Vec<_>>());
     for id in 0..SHARDS {
         // Another process cannot open the source now.
         assert!(skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), id)).is_err());
@@ -332,7 +332,7 @@ fn the_shards_enumerated_are_those_of_the_root_held() {
     ));
     match lock_source(&alias) {
         Ok(locks) => {
-            assert_eq!(locks.shards(), vec![0, 1], "the shards of the root held");
+            assert_eq!(locks.shards().collect::<Vec<_>>(), vec![0, 1], "the shards of the root held");
             for id in 0..2 {
                 assert!(
                     skeg_platform::DirLock::acquire_exclusive(&shard(&a, id)).is_err(),

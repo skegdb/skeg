@@ -169,6 +169,9 @@ mod converted {
 
     #[test]
     fn without_a_declaration_nothing_is_served() {
+        if crate::convert::alone_in_a_child("resp3_handler::keyspace_tests::converted::without_a_declaration_nothing_is_served") {
+            return;
+        }
         let t = tid("undeclared");
         let (_out, to, verified) = convert_and_activate(PrefixedKeys::Undeclared, &history(t));
         assert!(!verified);
@@ -177,6 +180,9 @@ mod converted {
 
     #[test]
     fn declared_anonymous_the_anonymous_subject_reads_it_and_the_tenant_does_not() {
+        if crate::convert::alone_in_a_child("resp3_handler::keyspace_tests::converted::declared_anonymous_the_anonymous_subject_reads_it_and_the_tenant_does_not") {
+            return;
+        }
         let t = tid("anon");
         let (_out, to, verified) = convert_and_activate(PrefixedKeys::Anonymous, &history(t));
         assert!(verified);
@@ -194,6 +200,9 @@ mod converted {
 
     #[test]
     fn declared_tenant_the_tenant_reads_it_and_the_anonymous_subject_does_not() {
+        if crate::convert::alone_in_a_child("resp3_handler::keyspace_tests::converted::declared_tenant_the_tenant_reads_it_and_the_anonymous_subject_does_not") {
+            return;
+        }
         let t = tid("tenant");
         let (_out, to, verified) = convert_and_activate(PrefixedKeys::Tenant, &history(t));
         assert!(verified);

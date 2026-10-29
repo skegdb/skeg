@@ -51,7 +51,7 @@ use futures_util::StreamExt;
 use super::SourceLocks;
 use super::budget::{Budget, Charge, Refusal};
 use super::fold::IdState;
-use super::source_kv::SourceKv;
+use super::source_kv::{Absorbs, SourceKv};
 use super::source072::plan::{Decided, IndexPlan, ReplayMemory, VectorFiles, VectorPlan, replay_index};
 use super::source072::stream::StreamError;
 use super::spill::Sorter;
@@ -163,6 +163,13 @@ impl WriterStats {
     }
 }
 
+impl Absorbs for Tracked<'_> {
+    fn absorb(&mut self, other: Charge) {
+        self.stats.hold(other.bytes());
+        self.charge.as_mut().expect("held until handed over").absorb(other);
+    }
+}
+
 /// A charge the writer owns, counted in [`WriterStats::writer_credit`] for
 /// exactly as long as it lives: until it is handed to a shard, or dropped.
 struct Tracked<'s> {
@@ -174,11 +181,6 @@ impl<'s> Tracked<'s> {
     fn new(charge: Charge, stats: &'s WriterStats) -> Self {
         stats.hold(charge.bytes());
         Self { charge: Some(charge), stats }
-    }
-
-    fn absorb(&mut self, other: Charge) {
-        self.stats.hold(other.bytes());
-        self.charge.as_mut().expect("held until handed over").absorb(other);
     }
 
     /// The credit, for the shard that takes the write with it.
@@ -406,10 +408,7 @@ async fn consume(
                         Payload::None => None,
                         Payload::Look(key) => {
                             let kv = kv.ok_or_else(|| io::Error::other("a payload to look up and no source shard open"))?;
-                            kv.value(&key, budget)?.map(|(value, value_charge)| {
-                                charge.absorb(value_charge);
-                                value
-                            })
+                            kv.value(&key, budget)?.map(|held| held.hand_to(&mut charge))
                         }
                         // Its charge is in the row's already.
                         Payload::Held(value) => Some(bytes::Bytes::from(value)),
@@ -518,17 +517,17 @@ pub(crate) async fn write_routed(
                 match kv.value(&payload_key(tenant, name, id), budget) {
                     Ok(None) => record.push(0),
                     // Past the bound measured: refused, never a record grown.
-                    Ok(Some((value, _))) if !bounds.fits(bits.len(), Some(value.len())) => {
+                    Ok(Some(held)) if !bounds.fits(bits.len(), Some(held.bytes().len())) => {
                         return Err(io::Error::other(Refusal::Exceeds {
                             what: format!("a payload of routed index {name} past the largest its shards held").into(),
-                            requested: value.len() as u64,
+                            requested: held.bytes().len() as u64,
                             reserved: 0,
                             cap: largest,
                         }));
                     }
-                    Ok(Some((value, _charge))) => {
+                    Ok(Some(held)) => {
                         record.push(1);
-                        record.extend_from_slice(&value);
+                        record.extend_from_slice(held.bytes());
                     }
                     Err(StreamError::Refused(r)) => return Err(io::Error::other(r)),
                     Err(StreamError::Io(e)) => return Err(e),

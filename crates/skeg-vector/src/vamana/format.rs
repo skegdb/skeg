@@ -81,6 +81,10 @@ pub(super) fn write_tier_cache(
     src_mtime: u64,
     body: &[u8],
 ) -> io::Result<()> {
+    #[cfg(any(test, feature = "failpoints"))]
+    if tier_cache_write_refused(path) {
+        return Err(io::Error::other("failpoint: tier cache write refused"));
+    }
     let mut out = Vec::with_capacity(TIER_CACHE_HEADER + body.len());
     out.extend_from_slice(&TIER_CACHE_MAGIC.to_le_bytes());
     out.extend_from_slice(&TIER_CACHE_VERSION.to_le_bytes());
@@ -494,3 +498,13 @@ mod tests {
         }
     }
 }
+
+/// Under `failpoints`: a tier cache write under the directory named by
+/// `SKEG_TEST_FAIL_TIER_CACHE_UNDER` is refused, as a full disk or a
+/// read-only directory would refuse it. Keyed by directory, so a process test
+/// fails one store's writes and nothing else's.
+#[cfg(any(test, feature = "failpoints"))]
+fn tier_cache_write_refused(path: &Path) -> bool {
+    std::env::var_os("SKEG_TEST_FAIL_TIER_CACHE_UNDER").is_some_and(|dir| path.starts_with(Path::new(&dir)))
+}
+

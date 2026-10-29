@@ -551,6 +551,13 @@ impl MemoryReservation {
         Arc::ptr_eq(&self.governor, governor)
     }
 
+    /// The governor this promise was made on, for a test that reads what it
+    /// holds at a given moment.
+    #[cfg(test)]
+    pub(crate) fn governor(&self) -> &Arc<MemoryGovernor> {
+        &self.governor
+    }
+
     /// Change this reservation without a release/reacquire window.
     ///
     /// Shrinking cannot be refused: it atomically returns the difference.

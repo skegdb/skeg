@@ -10,7 +10,7 @@ use skeg_core::keyspace::stored;
 
 use super::*;
 use crate::convert::test_store::{self, Index};
-use crate::convert::{create_destination, lock_source};
+use crate::convert::{create_destination, lock_reopened};
 
 const N: usize = 2;
 const T: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
@@ -26,7 +26,7 @@ async fn store(root: &Path, kv: &[(Vec<u8>, Vec<u8>)]) {
 }
 
 async fn convert_at(root: &Path, out: &Path, prefixed: PrefixedKeys) -> (Converted, Option<ShardSet>) {
-    let locks = lock_source(root).unwrap();
+    let locks = lock_reopened(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
     let c = convert(&locks, &dest, prefixed, &crate::convert::budget::test_budget()).await.unwrap();
     let s = matches!(c, Converted::Verified(_)).then(|| ShardSet::open_for_conversion(out, N, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap());

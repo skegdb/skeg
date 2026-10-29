@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::convert::{create_destination, lock_source};
+use crate::convert::{create_destination, lock_reopened, lock_source};
 
 fn unpack() -> tempfile::TempDir {
     let d = tempfile::TempDir::new().unwrap();
@@ -18,7 +18,7 @@ fn unpack() -> tempfile::TempDir {
 
 async fn convert_variant(root: &Path, variant: &str) -> Converted {
     let out = tempfile::TempDir::new().unwrap();
-    let locks = lock_source(&root.join(variant).join("data")).unwrap();
+    let locks = lock_reopened(&root.join(variant).join("data")).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap()
 }
@@ -108,6 +108,9 @@ fn the_legacy_index_0_8_rewrote_is_named_hybrid() {
 /// source no longer held that version.
 #[test]
 fn a_current_index_is_carried_with_its_generation_versions_and_tombstones() {
+    if crate::convert::alone_in_a_child("convert::copy::mixed_tests::a_current_index_is_carried_with_its_generation_versions_and_tombstones") {
+        return;
+    }
     let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
     let d = unpack();
     let src = d.path().join("M-ab").join("data");
@@ -128,7 +131,7 @@ fn a_current_index_is_carried_with_its_generation_versions_and_tombstones() {
     assert!(text.contains("every version the source still represented"), "{text}");
     assert!(!text.contains("all history"), "{text}");
     let versions_of = |root: &Path| {
-        let locks = lock_source(root).unwrap();
+        let locks = lock_reopened(root).unwrap();
         let read = source072::read_vectors(&locks).unwrap();
         assert!(read.whole(), "{:?}", read.defects);
         let (mut rows, mut tombstones, mut generations) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());

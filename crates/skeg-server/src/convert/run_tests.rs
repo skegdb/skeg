@@ -108,9 +108,7 @@ fn a_run_converts_and_publishes_and_activation_waits_for_the_declarations() {
     let refused = gate(&dst).expect_err("opens with nothing declared");
     assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
     // The source is free again.
-    for shard in 0..8 {
-        drop(crate::convert::tests::acquire_eventually(&src.join(format!("shard-{shard}"))));
-    }
+    drop(crate::convert::lock_reopened(&src).unwrap());
 }
 
 /// A source changed after its rows were converted - by a writer ignoring
@@ -276,7 +274,7 @@ fn a_run_keeps_both_listings_in_its_destination() {
     assert_eq!(r.source, SourceCheck::Unchanged, "{r:?}");
     let kept = vec![dst.join(LISTING_FIRST), dst.join(LISTING_SECOND)];
     assert_eq!(r.listings, kept, "{r:?}");
-    let digest = crate::convert::lock_source(d.path()).unwrap().digest(None).unwrap().sha256;
+    let digest = crate::convert::lock_reopened(d.path()).unwrap().digest(None).unwrap().sha256;
     for p in &kept {
         let bytes = std::fs::read(p).unwrap();
         assert_eq!(<[u8; 32]>::from(sha2::Sha256::digest(&bytes)), digest, "{} is not what the digest hashed", p.display());

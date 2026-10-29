@@ -9,7 +9,7 @@ use std::path::Path;
 use super::*;
 use crate::convert::diagnostics::Undecided;
 use crate::convert::test_store::{self, Index};
-use crate::convert::{create_destination, lock_source};
+use crate::convert::{create_destination, lock_reopened};
 
 const N: usize = 2;
 
@@ -60,7 +60,7 @@ async fn convert_at(root: &Path, out: &Path) -> Converted {
 }
 
 async fn convert_with(root: &Path, out: &Path, budget: &Budget) -> io::Result<Converted> {
-    let locks = lock_source(root).unwrap();
+    let locks = lock_reopened(root).unwrap();
     let dest = create_destination(&locks, out).unwrap();
     convert(&locks, &dest, PrefixedKeys::Undeclared, budget).await
 }
@@ -235,7 +235,7 @@ async fn the_verdict_compares_every_copy_not_the_first_two() {
     for odd in [None, Some(0), Some(1), Some(2)] {
         let src = tempfile::TempDir::new().unwrap();
         three_copies(src.path(), "r", odd, 2, [None; 3]).await;
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
         let read = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap();
         match (odd, read) {
@@ -271,7 +271,7 @@ async fn the_verdict_compares_every_copys_payload() {
     {
         let src = tempfile::TempDir::new().unwrap();
         three_copies(src.path(), "r", None, alone, payloads).await;
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
         let read = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap();
         match (same, read) {
@@ -300,7 +300,7 @@ pub(super) struct WrittenAlone {
 
 pub(super) async fn write_alone(root: &Path, name: &str) -> WrittenAlone {
     use crate::convert::writer::{WriterStats, write_routed};
-    let locks = lock_source(root).unwrap();
+    let locks = lock_reopened(root).unwrap();
     let out = tempfile::TempDir::new().unwrap();
     let dest = out.path().join("converted");
     std::fs::create_dir(&dest).unwrap();
@@ -384,7 +384,7 @@ async fn forced_collisions_pass_the_verdict_and_stop_at_the_writer() {
         {
             // The verdict decides the copies the same: only the second read,
             // still there, sees them otherwise.
-            let locks = lock_source(src.path()).unwrap();
+            let locks = lock_reopened(src.path()).unwrap();
             let scratch = tempfile::TempDir::new().unwrap();
             let e = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.map(|_| ()).unwrap_err();
             assert!(e.to_string().contains("disagree"), "{name}: {e}");
@@ -463,7 +463,7 @@ async fn a_routed_write_held_by_the_shards_keeps_its_credit_and_does_not_return_
         let case = format!("{odd:?} {alone} {failing}");
         let src = tempfile::TempDir::new().unwrap();
         three_copies(src.path(), NAME, odd, alone, [p, p, p]).await;
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let out = tempfile::TempDir::new().unwrap();
         let dest = out.path().join("converted");
         std::fs::create_dir(&dest).unwrap();
@@ -650,7 +650,7 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
         {
             let src = tempfile::TempDir::new().unwrap();
             super::classify_tests::routed_rows(src.path(), rows, false);
-            let locks = lock_source(src.path()).unwrap();
+            let locks = lock_reopened(src.path()).unwrap();
             let n = locks.shards().len();
             let budget = Budget::new(1 << 30).unwrap();
             let governor = budget.governor();
@@ -727,7 +727,7 @@ async fn a_routed_conversion_refused_at_any_ask_is_a_refusal() {
         // The verdict alone: the asks past it are the write's.
         let read = Budget::new(1 << 30).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
-        drop(counted_verdict(&lock_source(src.path()).unwrap(), &read, scratch.path(), PrefixedKeys::Undeclared).await.unwrap().unwrap());
+        drop(counted_verdict(&lock_reopened(src.path()).unwrap(), &read, scratch.path(), PrefixedKeys::Undeclared).await.unwrap().unwrap());
         let reading = read.asks().seen.load(std::sync::atomic::Ordering::Acquire);
         assert!(asks > reading, "no ask past the verdict: {asks} {reading}");
         eprintln!("REFUSE-EACH asks={asks} reading={reading}");
@@ -785,7 +785,7 @@ async fn the_floor_counts_a_routed_row_and_its_payload_once() {
     let p: Option<&[u8]> = Some(b"p");
     let src = tempfile::TempDir::new().unwrap();
     three_copies(src.path(), "r", None, 2, [p, p, p]).await;
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let (_, counts) = read_counted(&locks, &crate::convert::budget::test_budget(), scratch.path(), PrefixedKeys::Tenant).await.unwrap().unwrap();
     let mut want = vec![KeyTable::default(); 3];

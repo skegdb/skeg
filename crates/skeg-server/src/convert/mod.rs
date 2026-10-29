@@ -112,16 +112,19 @@ pub fn lock_source(root: &Path) -> io::Result<SourceLocks> {
     lock_store(root, std::time::Duration::ZERO)
 }
 
-/// [`lock_source`] for a destination this conversion has just closed: a
-/// shard's lock on its way out is waited for, as the engine's own reopens
-/// wait. A process spawned while the destination was open inherits its
+/// [`lock_source`] for a store this process has just closed, a destination
+/// or a test's fixture: a shard's lock on its way out is waited for, as the
+/// engine's own reopens wait. A process spawned while the destination was open inherits its
 /// descriptors, and holds its locks until it execs.
 ///
 /// # Errors
 /// As [`lock_source`]; a shard is held elsewhere once the wait has passed.
-pub(crate) fn lock_destination(root: &Path) -> io::Result<SourceLocks> {
-    lock_store(root, std::time::Duration::from_millis(500))
+pub(crate) fn lock_reopened(root: &Path) -> io::Result<SourceLocks> {
+    lock_store(root, REOPEN_WAIT)
 }
+
+/// How long a store this process has just closed is waited for.
+pub(crate) const REOPEN_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Every shard of `root` locked, each lock waited for until `wait` has passed.
 fn lock_store(root: &Path, wait: std::time::Duration) -> io::Result<SourceLocks> {
@@ -169,7 +172,12 @@ fn lock_store(root: &Path, wait: std::time::Duration) -> io::Result<SourceLocks>
             .map_err(|e| io::Error::new(e.kind(), format!("shard-{id} of {} cannot be opened: {e}", root.display())))?;
         let deadline = std::time::Instant::now() + wait;
         let lock = loop {
-            match held.open_beneath(Path::new(LOCK_FILE)).and_then(ExclusiveDirLock::lock_existing) {
+            let tried = held.open_beneath(Path::new(LOCK_FILE)).and_then(ExclusiveDirLock::lock_existing);
+            #[cfg(test)]
+            if tried.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock) {
+                probe(&SHARD_BUSY, root);
+            }
+            match tried {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
                     std::thread::sleep(LOCK_POLL);
                 }
@@ -221,10 +229,9 @@ fn lock_store(root: &Path, wait: std::time::Duration) -> io::Result<SourceLocks>
 }
 
 impl SourceLocks {
-    /// The shards held, by id.
-    #[must_use]
-    pub fn shards(&self) -> Vec<usize> {
-        self.shards.iter().map(|(id, _, _)| *id).collect()
+    /// The shards held, by id, listed without building a list.
+    pub fn shards(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.shards.iter().map(|(id, _, _)| *id)
     }
 
     /// Shards held, counted without building the list.
@@ -300,6 +307,46 @@ pub(crate) static ROOT_OPENED: parking_lot::Mutex<Vec<RootProbe>> = parking_lot:
 /// after its keys are classified and before its values are read.
 #[cfg(test)]
 pub(crate) static CLASSIFIED: parking_lot::Mutex<Vec<RootProbe>> = parking_lot::Mutex::new(Vec::new());
+
+/// Test probe: run once by the next lock of a root named `path` that finds
+/// a shard held, before it waits or gives up.
+#[cfg(test)]
+pub(crate) static SHARD_BUSY: parking_lot::Mutex<Vec<RootProbe>> = parking_lot::Mutex::new(Vec::new());
+
+/// Set in the child [`alone_in_a_child`] runs a test in.
+#[cfg(test)]
+pub(crate) const ALONE: &str = "SKEG_TEST_ALONE";
+
+/// The test at `test` - the calling test's path - run alone in a child of
+/// its own: no other test there spawns a process that would keep a lock
+/// this process has just released, so a public entry, which refuses a held
+/// store at once, can be called right after the test closed the store.
+/// True in the parent once the child passed; false in the child, where the
+/// test goes on.
+#[cfg(test)]
+pub(crate) fn alone_in_a_child(test: &str) -> bool {
+    alone_within(test, ALONE_LIMIT)
+}
+
+/// How long a test alone in its child has, its output collected.
+#[cfg(test)]
+pub(crate) const ALONE_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// [`alone_in_a_child`] within `limit`: the child's run and its output both,
+/// its group killed and gone however it ends (`crate::test_child::run_within`).
+#[cfg(test)]
+pub(crate) fn alone_within(test: &str, limit: std::time::Duration) -> bool {
+    if std::env::var_os(ALONE).is_some() {
+        return false;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args([test, "--exact", "--nocapture", "--test-threads=1"]).env(ALONE, "1");
+    let (code, stdout, stderr, _) = crate::test_child::run_within(child, limit);
+    println!("{stdout}");
+    // The child's panic first: its stdout ends in a listing of its own.
+    assert!(code == 0 && stdout.contains("1 passed"), "{test} in its child:\n{stderr}\n{stdout}");
+    true
+}
 
 #[cfg(test)]
 fn root_opened(root: &Path) {
@@ -409,3 +456,6 @@ mod tests;
 
 #[cfg(test)]
 mod memory_tests;
+
+#[cfg(test)]
+mod reopen_tests;

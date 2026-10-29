@@ -10,7 +10,7 @@ use std::path::Path;
 use super::*;
 use crate::convert::classify::{Kept, classify};
 use crate::convert::diagnostics::Diagnostics;
-use crate::convert::{create_destination, lock_source, test_store};
+use crate::convert::{create_destination, lock_reopened, test_store};
 use crate::shard::shard_for;
 
 const N: usize = 2;
@@ -60,7 +60,7 @@ fn files(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
 /// The source classified with no index: every shard verified and its keys
 /// read.
 async fn classified(root: &Path, budget: &Budget) -> io::Result<bool> {
-    let locks = lock_source(root).unwrap();
+    let locks = lock_reopened(root).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     classified_held(&locks, scratch.path(), budget).await
 }
@@ -127,7 +127,7 @@ fn a_shard_replaced_after_the_locks_is_an_error_not_a_wait() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let locks = lock_source(&root).unwrap();
+            let locks = lock_reopened(&root).unwrap();
             let scratch = tempfile::TempDir::new().unwrap();
             locked.send(()).unwrap();
             replaced_rx.recv().unwrap();
@@ -190,7 +190,7 @@ async fn a_run_refused_at_any_ask_is_resources() {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     let src = source(2).await;
     let out = tempfile::TempDir::new().unwrap();
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let roomy = Budget::new(1 << 30).unwrap();
     let dest = create_destination(&locks, &out.path().join("roomy")).unwrap();
     let outcome = convert(&locks, &dest, PrefixedKeys::Anonymous, &roomy).await.unwrap();
@@ -202,7 +202,7 @@ async fn a_run_refused_at_any_ask_is_resources() {
     drop(locks);
     let before = files(src.path());
     for k in 0..asks {
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let dest = create_destination(&locks, &out.path().join(format!("refused-{k}"))).unwrap();
         let budget = Budget::new(1 << 30).unwrap();
         budget.asks().refuse.store(k, std::sync::atomic::Ordering::Release);
@@ -264,7 +264,7 @@ fn the_classification_holds_within_its_credit_whatever_the_history() {
         }
         let budget = Budget::new(1 << 30).unwrap();
         let governor = budget.governor();
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
         let ((ok, intact), seen) = crate::convert::unrecorded(|| {
             rt.block_on(async {
@@ -332,7 +332,7 @@ fn a_shard_not_intact_is_said_as_the_whole_verification_said_it() {
         let src = rt.block_on(source(1));
         damage(&src.path().join("shard-1"));
         let want = oracle_line(src.path(), 1);
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
         let budget = Budget::new(1 << 30).unwrap();
         let (indexes, routed, copies) = (BTreeMap::new(), Default::default(), BTreeMap::new());
@@ -358,10 +358,10 @@ async fn a_shard_swapped_between_the_classification_and_the_copy_is_never_read()
     std::fs::hard_link(shard.join(skeg_platform::LOCK_FILE), swapped.join(skeg_platform::LOCK_FILE)).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let want = {
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         read_source(&locks, &Budget::new(1 << 30).unwrap(), scratch.path()).await.unwrap().unwrap().kv
     };
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     crate::convert::CLASSIFIED.lock().push((
         locks.named.clone(),
         Box::new({
@@ -494,7 +494,7 @@ fn the_join_holds_within_its_credit_whatever_its_groups() {
         let kept = Kept { indexes: &indexes, routed: &routed, copies: &copies };
         let budget = Budget::new(1 << 30).unwrap();
         let governor = budget.governor();
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
         let ((ok, decided), (seen, heap)) = crate::convert::unrecorded(|| {
             rt.block_on(async {

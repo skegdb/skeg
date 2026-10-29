@@ -60,7 +60,7 @@ async fn a_conversion_writes_the_generation_versions_and_tombstones_it_is_given(
     s.shutdown().await.unwrap();
     assert_eq!(rows, BTreeMap::from([(1, (7, Some(b"p1".to_vec()))), (2, (3, None))]));
     // The tombstones, by the reader of the files.
-    let locks = crate::convert::lock_source(d.path()).unwrap();
+    let locks = crate::convert::lock_reopened(d.path()).unwrap();
     let src = crate::convert::source072::read_vectors(&locks).unwrap();
     assert!(src.whole(), "{:?}", src.defects);
     let mut tombstones = BTreeMap::new();
@@ -1311,6 +1311,154 @@ fn watched_records(records: u64, at_once: usize, value: usize, parked: bool) -> 
     drop((inboxes, keys, driver));
     rt.block_on(s.shutdown()).unwrap();
     (seen, heap_peak, budget.peak(), budget.reserved())
+}
+
+const KEY_INDEX_CHILD: &str = "SKEG_TEST_KEY_INDEX_TERM";
+
+/// Scenarios of [`each_part_of_the_key_index_term_is_seen_or_not_on_the_write_path`]:
+/// name, shards, key bytes, keys per shard in the order the shards are
+/// written. The last shard written ends where its table has just grown,
+/// except in `full`, whose table filled after its last growth.
+const KEY_INDEX_SCENARIOS: [(&str, usize, usize, &[u64]); 5] = [
+    ("grown", 1, 25, &[3585]),
+    ("full", 1, 25, &[7168]),
+    ("shards", 4, 25, &[0, 449, 3585, 3585]),
+    ("long", 1, 2048, &[3585]),
+    ("one", 1, 25, &[1]),
+];
+
+/// How a scenario's key index is charged.
+const KEY_INDEX_VARIANTS: [&str; 3] = ["current", "derived", "no-overlap"];
+
+/// The heap of a table of `keys` keys of `key_bytes` in all, grown one
+/// insertion at a time as the destination grows it: the table, the one it
+/// replaced while both are held during the last growth (none when the first
+/// allocation is the last), the keys. Derived from hashbrown's sizing, a
+/// slot of a key's `Vec` and its entry, and control bytes of one group past
+/// the slots, the widest group of the supported targets.
+fn derived_key_index(keys: u64, key_bytes: u64, overlap: bool) -> u64 {
+    if keys == 0 {
+        return 0;
+    }
+    let buckets = match keys {
+        0..4 => 4,
+        4..8 => 8,
+        n => (n * 8 / 7).next_power_of_two(),
+    };
+    let slot = (std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<skeg_core::IndexEntry>()) as u64;
+    let table = |b: u64| b * (slot + 1) + 16;
+    let previous = if overlap && buckets > 4 { table(buckets / 2) } else { 0 };
+    table(buckets) + previous + key_bytes
+}
+
+/// The key index term against the real write path of converted records, one
+/// record in flight, each shard written whole before the next. Charged as
+/// the floor charges it (current), as derived from the table's growth with
+/// no per-key slack (derived), and without the table a growth replaces
+/// (no-overlap). The first two must cover every thread; the third must not
+/// wherever the last shard written has just grown or grew with fewer keys
+/// than it ends with.
+#[test]
+fn each_part_of_the_key_index_term_is_seen_or_not_on_the_write_path() {
+    if std::env::var_os(KEY_INDEX_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "shard::conversion_tests::each_part_of_the_key_index_term_is_seen_or_not_on_the_write_path",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(KEY_INDEX_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("KEY-INDEX ").map(|(_, m)| m)).collect();
+        assert_eq!(seen.len(), KEY_INDEX_SCENARIOS.len() * KEY_INDEX_VARIANTS.len(), "{stdout}");
+        for line in &seen {
+            println!("KEY-INDEX {line}");
+        }
+        for line in &seen {
+            let field = |name: &str| -> &str {
+                line.split(' ').find_map(|f| f.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("{name}: {line}"))
+            };
+            let deficit: i64 = field("deficit").parse().unwrap();
+            assert_eq!(field("reserved"), "0", "{line}");
+            match (field("variant"), field("case")) {
+                ("no-overlap", "one") | ("current" | "derived", _) => assert_eq!(deficit, 0, "{line}"),
+                ("no-overlap", _) => assert!(deficit > 0, "the table a growth replaces is held: {line}"),
+                _ => unreachable!("{line}"),
+            }
+        }
+        return;
+    }
+    for (case, n, key_len, counts) in KEY_INDEX_SCENARIOS {
+        for variant in KEY_INDEX_VARIANTS {
+            let (w, heap_peak, charged, reserved) = watched_key_index(n, key_len, counts, variant);
+            println!(
+                "KEY-INDEX case={case} variant={variant} deficit={} unwatched={} credit={} charged={charged} heap_peak={heap_peak} reserved={reserved}",
+                w.deficit, w.unwatched, w.credit
+            );
+        }
+    }
+}
+
+/// One scenario of the key index term under one charge: what the watch
+/// saw, the heap's peak, the key index charged, and what the budget held
+/// once the destination was closed.
+fn watched_key_index(n: usize, key_len: usize, counts: &[u64], variant: &str) -> (crate::counting_allocator::Watched, u64, u64, u64) {
+    use crate::counting_allocator::ProcessWatch;
+    const VALUE: usize = 1;
+    let key = |i: u64| -> Vec<u8> {
+        let mut k = format!("k{i:08}").into_bytes();
+        k.resize(key_len - 16, b'x');
+        skeg_core::keyspace::stored(0, &k)
+    };
+    // Which keys each shard takes, in the order the shards are written.
+    let mut order: Vec<u64> = Vec::with_capacity(counts.iter().sum::<u64>() as usize);
+    let mut next = 0u64;
+    for (shard, &want) in counts.iter().enumerate() {
+        let mut taken = 0;
+        while taken < want {
+            if shard_for(&key(next), n) == shard {
+                order.push(next);
+                taken += 1;
+            }
+            next += 1;
+        }
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let d = converting_store();
+    let budget = crate::convert::budget::Budget::new(1 << 32).unwrap();
+    let governor = budget.governor();
+    let s = ShardSet::open_for_conversion(d.path(), n, false, Arc::clone(&governor)).unwrap();
+    let bytes = key_len as u64;
+    let charged: u64 = counts
+        .iter()
+        .map(|&k| match variant {
+            "current" => crate::convert::budget::key_index_bytes(k, k * bytes).unwrap(),
+            "derived" => derived_key_index(k, k * bytes, true),
+            "no-overlap" => derived_key_index(k, k * bytes, false),
+            _ => unreachable!("{variant}"),
+        })
+        .sum();
+    let inboxes = budget.charge("inboxes", crate::shard::inbox_bytes(1).unwrap() * n as u64).unwrap();
+    let keys = budget.charge("the destination's key index", charged).unwrap();
+    let watch = ProcessWatch::arm(&governor);
+    let heap_before = crate::counting_allocator::process_live_bytes();
+    crate::counting_allocator::process_reset_peak();
+    rt.block_on(async {
+        for &i in &order {
+            let credit = governor.try_reserve(crate::shard::kv_write_bytes(key_len, VALUE).unwrap()).unwrap();
+            s.set_converted(Bytes::from(key(i)), Bytes::from(vec![b'v'; VALUE]), credit).await.unwrap();
+        }
+    });
+    let heap_peak = u64::try_from(crate::counting_allocator::process_peak_bytes() - heap_before).unwrap();
+    let seen = watch.finish();
+    drop((inboxes, keys));
+    rt.block_on(s.shutdown()).unwrap();
+    drop(order);
+    (seen, heap_peak, charged, budget.reserved())
 }
 
 /// A window, an answer or a record read back, let go by whoever holds it

@@ -6,7 +6,7 @@ use std::path::Path;
 use super::*;
 use crate::convert::diagnostics::{EXAMPLES, Undecided};
 use crate::convert::test_store::{self, Index};
-use crate::convert::{create_destination, lock_source};
+use crate::convert::{create_destination, lock_reopened};
 
 const N: usize = 3;
 const T: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
@@ -35,7 +35,7 @@ fn blob(tenant: u128, id: u64) -> Vec<u8> {
 /// The source as the conversion reads it and as its reference does: the
 /// same verdict, the same set of undecided lines, the same content.
 async fn reads_as_its_reference(root: &Path) {
-    let locks = lock_source(root).unwrap();
+    let locks = lock_reopened(root).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let read = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap();
     let reference = reference::read_source(&locks).await.unwrap();
@@ -130,7 +130,7 @@ async fn undecided(root: &Path) -> Vec<String> {
     test_store::ensure_logs(root, N).await;
     reads_as_its_reference(root).await;
     let out = tempfile::TempDir::new().unwrap();
-    let locks = lock_source(root).unwrap();
+    let locks = lock_reopened(root).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     match convert(&locks, &dest, PrefixedKeys::Tenant, &crate::convert::budget::test_budget()).await.unwrap() {
         Converted::Incomplete(why) => why.examples,
@@ -140,6 +140,19 @@ async fn undecided(root: &Path) -> Vec<String> {
 
 fn names(why: &[String], all: &[&str]) -> bool {
     why.iter().any(|w| all.iter().all(|p| w.contains(p)))
+}
+
+/// The fixture's reopen waits for a lock on its way out: a store held when
+/// it looks is let go by its own first refusal, and the reading goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fixtures_reopen_waits_for_a_lock_on_its_way_out() {
+    let src = tempfile::TempDir::new().unwrap();
+    test_store::write(src.path(), N, &[Index { name: &name(), dim: 4, shards: on_their_shards(&[1]) }]);
+    test_store::ensure_logs(src.path(), N).await;
+    let held = lock_reopened(src.path()).unwrap();
+    crate::convert::SHARD_BUSY.lock().push((src.path().to_path_buf(), Box::new(move || drop(held))));
+    reads_as_its_reference(src.path()).await;
+    assert!(crate::convert::SHARD_BUSY.lock().iter().all(|(r, _)| r != src.path()), "the store was never found held");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -211,7 +224,7 @@ fn mixed() -> (tempfile::TempDir, std::path::PathBuf) {
 /// `fresh` as the source reads it: its generation, dim, and every live
 /// row's version.
 async fn fresh(data: &Path) -> (u128, u32, BTreeMap<u64, u64>) {
-    let locks = lock_source(data).unwrap();
+    let locks = lock_reopened(data).unwrap();
     let content = reference::read_source(&locks).await.unwrap().unwrap();
     let ix = &content.indexes["fresh"];
     (ix.generation, ix.dim, ix.versions.clone())
@@ -222,7 +235,7 @@ async fn mixed_undecided(data: &Path) -> Vec<String> {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     reads_as_its_reference(data).await;
     let out = tempfile::TempDir::new().unwrap();
-    let locks = lock_source(data).unwrap();
+    let locks = lock_reopened(data).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     match convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap() {
         Converted::Incomplete(why) => why.examples,
@@ -316,7 +329,7 @@ async fn a_payload_of_another_generation_on_its_rows_shard_never_verifies() {
     test_store::put(&data, shard_for(&id.to_le_bytes(), MIXED), &[(v2(0, other, id, version), b"p".to_vec())]).await;
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
     let out = tempfile::TempDir::new().unwrap();
-    let locks = lock_source(&data).unwrap();
+    let locks = lock_reopened(&data).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     match convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await {
         Ok(Converted::Incomplete(why)) => {
@@ -448,7 +461,7 @@ async fn a_current_row_off_its_shard_naming_a_blob_is_undecided() {
         let before = tree(&data);
         let _one_destination = crate::convert::DESTINATIONS.lock().await;
         let out = tempfile::TempDir::new().unwrap();
-        let locks = lock_source(&data).unwrap();
+        let locks = lock_reopened(&data).unwrap();
         let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
         let outcome = convert(&locks, &dest, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap();
         let Converted::Incomplete(why) = outcome else { panic!("blob {blob}: not left undecided: {outcome:?}") };
@@ -525,7 +538,7 @@ fn read_measured(root: &Path, budget: &Budget) -> (io::Result<Result<SourceConte
     use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(test_store::ensure_logs(root, N));
-    let locks = lock_source(root).unwrap();
+    let locks = lock_reopened(root).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let before = live_bytes();
     reset_peak();
@@ -627,7 +640,7 @@ fn a_read_failing_after_the_row_buffer_frees_it_before_its_credit() {
     test_store::write(src.path(), N, &[Index { name: &name(), dim, shards }]);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(test_store::ensure_logs(src.path(), N));
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let governor = budget.governor();
@@ -818,7 +831,7 @@ fn damage_in_the_last_index_replayed_is_all_that_is_said() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(test_store::ensure_logs(src.path(), N));
     rt.block_on(reads_as_its_reference(src.path()));
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let report = rt.block_on(read_source(&locks, &budget, scratch.path())).unwrap().unwrap_err();
@@ -937,7 +950,7 @@ fn the_verdict_holds_no_row_whatever_the_rows() {
         undecided_rows(src.path(), rows);
         let budget = Budget::new(1 << 30).unwrap();
         let governor = budget.governor();
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
         let (undecided, (seen, heap)) = crate::convert::unrecorded(|| {
             rt.block_on(async {
@@ -1034,7 +1047,7 @@ fn the_routed_verdict_holds_no_copy_whatever_the_rows() {
         routed_rows(src.path(), rows, true);
         let budget = Budget::new(1 << 30).unwrap();
         let governor = budget.governor();
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
         let (undecided, (seen, heap)) = crate::convert::unrecorded(|| {
             rt.block_on(async {
@@ -1072,7 +1085,7 @@ async fn a_source_changed_between_the_verdict_and_its_read_is_an_error() {
     let shard = shard_for(&ids[0].to_le_bytes(), N);
     let graph = src.path().join(format!("shard-{shard}")).join(format!("vindex-{}", name())).join("graph.vmn");
     let moved = (100u64..).find(|id| shard_for(&id.to_le_bytes(), N) != shard).unwrap();
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     crate::convert::CLASSIFIED.lock().push((
         locks.named.clone(),
         Box::new(move || {
@@ -1106,7 +1119,7 @@ fn a_read_refused_at_any_ask_is_a_refusal() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(test_store::ensure_logs(stores[1].1.path(), N));
     for (what, src) in &stores {
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let roomy = Budget::new(1 << 30).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
         let read = rt.block_on(counted_verdict(&locks, &roomy, scratch.path(), PrefixedKeys::Undeclared)).unwrap();
@@ -1147,7 +1160,7 @@ async fn index_damage_decides_before_a_router_that_cannot_be_read() {
             bytes[dim_at..dim_at + 4].copy_from_slice(&8u32.to_le_bytes());
             std::fs::write(&reg, bytes).unwrap();
         }
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let reference = reference::read_source(&locks).await;
         let scratch = tempfile::TempDir::new().unwrap();
         let read = read_source(&locks, &Budget::new(1 << 30).unwrap(), scratch.path()).await;
@@ -1187,7 +1200,7 @@ fn only_the_report_outlives_the_verdict() {
     for (what, make) in cases {
         let src = tempfile::TempDir::new().unwrap();
         make(src.path());
-        let locks = lock_source(src.path()).unwrap();
+        let locks = lock_reopened(src.path()).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
         let budget = Budget::new(1 << 30).unwrap();
         let report = rt.block_on(read_source(&locks, &budget, scratch.path())).unwrap().unwrap_err();
@@ -1218,7 +1231,7 @@ fn an_io_error_in_the_verdict_releases_every_credit() {
         return;
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let read = rt.block_on(read_source(&locks, &budget, scratch.path()));
@@ -1240,7 +1253,7 @@ fn a_routed_verdict_keeps_its_sorts_within_one_sorts_charge() {
     assert!(!crate::convert::classify::SMALL_SORTS.load(std::sync::atomic::Ordering::Acquire), "small sorts set in this process: the production charge is not measured");
     let src = tempfile::TempDir::new().unwrap();
     routed_rows(src.path(), 2_000, false);
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -1259,7 +1272,7 @@ fn a_routed_verdict_keeps_its_sorts_within_one_sorts_charge() {
 fn the_verdict_s_sorts_are_refused_as_their_phase_before_any_is_made() {
     let src = tempfile::TempDir::new().unwrap();
     routed_rows(src.path(), 2_000, false);
-    let locks = lock_source(src.path()).unwrap();
+    let locks = lock_reopened(src.path()).unwrap();
     let budget = Budget::new(1 << 20).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

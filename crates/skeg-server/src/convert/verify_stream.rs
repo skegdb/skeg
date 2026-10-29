@@ -27,9 +27,9 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use super::super::budget::{Budget, Charge};
+use super::super::budget::Budget;
 use super::super::diagnostics::{Diagnostics, Undecided};
-use super::super::source_kv::SourceKv;
+use super::super::source_kv::{SourceKv, SourceValue};
 use super::super::source072::PayloadRef;
 use super::super::source072::plan::{IndexPlan, VectorPlan, plan_vectors};
 use super::super::spill::Sorter;
@@ -295,7 +295,7 @@ async fn tombstone_back(s: &ShardSet, name: &str, id: u64, version: u64, budget:
 /// A row's payload on its source shard: at the 0.7 key for a legacy index,
 /// at its version's blob for a current one unless its log cleared it. A
 /// blob its log declares is there, at the row's version.
-fn payload_of(kv: &SourceKv, ix: &IndexPlan, id: u64, version: u64, declared: Option<PayloadRef>, budget: &Budget) -> io::Result<Option<(bytes::Bytes, Charge)>> {
+fn payload_of(kv: &SourceKv, ix: &IndexPlan, id: u64, version: u64, declared: Option<PayloadRef>, budget: &Budget) -> io::Result<Option<SourceValue>> {
     let tenant = index_tenant(&ix.name).map_err(disagree)?;
     let key = match (ix.generation, declared) {
         (0, _) => payload_key(tenant, &ix.name, id),
@@ -346,7 +346,7 @@ fn rows(
                     }
                     e.rows[ix.shard] += 1;
                     let current = (ix.generation != 0).then_some(version);
-                    handle.block_on(row_back(s, &ix.name, id, bits, current, value.as_ref().map(|(v, _)| &v[..]), budget, wrong))
+                    handle.block_on(row_back(s, &ix.name, id, bits, current, value.as_ref().map(SourceValue::bytes), budget, wrong))
                 }
                 Replayed::Tombstone(version) => {
                     e.tombstones += 1;
@@ -414,13 +414,13 @@ async fn routed_rows(
                 record.extend_from_slice(bits);
                 match kv.value(&payload_key(tenant, name, id), budget).map_err(stream_error)? {
                     None => record.push(0),
-                    Some((value, _)) if !bounds.fits(bits.len(), Some(value.len())) => {
+                    Some(held) if !bounds.fits(bits.len(), Some(held.bytes().len())) => {
                         return Err(disagree(format_args!("a payload of routed index {name} past the largest its shards held")));
                     }
-                    Some((value, _charge)) => {
+                    Some(held) => {
                         found[ix.shard] += 1;
                         record.push(1);
-                        record.extend_from_slice(&value);
+                        record.extend_from_slice(held.bytes());
                     }
                 }
                 e.copies += 1;
@@ -551,7 +551,8 @@ fn records(
             if own_payload(key, &to, expected) {
                 continue;
             }
-            let (value, _value_charge) = kv.value(key, budget).map_err(stream_error)?.ok_or_else(|| io::Error::other("a listed key has no value"))?;
+            let held = kv.value(key, budget).map_err(stream_error)?.ok_or_else(|| io::Error::other("a listed key has no value"))?;
+            let value = held.bytes();
             keys_on[shard_for(&to, n)] += 1;
             let back = handle.block_on(s.get_answered(&to, read_credit(budget, to.len() + value.len())?)).map_err(|e| storage("reading a KV record back", e, cap))?;
             if back.value.as_deref() != Some(&value[..]) {
@@ -672,7 +673,7 @@ fn files(dest: &Destination, expected: &BTreeMap<String, Expected>, budget: &Bud
         .saturating_mul(super::dest_shards(dest)? as u64 + 1)
         .saturating_add(super::REPLAY_FIXED);
     let _structures = budget.charge("the destination's files listed", structures).map_err(io::Error::other)?;
-    let locks = crate::convert::lock_destination(dest.path())?;
+    let locks = crate::convert::lock_reopened(dest.path())?;
     let n = locks.shards().len();
     let scratch = dest.path().parent().unwrap_or(dest.path());
     let plan = plan_vectors(&locks, budget).map_err(stream_error)?;

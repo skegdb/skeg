@@ -461,7 +461,7 @@ fn nested_watches_are_refused_and_nested_unrecorded_sections_restore_what_was() 
 fn an_index_past_the_runs_a_conversion_lists_is_a_defect_within_the_plan_s_credit() {
     let d = wide_store(1, 0, plan::MAX_RUNS_LISTED + 1);
     plan_memory(d.path(), "one run past the limit");
-    let locks = crate::convert::lock_source(d.path()).unwrap();
+    let locks = crate::convert::lock_reopened(d.path()).unwrap();
     let budget = Budget::new(64 << 20).unwrap();
     let p = plan::plan_vectors(&locks, &budget).unwrap();
     assert!(p.indexes.iter().all(|ix| ix.name != "current"), "an index past the limit is not planned");
@@ -484,7 +484,7 @@ fn two_runs_of_one_sequence_are_a_defect_within_the_plan_s_credit() {
     std::fs::create_dir(&rd).unwrap();
     std::fs::write(rd.join("run.ok"), b"").unwrap();
     plan_memory(d.path(), "two runs of one sequence");
-    let locks = crate::convert::lock_source(d.path()).unwrap();
+    let locks = crate::convert::lock_reopened(d.path()).unwrap();
     let p = plan::plan_vectors(&locks, &Budget::new(64 << 20).unwrap()).unwrap();
     assert!(p.defects.iter().any(|d| d.detail.contains("are both sequence 1")), "{:?}", p.defects);
 }

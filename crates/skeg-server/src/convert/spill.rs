@@ -73,6 +73,17 @@ pub(crate) fn events() -> (u64, u64, u64) {
     EVENTS.with(std::cell::Cell::get)
 }
 
+/// Runs spilled by every sort of the process, whatever thread it ran on.
+#[cfg(test)]
+pub(crate) static RUNS_SPILLED: AtomicU64 = AtomicU64::new(0);
+
+/// The least charge, to the KiB, whose sort merges records of up to `max`
+/// bytes: the merge and push requirements of [`shape`].
+#[cfg(test)]
+pub(crate) fn least_charge(max: u64) -> Option<u64> {
+    (1..=1u64 << 30).map(|k| k << 10).find(|&c| shape(c, max).is_some())
+}
+
 #[cfg(test)]
 fn event(f: impl FnOnce(&mut (u64, u64, u64))) {
     EVENTS.with(|e| {
@@ -247,7 +258,10 @@ impl Sorter {
         self.scratch.runs.push(run);
         write_run(f, buf.into_iter().map(|(k, v, _)| Ok((k, v))), self.shape.buf)?;
         #[cfg(test)]
-        event(|e| e.0 += 1);
+        {
+            event(|e| e.0 += 1);
+            RUNS_SPILLED.fetch_add(1, Ordering::Relaxed);
+        }
         if self.scratch.runs.len() == self.shape.fan_in {
             self.compact()?;
         }

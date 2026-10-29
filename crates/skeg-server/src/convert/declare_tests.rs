@@ -105,6 +105,9 @@ fn an_update_replaces_the_declarations_and_nothing_else() {
 
 #[test]
 fn none_is_declared_as_a_choice_and_undeclared_is_not_one() {
+    if crate::convert::alone_in_a_child("convert::declare::tests::none_is_declared_as_a_choice_and_undeclared_is_not_one") {
+        return;
+    }
     let (d, files) = (converted(), tempfile::TempDir::new().unwrap());
     let (auth, _) = auth_files(files.path(), "auth.kdb");
     declare(d.path(), &sec(Declared::None, Declared::None)).unwrap();
@@ -217,6 +220,9 @@ fn a_store_that_is_not_a_finished_conversion_is_refused() {
 
 #[test]
 fn a_store_a_server_holds_is_refused_before_anything_is_read() {
+    if crate::convert::alone_in_a_child("convert::declare::tests::a_store_a_server_holds_is_refused_before_anything_is_read") {
+        return;
+    }
     let d = converted();
     let held = skeg_platform::ExclusiveDirLock::acquire(&d.path().join("shard-1")).unwrap();
     refused(d.path(), &sec(Declared::None, Declared::None), "a store held by another process");
@@ -262,6 +268,9 @@ fn a_leftover_temporary_is_removed_only_when_it_is_a_plain_file() {
 /// opens on it, and a second update certifies it.
 #[test]
 fn each_window_reports_how_far_it_got() {
+    if crate::convert::alone_in_a_child("convert::declare::tests::each_window_reports_how_far_it_got") {
+        return;
+    }
     let none = sec(Declared::None, Declared::None);
     for stage in [Stage::TmpWritten, Stage::TmpSynced] {
         let d = converted();
@@ -309,6 +318,9 @@ fn the_new_manifest_is_synced_before_its_rename_and_the_root_after() {
 
 #[test]
 fn a_second_identical_update_changes_nothing_and_succeeds() {
+    if crate::convert::alone_in_a_child("convert::declare::tests::a_second_identical_update_changes_nothing_and_succeeds") {
+        return;
+    }
     let d = converted();
     let none = sec(Declared::None, Declared::None);
     declare(d.path(), &none).unwrap();

@@ -58,7 +58,7 @@ fn kinds_of(report: &crate::convert::diagnostics::Report) -> BTreeMap<String, u6
 /// The verdict alone, under no declaration: its outcome and kinds, and the
 /// counts it made, decided whole or not.
 fn decided(rt: &tokio::runtime::Runtime, root: &Path) -> Value {
-    let locks = crate::convert::lock_source(root).unwrap();
+    let locks = crate::convert::lock_reopened(root).unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let (outcome, kinds, counts, error) = match rt.block_on(verdict(&locks, &budget, scratch.path(), PrefixedKeys::Undeclared)) {
@@ -91,7 +91,7 @@ fn routed_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
     rt.block_on(write_store(&root, case));
     let decided = decided(rt, &root);
     let verdict = {
-        let locks = crate::convert::lock_source(&root).unwrap();
+        let locks = crate::convert::lock_reopened(&root).unwrap();
         let budget = Budget::new(1 << 30).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
         let (outcome, kinds, error) = match rt.block_on(read_source(&locks, &budget, scratch.path())) {

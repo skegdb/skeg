@@ -96,6 +96,20 @@ OPTIONS:
                             the exporter it was asked for. Requires the
                             `metrics-http` cargo feature (on by default).
                             Default: off. Env: SKEG_METRICS_PORT.
+    --memory-profile <latency|balanced|capacity>
+                            Where disk indexes keep their graph and TurboQuant
+                            codes, and the query caches' total. latency
+                            (default): both on the heap, 64 MiB. balanced: the
+                            graph mapped, 16 MiB. capacity: both mapped, 4 MiB.
+                            Mapped pages are file-backed: the kernel can drop
+                            them under pressure and read them back; heap is
+                            the process's own, counted in the memory budget.
+                            Tiers
+                            with no mapped form (int8, pq) and flat indexes
+                            stay on the heap; SKEG.VINDEX.INFO shows each
+                            index's actual backing. --graph-mmap, --tier-mmap
+                            and an explicit --query-cache-bytes apply on top.
+                            Env: SKEG_MEMORY_PROFILE.
     --query-cache-bytes <N>
                             Bytes every query cache of the process shares (the
                             re-rank row caches of all indexes and segments).
@@ -493,6 +507,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     tracing::info!("query caches: {} bytes for the process", cfg.query_cache_bytes);
+    // Before the first search: every payload read takes one of these slots.
+    if let Err(held) = skeg_server::shard::install_payload_read_slots(cfg.limits.payload_read_slots) {
+        eprintln!("payload read slots: {held} already in force, {} not applied", cfg.limits.payload_read_slots);
+        std::process::exit(1);
+    }
     if cfg.speed {
         // Latch the opt-in into skeg-vector's process-wide flag. Has to
         // happen before the first search, which is what `Server::bind*`
@@ -518,6 +537,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--graph-mmap: graph.vmn opened as MappedFile, Node array reinterpreted from mmap"
         );
     }
+    let (graph_pageable, codes_pageable) = target_placement(&cfg);
+    tracing::info!(
+        "memory profile {}: graph {}, codes {}",
+        cfg.memory_profile.name(),
+        if graph_pageable { "pageable" } else { "heap" },
+        if codes_pageable { "pageable" } else { "heap" },
+    );
     if let Some(port) = cfg.metrics_port
         && let Err(msg) = spawn_metrics_exporter(port)
     {
@@ -541,8 +567,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             cfg.tier,
             cfg.workers,
-            cfg.tier_mmap,
-            cfg.graph_mmap,
+            codes_pageable,
+            graph_pageable,
             memory,
         )
         .await?
@@ -559,13 +585,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             n_shards,
             cfg.workers,
-            cfg.tier_mmap,
-            cfg.graph_mmap,
+            codes_pageable,
+            graph_pageable,
             cfg.tier,
             memory,
         )
         .await?
     };
+    server.shards().set_memory_profile(cfg.memory_profile.name());
     #[cfg(feature = "tenant-auth")]
     let server = match cfg.tenant_auth.as_ref() {
         Some(path) => {
@@ -970,6 +997,10 @@ struct Config {
     limits: Limits,
     /// The process budget every query cache draws from, in bytes.
     query_cache_bytes: u64,
+    /// `memory.profile`. `tier_mmap` / `graph_mmap` above are what the
+    /// operator set; the placement asked of indexes is either of those or
+    /// the profile's.
+    memory_profile: MemoryProfile,
     /// `memory.limit_bytes` and `memory.reserve_bytes`: `None` is no opinion.
     memory_limit: Option<u64>,
     memory_reserve: Option<u64>,
@@ -982,13 +1013,15 @@ struct Config {
 const VALUE_FLAGS: &[&str] = &[
     "--config", "--protocol", "--addr", "--data-dir", "--mode", "--tier", "--workers", "--metrics-port", "--tenant-auth", "--admin-tenant", "--admin-channel",
     "--max-connections", "--pre-auth-deadline-ms", "--password-waiters", "--password-waiters-per-source", "--password-wait-ms",
-    "--pre-auth-connections", "--pre-auth-connections-per-source", "--query-cache-bytes",
+    "--pre-auth-connections", "--pre-auth-connections-per-source", "--query-cache-bytes", "--memory-profile",
+    "--payload-read-slots",
 ];
 
-/// The connection, pre-auth and password-queue limits: key, flag, legacy
-/// environment names, and the range an explicit value must fall in. The
-/// ranges that depend on another key are checked once both are resolved.
-const LIMIT_KEYS: [(&str, &str, &[&str], u64, u64); 7] = [
+/// The connection, pre-auth and password-queue limits, and the payload read
+/// slots: key, flag, legacy environment names, and the range an explicit
+/// value must fall in. The ranges that depend on another key are checked
+/// once both are resolved.
+const LIMIT_KEYS: [(&str, &str, &[&str], u64, u64); 8] = [
     ("server.max_connections", "--max-connections", &["SKEG_MAX_CONNECTIONS"], 1, u32::MAX as u64),
     ("auth.pre_auth_deadline_ms", "--pre-auth-deadline-ms", &[], 100, 600_000),
     ("auth.password_waiters", "--password-waiters", &[], 1, 4096),
@@ -996,13 +1029,88 @@ const LIMIT_KEYS: [(&str, &str, &[&str], u64, u64); 7] = [
     ("auth.password_wait_ms", "--password-wait-ms", &[], 0, 600_000),
     ("listener.pre_auth_connections", "--pre-auth-connections", &[], 1, u32::MAX as u64),
     ("listener.pre_auth_connections_per_source", "--pre-auth-connections-per-source", &[], 1, u32::MAX as u64),
+    ("search.payload_read_slots", "--payload-read-slots", &[], 1, 1024),
 ];
+
+/// The placement asked of disk indexes: the profile's, each component
+/// promoted to mapped by its own flag, never demoted by one.
+fn target_placement(cfg: &Config) -> (bool, bool) {
+    (cfg.graph_mmap || cfg.memory_profile.graph_mapped(), cfg.tier_mmap || cfg.memory_profile.codes_mapped())
+}
+
+/// `memory.profile`: what disk indexes keep on the heap or mapped, and the
+/// query caches' total, as one choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryProfile {
+    Latency,
+    Balanced,
+    Capacity,
+}
+
+impl MemoryProfile {
+    fn parse(name: &str, value: &str) -> Result<Self, String> {
+        match value {
+            "latency" => Ok(Self::Latency),
+            "balanced" => Ok(Self::Balanced),
+            "capacity" => Ok(Self::Capacity),
+            other => Err(format!("{name} {other}: expected latency, balanced or capacity")),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Latency => "latency",
+            Self::Balanced => "balanced",
+            Self::Capacity => "capacity",
+        }
+    }
+
+    fn graph_mapped(self) -> bool {
+        !matches!(self, Self::Latency)
+    }
+
+    fn codes_mapped(self) -> bool {
+        matches!(self, Self::Capacity)
+    }
+
+    /// The query caches' total when nobody set one.
+    fn query_cache_bytes(self) -> u64 {
+        match self {
+            Self::Latency => skeg_vector::DEFAULT_QUERY_CACHE_BYTES,
+            Self::Balanced => skeg_vector::DEFAULT_QUERY_CACHE_BYTES / 4,
+            Self::Capacity => skeg_vector::DEFAULT_QUERY_CACHE_BYTES / 16,
+        }
+    }
+}
+
+/// `memory.profile`: the flag, else the environment (its canonical name,
+/// then the 0.8 `SKEG_MEMORY_PROFILE`), else the file, else `latency`. The
+/// flag is taken without reading the environment, so a bad variable cannot
+/// stop a start that names its profile; a bad effective value refuses it.
+fn memory_profile(flag: Option<MemoryProfile>, file: &FileLayer) -> Result<MemoryProfile, String> {
+    if let Some(profile) = flag {
+        return Ok(profile);
+    }
+    let parse = |name: &str, v: String| -> Result<Option<MemoryProfile>, String> {
+        if v.is_empty() {
+            return Ok(None);
+        }
+        MemoryProfile::parse(name, &v).map(Some).map_err(|_| format!("{name}={v}: expected latency, balanced or capacity"))
+    };
+    if let Some(profile) = env_layer("memory.profile", &["SKEG_MEMORY_PROFILE"], parse)? {
+        return Ok(profile);
+    }
+    match file.str("memory.profile") {
+        Some(v) => MemoryProfile::parse("memory.profile", &v),
+        None => Ok(MemoryProfile::Latency),
+    }
+}
 
 /// `memory.query_cache_bytes`: the flag, else the environment (its canonical
 /// name, `SKEG_QUERY_CACHE_BYTES`, or the 0.8 `SKEG_RERANK_CACHE_MB` read as a
 /// total in mebibytes, not one per segment), else the file, else the default.
 /// Zero disables the caches.
-fn query_cache_bytes(flag: Option<u64>, file: &FileLayer) -> Result<u64, String> {
+fn query_cache_bytes(flag: Option<u64>, file: &FileLayer, profile: MemoryProfile) -> Result<u64, String> {
     if let Some(bytes) = flag {
         return Ok(bytes);
     }
@@ -1016,7 +1124,7 @@ fn query_cache_bytes(flag: Option<u64>, file: &FileLayer) -> Result<u64, String>
     if let Some(bytes) = env_layer("memory.query_cache_bytes", &["SKEG_QUERY_CACHE_BYTES", "SKEG_RERANK_CACHE_MB"], parse)? {
         return Ok(bytes);
     }
-    Ok(file.uint("memory.query_cache_bytes").unwrap_or(skeg_vector::DEFAULT_QUERY_CACHE_BYTES))
+    Ok(file.uint("memory.query_cache_bytes").unwrap_or(profile.query_cache_bytes()))
 }
 
 /// `memory.limit_bytes` (`lo` 1) or `memory.reserve_bytes` (`lo` 0): the
@@ -1049,6 +1157,7 @@ struct Limits {
     password_wait_ms: u64,
     pre_auth_connections: usize,
     pre_auth_connections_per_source: usize,
+    payload_read_slots: usize,
     /// Derived keys, each with the keys it was derived from.
     derived: Vec<(&'static str, &'static str)>,
 }
@@ -1099,6 +1208,7 @@ impl Limits {
             "listener.pre_auth_connections",
             skeg_server::derived_pre_auth_connections_per_source(pre_auth as usize) as u64,
         );
+        let payload_read_slots = take("search.payload_read_slots", "", skeg_server::shard::DEFAULT_PAYLOAD_READ_SLOTS as u64);
         if skeg_server::valid_max_connections(max_connections as usize).is_none() {
             return Err(format!("server.max_connections: {max_connections} is more than this platform can hold"));
         }
@@ -1122,6 +1232,7 @@ impl Limits {
             password_wait_ms: wait,
             pre_auth_connections: pre_auth as usize,
             pre_auth_connections_per_source: pre_auth_per_source as usize,
+            payload_read_slots: payload_read_slots as usize,
             derived,
         })
     }
@@ -1148,6 +1259,7 @@ struct Cli {
     /// The limits' flags by key, as given.
     limits: std::collections::HashMap<&'static str, u64>,
     query_cache_bytes: Option<u64>,
+    memory_profile: Option<MemoryProfile>,
 }
 
 impl Cli {
@@ -1203,6 +1315,9 @@ impl Cli {
                         "--admin-channel" => {
                             cli.admin_channel =
                                 Some(value.parse().map_err(|why| format!("--admin-channel: {why}"))?);
+                        }
+                        "--memory-profile" => {
+                            cli.memory_profile = Some(MemoryProfile::parse("--memory-profile", value)?);
                         }
                         "--query-cache-bytes" => {
                             cli.query_cache_bytes =
@@ -1357,6 +1472,7 @@ impl Config {
             }
             Ok(file.bool(key).unwrap_or(false))
         };
+        let profile = memory_profile(cli.memory_profile, &file)?;
         let cfg = Config {
             protocol,
             addr,
@@ -1411,7 +1527,8 @@ impl Config {
                 other => other,
             },
             limits: Limits::resolve(&cli.limits, &file)?,
-            query_cache_bytes: query_cache_bytes(cli.query_cache_bytes, &file)?,
+            query_cache_bytes: query_cache_bytes(cli.query_cache_bytes, &file, profile)?,
+            memory_profile: profile,
             memory_limit: memory_bytes("memory.limit_bytes", "SKEG_MEMORY_LIMIT_BYTES", 1, &file)?,
             memory_reserve: memory_bytes("memory.reserve_bytes", "SKEG_MEMORY_RESERVE_BYTES", 0, &file)?,
         };
@@ -1501,6 +1618,7 @@ const FILE_APPLIED: &[&str] = &[
     "auth.password_wait_ms",
     "listener.pre_auth_connections",
     "listener.pre_auth_connections_per_source",
+    "search.payload_read_slots",
     "server.protocol",
     "server.addr",
     "server.data_dir",
@@ -1515,6 +1633,7 @@ const FILE_APPLIED: &[&str] = &[
     "search.speed",
     "observability.metrics_port",
     "memory.query_cache_bytes",
+    "memory.profile",
     "memory.limit_bytes",
     "memory.reserve_bytes",
 ];
@@ -1748,6 +1867,7 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         ("search.speed", "--speed", yes(cli.speed), &["SKEG_SPEED"], true, json!(cfg.speed)),
         ("observability.metrics_port", "--metrics-port", cli.metrics_port.map(|p| p.to_string()), &["SKEG_METRICS_PORT"], false, cfg.metrics_port.map_or(Value::Null, Value::from)),
         ("memory.query_cache_bytes", "--query-cache-bytes", cli.query_cache_bytes.map(|b| b.to_string()), &["SKEG_QUERY_CACHE_BYTES", "SKEG_RERANK_CACHE_MB"], false, json!(cfg.query_cache_bytes)),
+        ("memory.profile", "--memory-profile", cli.memory_profile.map(|p| p.name().to_owned()), &["SKEG_MEMORY_PROFILE"], false, json!(cfg.memory_profile.name())),
         ("memory.limit_bytes", "", None, &["SKEG_MEMORY_LIMIT_BYTES"], false, json!(cfg.memory_limit)),
         ("memory.reserve_bytes", "", None, &["SKEG_MEMORY_RESERVE_BYTES"], false, json!(cfg.memory_reserve)),
     ];
@@ -1761,6 +1881,7 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         ("auth.password_wait_ms", "--password-wait-ms", &[][..], l.password_wait_ms),
         ("listener.pre_auth_connections", "--pre-auth-connections", &[][..], l.pre_auth_connections as u64),
         ("listener.pre_auth_connections_per_source", "--pre-auth-connections-per-source", &[][..], l.pre_auth_connections_per_source as u64),
+        ("search.payload_read_slots", "--payload-read-slots", &[][..], l.payload_read_slots as u64),
     ] {
         rows.push((key, flag, cli.limits.get(key).map(u64::to_string), legacy, false, json!(value)));
     }

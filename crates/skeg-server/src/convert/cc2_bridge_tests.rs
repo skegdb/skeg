@@ -120,7 +120,7 @@ fn cc2_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
     let d = tempfile::TempDir::new().unwrap();
     let root = d.path().join("data");
     rt.block_on(write_store(&root, case));
-    let locks = crate::convert::lock_source(&root).unwrap();
+    let locks = crate::convert::lock_reopened(&root).unwrap();
     let verdict = verdict_of(rt, &locks, case);
     let budget = Budget::new(1 << 30).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
