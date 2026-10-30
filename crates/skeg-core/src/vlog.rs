@@ -265,6 +265,54 @@ impl Drop for Reservation {
     }
 }
 
+/// What a write added to `tenant_disk` before its append, refunded when it
+/// drops unless [`publish`](Self::publish) ran first.
+///
+/// The counter follows the index: a write that errors, or whose future is
+/// dropped while its record is queued, never reaches the index, so its charge
+/// goes back even when the committer still lands the bytes. A reopen counts
+/// such a record again if recovery indexes it. The refund takes only this
+/// write's own bytes from the counter as it is now, never a saved total, so
+/// concurrent charges stay. The segment's [`Reservation`] is separate and
+/// travels with the write job.
+struct DiskHold<'a> {
+    disk: &'a Mutex<AHashMap<u128, u64>>,
+    added: AHashMap<u128, u64>,
+}
+
+impl<'a> DiskHold<'a> {
+    /// Add `added` to `disk`'s counters; the caller holds `disk`'s lock.
+    fn take(disk: &'a Mutex<AHashMap<u128, u64>>, held: &mut AHashMap<u128, u64>, added: AHashMap<u128, u64>) -> Self {
+        for (t, bytes) in &added {
+            let e = held.entry(*t).or_insert(0);
+            *e = e.saturating_add(*bytes);
+        }
+        Self { disk, added }
+    }
+
+    /// The write is in the index: its charge stays.
+    fn publish(mut self) {
+        self.added.clear();
+    }
+}
+
+impl Drop for DiskHold<'_> {
+    fn drop(&mut self) {
+        if self.added.is_empty() {
+            return;
+        }
+        let mut disk = self.disk.lock();
+        for (t, bytes) in &self.added {
+            if let Some(e) = disk.get_mut(t) {
+                *e = e.saturating_sub(*bytes);
+                if *e == 0 {
+                    disk.remove(t);
+                }
+            }
+        }
+    }
+}
+
 /// Sealed committers a store keeps waiting for a barrier before a rotation
 /// flushes the oldest itself.
 const MAX_SEALING: usize = 8;
@@ -2388,8 +2436,9 @@ impl VLog {
         // here, and the replaced copy is released at publication: the copy
         // current at the start may be replaced by a concurrent write of the
         // same key before this one lands, and only one of them may release
-        // it. Until then the counter over-counts - never under.
-        {
+        // it. Until then the counter over-counts - never under. The `+ new`
+        // goes back unless the write publishes: see `DiskHold`.
+        let hold = {
             let mut disk = self.inner.tenant_disk.lock();
             let cur = disk.get(&dtenant).copied().unwrap_or(0);
             let projected = cur.saturating_sub(old_disk).saturating_add(new_disk);
@@ -2398,32 +2447,13 @@ impl VLog {
             {
                 return Err(Error::DiskQuota);
             }
-            disk.insert(dtenant, cur.saturating_add(new_disk));
-        }
+            DiskHold::take(&self.inner.tenant_disk, &mut disk, [(dtenant, new_disk)].into_iter().collect())
+        };
 
         let ts = self.next_ts();
-        let appended = self
+        let (seg_id, offset, padded) = self
             .append_raw(key, value, RecordKind::Scalar, ts, durability)
-            .await;
-        let (seg_id, offset, padded) = match appended {
-            Ok(v) => v,
-            Err(e) => {
-                // The write never happened: refund exactly the delta just
-                // reserved (relative to whatever the counter holds NOW, not
-                // to `cur` above - other writers may have reserved their own
-                // deltas concurrently, and this must undo only this call's
-                // contribution, not theirs).
-                let mut disk = self.inner.tenant_disk.lock();
-                let now = disk.get(&dtenant).copied().unwrap_or(0);
-                let refunded = now.saturating_sub(new_disk);
-                if refunded == 0 {
-                    disk.remove(&dtenant);
-                } else {
-                    disk.insert(dtenant, refunded);
-                }
-                return Err(e);
-            }
-        };
+            .await?;
         debug_assert_eq!(
             u64::from(padded),
             new_disk,
@@ -2449,6 +2479,7 @@ impl VLog {
             size: padded,
         };
         self.inner.index.borrow_mut().set(key.to_vec(), entry);
+        hold.publish();
         // Write-through: a just-written key is likely to be read back hot.
         self.inner.cache.borrow_mut().insert_for(
             key,
@@ -2658,16 +2689,18 @@ impl VLog {
         let (deltas, added) = {
             let index = self.inner.index.borrow();
             let mut deltas: AHashMap<u128, i128> = AHashMap::default();
-            let mut added: AHashMap<u128, i128> = AHashMap::default();
+            let mut added: AHashMap<u128, u64> = AHashMap::default();
             for (key, new_size) in &last_new {
                 let dtenant = tenant_from_key(key);
                 let old = index.get(key).map_or(0, |e| u64::from(e.size));
                 *deltas.entry(dtenant).or_insert(0) += i128::from(*new_size) - i128::from(old);
-                *added.entry(dtenant).or_insert(0) += i128::from(*new_size);
+                let a = added.entry(dtenant).or_insert(0);
+                *a = a.saturating_add(*new_size);
             }
             (deltas, added)
         };
-        {
+        // `added` goes back unless the batch publishes: see `DiskHold`.
+        let hold = {
             let mut disk = self.inner.tenant_disk.lock();
             if let Some(limit) = disk_limit {
                 let cur = disk.get(&tenant).copied().unwrap_or(0);
@@ -2677,23 +2710,11 @@ impl VLog {
                     return Err(Error::DiskQuota);
                 }
             }
-            for (t, delta) in &added {
-                let cur = disk.get(t).copied().unwrap_or(0);
-                let updated = (i128::from(cur) + delta).max(0) as u64;
-                if updated == 0 {
-                    disk.remove(t);
-                } else {
-                    disk.insert(*t, updated);
-                }
-            }
-        }
+            DiskHold::take(&self.inner.tenant_disk, &mut disk, added)
+        };
 
         let blob_len = blob.len() as u64;
         if blob_len > self.inner.max_seg_size {
-            // The write never happens: refund exactly the deltas just
-            // reserved, relative to whatever the counter holds NOW (other
-            // writers may have reserved concurrently in between).
-            self.refund_tenant_disk_deltas(&added);
             return Err(Error::InvalidRecord {
                 msg: "batch exceeds one segment",
             });
@@ -2703,10 +2724,7 @@ impl VLog {
         // cannot be split across segments or interleaved with another writer's
         // records, which is what makes the header/member run contiguous for
         // recovery.
-        if let Err(e) = self.maybe_rotate(blob_len).await {
-            self.refund_tenant_disk_deltas(&added);
-            return Err(e);
-        }
+        self.maybe_rotate(blob_len).await?;
         let (committer, seg_id, reserved) = {
             // Reserve synchronously - see the matching comment in
             // `append_raw` for why this must happen in the same
@@ -2721,16 +2739,10 @@ impl VLog {
             counter: reserved,
             bytes: blob_len,
         });
-        let (start, padded_total) = match committer
+        let (start, padded_total) = committer
             .append_holding(blob, durability, Some(reservation))
             .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                self.refund_tenant_disk_deltas(&added);
-                return Err(Error::Io(e));
-            }
-        };
+            .map_err(Error::Io)?;
         debug_assert_eq!(
             u64::from(padded_total),
             blob_len,
@@ -2784,26 +2796,8 @@ impl VLog {
             // otherwise keep its old value and be served stale.
             cache.remove(key);
         }
+        hold.publish();
         Ok(())
-    }
-
-    /// Undo exactly the deltas [`set_many_with_disk_limit`](Self::set_many_with_disk_limit)
-    /// reserved, relative to whatever `tenant_disk` holds NOW - not to the
-    /// value read before the reservation, so this undoes only this batch's
-    /// own contribution when another writer has reserved concurrently in
-    /// between (the same rule [`set_scoped`](Self::set_scoped)'s refund
-    /// follows).
-    fn refund_tenant_disk_deltas(&self, deltas: &AHashMap<u128, i128>) {
-        let mut disk = self.inner.tenant_disk.lock();
-        for (t, delta) in deltas {
-            let cur = disk.get(t).copied().unwrap_or(0);
-            let refunded = (i128::from(cur) - delta).max(0) as u64;
-            if refunded == 0 {
-                disk.remove(t);
-            } else {
-                disk.insert(*t, refunded);
-            }
-        }
     }
 
     /// DEL a key at the given durability. Returns `true` if the key existed.
