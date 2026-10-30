@@ -160,6 +160,11 @@ impl ShardSet {
                 ShardResp::Done => {}
                 _ => return Err(ShardError::Unavailable),
             }
+            #[cfg(any(test, feature = "failpoints"))]
+            crate::gate_at!(
+                crate::failpoint::PlacementFailpoint::RoutedVsetBeforePublish,
+                &format!("{name}#{id}")
+            );
             // THE COMMIT POINT: reads route through this map, so the new copy
             // becomes the live one here, before the old one is touched.
             #[allow(clippy::cast_possible_truncation)] // n <= 255 shards

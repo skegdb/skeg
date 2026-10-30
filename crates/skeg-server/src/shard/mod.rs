@@ -368,6 +368,13 @@ struct Vindex {
 /// and wasteful; a megabyte is about a thousand rows at 256 dimensions.
 const MEMORY_CHUNK: u64 = 1024 * 1024;
 
+/// A fold's candidate and the credit covering it. Fields drop in order: the
+/// payload is freed before its credit.
+struct FoldCandidate {
+    payload: PayloadIndex,
+    credit: crate::memory::MemoryReservation,
+}
+
 impl Vindex {
     /// Hold a promise covering `want` bytes of delta, rounded up to whole
     /// chunks. Grows and SHRINKS: a flush that gave the heap back is picked up
@@ -540,39 +547,42 @@ impl Vindex {
     /// between is free for any of them to take and no restore can demand it
     /// back.
     ///
-    /// Returns whether the swap happened.
+    /// Returns why the swap did not happen, if it did not.
     fn try_fold_payload(
         &mut self,
         generation: u128,
         epoch_before: u64,
         disk: crate::payload_disk::DiskPostings,
         candidate_credit: crate::memory::MemoryReservation,
-    ) -> bool {
+    ) -> Result<(), FoldRefusal> {
+        // One owner before any refusal: whichever way this returns, the
+        // candidate is freed while its credit still covers it.
+        let mut candidate = FoldCandidate {
+            payload: PayloadIndex::from_disk(disk),
+            credit: candidate_credit,
+        };
         if self.generation.get() != generation || self.payload.epoch() != Some(epoch_before) {
-            return false;
+            return Err(FoldRefusal::Stale);
         }
-        // Built, then measured through the SAME `payload_heap_bytes` every
-        // other admission site uses - wrapping `disk` costs nothing, so
-        // measuring the real value costs nothing either, and it is what
-        // keeps this from silently drifting from a second formula. The
-        // parsed size can exceed the pre-parse estimate the caller reserved
-        // against (a `BTreeMap`'s nodes are not in the serialized bytes),
-        // so the candidate's own promise grows here if it must.
-        let folded = PayloadIndex::from_disk(disk);
-        let mut credit = candidate_credit;
-        if credit
-            .resize(Self::chunked_memory(folded.payload_heap_bytes()))
-            .is_err()
-        {
-            return false;
+        // Measured through the SAME `payload_heap_bytes` every other
+        // admission site uses - wrapping `disk` costs nothing, so measuring
+        // the real value costs nothing either, and it is what keeps this
+        // from silently drifting from a second formula. The parsed size can
+        // exceed the pre-parse estimate the caller reserved against (a
+        // `BTreeMap`'s nodes are not in the serialized bytes), so the
+        // candidate's own promise grows here if it must.
+        let need = Self::chunked_memory(candidate.payload.payload_heap_bytes());
+        if candidate.credit.resize(need).is_err() {
+            return Err(FoldRefusal::CandidateGrowth);
         }
         // One step, so there is no instant where the published payload and
         // the promise covering it disagree: the old payload's memory is
         // freed by the assignment, and the old promise is dropped by the
         // one that replaces it.
-        self.payload = folded;
+        let FoldCandidate { payload, credit } = candidate;
+        self.payload = payload;
         self.payload_memory = Some(credit);
-        true
+        Ok(())
     }
 
     /// False when this copy cannot take a write safely: registered before
@@ -4009,10 +4019,76 @@ fn vindex_entry(vindexes: &RwLock<VindexSet>, scoped: &str) -> Option<VectorEntr
 /// it, and the epoch recorded here is what that retry is held to.
 #[derive(Clone, Copy)]
 struct PayloadMemo {
-    stamp: (u64, u64),
+    /// The stamp of the file written, `None` while none is: a fold refused
+    /// before its first write is remembered for its streak alone.
+    stamp: Option<(u64, u64)>,
+    /// The incarnation all of this is about: another one starts afresh.
     generation: u128,
     epoch: u64,
     adopted: bool,
+    /// Consecutive passes that refused this incarnation's fold.
+    refusals: u32,
+    /// Why the last of them refused it.
+    last_refusal: Option<FoldRefusal>,
+}
+
+/// Why an owed payload fold did not happen on a pass. Three are governor
+/// credit (not disk space), one a race, one a file that does not read back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FoldRefusal {
+    /// No credit for writing the file.
+    WriteRoom,
+    /// No credit for the candidate, admitted on its estimate.
+    CandidateCredit,
+    /// No credit for the parsed candidate's growth past its estimate.
+    CandidateGrowth,
+    /// The index moved since the file was written.
+    Stale,
+    /// The written file has no readable header or does not open.
+    Unreadable,
+}
+
+impl FoldRefusal {
+    fn counter(self) -> skeg_telemetry::Counter {
+        use skeg_telemetry::Counter;
+        match self {
+            Self::WriteRoom => Counter::PayloadFoldRefusedWriteRoom,
+            Self::CandidateCredit => Counter::PayloadFoldRefusedCandidateCredit,
+            Self::CandidateGrowth => Counter::PayloadFoldRefusedCandidateGrowth,
+            Self::Stale => Counter::PayloadFoldRefusedStale,
+            Self::Unreadable => Counter::PayloadFoldRefusedUnreadable,
+        }
+    }
+}
+
+/// Consecutive refusals of one incarnation's fold after which it says so,
+/// once. It is still tried every pass.
+const FOLD_REFUSALS_BEFORE_WARN: u32 = 8;
+
+/// Count a pass that refused `scoped`'s fold for `why`: its reason's counter,
+/// and the streak of the incarnation `generation`, said once at the limit.
+fn refuse_fold(written: &mut HashMap<String, PayloadMemo>, shard_id: usize, scoped: &str, generation: u128, why: FoldRefusal) {
+    skeg_telemetry::tick_counter(why.counter());
+    let fresh = PayloadMemo {
+        stamp: None,
+        generation,
+        epoch: 0,
+        adopted: false,
+        refusals: 0,
+        last_refusal: None,
+    };
+    let memo = written.entry(scoped.to_owned()).or_insert(fresh);
+    if memo.generation != generation {
+        *memo = fresh;
+    }
+    memo.refusals = memo.refusals.saturating_add(1);
+    memo.last_refusal = Some(why);
+    if memo.refusals == FOLD_REFUSALS_BEFORE_WARN {
+        tracing::warn!(
+            "shard {shard_id}: payload fold for '{scoped}' refused {} passes in a row, last: {why:?}; still tried every pass",
+            memo.refusals
+        );
+    }
 }
 
 async fn snapshot_and_payload_indexes(
@@ -4082,10 +4158,7 @@ async fn snapshot_and_payload_indexes(
         // stamp alone, a refusal stayed refused until something moved the
         // log - which on a store under memory pressure is exactly when the
         // release the fold exists for matters most.
-        let memo = written.get(&scoped).copied().filter(|m| m.stamp == stamp);
-        if memo.is_some_and(|m| m.adopted) {
-            continue;
-        }
+        let memo = written.get(&scoped).copied().filter(|m| m.stamp == Some(stamp));
         let (vdir, persisted, generation, epoch_before) = {
             let g = arc.read_async().await;
             if !g.payload_loaded {
@@ -4102,6 +4175,13 @@ async fn snapshot_and_payload_indexes(
                 );
                 continue;
             };
+            // Done only for the file of THIS incarnation at THIS epoch: an
+            // index created again, or written to, under a stamp the log has
+            // not moved past still owes its fold.
+            let current = |m: &PayloadMemo| m.generation == generation && m.epoch == epoch_before;
+            if memo.is_some_and(|m| m.adopted && current(&m)) {
+                continue;
+            }
             // A retry adopts the file already written, so it must be held to
             // the incarnation and epoch that file DESCRIBES - the ones
             // recorded when it was written, never today's, which would make
@@ -4111,19 +4191,20 @@ async fn snapshot_and_payload_indexes(
             // candidate, which is one write on a real change, not a rewrite
             // of identical bytes every tick.
             match memo {
-                Some(m) if m.generation == generation && m.epoch == epoch_before => {
+                Some(m) if current(&m) => {
                     (vdir, None, generation, epoch_before)
                 }
                 _ => {
                     // What the write allocates, promised before any of it
                     // exists and held until it returns. Refused, the write
-                    // waits for a later tick: no file, no memo, the live
-                    // promise untouched.
+                    // waits for a later tick: no file, the live promise
+                    // untouched, the refusal counted.
                     let bound = g.payload.persist_bytes_bound();
                     let Ok(writing) = g.governor.try_reserve(bound) else {
                         tracing::debug!(
                             "shard {shard_id}: payload fold for '{scoped}' deferred: its write needs {bound} bytes"
                         );
+                        refuse_fold(written, shard_id, &scoped, generation, FoldRefusal::WriteRoom);
                         continue;
                     };
                     let persisted = g.payload.persist(&vdir, stamp, generation);
@@ -4134,13 +4215,20 @@ async fn snapshot_and_payload_indexes(
         };
         match persisted.unwrap_or(Ok(())) {
             Ok(()) => {
+                // A new file does not end the streak: only an adoption does.
+                let (refusals, last_refusal) = written
+                    .get(&scoped)
+                    .filter(|m| m.generation == generation)
+                    .map_or((0, None), |m| (m.refusals, m.last_refusal));
                 written.insert(
                     scoped.clone(),
                     PayloadMemo {
-                        stamp,
+                        stamp: Some(stamp),
                         generation,
                         epoch: epoch_before,
                         adopted: false,
+                        refusals,
+                        last_refusal,
                     },
                 );
                 // Fold: free the mutable heap the delta was holding by
@@ -4161,9 +4249,13 @@ async fn snapshot_and_payload_indexes(
                 // budget from ever being built in the first place, the
                 // same fix `ensure_payload_loaded`'s fast path needed for
                 // the same reason.
-                if let Some(estimate) = crate::payload_disk::DiskPostings::peek_directory_heap_bytes(
-                    &vdir, stamp, generation,
-                ) {
+                let Some(estimate) =
+                    crate::payload_disk::DiskPostings::peek_directory_heap_bytes(&vdir, stamp, generation)
+                else {
+                    refuse_fold(written, shard_id, &scoped, generation, FoldRefusal::Unreadable);
+                    continue;
+                };
+                {
                     crate::search_gate_at!(
                         crate::failpoint::SearchFailpoint::PayloadFoldBeforeSwap,
                         &scoped
@@ -4188,20 +4280,31 @@ async fn snapshot_and_payload_indexes(
                     let Ok(candidate_credit) =
                         governor.try_reserve(Vindex::chunked_memory(estimate))
                     else {
+                        refuse_fold(written, shard_id, &scoped, generation, FoldRefusal::CandidateCredit);
                         continue;
                     };
-                    if let Some(disk) =
-                        crate::payload_disk::DiskPostings::open(&vdir, stamp, generation)
-                    {
-                        let adopted = arc.write_async().await.try_fold_payload(
-                            generation,
-                            epoch_before,
-                            disk,
-                            candidate_credit,
-                        );
-                        if adopted && let Some(memo) = written.get_mut(&scoped) {
-                            memo.adopted = true;
+                    let Some(disk) = crate::payload_disk::DiskPostings::open(&vdir, stamp, generation) else {
+                        refuse_fold(written, shard_id, &scoped, generation, FoldRefusal::Unreadable);
+                        continue;
+                    };
+                    // The adopted index's epoch, read under the swap's own
+                    // lock: the swapped-in payload counts its epoch afresh,
+                    // so the memo's pre-fold epoch would match a later write.
+                    let (folded, adopted_epoch) = {
+                        let mut g = arc.write_async().await;
+                        let folded = g.try_fold_payload(generation, epoch_before, disk, candidate_credit);
+                        (folded, g.payload.epoch())
+                    };
+                    match folded {
+                        Ok(()) => {
+                            if let Some(memo) = written.get_mut(&scoped) {
+                                memo.adopted = true;
+                                memo.epoch = adopted_epoch.unwrap_or(u64::MAX);
+                                memo.refusals = 0;
+                                memo.last_refusal = None;
+                            }
                         }
+                        Err(why) => refuse_fold(written, shard_id, &scoped, generation, why),
                     }
                 }
             }
@@ -7421,6 +7524,15 @@ mod snapshot_tick_audit;
 mod payload_memory_tests;
 
 #[cfg(test)]
+mod fold_refusal_tests;
+
+#[cfg(test)]
+mod rebuild_cost_tests;
+
+#[cfg(test)]
+mod vmset_cancel_tests;
+
+#[cfg(test)]
 mod payload_barrier_tests;
 
 #[cfg(test)]
@@ -8627,7 +8739,7 @@ mod tests {
         let credit = governor
             .try_reserve(Vindex::chunked_memory(expected_directory))
             .expect("the candidate's own credit");
-        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit));
+        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit).is_ok());
         let (_, mapped, delta) = idx.payload.memory_bytes();
         assert_eq!(delta, 0, "the delta did not clear after a clean fold");
         assert!(mapped > 0, "the fold did not adopt the mapped file");
@@ -8686,7 +8798,7 @@ mod tests {
         let credit = governor
             .try_reserve(Vindex::chunked_memory(expected_directory))
             .expect("the candidate's own credit");
-        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit));
+        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit).is_ok());
         assert_eq!(
             governor.reserved_bytes(),
             Vindex::chunked_memory(expected_directory),
@@ -8723,7 +8835,7 @@ mod tests {
         let credit = governor
             .try_reserve(Vindex::chunked_memory(disk.directory_heap_bytes()))
             .expect("the candidate's own credit");
-        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit));
+        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit).is_ok());
         assert!(
             governor.reserved_bytes() > 0,
             "the fold must have admitted the directory"
@@ -8770,7 +8882,7 @@ mod tests {
         let credit = governor
             .try_reserve(Vindex::chunked_memory(disk.directory_heap_bytes()))
             .expect("the candidate's own credit");
-        assert!(!idx.try_fold_payload(generation, epoch_before, disk, credit));
+        assert_eq!(idx.try_fold_payload(generation, epoch_before, disk, credit), Err(FoldRefusal::Stale));
         assert_eq!(
             crate::payload::Filter::Eq("tag".into(), Value::Keyword("new".into()))
                 .evaluate(&idx.payload),
@@ -8814,7 +8926,7 @@ mod tests {
         let credit = governor
             .try_reserve(Vindex::chunked_memory(disk.directory_heap_bytes()))
             .expect("the candidate's own credit");
-        assert!(!idx.try_fold_payload(generation, epoch_before, disk, credit));
+        assert_eq!(idx.try_fold_payload(generation, epoch_before, disk, credit), Err(FoldRefusal::Stale));
         assert_eq!(
             crate::payload::Filter::Eq("tag".into(), Value::Keyword("old".into()))
                 .evaluate(&idx.payload),

@@ -202,7 +202,7 @@ fn skipped_fold_can_restore_credit_when_another_shard_takes_released_room() {
     // live payload.
     let other = memory.try_reserve(MEMORY_CHUNK).unwrap();
     let disk = DiskPostings::open(dir.path(), (1, 0), generation).unwrap();
-    assert!(!index.try_fold_payload(generation, epoch, disk, candidate));
+    assert_eq!(index.try_fold_payload(generation, epoch, disk, candidate), Err(FoldRefusal::Stale));
     // Nothing to buy back: the refusal released only the candidate's own
     // credit, so this is a no-op resize to the size already held.
     let settled = index.reserve_payload_memory(&memory, live);
@@ -268,7 +268,7 @@ fn skipped_fold_preserves_the_live_payload_reservation() {
         .expect("the candidate's own credit");
     let disk = DiskPostings::open(dir.path(), (1, 0), generation).unwrap();
     let folded = index.try_fold_payload(generation, epoch, disk, candidate);
-    assert!(!folded);
+    assert_eq!(folded, Err(FoldRefusal::Stale));
     assert_eq!(index.payload.payload_heap_bytes(), live);
     assert!(
         memory.reserved_bytes() >= live,
@@ -633,4 +633,76 @@ async fn admission_does_not_care_whether_the_index_survives_a_restart() {
         (0, 0),
         "a refused admission left a reservation behind: {refusals:?}"
     );
+}
+
+/// What `memory` held at each `DiskPostings` freed while `f` ran.
+fn freed_postings_during<T>(memory: &Arc<crate::memory::MemoryGovernor>, f: impl FnOnce() -> T) -> (T, Vec<u64>) {
+    crate::payload_disk::FREED_POSTINGS.with(|w| *w.borrow_mut() = Some((memory.clone(), Vec::new())));
+    let out = f();
+    let held = crate::payload_disk::FREED_POSTINGS.with(|w| w.borrow_mut().take()).map(|(_, held)| held).unwrap_or_default();
+    (out, held)
+}
+
+/// A refused candidate is freed while its credit is still held, the live
+/// index's credit is left as it was, and nothing stays reserved once the
+/// index is gone.
+fn refused_candidate_is_freed_on_its_credit(
+    memory: &Arc<crate::memory::MemoryGovernor>,
+    mut index: Vindex,
+    why: FoldRefusal,
+    fold: impl FnOnce(&mut Vindex) -> Result<(), FoldRefusal>,
+) {
+    let live = Vindex::reservation_bytes(&index.payload_memory);
+    let before = memory.reserved_bytes();
+    let (folded, held) = freed_postings_during(memory, || fold(&mut index));
+    assert_eq!(folded, Err(why), "the refusal named another reason");
+    assert_eq!(held.len(), 1, "fixture: the candidate was freed once in the fold");
+    assert_eq!(held[0], before, "a refused candidate was freed off its credit: {} held, {before} before the fold", held[0]);
+    assert_eq!(Vindex::reservation_bytes(&index.payload_memory), live, "a refused fold moved the live credit");
+    drop(index);
+}
+
+/// Generation/epoch refusal: a write moved the epoch after the snapshot.
+#[test]
+fn a_candidate_refused_for_its_epoch_is_freed_on_its_credit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let memory = governor(16 * MEMORY_CHUNK);
+    let mut index = flat(&memory);
+    let generation = index.generation.get();
+    index.payload.upsert(1, vec![("f".into(), Value::Int(1))]);
+    let epoch = index.payload.epoch().unwrap();
+    index.payload.persist(dir.path(), (1, 0), generation).unwrap();
+    index.payload.upsert(2, vec![("g".into(), Value::Int(2))]);
+    let live = index.payload.payload_heap_bytes();
+    index.reserve_payload_memory(&memory, live).unwrap();
+    let estimate = DiskPostings::peek_directory_heap_bytes(dir.path(), (1, 0), generation).unwrap();
+    let candidate = memory.try_reserve(Vindex::chunked_memory(estimate)).unwrap();
+    let disk = DiskPostings::open(dir.path(), (1, 0), generation).unwrap();
+    refused_candidate_is_freed_on_its_credit(&memory, index, FoldRefusal::Stale, |index| index.try_fold_payload(generation, epoch, disk, candidate));
+    assert_eq!(memory.reserved_bytes(), 0, "a reservation outlived the fold and its index");
+}
+
+/// Resize refusal: the parsed candidate needs more than its credit and the
+/// governor has no room left to grow it.
+#[test]
+fn a_candidate_refused_its_growth_is_freed_on_its_credit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let memory = governor(64 * MEMORY_CHUNK);
+    let mut index = flat(&memory);
+    let generation = index.generation.get();
+    for id in 0..512_u64 {
+        index.payload.upsert(id, vec![("tag".into(), Value::Keyword(format!("{id:04x}-{}", "x".repeat(4096))))]);
+    }
+    let epoch = index.payload.epoch().unwrap();
+    index.payload.persist(dir.path(), (1, 0), generation).unwrap();
+    let live = index.payload.payload_heap_bytes();
+    index.reserve_payload_memory(&memory, live).unwrap();
+    let directory = DiskPostings::open(dir.path(), (1, 0), generation).unwrap().directory_heap_bytes();
+    assert!(directory > MEMORY_CHUNK, "fixture: the directory must outgrow one chunk: {directory}");
+    let candidate = memory.try_reserve(MEMORY_CHUNK).unwrap();
+    let other = memory.try_reserve(64 * MEMORY_CHUNK - memory.reserved_bytes()).unwrap();
+    let disk = DiskPostings::open(dir.path(), (1, 0), generation).unwrap();
+    refused_candidate_is_freed_on_its_credit(&memory, index, FoldRefusal::CandidateGrowth, |index| index.try_fold_payload(generation, epoch, disk, candidate));
+    drop(other);
+    assert_eq!(memory.reserved_bytes(), 0, "a reservation outlived the fold and its index");
 }

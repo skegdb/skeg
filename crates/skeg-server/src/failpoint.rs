@@ -674,6 +674,10 @@ pub enum PlacementFailpoint {
     PlacementBeforeArbitration,
     /// A placement job that won publication, before its commit.
     PlacementPublishWon,
+    /// A routed `VSET`, its new copy written by the new owner and not yet
+    /// published in the owner map: the caller free to give up meanwhile.
+    /// Keyed `<index>#<id>`.
+    RoutedVsetBeforePublish,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -798,6 +802,7 @@ impl PlacementFailpoint {
             PlacementFailpoint::ReshardMovesPending => 1 << 15,
             PlacementFailpoint::ConnectionStarting => 1 << 16,
             PlacementFailpoint::AfterPayloadBarrier => 1 << 17,
+            PlacementFailpoint::RoutedVsetBeforePublish => 1 << 18,
         }
     }
 }
@@ -825,6 +830,7 @@ const _: () = {
         ReshardMovesPending,
         ConnectionStarting,
         AfterPayloadBarrier,
+        RoutedVsetBeforePublish,
     ];
     let mut seen = 0u64;
     let mut i = 0;

@@ -354,6 +354,25 @@ fn put_varint_into(mut v: u64, buf: &mut [u8; 10]) -> usize {
     n + 1
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test probe: while a governor is watched on this thread, what it held
+    /// at each `DiskPostings` freed here.
+    pub(crate) static FREED_POSTINGS: std::cell::RefCell<Option<(std::sync::Arc<crate::memory::MemoryGovernor>, Vec<u64>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl Drop for DiskPostings {
+    fn drop(&mut self) {
+        FREED_POSTINGS.with(|w| {
+            if let Some((governor, held)) = w.borrow_mut().as_mut() {
+                held.push(governor.reserved_bytes());
+            }
+        });
+    }
+}
+
 /// The id lists of one vindex, read back.
 ///
 /// `all_ids` and the postings come from a read-only mapping of the file, not
@@ -371,6 +390,9 @@ pub struct DiskPostings {
     ids_at: usize,
     n_ids: usize,
     postings_at: usize,
+    /// [`Self::directory_heap_bytes`], walked once at open: the directory
+    /// never changes after it.
+    directory_heap: u64,
 }
 
 /// The three header fields `open` needs before it looks at the body, and
@@ -485,8 +507,16 @@ impl DiskPostings {
         if !spans_fit(&directory, body.len() - postings_at) {
             return None;
         }
+        #[cfg(test)]
+        crate::payload::ACCOUNTING_WORK.with(|w| {
+            let walked = directory.len() + directory.values().map(|vs| vs.len()).sum::<usize>();
+            let (calls, units) = w.get();
+            w.set((calls, units + walked as u64));
+        });
+        let directory_heap = directory_heap_bound(directory.iter().map(|(f, vs)| (f.len(), vs.keys())));
         Some(Self {
             directory,
+            directory_heap,
             ids_at: dir_len,
             n_ids,
             postings_at,
@@ -526,6 +556,12 @@ impl DiskPostings {
     /// no longer wrong in the direction that matters.
     #[must_use]
     pub fn directory_heap_bytes(&self) -> u64 {
+        self.directory_heap
+    }
+
+    /// The directory's cost walked again, for the tests checking the kept one.
+    #[cfg(test)]
+    pub(crate) fn directory_heap_walked(&self) -> u64 {
         directory_heap_bound(self.directory.iter().map(|(f, vs)| (f.len(), vs.keys())))
     }
 

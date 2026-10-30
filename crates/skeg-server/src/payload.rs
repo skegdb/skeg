@@ -58,6 +58,15 @@ pub fn parse_fields(blob: &[u8]) -> Vec<(String, Value)> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test probe: calls of [`PayloadIndex::memory_bytes`] on this thread,
+    /// and the units of accounting work done here: one per map entry a
+    /// getter walks (the directory's included), one per term an update
+    /// adjusts.
+    pub(crate) static ACCOUNTING_WORK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Per-vindex payload index. For each field, `value -> set of vector ids`; plus
 /// `by_id` so an overwrite or delete drops an id's previous values without a
 /// scan. Postings are `BTreeSet<u64>` (stdlib); roaring bitmaps are the upgrade
@@ -101,6 +110,104 @@ pub struct PayloadIndex {
     /// Saturation therefore disables folding until a reopen rebuilds a fresh
     /// index, which is conservative but never publishes stale postings.
     epoch: u64,
+    /// What [`Self::memory_bytes`] sums over `by_field` and `by_id`, kept by
+    /// every insert and removal so reading it walks nothing.
+    totals: Totals,
+}
+
+/// Running sums of the terms [`PayloadIndex::memory_bytes`] adds up over
+/// `by_field` and `by_id`. Each is exactly what a walk of the maps sums;
+/// the tests hold them to that walk after every step.
+#[derive(Default, Clone, Copy)]
+struct Totals {
+    /// The fields' names.
+    field_text: u64,
+    /// Per field, its inner map's `node_floored` over its values.
+    inner: u64,
+    /// Per value, its text and its id set's `node_floored`.
+    values: u64,
+    /// `by_id`'s canonical texts.
+    by_id_text: u64,
+}
+
+/// What a value's text costs: its bytes, or 8 for an `Int`, stored as the
+/// variant and never as decimal text.
+fn value_text(v: &Value) -> u64 {
+    match v {
+        Value::Int(_) => 8,
+        Value::Keyword(s) => s.len() as u64,
+    }
+}
+
+/// Take back from `total` a term an earlier update added. Below zero is
+/// drift in this accounting: a test build stops on it, a release build
+/// saturates rather than wrap.
+fn untake(total: &mut u64, part: u64) {
+    debug_assert!(*total >= part, "payload accounting drifted: {part} taken from {total}");
+    *total = total.saturating_sub(part);
+}
+
+/// One unit of accounting work for the test probe.
+#[cfg(test)]
+fn worked() {
+    ACCOUNTING_WORK.with(|w| {
+        let (calls, units) = w.get();
+        w.set((calls, units + 1));
+    });
+}
+
+#[cfg(not(test))]
+fn worked() {}
+
+/// `id` into `f = v`'s postings, the totals moved by what that changes: a
+/// new field's name, a new value's text, the floors of the two maps it
+/// grows. A pair already there changes nothing.
+fn insert_posting(by_field: &mut BTreeMap<String, BTreeMap<Value, BTreeSet<u64>>>, totals: &mut Totals, f: &str, v: &Value, id: u64) {
+    worked();
+    if !by_field.contains_key(f) {
+        totals.field_text = totals.field_text.saturating_add(f.len() as u64);
+    }
+    let values = by_field.entry(f.to_owned()).or_default();
+    let n_values = values.len() as u64;
+    let ids = values.entry(v.clone()).or_default();
+    let n_ids = ids.len() as u64;
+    if !ids.insert(id) {
+        return;
+    }
+    if n_ids == 0 {
+        totals.values = totals.values.saturating_add(value_text(v));
+    }
+    let set_grew = node_floored(n_ids + 1, SET_ENTRY, SET_NODE_FLOOR) - node_floored(n_ids, SET_ENTRY, SET_NODE_FLOOR);
+    totals.values = totals.values.saturating_add(set_grew);
+    let now_values = values.len() as u64;
+    let map_grew = node_floored(now_values, VALUE_ENTRY, BTREE_NODE_FLOOR) - node_floored(n_values, VALUE_ENTRY, BTREE_NODE_FLOOR);
+    totals.inner = totals.inner.saturating_add(map_grew);
+}
+
+/// `id` out of `f = v`'s postings, the totals taken back by exactly what
+/// [`insert_posting`] added for what this empties. A pair already gone
+/// changes nothing.
+fn remove_posting(by_field: &mut BTreeMap<String, BTreeMap<Value, BTreeSet<u64>>>, totals: &mut Totals, f: &str, v: &Value, id: u64) {
+    worked();
+    let Some(values) = by_field.get_mut(f) else {
+        return;
+    };
+    let n_values = values.len() as u64;
+    if let Some(ids) = values.get_mut(v) {
+        let n_ids = ids.len() as u64;
+        if ids.remove(&id) {
+            untake(&mut totals.values, node_floored(n_ids, SET_ENTRY, SET_NODE_FLOOR) - node_floored(n_ids - 1, SET_ENTRY, SET_NODE_FLOOR));
+            if ids.is_empty() {
+                values.remove(v);
+                untake(&mut totals.values, value_text(v));
+                untake(&mut totals.inner, node_floored(n_values, VALUE_ENTRY, BTREE_NODE_FLOOR) - node_floored(n_values - 1, VALUE_ENTRY, BTREE_NODE_FLOOR));
+            }
+        }
+    }
+    if values.is_empty() {
+        by_field.remove(f);
+        untake(&mut totals.field_text, f.len() as u64);
+    }
 }
 
 /// Fixed per-entry overheads the allocator does not expose, shared by
@@ -192,6 +299,48 @@ impl PayloadIndex {
             .disk
             .as_ref()
             .map_or((0, 0), |d| (d.directory_heap_bytes(), d.mapped_len()));
+
+        let shadowed = (self.shadowed.len() as u64).saturating_mul(HASH_ENTRY + 8);
+        // The outer map's own node cost, amortized across however many
+        // distinct fields exist - not per field, so a schema with a normal
+        // handful of field names pays this once, floored, rather than once
+        // per field. The rest is the running totals: see `Totals`.
+        let outer_structural =
+            node_floored(self.by_field.len() as u64, FIELD_ENTRY, BTREE_NODE_FLOOR);
+        let t = self.totals;
+        let by_field = outer_structural
+            .saturating_add(t.field_text)
+            .saturating_add(t.inner)
+            .saturating_add(t.values);
+        let by_id_structural = node_floored(self.by_id.len() as u64, BY_ID_ENTRY, BY_ID_NODE_FLOOR);
+        let by_id = by_id_structural.saturating_add(t.by_id_text);
+        #[cfg(test)]
+        ACCOUNTING_WORK.with(|w| {
+            let (calls, units) = w.get();
+            w.set((calls + 1, units));
+        });
+
+        (
+            directory_heap,
+            postings_mapped,
+            shadowed.saturating_add(by_field).saturating_add(by_id),
+        )
+    }
+
+    /// The walk the accounting is checked against: every map entry read
+    /// again, the totals never.
+    #[cfg(test)]
+    fn memory_bytes_walked(
+        &self,
+    ) -> (
+        u64, /* directory_heap */
+        u64, /* postings_mapped */
+        u64, /* delta_heap */
+    ) {
+        let (directory_heap, postings_mapped) = self
+            .disk
+            .as_ref()
+            .map_or((0, 0), |d| (d.directory_heap_walked(), d.mapped_len()));
 
         let shadowed = (self.shadowed.len() as u64).saturating_mul(HASH_ENTRY + 8);
         // The outer map's own node cost, amortized across however many
@@ -337,12 +486,7 @@ impl PayloadIndex {
         }
         let mut canonical = String::new();
         for (f, v) in &fields {
-            self.by_field
-                .entry(f.clone())
-                .or_default()
-                .entry(v.clone())
-                .or_default()
-                .insert(id);
+            insert_posting(&mut self.by_field, &mut self.totals, f, v, id);
             if !canonical.is_empty() {
                 canonical.push(' ');
             }
@@ -356,8 +500,11 @@ impl PayloadIndex {
                 }
             }
         }
-        self.by_id
-            .insert(id, canonical.into_bytes().into_boxed_slice());
+        worked();
+        self.totals.by_id_text = self.totals.by_id_text.saturating_add(canonical.len() as u64);
+        if let Some(old) = self.by_id.insert(id, canonical.into_bytes().into_boxed_slice()) {
+            untake(&mut self.totals.by_id_text, old.len() as u64);
+        }
     }
 
     /// The mutation epoch: see the field doc on [`Self::epoch`]'s backing
@@ -410,21 +557,13 @@ impl PayloadIndex {
         let Some(blob) = self.by_id.remove(&id) else {
             return;
         };
+        worked();
+        untake(&mut self.totals.by_id_text, blob.len() as u64);
         // Re-parsed rather than stored parsed: see the note on `by_id`. The
         // text is canonical, produced by `upsert` from the same pairs, so this
         // yields exactly the fields that were indexed.
         for (f, v) in parse_fields(&blob) {
-            if let Some(values) = self.by_field.get_mut(&f) {
-                if let Some(ids) = values.get_mut(&v) {
-                    ids.remove(&id);
-                    if ids.is_empty() {
-                        values.remove(&v);
-                    }
-                }
-                if values.is_empty() {
-                    self.by_field.remove(&f);
-                }
-            }
+            remove_posting(&mut self.by_field, &mut self.totals, &f, &v, id);
         }
     }
 
@@ -1341,3 +1480,7 @@ mod blob_roundtrip_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "payload_totals_tests.rs"]
+mod totals_tests;

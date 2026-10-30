@@ -619,10 +619,23 @@ pub enum Counter {
     PasswordWaitRefusedSource = 84,
     /// Logins refused at once with both slots taken and no wait allowed.
     PasswordWaitRefusedNoWait = 85,
+    /// Payload folds refused a pass: no credit for writing the file.
+    PayloadFoldRefusedWriteRoom = 86,
+    /// Payload folds refused a pass: no credit for the candidate.
+    PayloadFoldRefusedCandidateCredit = 87,
+    /// Payload folds refused a pass: no credit for the parsed candidate's
+    /// growth past its estimate.
+    PayloadFoldRefusedCandidateGrowth = 88,
+    /// Payload folds refused a pass: the index moved since its file was
+    /// written.
+    PayloadFoldRefusedStale = 89,
+    /// Payload folds refused a pass: the written file could not be read
+    /// back.
+    PayloadFoldRefusedUnreadable = 90,
 }
 
 impl Counter {
-    pub const COUNT: usize = 86;
+    pub const COUNT: usize = 91;
     pub const ALL: [Counter; Self::COUNT] = [
         Counter::CacheHits,
         Counter::CacheMisses,
@@ -710,6 +723,11 @@ impl Counter {
         Counter::PasswordWaitRefusedGlobal,
         Counter::PasswordWaitRefusedSource,
         Counter::PasswordWaitRefusedNoWait,
+        Counter::PayloadFoldRefusedWriteRoom,
+        Counter::PayloadFoldRefusedCandidateCredit,
+        Counter::PayloadFoldRefusedCandidateGrowth,
+        Counter::PayloadFoldRefusedStale,
+        Counter::PayloadFoldRefusedUnreadable,
     ];
 
     #[inline]
@@ -801,6 +819,11 @@ impl Counter {
             Counter::PasswordWaitRefusedGlobal => "skeg_password_wait_refused_global_total",
             Counter::PasswordWaitRefusedSource => "skeg_password_wait_refused_source_total",
             Counter::PasswordWaitRefusedNoWait => "skeg_password_wait_refused_no_wait_total",
+            Counter::PayloadFoldRefusedWriteRoom => "skeg_payload_fold_refused_write_room_total",
+            Counter::PayloadFoldRefusedCandidateCredit => "skeg_payload_fold_refused_candidate_credit_total",
+            Counter::PayloadFoldRefusedCandidateGrowth => "skeg_payload_fold_refused_candidate_growth_total",
+            Counter::PayloadFoldRefusedStale => "skeg_payload_fold_refused_stale_total",
+            Counter::PayloadFoldRefusedUnreadable => "skeg_payload_fold_refused_unreadable_total",
         }
     }
 }

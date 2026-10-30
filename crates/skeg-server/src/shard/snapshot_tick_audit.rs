@@ -95,7 +95,7 @@ impl Fixture {
     /// these tests are about which stamp was persisted, which the memo still
     /// answers exactly as it did when it WAS a stamp.
     fn memo_stamp(&self, name: &str) -> Option<(u64, u64)> {
-        self.written.get(name).map(|m| m.stamp)
+        self.written.get(name).and_then(|m| m.stamp)
     }
     fn assert_payload(&self, name: &str, value: &str) {
         let stamp = self.stamp();
