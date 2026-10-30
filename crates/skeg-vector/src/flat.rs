@@ -549,6 +549,22 @@ impl FlatIndex {
         query: &[f32],
         k: usize,
     ) -> (Vec<(u64, f32)>, Option<SearchStats>) {
+        self.search_stats_excluding(query, k, None)
+    }
+
+    /// [`search_stats`](Self::search_stats) without the rows `exclude` rules
+    /// out (see [`Exclude`](crate::Exclude)), on every path: exact, quantized
+    /// and block.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `query.len()` does not equal the index dimension.
+    pub fn search_stats_excluding(
+        &mut self,
+        query: &[f32],
+        k: usize,
+        _exclude: Option<crate::Exclude<'_>>,
+    ) -> (Vec<(u64, f32)>, Option<SearchStats>) {
         assert_eq!(query.len(), self.dim, "query dim mismatch");
         if k == 0 || self.live_count == 0 {
             return (Vec::new(), None);

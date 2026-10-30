@@ -806,6 +806,9 @@ async fn vsearch_on_shard(
             .await
         }
     };
+    // A test parks the search here, the walk's guard released, to land a
+    // write on a row the walk scored.
+    crate::search_gate_at!(crate::failpoint::SearchFailpoint::WalkReleasedTheIndex, &name);
     match hits {
         Err(e) => ShardResp::Err(e),
         // Fetch a payload per local hit; some get trimmed by the global

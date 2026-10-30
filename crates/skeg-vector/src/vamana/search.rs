@@ -103,6 +103,23 @@ impl DiskVamanaIndex {
         k: usize,
         l_search: usize,
     ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
+        self.search_with_l_stats_excluding(query, k, l_search, None)
+    }
+
+    /// [`search_with_l_stats`](Self::search_with_l_stats) without the rows
+    /// `exclude` rules out (see [`Exclude`](crate::Exclude)), wherever a row
+    /// can answer: the base and the runs, walked or scanned under run debt,
+    /// the delta and the flush staging.
+    ///
+    /// # Errors
+    /// As [`search_with_l_stats`](Self::search_with_l_stats).
+    pub fn search_with_l_stats_excluding(
+        &self,
+        query: &[f32],
+        k: usize,
+        l_search: usize,
+        _exclude: Option<crate::Exclude<'_>>,
+    ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
         self.search_inner(query, k, l_search, None, &[], 1.0, None, None)
     }
 

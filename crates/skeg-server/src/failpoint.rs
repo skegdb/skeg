@@ -751,6 +751,10 @@ pub enum SearchFailpoint {
     /// The shard worker, its reply built and not yet sent: the reply exists
     /// and only the worker has it. Keyed as [`SearchFailpoint::ShardHoldsTheRead`].
     ShardAnswered,
+    /// The search worker, after the walk has released the index's lock and
+    /// before its hits' payloads are attached: a write to a scored row can
+    /// land here. Keyed by the index's name.
+    WalkReleasedTheIndex,
 }
 
 impl SearchFailpoint {
@@ -774,6 +778,7 @@ impl SearchFailpoint {
             SearchFailpoint::ShardHoldsTheRead => 1 << 13,
             SearchFailpoint::ShardHoldsTheSizes => 1 << 14,
             SearchFailpoint::ShardAnswered => 1 << 15,
+            SearchFailpoint::WalkReleasedTheIndex => 1 << 16,
         }
     }
 }

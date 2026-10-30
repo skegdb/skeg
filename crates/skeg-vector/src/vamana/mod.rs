@@ -3160,7 +3160,7 @@ impl DiskVamanaIndex {
     /// L0 (delta) size that triggers a flush into a navigable run. Small, so a
     /// flush is a cheap few-thousand-vector bulk build and the brute-forced
     /// delta search never grows large.
-    const FLUSH: usize = 4096;
+    pub(crate) const FLUSH: usize = 4096;
 
     /// Conservative upper bound for the additional heap used by one
     /// maintenance job of `kind`, including its `begin` snapshot.

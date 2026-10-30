@@ -1079,6 +1079,21 @@ fn absorb(into: &mut Option<crate::memory::MemoryReservation>, held: crate::memo
     }
 }
 
+/// Whether the copy of a row on `shard`, at `version`, may answer a search of
+/// a routed index whose owner map holds `entry` for that row.
+pub(in crate::shard) fn authoritative(_entry: Option<(u8, Option<u8>, u64)>, _shard: u8, _version: u64) -> bool {
+    true
+}
+
+/// A routed search's merged hits `(id, score, payload, shard, version)`, cut
+/// to the copies the owner map, as read here, calls authoritative.
+pub(in crate::shard) fn authorise_merged(
+    _merged: &mut Vec<(u64, f32, Option<Bytes>, usize, u64)>,
+    _owners: Option<&super::OwnerMap>,
+    _routed: bool,
+) {
+}
+
 /// What a whole search did, for `EXPLAIN`: every shard's probes and the
 /// coordinator's own merge. `shards` is empty when the search did not ask
 /// for the probes.

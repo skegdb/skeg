@@ -52,6 +52,9 @@ mod turboquant;
 mod vamana;
 mod visited;
 
+#[cfg(test)]
+mod exclude_tests;
+
 /// Which physical copy of a vector id is the live one.
 ///
 /// A vector id can exist in more than one place at once - two shards during a
@@ -111,6 +114,13 @@ impl std::fmt::Display for VectorVersion {
         write!(f, "v{}", self.0)
     }
 }
+
+/// A row the caller rules out of a search, asked with its id and the version
+/// the index holds for it. An excluded row is treated as a tombstone is: it
+/// never enters the answer and takes no re-rank read or top-k slot. A graph
+/// walk may still pass through it, so excluding rows narrows the answer
+/// without promising the walk finds what lies past them.
+pub type Exclude<'a> = &'a dyn Fn(u64, VectorVersion) -> bool;
 
 pub use balance::{balanced_kmeans, nearest_centroid};
 pub use flat::FlatIndex;

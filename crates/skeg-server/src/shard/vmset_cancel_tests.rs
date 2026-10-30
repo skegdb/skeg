@@ -593,3 +593,106 @@ fn a_newer_rewrite_on_the_left_copys_shard_answers() {
         rewrite_answers(&open(dir.path()), NAME, &back, "reopened").await;
     });
 }
+
+/// The authority rule, entry by entry: a copy answers iff the map names
+/// the row, at the copy's version, on the copy's shard as primary or replica.
+#[test]
+fn the_authority_of_a_copy_is_its_entry_version_and_shard() {
+    let e = Some((1u8, Some(2u8), 5u64));
+    let cases = [
+        ("absent", None, 1, 5, false),
+        ("primary at the version", e, 1, 5, true),
+        ("primary above the version", e, 1, 6, false),
+        ("primary below the version", e, 1, 4, false),
+        ("replica at the version", e, 2, 5, true),
+        ("older replica", e, 2, 4, false),
+        ("same version off the entry", e, 0, 5, false),
+        ("same version, no replica slot", Some((1, None, 5)), 2, 5, false),
+    ];
+    let wrong: Vec<&str> = cases.iter().filter(|c| super::vector::authoritative(c.1, c.2, c.3) != c.4).map(|c| c.0).collect();
+    assert!(wrong.is_empty(), "the authority rule is wrong for: {wrong:?}");
+}
+
+/// The merge keeps the copies the map, as the merge reads it, calls
+/// authoritative - whatever the shards checked before - and a routed index
+/// whose map is gone at the merge answers none.
+#[test]
+fn the_merge_keeps_only_copies_the_map_names_when_it_reads_it() {
+    let map: OwnerMap = [(7, (1, Some(2), 5)), (8, (0, None, 3))].into_iter().collect();
+    let hit = |id: u64, shard: usize, v: u64| (id, 0.5f32, None, shard, v);
+    let all = vec![hit(7, 1, 5), hit(7, 2, 5), hit(7, 0, 5), hit(7, 1, 4), hit(8, 0, 4), hit(9, 0, 1), hit(8, 0, 3)];
+    let mut merged = all.clone();
+    super::vector::authorise_merged(&mut merged, Some(&map), true);
+    let kept: Vec<(u64, usize, u64)> = merged.iter().map(|h| (h.0, h.3, h.4)).collect();
+    assert_eq!(kept, vec![(7, 1, 5), (7, 2, 5), (8, 0, 3)], "the merge kept a copy the map does not name");
+    let mut gone = all;
+    super::vector::authorise_merged(&mut gone, None, true);
+    assert!(gone.is_empty(), "a routed merge with no map kept {} copies", gone.len());
+}
+
+/// A search parked after its walk, an overwrite of the row it scored landing
+/// meanwhile: the hit answers the version it was scored at, or not at all;
+/// never the old score under the new version's payload.
+async fn scored_then_overwritten(workers: usize, name: &'static str, route: &str) {
+    use crate::failpoint::{SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached};
+    struct Parked(&'static str);
+    impl Drop for Parked {
+        fn drop(&mut self) {
+            release_search_gate_at(SearchFailpoint::WalkReleasedTheIndex, self.0);
+        }
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let shards = ShardSet::open_mode_with_workers(dir.path(), 2, false, TIER, workers).unwrap();
+    shards.vindex_create(name, DIM as u32, 4, 1).await.unwrap();
+    for id in 0..N {
+        shards.vset(name, id, vec_for(id), 0, LIMIT, Some(payload(id, "o"))).await.unwrap();
+    }
+    arm_search_gate_at(SearchFailpoint::WalkReleasedTheIndex, name);
+    let gate = Parked(name);
+    let searcher = shards.clone();
+    let searching = tokio::spawn(async move { searcher.vsearch(name, vec_for(VICTIM), 1, 0, 0, true, None).await });
+    tokio::time::timeout(WAIT, wait_search_reached(SearchFailpoint::WalkReleasedTheIndex, name))
+        .await
+        .expect("fixture: the walk did not reach the gate");
+    tokio::time::timeout(WAIT, shards.vset(name, VICTIM, other_cluster(VICTIM), 0, LIMIT, Some(payload(VICTIM, "n"))))
+        .await
+        .unwrap_or_else(|_| panic!("{route}: the overwrite did not complete while the search was parked"))
+        .unwrap();
+    drop(gate);
+    let answer = tokio::time::timeout(WAIT, searching).await.expect("the search").unwrap().unwrap();
+    let hits: Vec<(u64, f32, Option<Bytes>)> = answer.iter().map(|(id, s, p)| (*id, *s, p.clone())).collect();
+    if let Some(h) = hits.iter().find(|h| h.0 == VICTIM) {
+        assert_eq!(h.2, Some(payload(VICTIM, "o")), "a hit was relabelled past its score: {route}, {h:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pooled_search_answers_the_version_it_scored() {
+    scored_then_overwritten(1, "vsp", "pooled").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inline_search_answers_the_version_it_scored() {
+    scored_then_overwritten(0, "vsi", "inline").await;
+}
+
+/// A search on a routed index whose owner map is cold builds it within the
+/// search's own deadline: the rebuild held at its publication, the search
+/// answers the deadline's refusal instead of an answer without the map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_owner_map_is_built_within_the_search_deadline() {
+    const NAME: &str = "vc";
+    let dir = tempfile::TempDir::new().unwrap();
+    let (shards, _) = routed_victim(dir.path(), NAME).await;
+    drop(shards);
+    let shards = open(dir.path());
+    shards.set_vsearch_deadline(std::time::Duration::from_millis(300));
+    let _gate = Gate::arm(PlacementFailpoint::OwnerMapPublish, NAME.to_owned());
+    let out = tokio::time::timeout(WAIT, shards.vsearch(NAME, vec_for(VICTIM), 10, 0, 0, false, None))
+        .await
+        .expect("the search outlived its deadline");
+    match out {
+        Err(e) => assert!(e.to_string().contains("within"), "a cold-map search refused for another reason: {e}"),
+        Ok(a) => panic!("a search answered without the owner map: {:?}", a.iter().map(|h| h.0).collect::<Vec<_>>()),
+    }
+}
