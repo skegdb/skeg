@@ -1,4 +1,5 @@
-//! The file system operations of the base and router publication protocols,
+//! The file system operations of the base and router publication protocols
+//! and of the WAL's replacement,
 //! routed through one place so a test can record exactly what they did.
 //!
 //! In production each function is the `std` call it names, in the same
@@ -26,6 +27,20 @@ pub(super) fn create(path: &Path) -> io::Result<FsFile> {
     let file = File::create(path);
     #[cfg(test)]
     let rec = recorder::on_create(path, existed, &file);
+    Ok(FsFile {
+        file: file?,
+        #[cfg(test)]
+        rec,
+    })
+}
+
+/// `OpenOptions::new().append(true).open`: an existing file, opened for
+/// appends.
+#[allow(dead_code)] // the engine uses it; a crate that includes this module alone does not
+pub(super) fn open_append(path: &Path) -> io::Result<FsFile> {
+    let file = std::fs::OpenOptions::new().append(true).open(path);
+    #[cfg(test)]
+    let rec = recorder::on_open_append(path, &file);
     Ok(FsFile {
         file: file?,
         #[cfg(test)]
@@ -150,6 +165,17 @@ impl FsFile {
         recorder::on_sync_handle(self.rec, &r);
         r
     }
+
+    #[allow(dead_code)] // the engine uses it; a crate that includes this module alone does not
+    pub(super) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+
+    /// The `std` handle, for I/O after this point that is not routed here.
+    #[allow(dead_code)] // the engine uses it; a crate that includes this module alone does not
+    pub(super) fn into_file(self) -> File {
+        self.file
+    }
 }
 
 impl Write for FsFile {
@@ -198,6 +224,9 @@ mod recorder {
         /// The recording the handle was opened in: an inode number means
         /// nothing in another one.
         pub session: u64,
+        /// Opened for appends: each write lands at the file's end at that
+        /// moment, an offset the recording does not hold.
+        pub append: bool,
     }
 
     /// What a protocol did, in order.
@@ -460,7 +489,25 @@ mod recorder {
                     ino
                 }
             };
-            Some(Handle { ino, pos: 0, session: st.session })
+            Some(Handle { ino, pos: 0, session: st.session, append: false })
+        })
+        .flatten()
+    }
+
+    /// An existing file opened for appends: its inode from the recorded
+    /// namespace. A name the recording does not hold refuses the trace, and
+    /// so does any write through the handle (see [`on_write`]).
+    #[allow(dead_code)] // the engine uses it; a crate that includes this module alone does not
+    pub(super) fn on_open_append(path: &Path, r: &io::Result<std::fs::File>) -> Option<Handle> {
+        if fail_or(|| format!("open {}", path.display()), r) {
+            return None;
+        }
+        with(|st| match st.ino_of(path) {
+            Some(ino) if !st.dirs.contains(&ino) => Some(Handle { ino, pos: 0, session: st.session, append: true }),
+            _ => {
+                st.unmodelled(format!("open of a file this recording cannot place: {}", path.display()));
+                None
+            }
         })
         .flatten()
     }
@@ -486,6 +533,10 @@ mod recorder {
         let n = *n;
         let placed = with(|st| {
             let mine = own(st, *h, "write")?;
+            if mine.append {
+                st.unmodelled("write through an append handle: its offset is not recorded".into());
+                return None;
+            }
             st.events.push(Event::Did(Op::Write { ino: mine.ino, off: mine.pos, data: buf[..n].to_vec() }));
             Some(())
         })
@@ -823,5 +874,26 @@ mod tests {
         assert_eq!(std::fs::read(root.join("d/g")).unwrap(), b"x");
         remove_dir_all(&root.join("d")).unwrap();
         assert!(!root.join("d").exists());
+    }
+
+    /// Bytes written through append handles land at the file's end at each
+    /// write, which the recording does not know: a trace with such a write
+    /// is refused, never accepted with bytes other than the disk's.
+    #[test]
+    fn a_write_through_an_append_handle_is_never_accepted_with_other_bytes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(&root.join("f"), b"A").unwrap();
+        let rec = record(root);
+        let mut first = open_append(&root.join("f")).unwrap();
+        let mut second = open_append(&root.join("f")).unwrap();
+        first.write_all(b"B").unwrap();
+        second.write_all(b"C").unwrap();
+        let trace = rec.finish();
+        assert_eq!(std::fs::read(root.join("f")).unwrap(), b"ABC");
+        if let Ok(ops) = trace.ops() {
+            let replayed = live(&trace.initial, &ops);
+            assert_eq!(replayed, tree_on_disk(root), "an accepted trace replays to other bytes than the disk's");
+        }
     }
 }

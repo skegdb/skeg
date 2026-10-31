@@ -947,4 +947,55 @@ mod tests {
         assert_eq!(reopened.delta_len(), 0, "reopen replays an empty WAL");
         assert_eq!(reopened.wal_records(), 0);
     }
+
+    /// A flush's WAL replacement, as recorded on the real path: the
+    /// temporary, known by inode, gets its bytes, is synced exactly once
+    /// after its last write and before the rename that commits it, and the
+    /// directory is synced after that rename. Writing the WAL syncs nothing
+    /// itself. A trace with an operation the recorder cannot place fails.
+    #[test]
+    fn a_flush_syncs_its_new_wal_once_between_its_writes_and_its_rename() {
+        use crate::vamana::crash_model::Op;
+        use crate::vamana::fsx::record;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), 4, 64).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..8u64 {
+            idx.insert(id, &[id as f32 + 1.0; 4]).unwrap();
+        }
+        idx.delete(3).unwrap();
+        let built = idx.flush_begin().unwrap().expect("a delta to flush").build(tmp.path()).unwrap();
+        let rec = record(tmp.path());
+        let done = idx.flush_finish(built);
+        let trace = rec.finish();
+        done.unwrap().expect_clean();
+        let ops = trace.ops().unwrap_or_else(|e| panic!("the replacement is not fully observed: {e}"));
+        let temp = DELTA_LOG_FILE.to_string() + ".compact";
+        let at = |want: &dyn Fn(&Op) -> bool| ops.iter().position(|o| want(o));
+        let created = at(&|o| matches!(o, Op::Create { dir: 0, name, .. } if *name == temp))
+            .unwrap_or_else(|| panic!("the temporary WAL was not created through the recorder: {ops:?}"));
+        let Op::Create { ino, .. } = ops[created] else { unreachable!() };
+        let writes: Vec<usize> = (0..ops.len()).filter(|&i| matches!(&ops[i], Op::Write { ino: w, .. } if *w == ino)).collect();
+        let last_write = *writes.last().unwrap_or_else(|| panic!("no write reached the temporary WAL: {ops:?}"));
+        let mut bytes = Vec::new();
+        for &i in &writes {
+            let Op::Write { off, data, .. } = &ops[i] else { unreachable!() };
+            assert_eq!(*off, bytes.len(), "the temporary WAL written out of order");
+            bytes.extend_from_slice(data);
+        }
+        let syncs: Vec<usize> = (0..ops.len()).filter(|&i| ops[i] == Op::SyncFile { ino }).collect();
+        assert_eq!(syncs.len(), 1, "the temporary WAL must be synced exactly once, found {}: {ops:?}", syncs.len());
+        let renamed = at(&|o| matches!(o, Op::Rename { dir: 0, from, to } if *from == temp && to == DELTA_LOG_FILE))
+            .unwrap_or_else(|| panic!("the rename that commits the WAL was not recorded: {ops:?}"));
+        assert!(last_write < syncs[0] && syncs[0] < renamed, "the sync is not between the last write and the rename: {ops:?}");
+        assert!(
+            ops[renamed..].iter().any(|o| *o == Op::SyncDir { ino: 0 }),
+            "the directory is not synced after the rename: {ops:?}"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join(DELTA_LOG_FILE)).unwrap(),
+            bytes,
+            "the recorded writes are not the WAL left on disk"
+        );
+    }
 }

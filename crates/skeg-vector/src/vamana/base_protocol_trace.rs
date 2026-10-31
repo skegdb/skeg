@@ -9,7 +9,7 @@
 //! What they do not prove: that a sync makes anything durable - that is the
 //! crash model's question, asked on these same traces later.
 //!
-//! The WAL and the run directories are not converted yet: their paths are
+//! The WAL's appends and the run directories are not converted yet: their paths are
 //! left out of the comparison with the disk, and nothing here depends on them.
 
 use std::collections::{BTreeMap, BTreeSet};

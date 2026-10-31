@@ -1641,7 +1641,7 @@ impl DiskVamanaIndex {
         let path = self.dir.join(DELTA_LOG_FILE);
         let tmp = self.dir.join("delta.log.compact");
         write_framed_wal(&tmp, ops)?;
-        let new_log = std::fs::OpenOptions::new().append(true).open(&tmp)?;
+        let new_log = super::fsx::open_append(&tmp)?;
         new_log.sync_all()?;
         let new_len = new_log.metadata()?.len();
         crate::fp!(
@@ -1649,7 +1649,7 @@ impl DiskVamanaIndex {
             Err(io::Error::other("failpoint: WAL replacement refused before its rename"))
         );
         // THE COMMIT: from here `delta.log` names the new inode.
-        std::fs::rename(&tmp, &path)?;
+        super::fsx::rename(&tmp, &path)?;
         // The handle goes in IMMEDIATELY, before anything else that can fail.
         //
         // Before the directory fsync: once the rename has happened the path
@@ -1657,7 +1657,7 @@ impl DiskVamanaIndex {
         // leave the process appending to the old, unlinked one - writes
         // acknowledged and invisible to every reopen - with an epoch that did
         // not move under a fold building at that moment.
-        self.delta_log = new_log;
+        self.delta_log = new_log.into_file();
         self.wal_records = ops.len();
         // A new file holds no failed append: appends are admitted again.
         self.wal_len = new_len;
@@ -1673,7 +1673,7 @@ impl DiskVamanaIndex {
         // a crash could lose the rename, and the OLD WAL comes back - whose
         // rows are still covered, by the run marker for a flush and by the
         // published base for a fold. Durability warning, not a lost write.
-        Ok(match File::open(&self.dir).and_then(|d| d.sync_all()) {
+        Ok(match super::fsx::sync_dir(&self.dir) {
             Ok(()) => FinishOutcome::Committed,
             Err(e) => FinishOutcome::CommittedCleanupFailed(e),
         })
