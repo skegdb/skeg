@@ -563,7 +563,7 @@ impl FlatIndex {
         &mut self,
         query: &[f32],
         k: usize,
-        _exclude: Option<crate::Exclude<'_>>,
+        exclude: Option<crate::Exclude<'_>>,
     ) -> (Vec<(u64, f32)>, Option<SearchStats>) {
         assert_eq!(query.len(), self.dim, "query dim mismatch");
         if k == 0 || self.live_count == 0 {
@@ -575,7 +575,7 @@ impl FlatIndex {
             ..SearchStats::default()
         };
         let hits = match self.kind {
-            QuantKind::F32 => self.search_exact(query, k, &mut stats),
+            QuantKind::F32 => self.search_exact(query, k, exclude, &mut stats),
             // 4-bit TurboQuant goes through the block-32 kernel, which scores
             // 32 rows against one pre-computed LUT instead of one row per ADC
             // call: 939 ns against 11.9 us for the scalar reference on an M1
@@ -585,15 +585,15 @@ impl FlatIndex {
             // corpus with fewer rows than one block), and then the row-major
             // path runs.
             QuantKind::TurboQuant { bits: 4 } => {
-                match self.search_block_tq4_stats(query, k, &mut stats) {
+                match self.search_block_tq4_stats(query, k, exclude, &mut stats) {
                     Some(hits) => hits,
-                    None => self.search_quantized(query, k, &mut stats),
+                    None => self.search_quantized(query, k, exclude, &mut stats),
                 }
             }
             QuantKind::Int8
             | QuantKind::Binary
             | QuantKind::Pq { .. }
-            | QuantKind::TurboQuant { .. } => self.search_quantized(query, k, &mut stats),
+            | QuantKind::TurboQuant { .. } => self.search_quantized(query, k, exclude, &mut stats),
         };
         (hits, Some(stats))
     }
@@ -609,9 +609,15 @@ impl FlatIndex {
     }
 
     /// Exact path: f32 cosine over every live row, no quantization.
-    fn search_exact(&self, query: &[f32], k: usize, stats: &mut SearchStats) -> Vec<(u64, f32)> {
+    fn search_exact(
+        &self,
+        query: &[f32],
+        k: usize,
+        exclude: Option<crate::Exclude<'_>>,
+        stats: &mut SearchStats,
+    ) -> Vec<(u64, f32)> {
         let t0 = Instant::now();
-        let top = self.select_top_k(k, |row| OrderedFloat(self.cosine(query, row)));
+        let top = self.select_top_k(k, exclude, |row| OrderedFloat(self.cosine(query, row)));
         stats.candidates = self.live_count as u64;
         stats.score_ns = t0.elapsed().as_nanos() as u64;
         top.into_iter()
@@ -624,6 +630,7 @@ impl FlatIndex {
         &mut self,
         query: &[f32],
         k: usize,
+        exclude: Option<crate::Exclude<'_>>,
         stats: &mut SearchStats,
     ) -> Vec<(u64, f32)> {
         self.prepare_quant(stats);
@@ -632,7 +639,7 @@ impl FlatIndex {
         let code = quant.quantize_query(query);
 
         let width = rerank_width(k).min(self.live_count);
-        let candidates = self.select_top_k(width, |row| quant.proxy(row, &code));
+        let candidates = self.select_top_k(width, exclude, |row| quant.proxy(row, &code));
         stats.candidates = self.live_count as u64;
         stats.score_ns = t_scan.elapsed().as_nanos() as u64;
 
@@ -647,6 +654,12 @@ impl FlatIndex {
         let scored = Self::best_k(scored, k);
         stats.rerank_ns = t_rerank.elapsed().as_nanos() as u64;
         scored
+    }
+
+    /// Whether `row` may answer: live, and not ruled out by `exclude`.
+    fn answers(&self, row: usize, exclude: Option<crate::Exclude<'_>>) -> bool {
+        self.live.contains(row)
+            && !exclude.is_some_and(|e| e(self.ids[row], VectorVersion::new(self.versions[row])))
     }
 
     /// Exact cosine between `query` and the f32 vector stored at `row`.
@@ -672,7 +685,7 @@ impl FlatIndex {
     /// Panics if `query.len() != dim`.
     pub fn search_block_tq4(&mut self, query: &[f32], k: usize) -> Option<Vec<(u64, f32)>> {
         let mut stats = SearchStats::default();
-        self.search_block_tq4_stats(query, k, &mut stats)
+        self.search_block_tq4_stats(query, k, None, &mut stats)
     }
 
     /// [`search_block_tq4`](Self::search_block_tq4) filling `stats`: the
@@ -683,6 +696,7 @@ impl FlatIndex {
         &mut self,
         query: &[f32],
         k: usize,
+        exclude: Option<crate::Exclude<'_>>,
         stats: &mut SearchStats,
     ) -> Option<Vec<(u64, f32)>> {
         use std::cmp::Reverse;
@@ -796,7 +810,7 @@ impl FlatIndex {
             );
             for lane in 0..TQ4_BLOCK {
                 let row = b * TQ4_BLOCK + lane;
-                if !self.live.contains(row) {
+                if !self.answers(row, exclude) {
                     continue;
                 }
                 let score = block_out[lane] * scales[row];
@@ -814,7 +828,7 @@ impl FlatIndex {
         if tail_start < n {
             let code = quant.quantize_query(query);
             for row in tail_start..n {
-                if !self.live.contains(row) {
+                if !self.answers(row, exclude) {
                     continue;
                 }
                 rows_processed += 1;
@@ -918,7 +932,7 @@ impl FlatIndex {
     }
 
     /// The `k` live rows with the greatest `key`, returned best-first.
-    fn select_top_k<K, F>(&self, k: usize, mut key: F) -> Vec<(K, usize)>
+    fn select_top_k<K, F>(&self, k: usize, exclude: Option<crate::Exclude<'_>>, mut key: F) -> Vec<(K, usize)>
     where
         K: Ord,
         F: FnMut(usize) -> K,
@@ -927,6 +941,9 @@ impl FlatIndex {
         let mut heap: BinaryHeap<Reverse<(K, usize)>> =
             BinaryHeap::with_capacity(k.saturating_add(1));
         for row in self.live.ones() {
+            if exclude.is_some_and(|e| e(self.ids[row], VectorVersion::new(self.versions[row]))) {
+                continue;
+            }
             let entry = Reverse((key(row), row));
             if heap.len() < k {
                 heap.push(entry);

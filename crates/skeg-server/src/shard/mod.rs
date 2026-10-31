@@ -36,9 +36,10 @@
 //! only thing that may upgrade to the exclusive lock, so it runs at the TOP of
 //! an entry point, before any stripe and with no guard in hand. The owner map
 //! itself is reachable only through accessors that take the guard as an
-//! argument, so reading it without the authority does not compile - except at
-//! one site named `owner_primaries_unsynchronised`, which `vsearch` uses
-//! deliberately and which the ADR explains.
+//! argument, so reading it without the authority does not compile - except
+//! for a search, which reads it without the authority by design: each shard
+//! through an [`Authority`] while it scores, the coordinator once at the
+//! merge (`authorise_merged`).
 //!
 //! # Where things live
 //!
@@ -167,6 +168,7 @@ mod job;
 mod reshard;
 mod reshard_page;
 mod tenant;
+mod routed_pool;
 mod vector;
 /// The fixture that writes a pre-generation `SVI2` registry, for the crate's
 /// other tests: the alternative is a second copy of that byte layout in every
@@ -1545,7 +1547,7 @@ impl VectorBackend {
         (k.min(MAX_VSEARCH_K), l_search.min(MAX_VSEARCH_L_SEARCH))
     }
 
-    fn search(&mut self, query: &[f32], k: usize, l_search: u32) -> BackendHits {
+    fn search(&mut self, query: &[f32], k: usize, l_search: u32, exclude: Option<skeg_vector::Exclude<'_>>) -> BackendHits {
         let (k, l_search) = Self::clamp_search(k, l_search);
         match self {
             // Flat is brute-force: no search-list, l_search does not apply.
@@ -1556,9 +1558,9 @@ impl VectorBackend {
                         format!("query has {} dims, index has {}", query.len(), i.dim()),
                     ));
                 }
-                Ok(i.search_stats(query, k))
+                Ok(i.search_stats_excluding(query, k, exclude))
             }
-            VectorBackend::Disk(i) => i.search_with_l_stats(query, k, l_search as usize),
+            VectorBackend::Disk(i) => i.search_with_l_stats_excluding(query, k, l_search as usize, exclude),
         }
     }
 }
@@ -2616,6 +2618,10 @@ enum ShardReq {
         /// Report what the search did, for `EXPLAIN`. The probes are
         /// taken either way; this only asks for them back.
         explain: bool,
+        /// A routed index's owner map and this shard's number: the copies
+        /// the map does not call authoritative answer nothing. `None` for an
+        /// index placed by hash, which holds one copy of a row.
+        authority: Option<Authority>,
         /// Which search and shard this is, for `diag-timing`.
         #[cfg(feature = "diag-timing")]
         diag: crate::diag_timing::Tag,
@@ -3152,7 +3158,7 @@ pub(crate) struct Held<T> {
     pub(crate) hold: WorkHold,
 }
 
-type VsearchResult = Result<(Vec<(u64, f32)>, ShardSearchStats), String>;
+type VsearchResult = Result<Walked, String>;
 type VsearchTask = Box<dyn FnOnce() -> VsearchResult + Send>;
 
 struct VsearchJob {
@@ -4382,6 +4388,11 @@ async fn warm_payload_indexes(
 /// Run a VSEARCH against one vindex: exact brute-force over a filter's matching
 /// ids, or the ANN walk when there is no filter. Shared by the inline and
 /// worker-pool paths; the caller holds the vindex write lock.
+/// One shard's search of `idx`: its hits `(id, score, version)`, each with
+/// the version of the row the score was taken from, and the identity of the
+/// copy that answered, all read under the guard the walk scored under.
+type Walked = (Vec<(u64, f32, u64)>, ShardSearchStats, IndexGeneration, IndexIdentity);
+
 fn search_vindex(
     idx: &mut Vindex,
     name: &str,
@@ -4389,7 +4400,8 @@ fn search_vindex(
     k: usize,
     l_search: u32,
     filter: &Option<Filter>,
-) -> Result<(Vec<(u64, f32)>, ShardSearchStats), String> {
+    authority: Option<&Authority>,
+) -> Result<Walked, String> {
     if idx.backend.dim() != query.len() {
         return Err(ShardError::DimMismatch {
             index: name.to_owned(),
@@ -4418,11 +4430,17 @@ fn search_vindex(
     if k_used == 0 {
         // Nothing to return: no match set is built and no backend is
         // asked, and the stats say nothing ran.
-        return Ok((Vec::new(), stats));
+        return Ok((Vec::new(), stats, idx.generation, idx.identity()));
     }
     let (hits, engine) = if let Some(f) = filter {
         let t0 = std::time::Instant::now();
-        let s = f.evaluate(&idx.payload);
+        let mut s = f.evaluate(&idx.payload);
+        // A copy that may not answer is not a candidate, even when it is
+        // the only row the filter matches.
+        if let Some(a) = authority {
+            let backend = &idx.backend;
+            s.retain(|&id| a.admits(name, id, backend.version_of(id)));
+        }
         stats.filter = Some(FilterStats {
             matched: s.len() as u64,
             eval_ns: t0.elapsed().as_nanos() as u64,
@@ -4431,8 +4449,9 @@ fn search_vindex(
             .filtered_search(query, k, l_search, &s)
             .map_err(|e| format!("vsearch failed: {e}"))?
     } else {
+        let exclude = |id: u64, version: skeg_vector::VectorVersion| authority.is_some_and(|a| !a.admits(name, id, version));
         idx.backend
-            .search(query, k, l_search)
+            .search(query, k, l_search, authority.map(|_| &exclude as skeg_vector::Exclude<'_>))
             .map_err(|e| format!("vsearch failed: {e}"))?
     };
     // Only a walk uses an L; the engine says which one it resolved to,
@@ -4448,7 +4467,11 @@ fn search_vindex(
         "the engine's L is the request's after the clamp"
     );
     stats.engine = engine;
-    Ok((hits, stats))
+    let hits = hits
+        .into_iter()
+        .map(|(id, score)| (id, score, idx.backend.version_of(id).get()))
+        .collect();
+    Ok((hits, stats, idx.generation, idx.identity()))
 }
 
 /// The owner of a payload's `Bytes` in an answer: the blob and the credit of
@@ -5612,6 +5635,61 @@ impl<'a> IntoIterator for &'a PayloadAnswer {
 /// has been written again since I read it".
 type OwnerMap = ahash::AHashMap<u64, (u8, Option<u8>, u64)>;
 
+/// What a shard needs to rule out the copies of a routed index's rows that
+/// are not authoritative while it scores: the set's owner map, shared, and
+/// its own number. One pointer and one byte per request; the map is read
+/// under its lock for one check at a time, never across an await.
+#[derive(Clone)]
+pub(crate) struct Authority {
+    owners: Arc<parking_lot::RwLock<HashMap<String, OwnerMap>>>,
+    shard: u8,
+}
+
+impl Authority {
+    /// Whether this shard's copy of `id`, at `version`, may answer.
+    fn admits(&self, name: &str, id: u64, version: skeg_vector::VectorVersion) -> bool {
+        let owners = self.owners.read();
+        vector::authoritative(owners.get(name).and_then(|m| m.get(&id).copied()), self.shard, version.get())
+    }
+}
+
+/// Bind `owner` as the runtime `memory`'s routed writes run on for the
+/// governor's whole life. A governor that has one keeps it.
+pub(crate) fn open_routed_scope(memory: &Arc<crate::memory::MemoryGovernor>, owner: tokio::runtime::Handle) -> Result<(), ShardError> {
+    routed_pool::bind_owner(memory, owner);
+    Ok(())
+}
+
+/// What a routed write on `name` allocates for itself beside its task, with
+/// `n` shards: a sender for each, and the index's name. Read without
+/// allocating, so its credit can be taken first.
+fn routed_write_bytes(n: usize, name: &str) -> usize {
+    n * std::mem::size_of::<Sender<ShardMsg>>() + name.len()
+}
+
+/// A routed write's buffers, made once their credit is held: every shard's
+/// sender - `Unavailable` once a shutdown has taken them, or their count is
+/// no longer the `n` paid for - and the index's name.
+fn routed_write_buffers(
+    senders: &parking_lot::Mutex<Vec<Sender<ShardMsg>>>,
+    n: usize,
+    name: &str,
+) -> Result<(Vec<Sender<ShardMsg>>, String), ShardError> {
+    let senders = {
+        let senders = senders.lock();
+        if senders.len() != n || n == 0 {
+            return Err(ShardError::Unavailable);
+        }
+        senders.clone()
+    };
+    Ok((senders, name.to_owned()))
+}
+
+/// Routed writes that may run at once. Each holds its inputs, the row's
+/// stripe and two shard round trips; the semaphore makes the count a bound
+/// and not a hope.
+const ROUTED_WRITES: usize = 256;
+
 /// Which conversion state an open requires.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Activation {
@@ -5673,7 +5751,10 @@ struct ShardSetInner {
     /// makes an id's shard computable; semantic placement does not, so the
     /// set keeps the map (8B+overhead per id, rebuilt at open from the
     /// shards' live id sets) and point ops stay O(1) instead of broadcast.
-    owners: parking_lot::RwLock<HashMap<String, OwnerMap>>,
+    ///
+    /// Shared with the shards through an [`Authority`], so a search can tell
+    /// an authoritative copy of a row from one that is not while it scores.
+    owners: Arc<parking_lot::RwLock<HashMap<String, OwnerMap>>>,
     /// Per-vindex version allocator, so a user write gets a version that beats
     /// every copy of the row anywhere in the set.
     ///
@@ -6217,6 +6298,11 @@ impl ShardSet {
         activation: Activation,
         admitted: Vec<crate::memory::MemoryReservation>,
     ) -> std::io::Result<Self> {
+        // The routed writes' owner runtime: the opener's, unless the
+        // governor already has one. Bound once, never replaced.
+        if let Ok(owner) = tokio::runtime::Handle::try_current() {
+            routed_pool::bind_owner(&memory, owner);
+        }
         // The store declares its own shape, and this is the ONE place that
         // asks. A caller's `n_shards` is a request, not an authority: if the
         // manifest disagrees, or the directories disagree with the manifest,
@@ -6510,7 +6596,7 @@ impl ShardSet {
                 disk_counter,
                 root: base_dir.to_path_buf(),
                 routers: parking_lot::RwLock::new(routers),
-                owners: parking_lot::RwLock::new(HashMap::new()),
+                owners: Arc::new(parking_lot::RwLock::new(HashMap::new())),
                 versions: parking_lot::RwLock::new(HashMap::new()),
                 memory: memory.clone(),
                 catalog: tokio::sync::Mutex::new(()),
@@ -6691,15 +6777,38 @@ impl ShardSet {
     }
 
     async fn call(&self, shard: usize, req: ShardReq) -> Result<ShardResp, ShardError> {
+        self.call_via(|| self.sender(shard), req).await
+    }
+
+    /// [`call`](Self::call) through a sender the caller kept: an admitted
+    /// routed write still reaches its shards once a shutdown has taken the
+    /// set's.
+    async fn call_on(&self, senders: &[Sender<ShardMsg>], shard: usize, req: ShardReq) -> Result<ShardResp, ShardError> {
+        self.call_via(|| senders.get(shard).cloned().ok_or(ShardError::Unavailable), req).await
+    }
+
+    /// The routed writes' pool: the governor's, made with the first routed
+    /// write on any store it governs.
+    fn routed_pool(&self) -> Result<Arc<routed_pool::Pool<vector::RoutedWrite>>, ShardError> {
+        routed_pool::Pool::scope(&self.inner.memory, ROUTED_WRITES)
+    }
+
+    async fn call_via(
+        &self,
+        sender: impl FnOnce() -> Result<Sender<ShardMsg>, ShardError>,
+        req: ShardReq,
+    ) -> Result<ShardResp, ShardError> {
         let req = self.admit(req)?;
         let (tx, rx) = self.reply_channel(&req)?;
         // A bounded `send` awaits if the shard inbox is full: backpressure.
-        self.sender(shard)?
+        sender()?
             .send(ShardMsg::new(req, tx))
             .await
             .map_err(|_| ShardError::Unavailable)?;
         rx.await.map_err(|_| ShardError::Unavailable)
     }
+
+
 
     /// Test probe: whether shard `shard` holds this vindex OPEN with its
     /// payload index loaded. `None` when the index is not open there at
@@ -6785,7 +6894,7 @@ impl ShardSet {
         let names: Vec<String> = self.inner.routers.read().keys().cloned().collect();
         for name in names {
             let mut g = self.placement_exclusive(&name).await;
-            self.rebuild_owner_map_locked(&name, &mut g).await?;
+            self.rebuild_owner_map_locked(&name, &mut g, None).await?;
         }
         Ok(())
     }
@@ -6804,26 +6913,32 @@ impl ShardSet {
             return Ok(());
         }
         let mut g = self.placement_exclusive(name).await;
-        self.rebuild_owner_map_locked(name, &mut g).await
+        self.rebuild_owner_map_locked(name, &mut g, None).await
     }
 
     /// The per-name body: scan every shard, then publish - all of it under the
     /// caller's EXCLUSIVE authority for this index. The scan awaits one round
     /// trip per shard; the authority must span that window so publishing the
     /// rebuilt map cannot undo a concurrent point operation.
+    ///
+    /// `via`: the senders an admitted routed write kept, for a rebuild it
+    /// runs; `None` reaches the shards through the set's.
     async fn rebuild_owner_map_locked(
         &self,
         name: &str,
         epoch: &mut PlacementExclusive,
+        via: Option<&[Sender<ShardMsg>]>,
     ) -> Result<(), ShardError> {
         {
             let name = name.to_owned();
             let mut map: OwnerMap = ahash::AHashMap::new();
             let mut highest = 0u64;
             for shard in 0..self.inner.n {
-                match self
-                    .call(shard, ShardReq::LiveIds { name: name.clone() })
-                    .await?
+                let req = ShardReq::LiveIds { name: name.clone() };
+                match match via {
+                    Some(senders) => self.call_on(senders, shard, req).await?,
+                    None => self.call(shard, req).await?,
+                }
                 {
                     ShardResp::LiveIds(LiveIdsAnswer::Held { ids, high_water }) => {
                         // The shard's own high-water, not the maximum over the
@@ -6967,7 +7082,13 @@ impl ShardSet {
     ///
     /// A shard being unavailable while the map is built.
     async fn placement_shared(&self, name: &str) -> Result<PlacementShared, ShardError> {
-        self.ensure_owner_map(name).await?;
+        self.placement_shared_via(name, None).await
+    }
+
+    /// [`placement_shared`](Self::placement_shared), a cold map built
+    /// through `via` (see [`rebuild_owner_map_locked`](Self::rebuild_owner_map_locked)).
+    async fn placement_shared_via(&self, name: &str, via: Option<&[Sender<ShardMsg>]>) -> Result<PlacementShared, ShardError> {
+        self.ensure_owner_map_via(name, via).await?;
         let lock = self.placement_of(name);
         let guard = Arc::clone(&lock).read_owned().await;
         // A drop that ran while this op was queued removed the entry under its
@@ -7094,28 +7215,6 @@ impl ShardSet {
         }
     }
 
-    /// The primary shard of each of `ids`, read WITHOUT the placement
-    /// authority. The one site that does, and it is `vsearch`.
-    ///
-    /// A search merges an atomic per-shard snapshot and uses this only as a
-    /// TIE-BREAK, after the version comparison has already chosen. So the worst
-    /// a concurrent publish can do here is make the merge prefer a different
-    /// SHARD's copy of the same id at the same version - never a different id,
-    /// never a different value. Taking a read permit on the hottest path in the
-    /// system to buy that is not a trade worth making; see
-    /// `docs/adr-placement-authority.md`.
-    fn owner_primaries_unsynchronised(
-        &self,
-        name: &str,
-        ids: impl Iterator<Item = u64>,
-    ) -> Option<HashMap<u64, u8>> {
-        let owners = self.inner.owners.read();
-        owners.get(name).map(|m| {
-            ids.filter_map(|id| m.get(&id).map(|&(p, _, _)| (id, p)))
-                .collect()
-        })
-    }
-
     /// A routed vindex whose owner map is missing (fresh open) rebuilds it
     /// before the first point op resolves: correctness cannot depend on a
     /// caller remembering an init step.
@@ -7129,6 +7228,11 @@ impl ShardSet {
     ///
     /// A shard being unavailable while the map is built.
     async fn ensure_owner_map(&self, name: &str) -> Result<(), ShardError> {
+        self.ensure_owner_map_via(name, None).await
+    }
+
+    /// [`ensure_owner_map`](Self::ensure_owner_map), built through `via`.
+    async fn ensure_owner_map_via(&self, name: &str, via: Option<&[Sender<ShardMsg>]>) -> Result<(), ShardError> {
         if !self.inner.routers.read().contains_key(name) {
             return Ok(());
         }
@@ -7141,7 +7245,7 @@ impl ShardSet {
         if self.inner.owners.read().contains_key(name) {
             return Ok(());
         }
-        self.rebuild_owner_map_locked(name, &mut g).await
+        self.rebuild_owner_map_locked(name, &mut g, via).await
     }
 
     /// Shorten (or lengthen) how long a VSEARCH waits for any one shard.
@@ -9518,6 +9622,12 @@ mod tests {
         shards.shutdown().await.unwrap();
     }
 
+    /// A search that ran and found nothing, for a pool job to answer.
+    fn nothing_walked() -> Walked {
+        let mut idx = Vindex::new(VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(4, QuantKind::F32))), 1);
+        search_vindex(&mut idx, "t", &[0.0; 4], 0, 0, &None, None).unwrap()
+    }
+
     #[tokio::test]
     async fn vsearch_pool_rejects_work_when_its_queue_is_full() {
         let pool = VsearchPool::new(1).unwrap();
@@ -9528,16 +9638,16 @@ mod tests {
             .submit(move || {
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
-                Ok((Vec::new(), ShardSearchStats::default()))
+                Ok(nothing_walked())
             })
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
         let second = pool
-            .submit(|| Ok((Vec::new(), ShardSearchStats::default())))
+            .submit(|| Ok(nothing_walked()))
             .unwrap();
         let err = pool
-            .submit(|| Ok((Vec::new(), ShardSearchStats::default())))
+            .submit(|| Ok(nothing_walked()))
             .unwrap_err();
         assert_eq!(err, "vsearch queue is full");
 
@@ -9560,7 +9670,7 @@ mod tests {
                 pool.submit(move || {
                     entered_tx.send(()).unwrap();
                     barrier.wait();
-                    Ok((Vec::new(), ShardSearchStats::default()))
+                    Ok(nothing_walked())
                 })
                 .unwrap(),
             );
@@ -14708,7 +14818,7 @@ mod filtered_layer_visibility {
         }
         let job = idx.backend.flush_begin().unwrap().expect("a delta to flush");
         for (id, v) in [(9000_u64, fresh), (3, moved)] {
-            let (hits, _) = search_vindex(&mut idx, "t", &v, 1, 0, &uid_filter(id)).unwrap();
+            let (hits, ..) = search_vindex(&mut idx, "t", &v, 1, 0, &uid_filter(id), None).unwrap();
             assert_eq!(hits.len(), 1, "id {id}: a confirmed write missing from its filter while its flush runs");
             assert_eq!(hits[0].0, id);
             assert!((hits[0].1 - 1.0).abs() < 1e-4, "id {id} scored {} on a stale copy", hits[0].1);

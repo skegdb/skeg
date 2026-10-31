@@ -268,6 +268,8 @@ async fn a_shutdown_waits_for_a_routed_write_to_complete() {
     const NAME: &str = "vd";
     let dir = tempfile::TempDir::new().unwrap();
     let (shards, moved) = routed_victim(dir.path(), NAME).await;
+    let before = held(&shards, NAME).await;
+    let credit_before = shards.inner.memory.reserved_bytes();
     let fp = PlacementFailpoint::RoutedVsetBeforePublish;
     let key = format!("{NAME}#{VICTIM}");
     let gate = Gate::arm(fp, key.clone());
@@ -281,12 +283,27 @@ async fn a_shutdown_waits_for_a_routed_write_to_complete() {
     let mut stopped = tokio::spawn(async move { stopper.shutdown().await });
     let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut stopped).await;
     assert!(early.is_err(), "shutdown returned while a routed write was running");
+    let parked = shards.inner.memory.reserved_bytes();
+    assert!(
+        parked >= credit_before + admission_bytes(&shards, NAME),
+        "a routed write lost its credit when the shutdown started: {credit_before} -> {parked}"
+    );
     drop(gate);
     wrote.await.unwrap().expect("the parked write");
     stopped.await.unwrap().expect("the shutdown");
     drop(shards);
     let shards = open(dir.path());
     one_version(&shards, NAME, VICTIM, &vec_for(VICTIM), &moved, "reopened").await;
+    // The old copy's removal ran through the shutdown: one blob a row, and
+    // the charge of the rows the tenant holds, as before the overwrite.
+    let reopened = held(&shards, NAME).await;
+    assert_eq!(reopened, before, "the shutdown lost the old copy's cleanup: before {before:?}, reopened {reopened:?}");
+}
+
+/// What an admitted routed write on `name` holds for its own buffers: every
+/// shard's sender and the index's name.
+fn admission_bytes(shards: &ShardSet, name: &str) -> u64 {
+    routed_write_bytes(shards.n_shards(), name) as u64
 }
 
 /// The guard: an unrouted index, the item parked in its shard worker before
@@ -299,7 +316,13 @@ async fn an_unrouted_vmset_dropped_in_its_worker_answers_one_version_per_item() 
     let moved = other_cluster(VICTIM);
     let items = vec![(VICTIM, moved.clone(), Some(payload(VICTIM, "n"))), (BESIDE, other_cluster(BESIDE), Some(payload(BESIDE, "n")))];
     let write = shards.vmset(NAME, items, 0, LIMIT);
+    // The drain is the worker's end, its superseded blob reclaimed: `vget`
+    // answering the new copy only says the row was published.
+    let done = format!("{NAME}#{VICTIM}");
+    let finished = Gate::arm(PlacementFailpoint::VsetDone, done.clone());
     dropped_at(&shards, NAME, PlacementFailpoint::VsetHeld, VICTIM, &moved, &[(BESIDE, other_cluster(BESIDE))], write, false).await;
+    tokio::time::timeout(WAIT, wait_reached(PlacementFailpoint::VsetDone, &done)).await.expect("the dropped write's worker did not finish");
+    drop(finished);
     let drained = held(&shards, NAME).await;
     one_version(&shards, NAME, VICTIM, &vec_for(VICTIM), &moved, "drained").await;
     one_version(&shards, NAME, BESIDE, &vec_for(BESIDE), &other_cluster(BESIDE), "drained").await;
@@ -326,13 +349,14 @@ async fn lost_cleanup(dir: &std::path::Path, name: &str) -> (ShardSet, Vec<f32>,
     (shards, moved, before)
 }
 
-/// Runs `test` on a fresh multi-thread runtime, alone in a child: the
-/// failpoint is process-wide.
+/// Runs `test` alone in a child, on a current-thread runtime: the write
+/// failpoint is armed per thread, and a routed write runs on a task of its
+/// own, which this runtime keeps on the thread that armed it.
 fn in_a_child<F: std::future::Future<Output = ()>>(path: &str, test: impl FnOnce() -> F) {
     if crate::convert::alone_in_a_child(path) {
         return;
     }
-    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(test());
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(test());
 }
 
 /// The guard on the disk: a routed overwrite whose old copy's removal is
@@ -696,3 +720,208 @@ async fn a_cold_owner_map_is_built_within_the_search_deadline() {
         Ok(a) => panic!("a search answered without the owner map: {:?}", a.iter().map(|h| h.0).collect::<Vec<_>>()),
     }
 }
+
+/// What a routed write is charged for its buffers covers what making them
+/// allocates: a sender per shard and the index's name. The credit is taken
+/// before they are made by the pool (`routed_pool`'s own test).
+#[test]
+fn a_routed_writes_charge_covers_its_buffers() {
+    let (tx, _rx) = tokio::sync::mpsc::channel::<ShardMsg>(1);
+    let senders = parking_lot::Mutex::new(vec![tx.clone(), tx.clone(), tx]);
+    let name = "an index name long enough to need its own buffer ".repeat(4);
+    let none = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let mut made = None;
+    let bytes = crate::counting_allocator::excess_over(&none, || made = Some(routed_write_buffers(&senders, 3, &name)));
+    assert!(made.expect("ran").is_ok(), "fixture: the buffers were refused");
+    assert!(
+        bytes as usize <= routed_write_bytes(3, &name),
+        "a routed write's credit does not cover its buffers: {bytes} bytes made, {} charged",
+        routed_write_bytes(3, &name)
+    );
+    assert!(matches!(routed_write_buffers(&senders, 2, &name), Err(ShardError::Unavailable)), "buffers made for another shard count");
+}
+
+/// A routed write whose caller went away keeps its whole credit while it
+/// runs: its future, task, senders and the index's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_routed_write_keeps_its_credit() {
+    const NAME: &str = "vm";
+    let dir = tempfile::TempDir::new().unwrap();
+    let (shards, moved) = routed_victim(dir.path(), NAME).await;
+    let before = shards.inner.memory.reserved_bytes();
+    let fp = PlacementFailpoint::RoutedVsetBeforePublish;
+    let key = format!("{NAME}#{VICTIM}");
+    let gate = Gate::arm(fp, key.clone());
+    let mut write = Box::pin(shards.vset(NAME, VICTIM, moved.clone(), 0, LIMIT, Some(payload(VICTIM, "n"))));
+    tokio::select! {
+        _ = &mut write => panic!("fixture: the write ended before its gate"),
+        r = tokio::time::timeout(WAIT, wait_reached(fp, &key)) => r.expect("fixture: the gate was not reached"),
+    }
+    drop(write);
+    let parked = shards.inner.memory.reserved_bytes();
+    assert!(
+        parked >= before + admission_bytes(&shards, NAME),
+        "a dropped routed write does not hold its credit: {before} -> {parked}, owed {}",
+        admission_bytes(&shards, NAME)
+    );
+    drop(gate);
+    reads(&shards, NAME, VICTIM, &moved, "the dropped write was not completed").await;
+}
+
+/// A routed write admitted before a shutdown reaches every shard through the
+/// senders it kept, the owner map's cold build included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_write_builds_a_cold_map_through_its_own_senders() {
+    const NAME: &str = "vh";
+    let dir = tempfile::TempDir::new().unwrap();
+    let (shards, moved) = routed_victim(dir.path(), NAME).await;
+    drop(shards);
+    let shards = open(dir.path());
+    let kept = shards.inner.senders.lock()[0].strong_count();
+    // Held so the write's map build waits behind it, admitted.
+    let placement = shards.placement_exclusive(NAME).await;
+    let writer = shards.clone();
+    let wrote = tokio::spawn({
+        let moved = moved.clone();
+        async move { writer.vset(NAME, VICTIM, moved, 0, LIMIT, Some(payload(VICTIM, "n"))).await }
+    });
+    tokio::time::timeout(WAIT, async {
+        while shards.inner.senders.lock()[0].strong_count() == kept {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fixture: the write was not admitted");
+    let stopper = shards.clone();
+    let stopped = tokio::spawn(async move { stopper.shutdown().await });
+    tokio::time::timeout(WAIT, async {
+        while !shards.inner.senders.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fixture: the shutdown did not start");
+    drop(placement);
+    let out = tokio::time::timeout(WAIT, wrote).await.expect("the admitted write").unwrap();
+    assert!(out.is_ok(), "an admitted write lost its shards to the shutdown building the owner map: {out:?}");
+    stopped.await.unwrap().expect("the shutdown");
+    drop(shards);
+    let shards = open(dir.path());
+    assert_eq!(shards.vget(NAME, VICTIM).await.unwrap().as_deref(), Some(&moved[..]), "the admitted write is not durable");
+}
+
+/// One open of the routed store at `dir` on `memory`: `writes` routed writes
+/// at once (rows 7, 9, 11, ...; `back` puts each back on its own cluster), a
+/// shutdown, and the store dropped.
+async fn routed_cycle(dir: &std::path::Path, name: &str, memory: &Arc<crate::memory::MemoryGovernor>, back: bool) -> Result<(), ShardError> {
+    routed_writes(dir, name, memory, 1, back).await
+}
+
+async fn routed_writes(dir: &std::path::Path, name: &str, memory: &Arc<crate::memory::MemoryGovernor>, writes: u64, back: bool) -> Result<(), ShardError> {
+    let shards = ShardSet::open_full_with_memory(dir, 2, false, TIER, 1, false, false, memory.clone()).unwrap();
+    let items: Vec<(u64, Vec<f32>, Option<Bytes>)> = (0..writes)
+        .map(|i| {
+            let id = VICTIM + 2 * i;
+            (id, if back { vec_for(id) } else { other_cluster(id) }, Some(payload(id, "c")))
+        })
+        .collect();
+    let out = shards.vmset(name, items, 0, LIMIT).await.into_iter().collect::<Result<Vec<()>, _>>().map(|_| ());
+    shards.shutdown().await.expect("the shutdown");
+    drop(shards);
+    out
+}
+
+/// Reopening a routed store again and again on one governor - unused, used,
+/// and with more writes at once - leaves the governor at the routed scope's
+/// first charge once it is made, and does not hold the governor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_opens_of_a_routed_store_hold_a_bounded_reservation() {
+    const NAME: &str = "vy";
+    let dir = tempfile::TempDir::new().unwrap();
+    drop(routed_victim(dir.path(), NAME).await);
+    let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let mut after = Vec::new();
+    for (cycle, writes) in [0u64, 1, 0, 1, 4, 4].into_iter().enumerate() {
+        routed_writes(dir.path(), NAME, &g, writes, cycle % 2 == 1).await.expect("the routed writes");
+        after.push(g.reserved_bytes());
+    }
+    assert_eq!(after[0], 0, "a store that wrote nothing routed charged a scope: {after:?}");
+    assert!(after[1..].iter().all(|&a| a == after[1]), "a routed store's reopen moved off the scope's first charge: {after:?}");
+    assert_eq!(Arc::strong_count(&g), 1, "a closed routed store holds its governor: {after:?}");
+}
+
+/// A runtime, its own: to own a routed scope, or to call from.
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+/// Once the runtime that owns a governor's routed scope has ended, a routed
+/// write on that governor, from a store opened on another runtime, answers
+/// `Unavailable` and charges nothing: no new pool, no move.
+#[test]
+fn a_routed_write_after_its_scopes_runtime_ended_is_refused() {
+    const NAME: &str = "vz";
+    let dir = tempfile::TempDir::new().unwrap();
+    runtime().block_on(async { drop(routed_victim(dir.path(), NAME).await) });
+    let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let owner = runtime();
+    open_routed_scope(&g, owner.handle().clone()).expect("the scope opens");
+    owner.block_on(routed_cycle(dir.path(), NAME, &g, false)).expect("a write on the owner runtime");
+    let charged = g.reserved_bytes();
+    owner.shutdown_timeout(WAIT);
+    let out = runtime()
+        .block_on(async { tokio::time::timeout(WAIT, routed_cycle(dir.path(), NAME, &g, true)).await })
+        .expect("a routed write after its scope's owner runtime ended waited past its bound");
+    assert!(matches!(out, Err(ShardError::Unavailable)), "a routed write was served after its scope's owner runtime ended: {out:?}");
+    assert_eq!(g.reserved_bytes(), charged, "the scope charged again after its owner runtime ended");
+}
+
+/// A routed write on a governor whose scope's owner runtime ended before its
+/// first pool answers `Unavailable` and leaves charged only the sentinel's
+/// cell.
+#[test]
+fn a_routed_write_whose_scopes_runtime_ended_before_its_pool_is_refused_uncharged() {
+    const NAME: &str = "vy";
+    let dir = tempfile::TempDir::new().unwrap();
+    runtime().block_on(async { drop(routed_victim(dir.path(), NAME).await) });
+    let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let owner = runtime();
+    open_routed_scope(&g, owner.handle().clone()).expect("the scope opens");
+    owner.shutdown_timeout(WAIT);
+    let out = runtime()
+        .block_on(async { tokio::time::timeout(WAIT, routed_cycle(dir.path(), NAME, &g, true)).await })
+        .expect("a routed write after its scope's owner runtime ended waited past its bound");
+    assert!(matches!(out, Err(ShardError::Unavailable)), "a routed write was served after its scope's owner runtime ended: {out:?}");
+    assert_eq!(
+        g.reserved_bytes(),
+        super::routed_pool::sentinel_cell::<super::vector::RoutedWrite>() as u64,
+        "a refused scope kept more or less than its sentinel's cell"
+    );
+}
+
+/// Guard: a routed write parked when its scope's owner runtime ends gets an
+/// outcome within the wait, whatever it is.
+#[test]
+fn a_parked_routed_write_gets_an_outcome_when_its_scopes_runtime_ends() {
+    const NAME: &str = "vx";
+    let dir = tempfile::TempDir::new().unwrap();
+    runtime().block_on(async { drop(routed_victim(dir.path(), NAME).await) });
+    let g = crate::memory::MemoryGovernor::unlimited_for_tests();
+    let owner = runtime();
+    open_routed_scope(&g, owner.handle().clone()).expect("the scope opens");
+    runtime().block_on(async {
+        let shards = ShardSet::open_full_with_memory(dir.path(), 2, false, TIER, 1, false, false, g.clone()).unwrap();
+        let fp = PlacementFailpoint::RoutedVsetBeforePublish;
+        let key = format!("{NAME}#{VICTIM}");
+        let gate = Gate::arm(fp, key.clone());
+        let writer = shards.clone();
+        let wrote = tokio::spawn(async move { writer.vset(NAME, VICTIM, other_cluster(VICTIM), 0, LIMIT, Some(payload(VICTIM, "n"))).await });
+        tokio::time::timeout(WAIT, wait_reached(fp, &key)).await.expect("fixture: the gate was not reached");
+        tokio::task::spawn_blocking(move || owner.shutdown_timeout(WAIT)).await.unwrap();
+        drop(gate);
+        let out = tokio::time::timeout(WAIT, wrote).await.expect("a parked routed write got no outcome when its scope's runtime ended");
+        let _ = out.unwrap();
+        shards.shutdown().await.expect("the shutdown");
+    });
+}
+

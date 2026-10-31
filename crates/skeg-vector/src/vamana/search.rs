@@ -118,9 +118,9 @@ impl DiskVamanaIndex {
         query: &[f32],
         k: usize,
         l_search: usize,
-        _exclude: Option<crate::Exclude<'_>>,
+        exclude: Option<crate::Exclude<'_>>,
     ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
-        self.search_inner(query, k, l_search, None, &[], 1.0, None, None)
+        self.search_inner(query, k, l_search, None, &[], 1.0, None, None, exclude)
     }
 
     /// Like [`search_with_l`](Self::search_with_l) but also overrides the re-rank
@@ -145,7 +145,7 @@ impl DiskVamanaIndex {
         rerank: usize,
     ) -> io::Result<Vec<(u64, f32)>> {
         let rr = (rerank != 0).then_some(rerank);
-        self.search_inner(query, k, l_search, None, &[], 1.0, rr, None)
+        self.search_inner(query, k, l_search, None, &[], 1.0, rr, None, None)
             .map(|(h, _)| h)
     }
 
@@ -204,7 +204,7 @@ impl DiskVamanaIndex {
             return self.search(query, k);
         };
         // Serve the query at full quality in the current mode (one walk).
-        let (served, _) = self.search_inner(query, k, 0, None, &[], 1.0, None, Some(mode))?;
+        let (served, _) = self.search_inner(query, k, 0, None, &[], 1.0, None, Some(mode), None)?;
         if shadow && k > 0 {
             // Cheap measurement: two short walks, compared, fed to the controller.
             let (sh, _) = self.search_inner(
@@ -216,6 +216,7 @@ impl DiskVamanaIndex {
                 1.0,
                 None,
                 Some(Tq1ProxyMode::Hybrid),
+                None,
             )?;
             let (sa, _) = self.search_inner(
                 query,
@@ -226,6 +227,7 @@ impl DiskVamanaIndex {
                 1.0,
                 None,
                 Some(Tq1ProxyMode::Asymmetric),
+                None,
             )?;
             let set_a: AHashSet<u64> = sa.iter().map(|(id, _)| *id).collect();
             let agree = sh.iter().filter(|(id, _)| set_a.contains(id)).count() as f32 / k as f32;
@@ -268,6 +270,7 @@ impl DiskVamanaIndex {
             selectivity,
             None,
             None,
+            None,
         )
         .map(|(h, _)| h)
     }
@@ -288,7 +291,7 @@ impl DiskVamanaIndex {
         selectivity: f32,
         rerank: usize,
     ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
-        self.search_inner(query, k, l_search, Some(matches), seeds, selectivity, Some(rerank), None)
+        self.search_inner(query, k, l_search, Some(matches), seeds, selectivity, Some(rerank), None, None)
     }
 
     /// Shared search core. `matches == None` is the plain ANN search; `Some`
@@ -307,7 +310,12 @@ impl DiskVamanaIndex {
         selectivity: f32,
         rerank_override: Option<usize>,
         tq1_mode: Option<Tq1ProxyMode>,
+        exclude: Option<crate::Exclude<'_>>,
     ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
+        // A row `exclude` rules out goes where a tombstone goes, at each
+        // place a tombstone is dropped before it costs a slot: the run scan's
+        // shortlist, the re-rank budget, the delta and the flush staging.
+        let excluded = |id: u64| exclude.is_some_and(|e| e(id, self.version_of(id)));
         /// Frontier blow-up for a SPARSE filtered walk, so the post-filter still
         /// leaves enough matching candidates. Capped at the main graph size.
         const FILTER_OVERSAMPLE: usize = 4;
@@ -481,6 +489,7 @@ impl DiskVamanaIndex {
                         !self.tombstones.contains_key(&id)
                             && !self.delta.contains_key(&id)
                             && !self.flushing.contains_key(&id)
+                            && !excluded(id)
                             // Superseded by a newer run: physically present,
                             // logically gone.
                             && self
@@ -591,6 +600,7 @@ impl DiskVamanaIndex {
             if self.tombstones.contains_key(&id)
                 || self.delta.contains_key(&id)
                 || self.flushing.contains_key(&id)
+                || excluded(id)
             {
                 continue;
             }
@@ -686,14 +696,14 @@ impl DiskVamanaIndex {
 
         // Flat scan of the delta (small, in RAM). Delta entries are always live.
         for (&id, v) in &self.delta {
-            if matches.is_none_or(|m| m(id)) {
+            if matches.is_none_or(|m| m(id)) && !excluded(id) {
                 scored.push((OrderedFloat(skeg_simd::cosine_f32_normed(query, q_norm, v)), id));
             }
         }
         // Flat scan the in-flight flush staging too, skipping ids the delta
         // already covers (delta wins). Empty except during an off-thread flush.
         for (&id, v) in &self.flushing {
-            if !self.delta.contains_key(&id) && matches.is_none_or(|m| m(id)) {
+            if !self.delta.contains_key(&id) && matches.is_none_or(|m| m(id)) && !excluded(id) {
                 scored.push((OrderedFloat(skeg_simd::cosine_f32_normed(query, q_norm, v)), id));
             }
         }

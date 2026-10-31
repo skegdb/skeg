@@ -13,7 +13,7 @@ use skeg_vector::{PayloadRef, QuantKind, VectorVersion};
 use crate::payload::{Filter, parse_fields};
 
 use super::super::{
-    Admitted, BlobScope, IndexGeneration, IndexIdentity, LiveIdsAnswer, MoveRow,
+    Admitted, BlobScope, LiveIdsAnswer, MoveRow,
     PAYLOAD_DURABILITY, ShardError, ShardResp, StagePayloadError, VectorBackend, VectorEntry,
     VindexSet, attach_payloads, disk_quota_refused, ensure_payload_loaded, get_or_reopen,
     read_payload_blob, search_vindex, stage_payload_blob,
@@ -649,11 +649,12 @@ pub(in crate::shard) async fn on_vsearch(
     want_payload: bool,
     filter: Option<Filter>,
     explain: bool,
+    authority: Option<crate::shard::Authority>,
     diag: crate::diag_timing::Tag,
     wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>,
 ) -> ShardResp {
     let mut trace = crate::diag_timing::TaskTrace::start(diag);
-    let resp = vsearch_on_shard(cx, name, query, k, l_search, tenant, want_payload, filter, explain, &mut trace, wanted).await;
+    let resp = vsearch_on_shard(cx, name, query, k, l_search, tenant, want_payload, filter, explain, authority, &mut trace, wanted).await;
     trace.finish(match resp {
         ShardResp::Vsearch(..) => "ok",
         ShardResp::VsearchRefused(..) | ShardResp::Refused(_) => "refused",
@@ -673,6 +674,7 @@ async fn vsearch_on_shard(
     want_payload: bool,
     filter: Option<Filter>,
     explain: bool,
+    authority: Option<crate::shard::Authority>,
     trace: &mut crate::diag_timing::TaskTrace,
     wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>,
 ) -> ShardResp {
@@ -760,17 +762,19 @@ async fn vsearch_on_shard(
         }
     }
     // The walk runs under the write lock; the guard is dropped before
-    // any payload `await`, on both routes.
+    // any payload `await`, on both routes. Each hit's version and the
+    // copy's identity are read under it, with the scores.
     //
     // Cloned because the pooled route MOVES `arc` into the worker
-    // closure, and the versions have to be read from the same entry
-    // after the walk.
+    // closure, and the versions are checked again on the same entry once
+    // the payloads are attached.
     let versioned = arc.clone();
     let tag = trace.tag();
     trace.waiting();
     let hits = match vsearch_pool {
         Some(pool) => {
             let walk_name = name.clone();
+            let authority = authority.clone();
             let reply = match pool.submit(move || {
                 let dequeued = crate::diag_timing::now();
                 let mut idx = arc.write();
@@ -782,7 +786,7 @@ async fn vsearch_on_shard(
                     crate::failpoint::SearchFailpoint::WalkHoldsTheIndexLock,
                     &walk_name
                 );
-                let out = search_vindex(&mut idx, &walk_name, &query, k, l_search, &filter);
+                let out = search_vindex(&mut idx, &walk_name, &query, k, l_search, &filter, authority.as_ref());
                 walked(tag, dequeued, lock_acquired);
                 out
             }) {
@@ -799,7 +803,7 @@ async fn vsearch_on_shard(
         None => {
             arc.with_write(|idx| {
                 let lock_acquired = crate::diag_timing::now();
-                let out = search_vindex(idx, &name, &query, k, l_search, &filter);
+                let out = search_vindex(idx, &name, &query, k, l_search, &filter, authority.as_ref());
                 walked(tag, 0, lock_acquired);
                 out
             })
@@ -814,42 +818,28 @@ async fn vsearch_on_shard(
         // Fetch a payload per local hit; some get trimmed by the global
         // top-k merge, but k is small. Route the final-k by id if it
         // ever bites.
-        Ok((hits, mut stats)) => {
+        Ok((hits, mut stats, generation, identity)) => {
             // `search_vindex` builds the stats and never saw this phase.
             stats.payload_index_ns = payload_index_ns;
-            // One lookup per local hit, k of them, off the walk and
-            // before any await: the merge upstream cannot rank two
-            // copies of an id without them.
-            // The identity travels with the hits, read under the same
-            // guard as their versions: it names the copy that produced
-            // them, not whatever copy a later look-up would find.
-            let (generation, identity, versions): (IndexGeneration, IndexIdentity, Vec<u64>) = {
-                let idx = versioned.read_async().await;
-                (
-                    idx.generation,
-                    idx.identity(),
-                    hits.iter()
-                        .map(|&(id, _)| idx.backend.version_of(id).get())
-                        .collect(),
-                )
-            };
             let scope = BlobScope {
                 tenant,
                 generation,
                 name: &name,
             };
-            let hits: Vec<(u64, f32, u64)> = hits
-                .into_iter()
-                .zip(versions.iter().copied())
-                .map(|((id, score), version)| (id, score, version))
-                .collect();
             // The attach is a phase only when there is something to
             // attach: WITHPAYLOAD on a search with no hit reads no blob.
             let attaching = want_payload && !hits.is_empty();
             let t_payload = std::time::Instant::now();
             match attach_payloads(vlog, scope, hits, want_payload, wanted, memory).await {
-                Ok((out, overhead)) => {
+                Ok((mut out, overhead)) => {
                     stats.payload_ns = attaching.then(|| t_payload.elapsed().as_nanos() as u64);
+                    // A row written since it was scored answers nothing: its
+                    // score belongs to a version the shard no longer holds,
+                    // and relabelling it would pair the two.
+                    {
+                        let idx = versioned.read_async().await;
+                        out.retain(|&(id, _, version, _)| idx.backend.version_of(id).get() == version);
+                    }
                     ShardResp::Vsearch(
                         out.into_iter()
                             .map(|(id, score, version, blob)| (id, score, blob, version))

@@ -256,6 +256,30 @@ pub struct MemoryGovernor {
     outstanding: AtomicU64,
     /// The most `outstanding` ever reached: what a bounded job is judged by.
     peak: AtomicU64,
+    /// What a subsystem keeps on this governor for the governor's life; see
+    /// [`MemoryGovernor::scope`].
+    scope: parking_lot::Mutex<Scope>,
+}
+
+/// A governor's scope: the runtime its standing work runs on, bound once,
+/// and that work's state, made once. Neither is ever replaced.
+#[derive(Default)]
+pub(crate) struct Scope {
+    pub(crate) owner: Option<tokio::runtime::Handle>,
+    pub(crate) state: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The owner runtime was found gone before the state was made: no state
+    /// is ever made.
+    pub(crate) gone: bool,
+}
+
+impl std::fmt::Debug for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scope")
+            .field("owner", &self.owner.is_some())
+            .field("state", &self.state.is_some())
+            .field("gone", &self.gone)
+            .finish()
+    }
 }
 
 impl MemoryGovernor {
@@ -305,6 +329,7 @@ impl MemoryGovernor {
             reserve,
             outstanding: AtomicU64::new(0),
             peak: AtomicU64::new(0),
+            scope: parking_lot::Mutex::new(Scope::default()),
         })
     }
 
@@ -387,6 +412,26 @@ impl MemoryGovernor {
             governor: Arc::clone(self),
             bytes,
         })
+    }
+
+    /// Charge `bytes` for the governor's whole life: admitted as a
+    /// reservation is, given back only if what it pays for is not kept, and
+    /// owned by no [`MemoryReservation`] - so what it pays for holds no
+    /// reference to the governor.
+    pub(crate) fn charge_standing(&self, bytes: u64) -> Result<(), MemoryRejected> {
+        self.try_claim(bytes)
+    }
+
+    /// Give back a standing charge whose memory is already freed.
+    pub(crate) fn release_standing(&self, bytes: u64) {
+        self.outstanding.fetch_sub(bytes, Ordering::AcqRel);
+        self.watched(bytes, -1);
+    }
+
+    /// This governor's scope, locked: bind its owner runtime, or make its
+    /// state, once.
+    pub(crate) fn scope(&self) -> parking_lot::MutexGuard<'_, Scope> {
+        self.scope.lock()
     }
 
     /// A promise for heap already resident: see

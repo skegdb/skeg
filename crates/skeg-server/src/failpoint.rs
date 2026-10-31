@@ -623,6 +623,11 @@ pub enum PlacementFailpoint {
     /// The same for a `VSET` row, before anything of it is written. Keyed
     /// `<scoped index>#<id>`.
     VsetHeld,
+    /// The shard worker, its `VSET` ended whatever the outcome - written,
+    /// the superseded blob reclaimed or left, or refused - and before it
+    /// answers, whether or not anyone still waits for the answer. Keyed
+    /// `<scoped index>#<id>`.
+    VsetDone,
     /// A reshard's job with its router published and its moves not begun.
     /// Keyed by the scoped index name.
     ReshardMovesPending,
@@ -808,6 +813,7 @@ impl PlacementFailpoint {
             PlacementFailpoint::ConnectionStarting => 1 << 16,
             PlacementFailpoint::AfterPayloadBarrier => 1 << 17,
             PlacementFailpoint::RoutedVsetBeforePublish => 1 << 18,
+            PlacementFailpoint::VsetDone => 1 << 19,
         }
     }
 }
@@ -836,6 +842,7 @@ const _: () = {
         ConnectionStarting,
         AfterPayloadBarrier,
         RoutedVsetBeforePublish,
+        VsetDone,
     ];
     let mut seen = 0u64;
     let mut i = 0;

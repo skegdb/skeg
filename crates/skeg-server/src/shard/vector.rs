@@ -103,137 +103,24 @@ impl ShardSet {
         // duplicate is recoverable (the search path dedups, and the owner map
         // says which copy is live) and a hole is not.
         if let Some(router) = self.router(name) {
-            // THE PLACEMENT AUTHORITY, taken FIRST and held to the map commit
-            // below. Everything between is one decision: which shard owns this
-            // row, and the record that says so. A rebuild publishing in the
-            // middle of it used to leave the record behind and the write
-            // unreadable (SD1).
-            //
-            // Above the stripe, always: this is where the owner map gets built
-            // if it is cold, and that needs the exclusive lock. Taking the
-            // stripe first - which is what this did - means holding it across
-            // a scan of every shard.
-            let placement = self.placement_shared(name).await?;
-            // Serialise the whole read-delete-set-record span against a
-            // concurrent routed vset/vdel on the SAME id.
-            let _stripe = self.owner_stripe(name, id).lock().await;
-            // A wrong-length vector reaches the router BEFORE any shard worker
-            // validates the dim; Router::assign would assert and, under
-            // panic=abort, kill the whole process for every tenant. Reject it
-            // as a clean error here.
-            if vector.len() != router.dim {
-                return Err(ShardError::InvalidRequest(format!(
-                    "vector has {} dims, index has {}",
-                    vector.len(),
-                    router.dim
-                )));
+            // The admission. A caller that goes away before it is admitted
+            // starts nothing; one admitted owns a write that runs to its end
+            // on its own task - placement, stripe, the new owner's write, the
+            // publication and the old copy's removal - whatever the caller
+            // does meanwhile. The task keeps the shards' senders it was
+            // admitted with: a shutdown refuses new calls at once and its
+            // workers stop only once every admitted write has let them go.
+            let pool = self.routed_pool()?;
+            let n = self.inner.senders.lock().len();
+            if n == 0 {
+                return Err(ShardError::Unavailable);
             }
-            validate_finite_vector(&vector)?;
-            let owner = router.assign(&vector);
-            let old = self.owner_entry_at(&placement, name, id);
-            // Allocated UNDER THE STRIPE, and floored by the version the map
-            // already records for this row: strictly greater than every copy
-            // that exists, so the write cannot lose to one of them.
-            let version = self.next_version(name, old.map_or(0, |(_, _, v)| v), id)?;
-            let req = ShardReq::Vset {
-                name: name.to_owned(),
-                id,
-                vector,
-                tenant,
-                limit,
-                disk_limit,
-                // An overwrite of a row the tenant already owns changes no
-                // cardinality, wherever the old copy happened to live.
-                effect: if old.is_some() {
-                    crate::quota::QuotaEffect::Overwrite
-                } else {
-                    crate::quota::QuotaEffect::Insert
-                },
-                version: Some(version),
-                payload,
-            };
-            match self.call(owner, req).await? {
-                // Nothing has been removed yet, so a refusal here leaves the
-                // committed version exactly where it was.
-                ShardResp::Err(e) => return Err(ShardError::Storage(e)),
-                ShardResp::Refused(e) => return Err(e),
-                ShardResp::Done => {}
-                _ => return Err(ShardError::Unavailable),
-            }
-            #[cfg(any(test, feature = "failpoints"))]
-            crate::gate_at!(
-                crate::failpoint::PlacementFailpoint::RoutedVsetBeforePublish,
-                &format!("{name}#{id}")
-            );
-            // THE COMMIT POINT: reads route through this map, so the new copy
-            // becomes the live one here, before the old one is touched.
-            #[allow(clippy::cast_possible_truncation)] // n <= 255 shards
-            self.publish_owner_at(&placement, name, id, (owner as u8, None, version));
-            // The decision is committed; the authority is not needed for what
-            // follows, and a cleanup round trip per old copy is not something
-            // to make a rebuild wait behind.
-            drop(placement);
-            // Cleanup, after the fact. A failure here leaves a stale duplicate
-            // on a shard the map no longer points at: search dedups it and the
-            // next overwrite of this id removes it. Reporting an error would
-            // tell the client a write failed that is committed and readable -
-            // the same mistake as failing a DROP whose registry entry is
-            // already published.
-            //
-            // Everything below is post-commit, so the failpoint returns the
-            // SUCCESS the client is owed: it models the process dying here,
-            // not the write failing.
-            crate::fp!(
-                crate::failpoint::WriteFailpoint::OverwriteOldCopyDelete,
-                Ok(())
-            );
-            if let Some((old_primary, old_replica, _)) = old {
-                for s in std::iter::once(old_primary).chain(old_replica) {
-                    if usize::from(s) != owner {
-                        match self
-                            .call(
-                                usize::from(s),
-                                ShardReq::Vdel {
-                                    name: name.to_owned(),
-                                    id,
-                                    tenant,
-                                    // The row moved; it did not leave.
-                                    effect: crate::quota::QuotaEffect::Move,
-                                    // At the version of the copy that
-                                    // replaced it, so the tombstone stands
-                                    // against anything older that is still in
-                                    // flight towards this shard.
-                                    version: Some(version),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(ShardResp::Existed(_)) => {}
-                            Ok(ShardResp::Err(e)) => {
-                                tracing::error!(
-                                    index = name,
-                                    id,
-                                    shard = usize::from(s),
-                                    error = %e,
-                                    "overwrite committed on shard {owner} but the \
-                                     old copy was not removed"
-                                );
-                            }
-                            Ok(_) | Err(_) => {
-                                tracing::error!(
-                                    index = name,
-                                    id,
-                                    shard = usize::from(s),
-                                    "overwrite committed on shard {owner} but the \
-                                     old copy could not be removed: shard \
-                                     unavailable"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            return Ok(());
+            return pool
+                .submit(super::routed_write_bytes(n, name), || {
+                    let (senders, index) = super::routed_write_buffers(&self.inner.senders, n, name)?;
+                    Ok(RoutedWrite { set: self.clone(), senders, index, router, id, vector, tenant, limit, disk_limit, payload })
+                })
+                .await?;
         }
         // The same row stripe the routed path takes, for a different reason.
         // Placement never moves here, so there is nothing to serialise about
@@ -266,6 +153,157 @@ impl ShardSet {
             ShardResp::Refused(e) => Err(e),
             _ => Err(ShardError::Unavailable),
         }
+    }
+
+    /// The routed write, from placement to the old copy's removal, through
+    /// the shards' `senders` it was admitted with.
+    #[allow(clippy::too_many_arguments)]
+    async fn routed_vset(
+        &self,
+        senders: &[tokio::sync::mpsc::Sender<ShardMsg>],
+        router: &crate::router::Router,
+        name: &str,
+        id: u64,
+        vector: Vec<f32>,
+        tenant: u128,
+        limit: Option<u64>,
+        disk_limit: Option<u64>,
+        payload: Option<Bytes>,
+    ) -> Result<(), ShardError> {
+        // THE PLACEMENT AUTHORITY, taken FIRST and held to the map commit
+        // below. Everything between is one decision: which shard owns this
+        // row, and the record that says so. A rebuild publishing in the
+        // middle of it used to leave the record behind and the write
+        // unreadable (SD1).
+        //
+        // Above the stripe, always: this is where the owner map gets built
+        // if it is cold, and that needs the exclusive lock. Taking the
+        // stripe first - which is what this did - means holding it across
+        // a scan of every shard.
+        // Through the kept senders: an admitted write's every round trip,
+        // the cold map's build included, must outlast a shutdown's start.
+        let placement = self.placement_shared_via(name, Some(senders)).await?;
+        // Serialise the whole read-delete-set-record span against a
+        // concurrent routed vset/vdel on the SAME id.
+        let _stripe = self.owner_stripe(name, id).lock().await;
+        // A wrong-length vector reaches the router BEFORE any shard worker
+        // validates the dim; Router::assign would assert and, under
+        // panic=abort, kill the whole process for every tenant. Reject it
+        // as a clean error here.
+        if vector.len() != router.dim {
+            return Err(ShardError::InvalidRequest(format!(
+                "vector has {} dims, index has {}",
+                vector.len(),
+                router.dim
+            )));
+        }
+        validate_finite_vector(&vector)?;
+        let owner = router.assign(&vector);
+        let old = self.owner_entry_at(&placement, name, id);
+        // Allocated UNDER THE STRIPE, and floored by the version the map
+        // already records for this row: strictly greater than every copy
+        // that exists, so the write cannot lose to one of them.
+        let version = self.next_version(name, old.map_or(0, |(_, _, v)| v), id)?;
+        let req = ShardReq::Vset {
+            name: name.to_owned(),
+            id,
+            vector,
+            tenant,
+            limit,
+            disk_limit,
+            // An overwrite of a row the tenant already owns changes no
+            // cardinality, wherever the old copy happened to live.
+            effect: if old.is_some() {
+                crate::quota::QuotaEffect::Overwrite
+            } else {
+                crate::quota::QuotaEffect::Insert
+            },
+            version: Some(version),
+            payload,
+        };
+        match self.call_on(senders, owner, req).await? {
+            // Nothing has been removed yet, so a refusal here leaves the
+            // committed version exactly where it was.
+            ShardResp::Err(e) => return Err(ShardError::Storage(e)),
+            ShardResp::Refused(e) => return Err(e),
+            ShardResp::Done => {}
+            _ => return Err(ShardError::Unavailable),
+        }
+        #[cfg(any(test, feature = "failpoints"))]
+        crate::gate_at!(
+            crate::failpoint::PlacementFailpoint::RoutedVsetBeforePublish,
+            &format!("{name}#{id}")
+        );
+        // THE COMMIT POINT: reads route through this map, so the new copy
+        // becomes the live one here, before the old one is touched.
+        #[allow(clippy::cast_possible_truncation)] // n <= 255 shards
+        self.publish_owner_at(&placement, name, id, (owner as u8, None, version));
+        // The decision is committed; the authority is not needed for what
+        // follows, and a cleanup round trip per old copy is not something
+        // to make a rebuild wait behind.
+        drop(placement);
+        // Cleanup, after the fact. A failure here leaves a stale duplicate
+        // on a shard the map no longer points at: search dedups it and the
+        // next overwrite of this id removes it. Reporting an error would
+        // tell the client a write failed that is committed and readable -
+        // the same mistake as failing a DROP whose registry entry is
+        // already published.
+        //
+        // Everything below is post-commit, so the failpoint returns the
+        // SUCCESS the client is owed: it models the process dying here,
+        // not the write failing.
+        crate::fp!(
+            crate::failpoint::WriteFailpoint::OverwriteOldCopyDelete,
+            Ok(())
+        );
+        if let Some((old_primary, old_replica, _)) = old {
+            for s in std::iter::once(old_primary).chain(old_replica) {
+                if usize::from(s) != owner {
+                    match self
+                        .call_on(
+                            senders,
+                            usize::from(s),
+                            ShardReq::Vdel {
+                                name: name.to_owned(),
+                                id,
+                                tenant,
+                                // The row moved; it did not leave.
+                                effect: crate::quota::QuotaEffect::Move,
+                                // At the version of the copy that
+                                // replaced it, so the tombstone stands
+                                // against anything older that is still in
+                                // flight towards this shard.
+                                version: Some(version),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(ShardResp::Existed(_)) => {}
+                        Ok(ShardResp::Err(e)) => {
+                            tracing::error!(
+                                index = name,
+                                id,
+                                shard = usize::from(s),
+                                error = %e,
+                                "overwrite committed on shard {owner} but the \
+                                 old copy was not removed"
+                            );
+                        }
+                        Ok(_) | Err(_) => {
+                            tracing::error!(
+                                index = name,
+                                id,
+                                shard = usize::from(s),
+                                "overwrite committed on shard {owner} but the \
+                                 old copy could not be removed: shard \
+                                 unavailable"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Bulk insert: each item runs the normal [`vset`](Self::vset) path, but
@@ -803,6 +841,20 @@ impl ShardSet {
                 "shard {shard} did not {at} the search within {allowed:?}"
             ))
         };
+        // A routed index's copies answer by the owner map, so a search on a
+        // cold one builds it first, on this search's permit and deadline.
+        let routed = self.router(name).is_some();
+        if routed {
+            match tokio::time::timeout_at(deadline, self.ensure_owner_map(name)).await {
+                Ok(built) => built?,
+                Err(_) => {
+                    skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchDeadlineExpired);
+                    return Err(ShardError::Storage(format!(
+                        "the owner map of {name} was not built within {allowed:?}"
+                    )));
+                }
+            }
+        }
         let mut pending = Vec::with_capacity(targets.len());
         for &shard in &targets {
             let sender = self.sender(shard)?;
@@ -815,6 +867,11 @@ impl ShardSet {
                 want_payload,
                 filter: filter.clone(),
                 explain,
+                #[allow(clippy::cast_possible_truncation)] // n <= 255 shards
+                authority: routed.then(|| super::Authority {
+                    owners: self.inner.owners.clone(),
+                    shard: shard as u8,
+                }),
                 #[cfg(feature = "diag-timing")]
                 diag: trace.tag(shard),
             };
@@ -990,55 +1047,16 @@ impl ShardSet {
         for (shard, hits) in fragments.value.drain(..) {
             merged.extend(hits.into_iter().map(|(id, s, p, v)| (id, s, p, shard, v)));
         }
-        // Dedup by id, preferring the copy the OWNER MAP calls live.
-        //
-        // Best-score-wins was not enough. A duplicate exists on purpose
-        // (boundary overlap) and by accident (a crash mid-move, or a cleanup
-        // that failed after an overwrite committed on the new shard), and in
-        // the accidental case the two copies hold DIFFERENT vectors: the old
-        // one and the new one. A query resembling the old vector then scores
-        // the stale copy higher, and best-score-wins hands back the value the
-        // write replaced - with a confident score. That is the same shape as
-        // the stale-vector defects: a wrong answer that looks certain.
-        //
-        // The owner map is what VGET routes by, so preferring it also makes
-        // search and point reads agree, which they otherwise would not.
-        //
-        // Read WITHOUT the placement authority, deliberately: see
-        // `owner_primaries_unsynchronised` and
-        // `docs/adr-placement-authority.md`.
-        let owner_of = self.owner_primaries_unsynchronised(name, merged.iter().map(|h| h.0));
-        merged.sort_unstable_by(|a, b| {
-            let live = |h: &(u64, f32, Option<Bytes>, usize, u64)| {
-                owner_of
-                    .as_ref()
-                    .and_then(|m| m.get(&h.0))
-                    .is_some_and(|&p| usize::from(p) == h.3)
-            };
-            // NEWEST COPY FIRST, by the version each shard reported for the
-            // row it answered with. The owner map was the only tie-break here
-            // and it is derived state: when it is the thing that is stale -
-            // a restart mid-reshard, a rebuild that has not run yet - it
-            // points at the copy an overwrite replaced, and search then agrees
-            // with the point read on the wrong value.
-            //
-            // The version is read on the shard that holds the row, but AFTER
-            // the walk and under a separate lock, so it is the shard's current
-            // version and not necessarily the version of the copy that
-            // produced the hit: a write landing in between reports the newer
-            // one. That decides which SHARD wins the merge for an id, never
-            // which id is returned, and it errs towards the shard that has
-            // just been written - which is the one a point read would pick.
-            // What it is not is a snapshot.
-            //
-            // The map still decides what the version cannot: a boundary
-            // replica is the SAME copy in a second place, same version, and
-            // the primary is the one to return.
-            b.4.cmp(&a.4)
-                .then_with(|| live(b).cmp(&live(a)))
-                // Then by score, as before.
-                .then_with(|| b.1.total_cmp(&a.1))
-        });
+        // THE AUTHORITY OBSERVATION POINT: the map as the merge reads it,
+        // without the placement authority - a search takes no part in
+        // placement, and a publication after this read is a later write the
+        // answer does not claim to include. The read guard is held for the
+        // cut alone, never across an await.
+        authorise_merged(merged, self.inner.owners.read().get(name), routed);
+        // What is left of a routed index is the row's one copy, possibly in
+        // two places at the same version. An index placed by hash holds one
+        // copy of a row; newest first all the same, then by score.
+        merged.sort_unstable_by(|a, b| b.4.cmp(&a.4).then_with(|| b.1.total_cmp(&a.1)));
         let mut seen = ahash::AHashSet::new();
         merged.retain(|&(id, _, _, _, _)| seen.insert(id));
         // Scores decide the ranking, so restore that order once one hit per
@@ -1063,8 +1081,34 @@ impl ShardSet {
     }
 }
 
-/// What the merge of a payload search allocates per hit merged: its entry,
-/// its place in the dedup's set and in the owner map's answer.
+/// A routed write as its task runs it: the shards' senders it was admitted
+/// with and the index's name, made on its credit, and its request.
+pub(super) struct RoutedWrite {
+    set: ShardSet,
+    senders: Vec<tokio::sync::mpsc::Sender<ShardMsg>>,
+    index: String,
+    router: std::sync::Arc<crate::router::Router>,
+    id: u64,
+    vector: Vec<f32>,
+    tenant: u128,
+    limit: Option<u64>,
+    disk_limit: Option<u64>,
+    payload: Option<Bytes>,
+}
+
+impl super::routed_pool::Work for RoutedWrite {
+    type Out = Result<(), ShardError>;
+    const CELL_FUTURE: usize = 4096;
+    fn run(self) -> impl std::future::Future<Output = Self::Out> + Send {
+        async move {
+            let RoutedWrite { set, senders, index, router, id, vector, tenant, limit, disk_limit, payload } = self;
+            set.routed_vset(&senders, &router, &index, id, vector, tenant, limit, disk_limit, payload).await
+        }
+    }
+}
+
+/// What the merge of a payload search allocates per hit merged: its entry and
+/// its place in the dedup's set, with room to spare.
 const MERGE_HIT_OVERHEAD: u64 = std::mem::size_of::<(u64, f32, Option<Bytes>, usize, u64)>() as u64 + 32 + 32;
 
 /// `held` added to the search's container credit. The shards' workers are
@@ -1081,17 +1125,36 @@ fn absorb(into: &mut Option<crate::memory::MemoryReservation>, held: crate::memo
 
 /// Whether the copy of a row on `shard`, at `version`, may answer a search of
 /// a routed index whose owner map holds `entry` for that row.
-pub(in crate::shard) fn authoritative(_entry: Option<(u8, Option<u8>, u64)>, _shard: u8, _version: u64) -> bool {
-    true
+///
+/// The entry's version is the row's: a copy below it was replaced or demoted,
+/// one above it is a write not yet published. On the entry's version, the
+/// primary and an admitted replica are the same copy in two places; any
+/// other shard's is not one the map placed. A row the map does not name has
+/// no authoritative copy.
+pub(in crate::shard) fn authoritative(entry: Option<(u8, Option<u8>, u64)>, shard: u8, version: u64) -> bool {
+    entry.is_some_and(|(primary, replica, v)| v == version && (primary == shard || replica == Some(shard)))
 }
 
 /// A routed search's merged hits `(id, score, payload, shard, version)`, cut
 /// to the copies the owner map, as read here, calls authoritative.
+///
+/// Each shard already ruled such copies out while it scored; this is the
+/// check at the one point the merge reads the map, for a publication that
+/// landed between. A search racing a write may miss that row; it never
+/// answers a copy the map does not name. An index placed by hash has no
+/// map and keeps every hit.
 pub(in crate::shard) fn authorise_merged(
-    _merged: &mut Vec<(u64, f32, Option<Bytes>, usize, u64)>,
-    _owners: Option<&super::OwnerMap>,
-    _routed: bool,
+    merged: &mut Vec<(u64, f32, Option<Bytes>, usize, u64)>,
+    owners: Option<&super::OwnerMap>,
+    routed: bool,
 ) {
+    if !routed {
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation)] // n <= 255 shards
+    merged.retain(|&(id, _, _, shard, version)| {
+        authoritative(owners.and_then(|m| m.get(&id).copied()), shard as u8, version)
+    });
 }
 
 /// What a whole search did, for `EXPLAIN`: every shard's probes and the

@@ -210,6 +210,9 @@ impl Server {
     ) -> std::io::Result<Self> {
         // Recover shards before binding so the port only opens once queries can
         // be served (see bind_serve_full_mmap for the phantom-stall rationale).
+        // The server's runtime owns the routed writes' pool for the
+        // governor's life.
+        shard::open_routed_scope(&memory, tokio::runtime::Handle::current()).map_err(std::io::Error::other)?;
         let shards = ShardSet::open_mode_full_governed(
             data_dir, n_shards, false, tier, workers, mmap_tier, mmap_graph, memory,
         )?;
@@ -422,6 +425,7 @@ impl Server {
             )?;
             let n = layout.shard_count().get();
             tracing::info!("serve mode: {n} shard(s) declared by the store");
+            shard::open_routed_scope(&memory, tokio::runtime::Handle::current()).map_err(std::io::Error::other)?;
             ShardSet::open_mode_full_governed(data_dir, n, true, tier, workers, mmap_tier, mmap_graph, memory)?
         };
         let listener = TcpListener::bind(addr).await?;
@@ -1227,6 +1231,13 @@ pub(crate) mod counting_allocator {
     /// holds since the start is inside that credit at that moment; the most
     /// it held past it, zero if never.
     pub fn excess_over(governor: &crate::memory::MemoryGovernor, f: impl FnOnce()) -> isize {
+        excess_over_beside(governor, 0, f)
+    }
+
+    /// [`excess_over`], `aside` bytes counted as held from the start: the
+    /// part of the credit that pays for memory this watch does not see
+    /// freed, so the rest has to cover what it sees.
+    pub fn excess_over_beside(governor: &crate::memory::MemoryGovernor, aside: isize, f: impl FnOnce()) -> isize {
         /// Disarms the watch however the call ends, unwinding included: the
         /// governor it points to may not outlive it.
         struct Disarm;
@@ -1238,7 +1249,7 @@ pub(crate) mod counting_allocator {
         // One watch at a time: a nested one would reset the excess and
         // disarm the outer watch on its way out. Refused before touching it.
         assert!(WATCHED.with(|w| w.get().is_none()), "a watch inside a watch");
-        let base = LIVE.with(Cell::get);
+        let base = LIVE.with(Cell::get) - aside;
         EXCESS.with(|e| e.set(0));
         WATCHED.with(|w| w.set(Some((std::ptr::from_ref(governor), base))));
         let disarm = Disarm;

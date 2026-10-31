@@ -1090,10 +1090,15 @@ async fn process(
             version,
             payload,
         } => {
-            crate::shard::worker::vector::on_vset(
+            #[cfg(any(test, feature = "failpoints"))]
+            let done = format!("{name}#{id}");
+            let resp = crate::shard::worker::vector::on_vset(
                 cx, name, id, vector, tenant, limit, disk_limit, effect, version, payload,
             )
-            .await
+            .await;
+            #[cfg(any(test, feature = "failpoints"))]
+            crate::gate_at!(crate::failpoint::PlacementFailpoint::VsetDone, &done);
+            resp
         }
         ShardReq::Vget { name, id } => crate::shard::worker::vector::on_vget(cx, name, id).await,
         ShardReq::RowRead { name, id } => crate::shard::conversion::on_row_read(cx, name, id).await,
@@ -1174,6 +1179,7 @@ async fn process(
             want_payload,
             filter,
             explain,
+            authority,
             #[cfg(feature = "diag-timing")]
             diag,
         } => {
@@ -1189,6 +1195,7 @@ async fn process(
                 want_payload,
                 filter,
                 explain,
+                authority,
                 diag,
                 reply,
             )
