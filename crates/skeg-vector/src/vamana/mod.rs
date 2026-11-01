@@ -2964,6 +2964,11 @@ pub struct DiskVamanaIndex {
     /// When true (default), `insert` flushes the delta into a run inline once it
     /// fills. A server turns this off and flushes off-thread instead.
     auto_flush: bool,
+    /// The error of an inline flush that failed after an insert's commit.
+    /// While held, no insert flushes inline, whatever `auto_flush` says; only
+    /// an explicit flush that finishes `Committed`, or the caller reopening
+    /// the index, clears it. The rebuild inside a synchronous fold carries it.
+    flush_fault: Option<io::Error>,
     /// Tombstoned external ids (covers both main and delta), each with the
     /// version of the delete that created it.
     ///
@@ -3478,6 +3483,7 @@ impl DiskVamanaIndex {
             flushing_ver: SizedTable::new(),
             wal_epoch: 0,
             auto_flush: true,
+            flush_fault: None,
             tombstones: SizedTable::new(),
             live_count,
             delta_log,
@@ -4391,6 +4397,16 @@ impl DiskVamanaIndex {
     /// delta and is appended to the WAL; [`consolidate`](Self::consolidate)
     /// folds it into the graph.
     ///
+    /// # Ok and Err
+    ///
+    /// `Ok` means the record is appended and the row applied, or that the
+    /// write was stale and dropped before any append (see below); it adds no
+    /// fsync to what the WAL already does. `Err` means the record was not
+    /// committed - not that no byte was written: a failed append is cut back
+    /// to where it began, and if that cut fails every later append is refused
+    /// until the index is reopened. An inline flush that fails after the
+    /// commit does not fail the call; see [`auto_flush_fault`](Self::auto_flush_fault).
+    ///
     /// # This write can be DROPPED without saying so
     ///
     /// It writes [`VectorVersion::LEGACY`], which loses against every
@@ -4454,8 +4470,17 @@ impl DiskVamanaIndex {
         // use (benches, bulk load). A server sets `auto_flush(false)` and drives
         // the flush OFF-THREAD from its maintenance loop, so ingest never blocks
         // the request thread on a run build.
-        if self.auto_flush && self.delta.len() >= Self::FLUSH {
-            self.flush()?;
+        //
+        // The row is committed above, so a failed flush does not fail the
+        // call: it is held, and suspends the inline flush, rather than retried
+        // as a full run build on every insert while the fault lasts.
+        if self.auto_flush
+            && self.flush_fault.is_none()
+            && self.delta.len() >= Self::FLUSH
+            && let Err(e) = self.flush()
+        {
+            tracing::warn!("inline flush of {} failed, suspended: {e}", self.dir.display());
+            self.flush_fault = Some(e);
         }
         Ok(())
     }
@@ -4471,7 +4496,8 @@ impl DiskVamanaIndex {
     /// # Errors
     ///
     /// Returns an I/O error if the WAL append fails, or `InvalidInput` if
-    /// `vector.len()` does not equal the index dimension.
+    /// `vector.len()` does not equal the index dimension. Never for a failed
+    /// inline flush; see [`insert`](Self::insert).
     pub fn insert_versioned(
         &mut self,
         id: u64,
@@ -4491,7 +4517,8 @@ impl DiskVamanaIndex {
     /// # Errors
     ///
     /// Returns an I/O error if the WAL append fails, or `InvalidInput` if
-    /// `vector.len()` does not equal the index dimension.
+    /// `vector.len()` does not equal the index dimension. Never for a failed
+    /// inline flush; see [`insert`](Self::insert).
     pub fn insert_with_payload(
         &mut self,
         id: u64,
@@ -4800,8 +4827,26 @@ impl DiskVamanaIndex {
     /// Turn the inline auto-flush on (default) or off. With it off, the delta
     /// grows unbounded until the caller drives [`flush_begin`](Self::flush_begin)
     /// / [`flush_finish`](Self::flush_finish) off-thread. Meant for the server.
+    ///
+    /// Turning it on does not lift a suspension held by
+    /// [`auto_flush_fault`](Self::auto_flush_fault).
     pub fn set_auto_flush(&mut self, on: bool) {
         self.auto_flush = on;
+    }
+
+    /// The error of the inline flush that failed after an insert's commit,
+    /// if one is held. Reading it changes nothing.
+    ///
+    /// While one is held the inline flush is suspended: the delta, its
+    /// memory and the brute-force cost of every search grow with each insert
+    /// until the caller acts. It is cleared by a [`flush_finish`](Self::flush_finish)
+    /// that returns `Ok(FinishOutcome::Committed)`, or by a reopen - not by
+    /// a begin, a dropped job, a failed finish, a `CommittedCleanupFailed`
+    /// finish or a fold (a synchronous `consolidate` carries it across its
+    /// internal reopen).
+    #[must_use]
+    pub fn auto_flush_fault(&self) -> Option<&io::Error> {
+        self.flush_fault.as_ref()
     }
 
     /// Make every acknowledged append in the mutable delta WAL durable.

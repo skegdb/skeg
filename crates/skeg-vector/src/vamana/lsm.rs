@@ -481,7 +481,13 @@ impl DiskVamanaIndex {
         let carried = self.entry_cache.take().map(|c| c.into_inner().expect("entry cache poisoned"));
         let old_epoch = self.base_epoch;
         let seeds = carried.as_ref().map(|c| super::ivf::entry_seed_ids(c, &self.base.ids, old_epoch));
-        *self = DiskVamanaIndex::open_placed(&dir, tier, self.placement)?;
+        // A held inline-flush fault is not state the reopen can see: carried,
+        // or a fold would lift the suspension. Moved only once the reopen has
+        // succeeded, so a failed one leaves it where it was.
+        let reopened = DiskVamanaIndex::open_placed(&dir, tier, self.placement)?;
+        let flush_fault = self.flush_fault.take();
+        *self = reopened;
+        self.flush_fault = flush_fault;
         self.retiring = retiring;
         self.base_uncertified = base_uncertified;
         self.base_epoch = old_epoch + 1;
@@ -1382,6 +1388,10 @@ impl DiskVamanaIndex {
         self.payload_refs.retain(|id, _| delta.contains_key(id));
         self.payload_refs.shrink_to_fit();
         self.flush_slot = None;
+        // Only a flush that left nothing behind lifts a suspended inline flush.
+        if matches!(wal, FinishOutcome::Committed) {
+            self.flush_fault = None;
+        }
         // The splice above is the commit and cannot fail, so the only thing
         // left to report is whatever the WAL replacement left behind.
         Ok(wal)
@@ -1673,6 +1683,12 @@ impl DiskVamanaIndex {
         // a crash could lose the rename, and the OLD WAL comes back - whose
         // rows are still covered, by the run marker for a flush and by the
         // published base for a fold. Durability warning, not a lost write.
+        #[cfg(any(test, feature = "failpoints"))]
+        if crate::failpoint::armed(crate::failpoint::WriteFailpoint::WalReplaceDirSync) {
+            return Ok(FinishOutcome::CommittedCleanupFailed(io::Error::other(
+                "failpoint: directory sync after the WAL replacement refused",
+            )));
+        }
         Ok(match super::fsx::sync_dir(&self.dir) {
             Ok(()) => FinishOutcome::Committed,
             Err(e) => FinishOutcome::CommittedCleanupFailed(e),

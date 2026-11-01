@@ -55,6 +55,9 @@ pub enum WriteFailpoint {
     ReopenRunEntry,
     /// Listing the index directory while a reopen discovers its runs.
     ReopenRunListing,
+    /// Syncing the index directory after the WAL replacement's rename: the
+    /// new WAL is in place, its rename is not yet certified.
+    WalReplaceDirSync,
 }
 
 impl WriteFailpoint {
@@ -80,6 +83,7 @@ impl WriteFailpoint {
             WriteFailpoint::DeltaWalRepair => 1 << 14,
             WriteFailpoint::DeltaWalRepairSync => 1 << 15,
             WriteFailpoint::DeltaWalRollbackSync => 1 << 16,
+            WriteFailpoint::WalReplaceDirSync => 1 << 17,
         }
     }
 }
