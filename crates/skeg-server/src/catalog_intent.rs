@@ -201,7 +201,10 @@ fn record_at(root: &Path, op: Op, name: &str) -> io::Result<()> {
     }
     entries.push((op, name.to_owned()));
     entries.sort_by(|a, b| a.1.cmp(&b.1));
-    write(root, &entries)
+    write(root, &entries)?;
+    #[cfg(test)]
+    crate::shard::create_crash_tests::probe("R", root);
+    Ok(())
 }
 
 /// The paths used to read, record and clear intents, including [`record_bytes`],
@@ -246,7 +249,10 @@ fn clear_at(root: &Path, name: &str) -> io::Result<()> {
     if entries.len() == before {
         return Ok(());
     }
-    write(root, &entries)
+    write(root, &entries)?;
+    #[cfg(test)]
+    crate::shard::create_crash_tests::probe("C", root);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -20,17 +20,17 @@ use super::ShardSet;
 use super::registry::{VINDEX_REGISTRY, read_registry, write_registry};
 
 const SHARDS: usize = 2;
-const DIM: u32 = 4;
-const TIER: QuantKind = QuantKind::TurboQuant { bits: 2 };
+pub(super) const DIM: u32 = 4;
+pub(super) const TIER: QuantKind = QuantKind::TurboQuant { bits: 2 };
 
-fn v(id: u64) -> Vec<f32> {
+pub(super) fn v(id: u64) -> Vec<f32> {
     let x = id as f32;
     vec![1.0, x * 1e-3, (x * 7.0).sin(), (x * 3.0).cos()]
 }
 
 /// A store this server made: `name`, 40 rows with payloads folded into the
 /// base, 10 more still in the delta.
-async fn made(dir: &Path, shards: usize, name: &str) {
+pub(super) async fn made(dir: &Path, shards: usize, name: &str) {
     let s = ShardSet::open(dir, shards).unwrap();
     s.vindex_create(name, DIM, 1, 1).await.unwrap();
     for id in 0..40u64 {
@@ -46,7 +46,7 @@ async fn made(dir: &Path, shards: usize, name: &str) {
 }
 
 /// The registries record no generation for `name`, as a 0.7 store's do.
-fn without_generations(dir: &Path, shards: usize, name: &str) {
+pub(super) fn without_generations(dir: &Path, shards: usize, name: &str) {
     for shard in 0..shards {
         let sdir = dir.join(format!("shard-{shard}"));
         let entries = read_registry(&sdir).unwrap();

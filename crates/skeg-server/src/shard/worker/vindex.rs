@@ -280,6 +280,8 @@ pub(in crate::shard) async fn on_vindex_create(
     l_search: usize,
     generation: IndexGeneration,
 ) -> ShardResp {
+    #[cfg(test)]
+    crate::shard::create_crash_tests::probe("S", cx.dir);
     let Some(kind) = super::super::code_policy::select_create_kind(kind, disk) else {
         return ShardResp::Err(format!("kind {kind:?} is not supported by the disk backend"));
     };
@@ -358,6 +360,8 @@ pub(in crate::shard) async fn on_vindex_create(
                             e.key()
                         )),
                         Ok((fixed, Ok(mut idx))) => {
+                            #[cfg(test)]
+                            crate::shard::create_crash_tests::probe("D", dir);
                             idx.set_auto_flush(false); // flushed off-thread by the loop
                             e.insert(Arc::new(crate::shard::index_lock::IndexLock::new(
                                 &created_name,
@@ -422,6 +426,8 @@ pub(in crate::shard) async fn on_vindex_create(
             if !created_disk {
                 return ShardResp::Done;
             }
+            #[cfg(test)]
+            crate::shard::create_crash_tests::probe("V", dir);
             match persist_registry(dir, catalogue) {
                 // Published, not certified: the directory names the index
                 // now, and its files are on disk. Nothing is rolled back - an
@@ -448,7 +454,11 @@ pub(in crate::shard) async fn on_vindex_create(
                     }
                     ShardResp::Err(format!("vindex registry not updated: {e}"))
                 }
-                Ok(()) => ShardResp::Done,
+                Ok(()) => {
+                    #[cfg(test)]
+                    crate::shard::create_crash_tests::probe("G", dir);
+                    ShardResp::Done
+                }
             }
         }
         Err(e) => ShardResp::Err(e),

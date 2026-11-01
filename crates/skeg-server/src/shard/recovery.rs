@@ -76,6 +76,11 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
                         < registries.len())
         })
     };
+    #[cfg(test)]
+    PREFLIGHT_REMOVED.lock().push((
+        base_dir.to_path_buf(),
+        intents.iter().filter(|(_, n)| removed(n)).map(|(_, n)| n.clone()).collect(),
+    ));
     for (entries, sdir) in &registries {
         for entry in entries.clone() {
             if entry.generation.is_legacy() {
@@ -116,8 +121,42 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
             }
         }
     }
+    // A name the open removes is removed as a directory, on every shard,
+    // listed there or not. Something else in its place - a file, a link - is
+    // not the store's to delete, and the removal would fail on it after
+    // other shards had written: refused here, the entry, the registries and
+    // the intent left as found.
+    for (_, name) in &intents {
+        if !removed(name) {
+            continue;
+        }
+        for (_, sdir) in &registries {
+            let vdir = sdir.join(format!("vindex-{name}"));
+            match std::fs::symlink_metadata(&vdir) {
+                Ok(m) if !m.is_dir() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "vindex '{name}' has an unfinished catalogue operation to resolve, but {} \
+                             is not its directory; move it aside and open again",
+                            vdir.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
     Ok(())
 }
+
+/// Test probe: per store, the names the preflight decided the open removes,
+/// recorded once it has read every registry and before it judges any entry.
+#[cfg(test)]
+pub(crate) static PREFLIGHT_REMOVED: parking_lot::Mutex<Vec<(std::path::PathBuf, Vec<String>)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// Test probe: per shard and resolved name, where `sync_log` stood before
 /// and after the registry was brought in line - the span a test reads to
@@ -204,9 +243,13 @@ pub(super) fn recover_vindexes(
     // undo of a create that did not reach everywhere, or the completion of a
     // drop that did not. Deciding needs every shard's registry at once, which
     // is why it is not decided here; see `ShardSet::open_mode_full_mmap`. A
-    // read-only open never arrives here with a non-empty list - it refuses to
-    // open at all rather than serve around a half-state.
-    debug_assert!(!read_only || in_flight.is_empty());
+    // read-only open resolves nothing: handed a name to remove, it refuses
+    // before certifying or removing anything.
+    if read_only && !in_flight.is_empty() {
+        return Err(std::io::Error::other(format!(
+            "shard {shard_id}: a read-only open was handed unfinished catalogue operations to resolve"
+        )));
+    }
     for name in in_flight {
         #[cfg(test)]
         let certifying = skeg_platform::sync_log::mark();

@@ -154,6 +154,10 @@ mod payload_cache_tests;
 mod settle_tests;
 #[cfg(test)]
 mod legacy_store_tests;
+#[cfg(test)]
+mod intent_table_tests;
+#[cfg(test)]
+pub(crate) mod create_crash_tests;
 #[cfg(all(test, feature = "diag-timing"))]
 mod diag_job_tests;
 mod recovery;
@@ -6009,6 +6013,12 @@ pub(crate) type OpenProbe = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
 pub(crate) static OPEN_PROBES: Mutex<Vec<OpenProbe>> = Mutex::new(Vec::new());
 
+/// Test probe: per store, what an open decided about unfinished catalogue
+/// operations - the names it removes and those it blocks - once it decided.
+#[cfg(test)]
+pub(crate) static OPEN_DECISIONS: Mutex<Vec<(std::path::PathBuf, Vec<String>, Vec<String>)>> =
+    Mutex::new(Vec::new());
+
 /// Whether the workers note themselves in the test registries (each loop
 /// entered, each log's active segment), which keep what they note for the
 /// process: a gate of the whole process's heap, in a process of its own,
@@ -6385,8 +6395,8 @@ impl ShardSet {
         // caller was told it failed. Removing that one would turn a refused
         // drop into a silent deletion.
         //
-        // In a read-only open nothing is decided or written; the list is every
-        // in-flight name, and the shards decline to serve them.
+        // A read-only open decides the same and acts on none of it: it refuses
+        // over a name still catalogued, and leaves the rest as found below.
         let mut blocked: Vec<String> = Vec::new();
         let in_flight: Vec<String> = {
             let mut remove = Vec::new();
@@ -6429,6 +6439,8 @@ impl ShardSet {
             }
             remove
         };
+        #[cfg(test)]
+        OPEN_DECISIONS.lock().push((base_dir.to_path_buf(), in_flight.clone(), blocked.clone()));
         // A read-only open can DECIDE - reading registries writes nothing - but
         // it cannot act, so it refuses rather than serve around a half-state.
         //
@@ -6444,6 +6456,10 @@ impl ShardSet {
                 blocked.join(", ")
             )));
         }
+        // What is left for a read-only open is a name no shard lists: nothing
+        // to serve, and nothing for it to resolve - intent, registries,
+        // directories and blobs stay for a writable open.
+        let in_flight = if read_only { Vec::new() } else { in_flight };
 
         #[cfg(test)]
         let snapshot_tick = Arc::new(LoopProbe::default());
