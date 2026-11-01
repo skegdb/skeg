@@ -1873,6 +1873,12 @@ fn open_segment(
         .enumerate()
         .map(|(row, &id)| (id, row as VecId))
         .collect();
+    let row_cache = new_row_cache(dim, n as usize, crate::query_cache::process_query_cache());
+    #[cfg(any(test, feature = "failpoints"))]
+    if let Some(cache) = &row_cache {
+        let cache = cache.lock().expect("row cache poisoned");
+        crate::query_cache::probe::label(&cache.table, format!("table dir={} dim={dim} rows={n} slots={}", bdir.display(), cache.slots.len()));
+    }
     Ok((
         Segment {
             main_n: n,
@@ -1883,7 +1889,7 @@ fn open_segment(
             medoid,
             quant,
             vectors_file,
-            row_cache: new_row_cache(dim, n as usize, crate::query_cache::process_query_cache()),
+            row_cache,
             id: match ivf::base_generation_id(&bdir) {
                 Ok(Some(id)) => BaseId::Known(id),
                 Ok(None) => BaseId::Absent,
@@ -1897,6 +1903,7 @@ fn open_segment(
 }
 
 mod row_cache_admission;
+pub use row_cache_admission::row_cache_bound;
 
 /// A row as a cache shares it: the vector and the credit its bytes hold.
 /// The cache and its readers hold the same `Arc`, so the credit returns when
@@ -5029,6 +5036,11 @@ impl DiskVamanaIndex {
             }
             credit
         });
+        #[cfg(any(test, feature = "failpoints"))]
+        if let Some(c) = &credit {
+            let table = seg.row_cache.as_ref().map(|m| crate::query_cache::probe::id(&m.lock().expect("row cache poisoned").table));
+            crate::query_cache::probe::label(c, format!("row table={} dim={} id={id}", table.unwrap_or(0), self.dim));
+        }
         let offset = HEADER_LEN as u64 + u64::from(id) * self.dim as u64 * 4;
         let mut buf = vec![0u8; self.dim * 4];
         seg.vectors_file.read_exact_at(&mut buf, offset)?;
@@ -5356,6 +5368,26 @@ mod tests {
             RowSlotCache::new(0, dim, &governor).is_none(),
             "a zero budget must disable the cache"
         );
+    }
+
+    /// The exported bound is what a segment's full cache holds: its table
+    /// sized for every row, every row in it, on the governor.
+    #[test]
+    fn the_row_cache_bound_is_a_full_caches_credit() {
+        for (dim, rows) in [(1usize, 1u64), (8, 37), (64, 1000)] {
+            let bound = row_cache_bound(rows, dim).expect("fits");
+            let governor = QueryCacheGovernor::new(u64::MAX);
+            let mut cache = RowSlotCache::new(bound as usize, dim, &governor).expect("a cache");
+            assert_eq!(cache.slots.len() as u64, rows, "dim {dim}: one slot per row");
+            for id in 0..rows as VecId {
+                let credit = QueryCacheGovernor::try_reserve(&governor, row_cache_admission::row_bytes(dim) as u64);
+                cache.put(id, Arc::new(CachedRow { v: vec![0.0; dim], credit }));
+            }
+            assert_eq!(governor.stats().used, bound, "dim {dim} rows {rows}");
+        }
+        assert_eq!(row_cache_bound(0, 64), Some(0));
+        assert_eq!(row_cache_bound(u64::MAX, 1), None, "past a u64");
+        assert_eq!(row_cache_bound(1, usize::MAX), None, "a row past a usize");
     }
 
     #[test]

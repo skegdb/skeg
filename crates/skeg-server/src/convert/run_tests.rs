@@ -38,30 +38,39 @@ fn unpack_072() -> tempfile::TempDir {
     d
 }
 
-/// A budget short of what the conversion holds before it writes - the
-/// source read's sort, or what the engine keeps outside its promises - is
-/// refused before the destination is opened: a resource outcome of its own,
-/// with the numbers, never taken for damage in the source; the destination
-/// stays marked and the source unchanged.
+/// Under `SKEG_RERANK_CACHE_MB` the process query cache, and so the floor,
+/// is not the default these caps are set against: rerun `test` without it.
+/// True when the rerun stood in for the case.
+fn reran_without_rerank_cache(test: &str) -> bool {
+    if std::env::var_os("SKEG_RERANK_CACHE_MB").is_none() {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--test-threads=1"])
+        .env_remove("SKEG_RERANK_CACHE_MB")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    true
+}
+
+/// A budget short of the source read's sorts is refused before the
+/// destination is opened: a resource outcome of its own, with the numbers,
+/// never taken for damage in the source; the destination stays marked and
+/// the source unchanged. A budget past the sorts converts this store: its
+/// floor charges the row caches its 210 rows can fill, not the process
+/// limit.
 #[test]
 fn a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write() {
-    // The floor holds the rerank cache this variable sizes; the caps below
-    // are set against its default, so a run that sets it reruns without it.
-    if std::env::var_os("SKEG_RERANK_CACHE_MB").is_some() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["convert::run::tests::a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write", "--exact", "--test-threads=1"])
-            .env_remove("SKEG_RERANK_CACHE_MB")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    if reran_without_rerank_cache("convert::run::tests::a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write") {
         return;
     }
     let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
     // 1 MiB: short of the verdict's sorts, admitted as one phase before any
-    // is charged. 40 MiB: past them (about 34 MB), short of this store's
-    // floor (about 128 MiB).
-    for (cap, short_of) in [(1u64 << 20, "the verdict's sorts"), (40 << 20, "floor")] {
+    // is charged.
+    {
+        let cap = 1u64 << 20;
         let d = unpack_072();
         let src = d.path().join("data");
         let out = tempfile::TempDir::new().unwrap();
@@ -72,7 +81,7 @@ fn a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write() {
         let Outcome::OutOfBudget(crate::convert::budget::Refusal::Exceeds { what, requested, reserved, cap: refused_at }) = &report.outcome else {
             panic!("{cap}: {report:?}")
         };
-        assert!(what.contains(short_of), "{cap}: {what}");
+        assert!(what.contains("the verdict's sorts"), "{cap}: {what}");
         assert!(requested.saturating_add(*reserved) > *refused_at, "{cap}: {report:?}");
         assert_eq!(report.stopped.0, Phase::Convert, "{cap}: {report:?}");
         assert_eq!(report.destination, DestinationState::Marked { path: dst.clone(), certified: true });
@@ -81,6 +90,82 @@ fn a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write() {
         assert_eq!(files(&src), untouched, "{cap}: the source changed");
         assert!(!dst.join("shard-0").exists(), "{cap}: the destination was opened before it was refused");
     }
+    // 40 MiB: past the sorts (about 34 MB) and past this store's floor.
+    let d = unpack_072();
+    let src = d.path().join("data");
+    let out = tempfile::TempDir::new().unwrap();
+    let dst = out.path().join("converted");
+    let untouched = files(&src);
+
+    let report = run_with(&src, &dst, copy::PrefixedKeys::Undeclared, 40 << 20);
+    assert_eq!(report.stopped.0, Phase::Publish, "{report:?}");
+    let Outcome::Verified(carried) = &report.outcome else { panic!("{report:?}") };
+    assert_eq!((carried.indexes, carried.rows, carried.payloads), (1, 210, 210), "{report:?}");
+    assert_eq!(report.destination, DestinationState::Published { path: dst.clone() });
+    assert!(dst.join(crate::conversion_marker::CONVERTED).is_file(), "no manifest");
+    assert_eq!(report.source, SourceCheck::Unchanged, "{report:?}");
+    assert_eq!(files(&src), untouched, "the source changed");
+}
+
+/// A store whose row caches can hold more than a budget the verdict's sorts
+/// fit in is refused at the engine floor - the floor this store's verdict
+/// counts, its row caches below the process limit - before the destination
+/// is opened: the destination stays marked, the source unchanged.
+#[test]
+fn a_floor_past_the_sorts_is_refused_at_the_floor_before_any_write() {
+    use crate::convert::test_store::{self, Index};
+    use crate::shard::shard_for;
+    const N: usize = 3;
+    const DIM: u32 = 1024;
+    const ROWS: u64 = 14_000;
+    const CAP: u64 = 40 << 20;
+    if reran_without_rerank_cache("convert::run::tests::a_floor_past_the_sorts_is_refused_at_the_floor_before_any_write") {
+        return;
+    }
+    let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let d = tempfile::TempDir::new().unwrap();
+    let src = d.path().join("data");
+    let mut shards = vec![Vec::new(); N];
+    for id in 0..ROWS {
+        shards[shard_for(&id.to_le_bytes(), N)].push((id, (0..DIM).map(|j| ((id + u64::from(j)) % 89) as f32 + 0.5).collect()));
+    }
+    test_store::write(&src, N, &[Index { name: "wide", dim: DIM, shards }]);
+    for s in 0..N {
+        let key = (0..).map(|i| format!("record-{i}").into_bytes()).find(|k| shard_for(k, N) == s).unwrap();
+        rt.block_on(test_store::put(&src, s, &[(key, b"v".to_vec())]));
+    }
+    // The floor this store's verdict counts, on a budget nothing limits.
+    let floor = {
+        let locks = crate::convert::lock_reopened(&src).unwrap();
+        let budget = crate::convert::budget::Budget::new(1 << 32).unwrap();
+        let scratch = tempfile::TempDir::new().unwrap();
+        let counts = rt.block_on(copy::counted_verdict(&locks, &budget, scratch.path(), copy::PrefixedKeys::Undeclared)).unwrap().unwrap();
+        let (f, tables) = counts.floor().expect("a floor");
+        assert_eq!(f.query_cache_process, skeg_vector::row_cache_bound(ROWS, DIM as usize).unwrap());
+        assert!(f.query_cache_process < skeg_vector::process_query_cache().stats().limit, "the row caches, not the limit");
+        crate::convert::budget::floor_bytes(&f, tables).unwrap()
+    };
+    assert!(floor > CAP, "{floor}");
+    let out = tempfile::TempDir::new().unwrap();
+    let dst = out.path().join("converted");
+    let untouched = files(&src);
+
+    let report = run_with(&src, &dst, copy::PrefixedKeys::Undeclared, CAP);
+    let Outcome::OutOfBudget(crate::convert::budget::Refusal::Exceeds { what, requested, reserved, cap }) = &report.outcome else { panic!("{report:?}") };
+    // The verdict's sorts were charged and passed: the floor is what its
+    // counts make, and it is what was refused.
+    assert!(what.contains("floor") && !what.contains("sorts"), "{what}");
+    assert_eq!(*requested, floor, "{report:?}");
+    assert_eq!(*cap, CAP);
+    assert!(requested.saturating_add(*reserved) > CAP, "{report:?}");
+    assert_eq!(report.stopped.0, Phase::Convert, "{report:?}");
+    assert_eq!(report.destination, DestinationState::Marked { path: dst.clone(), certified: true });
+    assert!(dst.join(CONVERTING).is_file(), "not marked");
+    assert!(gate(&dst).is_err(), "a refused conversion left an activatable destination");
+    assert!(!dst.join("shard-0").exists(), "the destination was opened before it was refused");
+    assert_eq!(report.source, SourceCheck::Unchanged, "{report:?}");
+    assert_eq!(files(&src), untouched, "the source changed");
 }
 
 /// The whole path on a store 0.7.2 wrote: locked, digested, a destination

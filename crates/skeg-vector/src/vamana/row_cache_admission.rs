@@ -35,6 +35,17 @@ pub(super) fn row_bytes(dim: usize) -> usize {
     2 * std::mem::size_of::<usize>() + std::mem::size_of::<CachedRow>() + dim * 4
 }
 
+/// The most the row cache of a segment of `rows` rows of `dim` floats holds
+/// from the query-cache budget: its table and every row in it, each at
+/// [`per_row`]. A segment's slots are never more than its rows. `None` past
+/// a `u64`. Readers retaining evicted rows are outside it.
+#[must_use]
+pub fn row_cache_bound(rows: u64, dim: usize) -> Option<u64> {
+    let fixed = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<CachedRow>() + std::mem::size_of::<RowCacheSlot>();
+    let per_row = dim.checked_mul(4)?.checked_add(fixed)?;
+    rows.checked_mul(u64::try_from(per_row).ok()?)
+}
+
 /// What the table of `slots` asks of the allocator, reserved before
 /// `vec![None; slots]`. `None` when it does not fit in a `usize`.
 pub(super) fn table_bytes(slots: usize) -> Option<usize> {

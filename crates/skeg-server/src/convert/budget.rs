@@ -266,9 +266,9 @@ pub struct Floor {
     pub shards: u64,
     pub value_cache_per_shard: u64,
     pub segments: u64,
-    /// One ceiling shared by all row-cache tables and values in the process,
-    /// including old generations still held during a publication. Not a
-    /// ceiling independently spendable by each segment.
+    /// What the destination's row caches can hold of the process query
+    /// cache: every row's table slot and cached row, capped at the process
+    /// limit (`classify::query_cache_bound`).
     pub query_cache_process: u64,
 }
 

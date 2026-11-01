@@ -85,6 +85,8 @@ fn traced(name: &str) -> bool {
 
 /// Open a phase, with the run's authority when it has one.
 pub(crate) fn phase<'a>(name: &'static str, governor: Option<&'a MemoryGovernor>) -> Phase<'a> {
+    #[cfg(test)]
+    skeg_vector::query_cache::probe::mark(format!("phase {name} start"));
     let outer_peak = governor.map_or(0, MemoryGovernor::peak_reserved_bytes);
     if on() && let Some(g) = governor {
         g.reset_peak();
@@ -143,6 +145,8 @@ impl Phase<'_> {
 
 impl Drop for Phase<'_> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        skeg_vector::query_cache::probe::mark(format!("phase {} end {}", self.name, self.outcome));
         if !on() {
             return;
         }

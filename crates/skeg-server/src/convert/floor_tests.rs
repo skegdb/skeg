@@ -206,7 +206,7 @@ async fn an_excluded_replay_counts_no_row() {
     let budget = crate::convert::budget::test_budget();
     let scratch = tempfile::TempDir::new().unwrap();
     let routed = std::collections::BTreeSet::new();
-    let meta = Meta { generations: [(NAME, 0u128)].into(), routed: &routed };
+    let meta = Meta { generations: [(NAME, 0u128)].into(), dim: &|_| Some(4), routed: &routed };
     let mut c = Classifier::new(meta, N, PrefixedKeys::Tenant, &budget, scratch.path(), crate::convert::classify::sort_charge()).unwrap();
     let on = |id: u64| shard_for(&id.to_le_bytes(), N);
     for id in 0..ROWS {
@@ -360,6 +360,7 @@ async fn named_store(root: &Path) {
 fn held_by(counts: &crate::convert::classify::FloorCounts) -> u64 {
     (counts.tables.capacity() * std::mem::size_of::<KeyTable>()
         + counts.rows.capacity() * std::mem::size_of::<(String, u64)>()
+        + counts.dims.capacity() * std::mem::size_of::<Option<u32>>()
         + counts.rows.iter().map(|(n, _)| n.capacity()).sum::<usize>()) as u64
 }
 
@@ -434,13 +435,14 @@ fn the_counts_live_within_their_credit_and_leave_none() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let names = long_names();
     let map: std::collections::BTreeMap<&str, u128> = names.iter().map(|n| (n.as_str(), 0u128)).collect();
+    let dims = |_: &str| Some(4);
     // The counts alone, on a budget holding nothing else: their buffers'
     // credit, exactly, is all there is.
     let budget = Budget::new(1 << 30).unwrap();
     let governor = budget.governor();
     let (ok, heap, seen) = crate::convert::unrecorded(|| {
         let watch = ProcessWatch::arm(&governor);
-        let counts = FloorCounts::new(&map, WIDE, PrefixedKeys::Anonymous, &budget).unwrap();
+        let counts = FloorCounts::new(&map, &dims, WIDE, PrefixedKeys::Anonymous, &budget).unwrap();
         let ok = budget.reserved() == held_by(&counts) && counts.tables.len() == WIDE && counts.rows.len() == NAMES;
         drop(counts);
         let seen = watch.finish();
@@ -450,7 +452,7 @@ fn the_counts_live_within_their_credit_and_leave_none() {
     // Their charge refused: by the ask, by a cap below it, by an overflow.
     let least = {
         let b = Budget::new(1 << 30).unwrap();
-        let c = FloorCounts::new(&map, WIDE, PrefixedKeys::Anonymous, &b).unwrap();
+        let c = FloorCounts::new(&map, &dims, WIDE, PrefixedKeys::Anonymous, &b).unwrap();
         held_by(&c)
     };
     let refusals: [(&str, Box<dyn Fn() -> std::sync::Arc<Budget>>); 2] = [
@@ -474,7 +476,7 @@ fn the_counts_live_within_their_credit_and_leave_none() {
         let governor = budget.governor();
         let (ok, heap, seen) = crate::convert::unrecorded(|| {
             let watch = ProcessWatch::arm(&governor);
-            let e = FloorCounts::new(&map, WIDE, PrefixedKeys::Anonymous, &budget).err();
+            let e = FloorCounts::new(&map, &dims, WIDE, PrefixedKeys::Anonymous, &budget).err();
             judged(e, "refusal", watch)
         });
         println!("FLOOR-WATCH phase={phase} ok={ok} deficit={} after={} heap={heap}", seen.deficit, budget.reserved());

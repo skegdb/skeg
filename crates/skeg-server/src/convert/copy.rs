@@ -548,6 +548,9 @@ async fn decide(
     for ix in plan.indexes.iter().filter(|ix| index_tenant(&ix.name).is_ok()) {
         generations.entry(ix.name.as_str()).or_insert(ix.generation);
     }
+    // Its dim the same way, looked up in the plan when the floor's counts
+    // are made.
+    let dim = |name: &str| plan.indexes.iter().find(|ix| ix.name == name).map(|ix| ix.dim);
     let routed_names: BTreeSet<String> = routers.keys().cloned().collect();
     // The sorts alive together while a replay feeds the verdict - the
     // classifier's, the routed copies' when an index is routed, the replay's
@@ -556,7 +559,7 @@ async fn decide(
     let share = super::classify::sort_charge() / sorts;
     let replay = source072::plan::ReplayMemory { sort: share, ..super::classify::replay_memory() };
     verdict_sorts_fit(budget, share, sorts)?;
-    let mut classifier = Classifier::new(Meta { generations, routed: &routed_names }, n, prefixed, budget, scratch, share)?;
+    let mut classifier = Classifier::new(Meta { generations, dim: &dim, routed: &routed_names }, n, prefixed, budget, scratch, share)?;
     // Replay every index before deciding any: damage anywhere decides the
     // outcome. A version out of order voids that index on that shard only.
     let mut damage = plan.defects.clone();
@@ -1548,6 +1551,13 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
             }
             Err(super::writer::WriteError::Io(e)) => return Err(e),
         }
+        drop(vectors);
+        #[cfg(test)]
+        if FLUSH_BEFORE_CLOSE.load(std::sync::atomic::Ordering::Acquire) {
+            for name in &created {
+                s.vindex_flush_scoped(name).await.map_err(|e| storage(&format!("flushing index {name}"), e, budget.cap()))?;
+            }
+        }
         Ok::<(), io::Error>(())
     }
     .await;
@@ -1555,6 +1565,12 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
     drop(opened);
     result
 }
+
+/// Flush every index's delta on every shard once the rows are written,
+/// before the destination closes: each segment the verification reopens
+/// then holds all its rows, whatever the maintenance tick did.
+#[cfg(test)]
+pub(crate) static FLUSH_BEFORE_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Refuse the verifying reopen as a budget would: a run's outcome when the
 /// last phase runs short.
@@ -1889,8 +1905,7 @@ fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) 
         shards: n,
         value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
         segments,
-        // Every segment and generation draws from the same process ceiling.
-        query_cache_process: skeg_vector::process_query_cache().stats().limit,
+        query_cache_process: super::classify::query_cache_bound(content.indexes.values().map(|ix| (ix.rows.len() as u64, Some(ix.dim)))),
     };
     Some((floor, tables))
 }
@@ -2079,6 +2094,14 @@ mod mixed_tests;
 #[cfg(test)]
 #[path = "floor_tests.rs"]
 mod floor_tests;
+
+#[cfg(test)]
+#[path = "query_cache_floor_tests.rs"]
+mod query_cache_floor_tests;
+
+#[cfg(test)]
+#[path = "query_cache_bound_tests.rs"]
+mod query_cache_bound_tests;
 
 #[cfg(test)]
 #[path = "verify_source_tests.rs"]

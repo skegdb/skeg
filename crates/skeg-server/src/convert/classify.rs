@@ -86,6 +86,9 @@ pub(crate) struct Kept<'a> {
 /// routed - never their rows.
 pub(crate) struct Meta<'a> {
     pub generations: BTreeMap<&'a str, u128>,
+    /// An index's dim, by name: what its rows' caches cost. Read from what
+    /// the caller already holds, so nothing is made for it.
+    pub dim: &'a (dyn Fn(&str) -> Option<u32> + Sync),
     pub routed: &'a BTreeSet<String>,
 }
 
@@ -350,7 +353,8 @@ pub(crate) async fn classify(
     diagnostics: &mut Diagnostics,
 ) -> io::Result<()> {
     let n = locks.shard_count();
-    let meta = Meta { generations: kept.indexes.iter().map(|(name, ix)| (name.as_str(), ix.generation)).collect(), routed: kept.routed };
+    let dim = |name: &str| kept.indexes.get(name).map(|ix| ix.dim);
+    let meta = Meta { generations: kept.indexes.iter().map(|(name, ix)| (name.as_str(), ix.generation)).collect(), dim: &dim, routed: kept.routed };
     let mut classifier = Classifier::new(meta, n, super::copy::PrefixedKeys::Undeclared, budget, scratch, sort_charge())?;
     for (name, ix) in kept.indexes {
         if kept.routed.contains(name) {
@@ -381,6 +385,9 @@ pub(crate) struct FloorCounts {
     pub(crate) tables: Vec<super::budget::KeyTable>,
     /// Every index's rows, by name.
     pub(crate) rows: Vec<(String, u64)>,
+    /// Each index's dim, in the order of `rows`; `None` for a name with no
+    /// dim known, whose caches the floor then bounds by the process limit.
+    pub(crate) dims: Vec<Option<u32>>,
     /// Rows per index, sorted by name: `row` binary-searches it.
     pub(crate) undeclared: u64,
     /// The first undeclared key's leading bytes, and its length.
@@ -393,14 +400,16 @@ pub(crate) struct FloorCounts {
 impl FloorCounts {
     /// Charged before anything is held: a table per shard and an entry per
     /// index name.
-    pub(crate) fn new(names: &BTreeMap<&str, u128>, n: usize, prefixed: super::copy::PrefixedKeys, budget: &Budget) -> io::Result<Self> {
-        let entry = std::mem::size_of::<(String, u64)>() as u64;
+    pub(crate) fn new(names: &BTreeMap<&str, u128>, dim: &dyn Fn(&str) -> Option<u32>, n: usize, prefixed: super::copy::PrefixedKeys, budget: &Budget) -> io::Result<Self> {
+        let entry = (std::mem::size_of::<(String, u64)>() + std::mem::size_of::<Option<u32>>()) as u64;
         let tables = (n as u64).checked_mul(std::mem::size_of::<super::budget::KeyTable>() as u64);
         let bytes = tables.and_then(|t| names.keys().try_fold(t, |b, name| b.checked_add(entry)?.checked_add(name.len() as u64)));
         let _charge = budget.charge_size("the floor's counts", bytes).map_err(refused)?;
         let mut rows = Vec::with_capacity(names.len());
         rows.extend(names.keys().map(|name| ((*name).to_owned(), 0)));
-        Ok(Self { tables: vec![super::budget::KeyTable::default(); n], rows, undeclared: 0, first_undeclared: ([0; UNDECLARED_SHOWN], 0), overflowed: false, prefixed, _charge })
+        let mut index_dims = Vec::with_capacity(names.len());
+        index_dims.extend(names.keys().map(|name| dim(name)));
+        Ok(Self { tables: vec![super::budget::KeyTable::default(); n], rows, dims: index_dims, undeclared: 0, first_undeclared: ([0; UNDECLARED_SHOWN], 0), overflowed: false, prefixed, _charge })
     }
 
     /// A record carried under the source key `parts` make: on the shard its
@@ -473,12 +482,27 @@ impl FloorCounts {
             shards,
             value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
             segments: super::budget::segments(shards, self.rows.iter().map(|(_, r)| *r))?,
-            // All segments and generations share this ceiling. The floor
-            // counts it once, even while old and new segments overlap.
-            query_cache_process: skeg_vector::process_query_cache().stats().limit,
+            query_cache_process: query_cache_bound(self.rows.iter().map(|(_, r)| *r).zip(self.dims.iter().copied())),
         };
         Some((floor, &self.tables))
     }
+}
+
+/// What the destination's row caches can hold of the process query cache
+/// while it is converted, for `(rows, dim)` per index: a full cache over
+/// every row, each row in one segment, capped at the process limit read now.
+///
+/// Rests on the conversion path: the store is flushed only (no fold or merge
+/// keeps two generations of a row), write and verify never hold segments at
+/// once, and the verification reads one row at a time. A dim unknown, or a
+/// sum past a `u64`, is bounded by the limit. Credit other caches hold is not
+/// taken off: it may be released before these caches need it.
+pub(crate) fn query_cache_bound(indexes: impl IntoIterator<Item = (u64, Option<u32>)>) -> u64 {
+    let limit = skeg_vector::process_query_cache().stats().limit;
+    indexes
+        .into_iter()
+        .try_fold(0u64, |sum, (rows, dim)| sum.checked_add(skeg_vector::row_cache_bound(rows, usize::try_from(dim?).ok()?)?))
+        .map_or(limit, |sum| sum.min(limit))
 }
 
 /// The source's keys decided against the row facts pushed to it, through one
@@ -501,7 +525,7 @@ impl<'a> Classifier<'a> {
     /// Budget refusal, or I/O making the scratch.
     pub(crate) fn new(meta: Meta<'a>, n: usize, prefixed: super::copy::PrefixedKeys, budget: &Budget, scratch: &std::path::Path, sort: u64) -> io::Result<Self> {
         let longest = meta.generations.keys().map(|name| name.len()).max().unwrap_or(0) as u64;
-        let counts = FloorCounts::new(&meta.generations, n, prefixed, budget)?;
+        let counts = FloorCounts::new(&meta.generations, meta.dim, n, prefixed, budget)?;
         // A fact's key and its longest value.
         let max = 2 + longest + 8 + 1 + 2 + 41;
         let sorter = Sorter::new(budget, scratch, sort, max).map_err(spill)?;
