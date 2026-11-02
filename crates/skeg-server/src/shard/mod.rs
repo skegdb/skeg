@@ -6368,7 +6368,7 @@ impl ShardSet {
         memory: Arc<crate::memory::MemoryGovernor>,
     ) -> std::io::Result<Self> {
         Self::open_with(
-            base_dir, n_shards, read_only, tier, workers, mmap_tier, mmap_graph, memory, Activation::Gate, Vec::new(),
+            base_dir, n_shards, read_only, tier, workers, mmap_tier, mmap_graph, memory, Activation::Gate, Vec::new(), skeg_core::new_shared_disk(),
         )
     }
 
@@ -6389,7 +6389,7 @@ impl ShardSet {
         read_only: bool,
         governor: Arc<crate::memory::MemoryGovernor>,
     ) -> std::io::Result<Self> {
-        Self::open_for_conversion_admitted(base_dir, n_shards, read_only, governor, Vec::new())
+        Self::open_for_conversion_admitted(base_dir, n_shards, read_only, governor, Vec::new(), skeg_core::new_shared_disk())
     }
 
     /// [`Self::open_for_conversion`], each shard's disk indexes admitted
@@ -6408,6 +6408,7 @@ impl ShardSet {
         read_only: bool,
         governor: Arc<crate::memory::MemoryGovernor>,
         admitted: Vec<crate::memory::MemoryReservation>,
+        disk_counter: skeg_core::SharedTenantDisk,
     ) -> std::io::Result<Self> {
         let memory = governor;
         Self::open_with(
@@ -6421,6 +6422,7 @@ impl ShardSet {
             memory,
             Activation::Converting,
             admitted,
+            disk_counter,
         )
     }
 
@@ -6436,6 +6438,7 @@ impl ShardSet {
         memory: Arc<crate::memory::MemoryGovernor>,
         activation: Activation,
         admitted: Vec<crate::memory::MemoryReservation>,
+        disk_counter: skeg_core::SharedTenantDisk,
     ) -> std::io::Result<Self> {
         // The routed writes' owner runtime: the opener's, unless the
         // governor already has one. Bound once, never replaced.
@@ -6510,9 +6513,8 @@ impl ShardSet {
         let routers = load_routers(base_dir, n_shards)?;
         let routed: Arc<HashSet<String>> = Arc::new(routers.keys().cloned().collect());
         let vsearch_admission = (workers > 0).then(|| Arc::new(Semaphore::new(workers)));
-        // One disk counter shared across all shards, so the disk quota is global
-        // per tenant (a tenant's keys spread over shards by hash).
-        let disk_counter = skeg_core::new_shared_disk();
+        // `disk_counter`: one, shared across all shards, so the disk quota is
+        // global per tenant (a tenant's keys spread over shards by hash).
         // Catalogue fan-outs that never finished, decided ONCE and here, because
         // the decision needs to see every shard's registry and no shard can.
         //

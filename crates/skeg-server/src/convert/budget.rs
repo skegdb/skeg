@@ -18,6 +18,9 @@ pub const DEFAULT_BUDGET: u64 = 1 << 30;
 /// text made for the refusal.
 pub type What = std::borrow::Cow<'static, str>;
 
+/// Where a table's hold leaves its refusal.
+pub(crate) type TableRefusal = Arc<parking_lot::Mutex<Option<Refusal>>>;
+
 /// Why a conversion did not take memory it asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -152,6 +155,27 @@ impl Budget {
             #[cfg(test)]
             asks: Arc::clone(&self.asks),
         })
+    }
+
+    /// A disk counter whose table is charged here as it grows, named `what`,
+    /// its credit kept by the counter and gone with it; and where a refusal
+    /// is left, for an open that reports the error as text. A write answers
+    /// with the governor's rejection.
+    pub(crate) fn held_table(&self, what: &'static str) -> (skeg_core::SharedTenantDisk, TableRefusal) {
+        let refused = TableRefusal::default();
+        let (governor, cap, left) = (self.governor(), self.cap, Arc::clone(&refused));
+        let mut held: Option<MemoryReservation> = None;
+        let disk = skeg_core::vlog::new_shared_disk_held(Box::new(move |bytes| {
+            let made = match held.as_mut() {
+                Some(held) => held.resize(bytes),
+                None => governor.try_reserve(bytes).map(|credit| held = Some(credit)),
+            };
+            made.map_err(|why| {
+                *left.lock() = Some(refusal(what, cap, why));
+                std::io::Error::new(std::io::ErrorKind::OutOfMemory, why)
+            })
+        }));
+        (disk, refused)
     }
 
     /// Charge a checked size. `None` is an overflow, refused by name.

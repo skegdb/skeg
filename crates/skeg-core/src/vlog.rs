@@ -1127,10 +1127,16 @@ pub type TableHold = Box<dyn FnMut(u64) -> std::io::Result<()> + Send>;
 #[derive(Default)]
 pub struct TenantDisk {
     counts: AHashMap<u128, u64>,
+    /// The table's slots as last grown: entries going leave tombstones that
+    /// lower `capacity()`, never its allocation.
+    slots: usize,
     credit: u64,
     /// After the table, so it goes after it.
     hold: Option<TableHold>,
 }
+
+/// What one tenant's entry costs in the table, per slot it has ALLOCATED.
+const TENANT_SLOT_BYTES: usize = std::mem::size_of::<(u128, u64)>() + 1;
 
 impl TenantDisk {
     /// The entries the table has room for, and the credit held for it.
@@ -1154,13 +1160,41 @@ impl TenantDisk {
 
     /// Make room for `more` new entries.
     fn room_for(&mut self, more: usize) -> std::io::Result<()> {
-        self.counts.reserve(more);
+        while self.counts.capacity() - self.counts.len() < more {
+            self.grow()?;
+        }
+        Ok(())
+    }
+
+    /// Room for one entry past what is left: the table doubles, the old and
+    /// the new alive together while it copies, paid for before it starts. An
+    /// error leaves the table as it was. With tombstones to clear instead it
+    /// rehashes in place: asked for all the same, and given back.
+    fn grow(&mut self) -> std::io::Result<()> {
+        let bytes = |slots| table_bytes(slots, TENANT_SLOT_BYTES) as u64;
+        let next = (self.slots * 2).max(4);
+        self.ask(bytes(self.slots) + bytes(next))?;
+        let past_what_is_left = self.counts.capacity() - self.counts.len() + 1;
+        self.counts.reserve(past_what_is_left);
+        // Seven eighths of its slots are usable, all but one below eight.
+        self.slots = self.slots.max(self.counts.capacity().saturating_mul(8).div_ceil(7).next_power_of_two());
+        self.ask(bytes(self.slots))
+    }
+
+    /// Ask the hold, if there is one, to hold `bytes` for the table.
+    fn ask(&mut self, bytes: u64) -> std::io::Result<()> {
+        if let Some(hold) = self.hold.as_mut() {
+            hold(bytes)?;
+            self.credit = bytes;
+        }
         Ok(())
     }
 
     /// Add `bytes` to `tenant`'s count, its entry made if it has none.
     fn add(&mut self, tenant: u128, bytes: u64) -> std::io::Result<()> {
-        self.room_for_tenants(std::iter::once(&tenant))?;
+        if self.counts.len() == self.counts.capacity() && !self.counts.contains_key(&tenant) {
+            self.grow()?;
+        }
         let e = self.counts.entry(tenant).or_insert(0);
         *e = e.saturating_add(bytes);
         Ok(())
@@ -1838,7 +1872,16 @@ impl VLog {
     /// As [`Self::open_read_only_held`]; a file beneath `dir` that is not a
     /// regular file.
     pub async fn open_read_only_beneath(dir: &skeg_platform::Dir, path: &Path, lock: skeg_platform::DirLock) -> Result<Self> {
-        Self::open_rooted(path, Some(dir), MAX_SEGMENT_SIZE, new_shared_disk(), true, Some(lock)).await
+        Self::open_read_only_beneath_on(dir, path, lock, new_shared_disk()).await
+    }
+
+    /// [`Self::open_read_only_beneath`], counting its tenants in `tenant_disk`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_read_only_beneath`]; a refusal of the counter's hold.
+    pub async fn open_read_only_beneath_on(dir: &skeg_platform::Dir, path: &Path, lock: skeg_platform::DirLock, tenant_disk: SharedTenantDisk) -> Result<Self> {
+        Self::open_rooted(path, Some(dir), MAX_SEGMENT_SIZE, tenant_disk, true, Some(lock)).await
     }
 
     /// Open read-only while sharing recovered tenant disk accounting across a

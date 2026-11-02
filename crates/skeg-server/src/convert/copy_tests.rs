@@ -984,11 +984,19 @@ fn a_verifying_reopen_past_the_budget_is_refused_by_name() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let budget = Budget::new(1 << 32).unwrap();
     let (_src, _out, dest, s, open) = destination_of(2, &budget, &rt);
-    for t in 1..=4096u128 {
-        rt.block_on(write_owner(&s, (t % 2) as usize, t, 0)).unwrap();
-    }
     rt.block_on(s.shutdown()).unwrap();
     drop((s, open));
+    // Written directly, half on each shard: 15 000 tenants grow the table from
+    // 16 384 slots to 32 768, past what the measuring window left when it went.
+    rt.block_on(async {
+        for shard in 0..2u128 {
+            let log = skeg_core::vlog::VLog::open(&dest.path().join(format!("shard-{shard}"))).await.unwrap();
+            for t in (1..=15_000u128).filter(|t| t % 2 == shard) {
+                log.set(&stored(t, b"k"), b"v", skeg_core::Durability::Relaxed).await.unwrap();
+            }
+            log.flush().await.unwrap();
+        }
+    });
     let (mut low, mut high) = (1u64, 1u64 << 32);
     let mut named = 0;
     while low + 1 < high {

@@ -787,9 +787,10 @@ fn probed_disk(refuse_at: usize) -> (SharedTenantDisk, Probed, std::sync::Arc<st
             reset_peak();
         } else {
             let (peak, live) = (peak_bytes(), live_bytes());
-            let (old, asked, mark) = t.growing.take().expect("a credit lowered with no growth under way");
             t.credit = total;
-            t.growths.push(Growth { old, asked, peak: peak - mark, net: live - mark, settled: total });
+            if let Some((old, asked, mark)) = t.growing.take() {
+                t.growths.push(Growth { old, asked, peak: peak - mark, net: live - mark, settled: total });
+            }
         }
         Ok(())
     }));
@@ -886,7 +887,7 @@ async fn tenants_leaving_give_nothing_of_the_table_back() {
     assert_eq!(gone.load(std::sync::atomic::Ordering::SeqCst), isize::MIN, "the hold went while its table is there");
     drop(disk);
     let left = gone.load(std::sync::atomic::Ordering::SeqCst) - live_bytes();
-    assert!(left < credit as isize, "{left} B still live when the hold went, of a table of {credit} B: it went before the table");
+    assert!(left < credit as isize / 2, "{left} B still live when the hold went, of a table of {credit} B: it went before the table");
 }
 
 /// A write that grew the table and then failed, or was abandoned, takes its

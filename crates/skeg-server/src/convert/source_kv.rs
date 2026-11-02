@@ -19,6 +19,8 @@
 //!    the tail's summary). All from [`skeg_core::vlog::open_bound`]: file
 //!    lengths plus one pass over the snapshot through a small buffer. A
 //!    shard whose bound does not fit is refused before any allocation.
+//!    Its table of tenants is charged as recovery fills it, and held by that
+//!    table: how many tenants the files hold is not known before.
 //! 2. **After the open**, the charge shrinks to the index and the store's
 //!    own structures. The value cache is one byte, so a read keeps nothing.
 //! 3. **Each value** is charged before it is read at twice its record's size
@@ -110,11 +112,15 @@ impl SourceKv {
         #[cfg(test)]
         let admitted = charge.bytes() + measuring.bytes();
         drop(measuring);
-        let vlog = VLog::open_read_only_beneath(dir, &path, lock).await.map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
+        let (tenants, refused) = budget.held_table("a source shard's table of tenants");
+        let vlog = VLog::open_read_only_beneath_on(dir, &path, lock, tenants).await.map_err(|e| match refused.lock().take() {
+            Some(r) => StreamError::Refused(r),
+            None => StreamError::Io(io::Error::other(format!("{}: {e}", path.display()))),
+        })?;
         vlog.set_cache_budget(1);
         charge.resize(index).map_err(StreamError::Refused)?;
         #[cfg(test)]
-        let held = charge.bytes();
+        let (admitted, held) = (admitted + vlog.tenant_table().1, charge.bytes() + vlog.tenant_table().1);
         Ok(Self {
             vlog,
             _index: charge,

@@ -1659,7 +1659,11 @@ pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only
         .iter()
         .map(|&b| admitted.split(b).ok_or_else(|| io::Error::other("the indexes' promise splits short of their sum")))
         .collect::<io::Result<Vec<_>>>()?;
-    let s = ShardSet::open_for_conversion_admitted(dest, n, read_only, budget.governor(), admitted)?;
+    let (tenants, refused) = budget.held_table(if read_only { "the destination's table of tenants, reopened to verify" } else { "the destination's table of tenants" });
+    let s = ShardSet::open_for_conversion_admitted(dest, n, read_only, budget.governor(), admitted, tenants).map_err(|e| match refused.lock().take() {
+        Some(r) => io::Error::other(r),
+        None => e,
+    })?;
     open.resize(resident).map_err(io::Error::other)?;
     Ok((s, open))
 }
