@@ -423,6 +423,25 @@ pub(crate) async fn wait_before_snapshot_write(dir: &std::path::Path, holding: b
 #[cfg(not(any(test, feature = "failpoints")))]
 pub(crate) fn wait_at_rotation_prep() {}
 
+/// A segment cap a test sets for the stores opened after it, 0 for none:
+/// a few records then rotate. Process-wide, for a test alone in its process.
+#[cfg(any(test, feature = "failpoints"))]
+pub static SEGMENT_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `max_seg_size`, or the test's cap when one is set.
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) fn segment_cap(max_seg_size: u64) -> u64 {
+    match SEGMENT_CAP.load(std::sync::atomic::Ordering::Acquire) {
+        0 => max_seg_size,
+        cap => cap,
+    }
+}
+
+#[cfg(not(any(test, feature = "failpoints")))]
+pub(crate) fn segment_cap(max_seg_size: u64) -> u64 {
+    max_seg_size
+}
+
 /// Stop here while a test holds the gate.
 #[cfg(any(test, feature = "failpoints"))]
 pub(crate) fn wait_at_rotation_prep() {

@@ -194,7 +194,7 @@ fn floor(n_shards: u64, rows: &[u64], keys: &[Vec<u8>]) -> u64 {
     floor_bytes(
         &Floor {
             shards: n_shards,
-            value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
+            value_cache_per_shard: 0,
             segments: rows.iter().map(|r| 2 * n_shards + r / flush).sum(),
             query_cache_process: 0,
         },

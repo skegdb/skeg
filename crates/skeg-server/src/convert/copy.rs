@@ -1903,7 +1903,7 @@ fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) 
     }
     let floor = Floor {
         shards: n,
-        value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
+        value_cache_per_shard: 0,
         segments,
         query_cache_process: super::classify::query_cache_bound(content.indexes.values().map(|ix| (ix.rows.len() as u64, Some(ix.dim)))),
     };

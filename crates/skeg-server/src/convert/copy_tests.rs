@@ -710,3 +710,95 @@ fn a_failed_spawn_returns_only_after_the_started_shards_exit() {
     assert_eq!(after, 0, "the open's credit outlived it");
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Exited(0), Event::Returned], "after {seen:?}");
 }
+
+/// The segments of a destination's single shard, counted from its files.
+fn segment_files(dest: &Path) -> usize {
+    std::fs::read_dir(dest.join("shard-0")).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".seg")).count()
+}
+
+/// A destination of one shard whose value log rotates every 64 KiB, opened
+/// for writing on `budget`: its source, its set, the open's charge.
+fn rotating_destination(budget: &Budget, rt: &tokio::runtime::Runtime) -> (tempfile::TempDir, tempfile::TempDir, Destination, ShardSet, super::super::budget::Charge) {
+    skeg_core::failpoint::SEGMENT_CAP.store(64 << 10, std::sync::atomic::Ordering::Release);
+    let src = unpack("store-0.7.2.tgz");
+    let locks = lock_source(&src.path().join("data")).unwrap();
+    let out = tempfile::TempDir::new().unwrap();
+    let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+    drop(locks);
+    let (s, open) = rt.block_on(open_destination(dest.path(), 1, false, budget)).unwrap();
+    (src, out, dest, s, open)
+}
+
+/// One converted record of 8 KiB, on its own credit.
+async fn write_record(s: &ShardSet, budget: &Budget, i: usize) -> Result<(), crate::shard::ShardError> {
+    let key = bytes::Bytes::from(stored(0, format!("rotating-{i:04}").as_bytes()));
+    let value = bytes::Bytes::from(vec![7u8; 8 << 10]);
+    let bytes = crate::shard::kv_write_bytes(key.len(), value.len()).unwrap();
+    let credit = budget.charge("a converted record", bytes).unwrap().into_reservation();
+    s.set_converted(key, value, credit).await
+}
+
+/// Each value-log segment a destination makes while it is written is
+/// charged, beyond what its open charged: the credit grows with the
+/// segments made, and stays while the set is open.
+#[test]
+fn a_destination_s_new_segments_are_charged_while_it_is_written() {
+    if crate::convert::alone_in_a_child("convert::copy::tests::a_destination_s_new_segments_are_charged_while_it_is_written") {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let budget = Budget::new(1 << 32).unwrap();
+    let (_src, _out, dest, s, open) = rotating_destination(&budget, &rt);
+    let (opened, at_open) = (budget.reserved(), segment_files(dest.path()));
+    for i in 0..40 {
+        rt.block_on(write_record(&s, &budget, i)).unwrap();
+    }
+    rt.block_on(crate::convert::trace::drained(&budget));
+    let made = segment_files(dest.path()) - at_open;
+    let grew = budget.reserved() - opened;
+    assert!(made >= 3, "the fixture rotated {made} times");
+    assert!(grew >= made as u64, "{made} segments made after the open charged {grew} B");
+    rt.block_on(s.shutdown()).unwrap();
+    drop((s, open));
+}
+
+/// A rotation the budget cannot cover is refused before the segment is
+/// made, and the write comes back as a budget refusal.
+#[test]
+fn a_rotation_past_the_budget_is_refused_before_its_segment() {
+    if crate::convert::alone_in_a_child("convert::copy::tests::a_rotation_past_the_budget_is_refused_before_its_segment") {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    // The most a first destination holds while one record is written into
+    // its first segment, the write's own peak and not the open's: room for
+    // one write, and nothing for a rotation.
+    let cap = {
+        let probe = Budget::new(1 << 32).unwrap();
+        let (_src, _out, _dest, s, open) = rotating_destination(&probe, &rt);
+        let opening = probe.peak();
+        rt.block_on(write_record(&s, &probe, 0)).unwrap();
+        let writing = probe.peak();
+        assert!(writing > opening, "the open's peak {opening} B hides the write's");
+        rt.block_on(s.shutdown()).unwrap();
+        drop((s, open));
+        writing
+    };
+    let budget = Budget::new(cap).unwrap();
+    let (_src, _out, dest, s, open) = rotating_destination(&budget, &rt);
+    let at_open = segment_files(dest.path());
+    let mut refused = None;
+    for i in 0..40 {
+        if let Err(e) = rt.block_on(write_record(&s, &budget, i)) {
+            refused = Some((i, e));
+            break;
+        }
+        rt.block_on(crate::convert::trace::drained(&budget));
+    }
+    let (at, e) = refused.expect("no write was refused although every rotation is past the budget");
+    assert!(at > 0, "the first record, which needs no rotation, was refused: {e:?}");
+    assert!(matches!(e, crate::shard::ShardError::Admission(_)), "record {at}: {e:?}");
+    assert_eq!(segment_files(dest.path()), at_open, "a refused rotation made its segment");
+    rt.block_on(s.shutdown()).unwrap();
+    drop((s, open));
+}

@@ -480,7 +480,7 @@ impl FloorCounts {
         let shards = self.tables.len() as u64;
         let floor = super::budget::Floor {
             shards,
-            value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
+            value_cache_per_shard: 0,
             segments: super::budget::segments(shards, self.rows.iter().map(|(_, r)| *r))?,
             query_cache_process: query_cache_bound(self.rows.iter().map(|(_, r)| *r).zip(self.dims.iter().copied())),
         };

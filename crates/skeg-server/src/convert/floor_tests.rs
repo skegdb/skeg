@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::*;
-use crate::convert::budget::{KeyTable, segments};
+use crate::convert::budget::{KeyTable, key_index_bytes, segments};
 use crate::convert::classify::FloorCounts;
 use crate::convert::test_store::{self, Index};
 use crate::convert::{create_destination, lock_reopened};
@@ -136,7 +136,12 @@ async fn the_counts_are_the_destinations_keys_payloads_and_rows() {
         assert_eq!(counts.tables, tables(&keys, &payloads), "{declared:?}");
         assert_eq!(counts.rows, vec![(NAME.to_owned(), ROWS)], "{declared:?}");
         assert_eq!(counts.undeclared, 0, "{declared:?}");
-        assert!(counts.floor().is_some(), "{declared:?}");
+        let (floor, tables) = counts.floor().unwrap();
+        // The value caches cost nothing past each shard's resident charge,
+        // which pays for them: no term of their own.
+        assert_eq!(floor.value_cache_per_shard, 0, "{declared:?}");
+        let indexes: u64 = tables.iter().map(|t| key_index_bytes(t.keys, t.key_bytes).unwrap()).sum();
+        assert_eq!(floor_bytes(&floor, tables), Some(indexes + floor.query_cache_process), "{declared:?}");
     }
     // The shard is the transformed key's, not the source's: both keys move.
     assert_ne!(shard_for(&zeros_then(&short), N), shard_for(&short, N));

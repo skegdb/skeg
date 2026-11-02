@@ -1771,6 +1771,7 @@ impl VLog {
         read_only: bool,
         held: Option<skeg_platform::DirLock>,
     ) -> Result<Self> {
+        let max_seg_size = crate::failpoint::segment_cap(max_seg_size);
         Self::open_rooted(dir, None, max_seg_size, tenant_disk, read_only, held).await
     }
 

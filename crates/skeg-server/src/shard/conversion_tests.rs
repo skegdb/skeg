@@ -1095,7 +1095,7 @@ fn the_credit_a_destination_holds_against_its_heap() {
                 }
                 let f = Floor {
                     shards: 3,
-                    value_cache_per_shard: crate::shard::CONVERSION_VALUE_CACHE as u64,
+                    value_cache_per_shard: 0,
                     segments: segments(3, [rows]).unwrap(),
                     query_cache_process: skeg_vector::process_query_cache().stats().limit,
                 };

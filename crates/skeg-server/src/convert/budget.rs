@@ -264,6 +264,10 @@ pub fn key_index_bytes(keys: u64, key_bytes: u64) -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Floor {
     pub shards: u64,
+    /// 0 for a conversion: a converting store's value cache keeps nothing
+    /// (`CONVERSION_VALUE_CACHE`), and what the empty cache holds is inside
+    /// the store's own structures, paid by `open_destination`'s resident
+    /// charge for each shard until the shard has exited.
     pub value_cache_per_shard: u64,
     pub segments: u64,
     /// What the destination's row caches can hold of the process query
