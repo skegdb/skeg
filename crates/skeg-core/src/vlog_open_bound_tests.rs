@@ -377,3 +377,56 @@ async fn a_store_with_a_one_byte_cache_holds_it_inside_the_resident_allowance() 
     assert_eq!((cached, budget), (0, 1), "the cache keeps nothing");
     assert!(held <= allowance, "the store held {held} B past an allowance of {allowance} B");
 }
+
+/// What one store with a one-byte cache holds once written, flushed and read
+/// back, by what grows it: `keys` keys of `value` bytes over `tenants`
+/// tenants, in segments of `max_seg` bytes. Process bytes, so run alone.
+async fn held_by(max_seg: u64, keys: usize, tenants: usize, value: usize) -> (u64, usize) {
+    use crate::counting_allocator::global_live_bytes;
+    let d = tempfile::TempDir::new().unwrap();
+    let written = vec![1u8; value];
+    let key = |i: usize| {
+        let mut k = (1 + (i % tenants) as u128).to_le_bytes().to_vec();
+        k.extend_from_slice(format!("k{i:06}").as_bytes());
+        k
+    };
+    let before = global_live_bytes();
+    let v = VLog::open_with_max_segment(d.path(), max_seg).await.unwrap();
+    v.set_cache_budget(1);
+    for i in 0..keys {
+        v.set(&key(i), &written, Durability::Relaxed).await.unwrap();
+    }
+    v.flush().await.unwrap();
+    assert_eq!(v.get(&key(0)).await.unwrap().map(|b| b.len()), Some(value));
+    let held = (global_live_bytes() - before) as u64;
+    let segments = v.segment_count();
+    drop(v);
+    (held, segments)
+}
+
+/// The resident allowance by its parts: the fixed part of one store against
+/// [`OPEN_FIXED`], and the growth per key, per tenant and per segment, each
+/// measured with the others held still.
+#[tokio::test]
+async fn a_store_s_resident_bytes_by_what_grows_them() {
+    const SEG: u64 = MAX_SEGMENT_SIZE;
+    // Once, what the process keeps for good from its first store: not the
+    // store's.
+    held_by(SEG, 1025, 257, 8 << 10).await;
+    let (fixed, one) = held_by(SEG, 1, 1, 64).await;
+    let (keyed, _) = held_by(SEG, 1025, 1, 64).await;
+    let (one_tenant, _) = held_by(SEG, 257, 1, 64).await;
+    let (tenanted, _) = held_by(SEG, 257, 257, 64).await;
+    let (unrotated, _) = held_by(SEG, 256, 1, 8 << 10).await;
+    let (rotated, segments) = held_by(64 << 10, 256, 1, 8 << 10).await;
+    let per = |grown: u64, base: u64, n: usize| (grown as f64 - base as f64) / n as f64;
+    println!(
+        "PARTS fixed={fixed} segments={one} per_key={:.1} per_tenant={:.1} per_segment={:.1} rotated_segments={segments} unrotated={unrotated} rotated={rotated}",
+        per(keyed, fixed, 1024),
+        per(tenanted, one_tenant, 256),
+        per(rotated, unrotated, segments - 1),
+    );
+    assert_eq!(one, 1);
+    assert!(fixed <= OPEN_FIXED, "one store's fixed part {fixed} B past {OPEN_FIXED} B");
+    assert!(per(rotated, unrotated, segments - 1) <= OPEN_PER_SEGMENT as f64, "a segment's growth past {OPEN_PER_SEGMENT} B");
+}
