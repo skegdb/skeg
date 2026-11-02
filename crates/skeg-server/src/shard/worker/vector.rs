@@ -305,7 +305,10 @@ pub(in crate::shard) async fn on_vset(
         }
         Err(StagePayloadError::Other(e)) => {
             refund(&admitted);
-            return ShardResp::Err(format!("vset payload failed: {e}"));
+            return match crate::shard::memory_refused(&e) {
+                Some(why) => ShardResp::Refused(ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(why))),
+                None => ShardResp::Err(format!("vset payload failed: {e}")),
+            };
         }
     };
     let payload_ref = if staged {

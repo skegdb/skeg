@@ -362,12 +362,14 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
                         let _ = reply.send(());
                     }
                     Some(Msg::Detach { file_id }) => {
+                        crate::failpoint::at_detach();
                         // Remove only when no pending entries reference
                         // this file in the current batch; otherwise
                         // the in-flight writes would lose their target.
                         if !batch.iter().any(|e| e.file_id == file_id) {
                             state.remove(&file_id);
                         }
+                        crate::failpoint::detached();
                         // If there are pending entries the file state
                         // is kept alive; the next batch flush will
                         // drain them and a subsequent detach attempt

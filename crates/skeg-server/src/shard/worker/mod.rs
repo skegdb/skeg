@@ -216,6 +216,10 @@ pub(super) fn run_shard(
     #[cfg(test)]
     let _exit = crate::shard::spawn_fault::started(shard_id);
     skeg_platform::pin_current_thread_to_performance_core();
+    // A converting store's credit for the segments it makes while written.
+    // Before the runtime, so it goes after it: after every committer task
+    // and the store itself.
+    let segments: Arc<parking_lot::Mutex<Option<crate::memory::MemoryReservation>>> = Arc::default();
 
     let vsearch_pool = match (workers > 0).then(|| VsearchPool::new(workers)) {
         Some(Ok(pool)) => Some(pool),
@@ -243,6 +247,7 @@ pub(super) fn run_shard(
         }
     };
 
+    let segments_held = Arc::clone(&segments);
     rt.block_on(async move {
         #[cfg(test)]
         crate::shard::open_probe(&dir);
@@ -272,6 +277,18 @@ pub(super) fn run_shard(
         // its budget charges.
         if converting {
             vlog.set_cache_budget(super::CONVERSION_VALUE_CACHE);
+        }
+        // A converting store's new segments, charged before it makes them.
+        if converting && !read_only {
+            let (held, memory) = (Arc::clone(&segments_held), Arc::clone(&memory));
+            vlog.hold_growth(move |bytes| {
+                let mut held = held.lock();
+                let grown = match held.as_mut() {
+                    Some(credit) => credit.resize(credit.bytes().saturating_add(bytes)),
+                    None => memory.try_reserve(bytes).map(|credit| *held = Some(credit)),
+                };
+                grown.map_err(|why| std::io::Error::new(std::io::ErrorKind::OutOfMemory, why))
+            });
         }
 
         // Each request runs as its own task on the LocalSet, so concurrent

@@ -317,6 +317,12 @@ impl Drop for DiskHold<'_> {
 /// flushes the oldest itself.
 const MAX_SEALING: usize = 8;
 
+/// What a rotation makes besides the segment list's growth, at most: the
+/// new segment's shared file, its committer (task and channel) and the
+/// sealing list's share. The runtime's task and channel are past what types
+/// bound, so an allocator check holds every rotation to this allowance.
+pub const SEGMENT_STATE: u64 = 1024;
+
 struct VLogInner {
     dir: PathBuf,
     max_seg_size: u64,
@@ -340,6 +346,9 @@ struct VLogInner {
     /// store is a barrier over these too, and each leaves the list only once
     /// a flush of it has succeeded. At most [`MAX_SEALING`].
     sealing: RefCell<std::collections::VecDeque<GroupCommitter>>,
+    /// Asked for a rotation's bytes before the new segment's structures are
+    /// made; its refusal refuses the rotation. None: nothing is asked.
+    growth: RefCell<Option<Box<dyn FnMut(u64) -> std::io::Result<()>>>>,
     /// Serialises segment rotation. Appends run concurrently (the shard spawns a
     /// task per request, plus the compaction/reclaim drivers), so two of them
     /// can both observe the active segment full and both try to create the same
@@ -2068,6 +2077,7 @@ impl VLog {
                     committer,
                 }),
                 sealing: RefCell::new(std::collections::VecDeque::new()),
+                growth: RefCell::new(None),
                 snapshotted: Cell::new(None),
                 publication: tokio::sync::RwLock::new(()),
                 rotate_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -3259,6 +3269,13 @@ impl VLog {
             .get(&tenant)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Ask `hold` for each rotation's bytes before it makes anything: the
+    /// segment list's capacity growth and [`SEGMENT_STATE`]. An error from
+    /// it fails the rotation, and the append that needed it, with that error.
+    pub fn hold_growth(&self, hold: impl FnMut(u64) -> std::io::Result<()> + 'static) {
+        *self.inner.growth.borrow_mut() = Some(Box::new(hold));
     }
 
     /// Replace the hot-key cache with an empty one of `bytes`; `1` keeps
@@ -4475,6 +4492,18 @@ impl VLog {
         let new_id = old_id.checked_add(1).ok_or(Error::InvalidRecord {
             msg: "segment id overflow",
         })?;
+        // The new segment's structures, asked for before any is made: the
+        // list's growth when it is full, at the capacity reserved below, and
+        // the rest of what a segment keeps.
+        let slots = {
+            let segs = self.inner.read_segments.borrow();
+            if segs.len() < segs.capacity() { 0 } else { (segs.capacity() * 2).max(4) - segs.capacity() }
+        };
+        let bytes = (slots * std::mem::size_of::<ReadSegment>()) as u64 + SEGMENT_STATE;
+        if let Some(hold) = self.inner.growth.borrow_mut().as_mut() {
+            hold(bytes)?;
+        }
+        self.inner.read_segments.borrow_mut().reserve_exact(slots);
         let path = segment_path(&self.inner.dir, new_id);
         let dir = self.inner.dir.clone();
         let cap = self.inner.max_seg_size;

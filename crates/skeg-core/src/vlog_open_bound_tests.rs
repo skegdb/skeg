@@ -430,3 +430,51 @@ async fn a_store_s_resident_bytes_by_what_grows_them() {
     assert!(fixed <= OPEN_FIXED, "one store's fixed part {fixed} B past {OPEN_FIXED} B");
     assert!(per(rotated, unrotated, segments - 1) <= OPEN_PER_SEGMENT as f64, "a segment's growth past {OPEN_PER_SEGMENT} B");
 }
+
+/// What a store asked for its rotations covers, under `model`, the most the
+/// process holds while each write runs: from the window's start, the peak of
+/// every write is at most what the rotations asked so far plus the write's
+/// own bytes (its padded record, the value's write-through copy and the key's
+/// index copy), which the writer's credit pays. One key overwritten, so
+/// nothing else grows; after one discarded store, so the process's one-time
+/// bytes are out of the window. Process bytes, so run alone.
+async fn rotations_cover_every_write_s_peak(model: skeg_platform::DurabilityModel) {
+    use crate::counting_allocator::{global_live_bytes, global_peak_bytes, reset_global_peak};
+    skeg_platform::durability::set_durability_model_for_tests(model);
+    held_by(MAX_SEGMENT_SIZE, 1025, 257, 8 << 10).await;
+    let d = tempfile::TempDir::new().unwrap();
+    let value = vec![7u8; 8 << 10];
+    let own = (crate::record::checked_padded_record_size(1, value.len()).unwrap() + value.len() + 1) as isize;
+    let v = VLog::open_with_max_segment(d.path(), 64 << 10).await.unwrap();
+    v.set_cache_budget(1);
+    v.set(b"k", &value, Durability::Relaxed).await.unwrap();
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let counted = asked.clone();
+    v.hold_growth(move |bytes| {
+        counted.set(counted.get() + bytes);
+        Ok(())
+    });
+    let (start, at_start) = (global_live_bytes(), v.segment_count());
+    let mut least = isize::MAX;
+    for i in 0..200 {
+        reset_global_peak();
+        v.set(b"k", &value, Durability::Relaxed).await.unwrap();
+        let peak = global_peak_bytes() - start;
+        let covered = asked.get() as isize + own;
+        least = least.min(covered - peak);
+        assert!(peak <= covered, "{model:?} write {i}: the process peaked {peak} B past the window's start, covered {covered} B");
+    }
+    let rotations = v.segment_count() - at_start;
+    println!("PEAKS {model:?} rotations={rotations} asked={} least_margin={least}", asked.get());
+    assert!(rotations >= 20, "{rotations} rotations");
+}
+
+#[tokio::test]
+async fn rotations_cover_every_write_s_peak_per_file() {
+    rotations_cover_every_write_s_peak(skeg_platform::DurabilityModel::PerFile).await;
+}
+
+#[tokio::test]
+async fn rotations_cover_every_write_s_peak_device_global() {
+    rotations_cover_every_write_s_peak(skeg_platform::DurabilityModel::DeviceGlobal).await;
+}

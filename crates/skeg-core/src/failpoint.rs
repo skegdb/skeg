@@ -334,6 +334,74 @@ pub mod rotation_gate {
     }
 }
 
+/// A gate a test closes in front of the shared committer's detach of a file:
+/// the file's state stays as long as the test likes, whatever the store that
+/// attached it has done since. Counts the detaches that reached it and those
+/// that went past.
+#[cfg(any(test, feature = "failpoints"))]
+pub mod detach_gate {
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+
+    static GATE: Mutex<()> = Mutex::new(());
+    /// (entered, done)
+    static COUNTS: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    static MOVED: Condvar = Condvar::new();
+
+    /// Close the gate. A detach stops at it until this is dropped.
+    pub fn close() -> MutexGuard<'static, ()> {
+        GATE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The detaches that reached the gate, and those done, so far.
+    #[must_use]
+    pub fn counts() -> (u64, u64) {
+        *COUNTS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Block until `until(entered, done)` holds.
+    pub fn wait(until: impl Fn(u64, u64) -> bool) -> (u64, u64) {
+        let mut c = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+        while !until(c.0, c.1) {
+            c = MOVED.wait(c).unwrap_or_else(PoisonError::into_inner);
+        }
+        *c
+    }
+
+    fn moved(f: impl FnOnce(&mut (u64, u64))) {
+        f(&mut COUNTS.lock().unwrap_or_else(PoisonError::into_inner));
+        MOVED.notify_all();
+    }
+
+    /// Called by the committer before it detaches a file.
+    pub(crate) fn enter() {
+        moved(|c| c.0 += 1);
+        drop(GATE.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Called by the committer once it has.
+    pub(crate) fn done() {
+        moved(|c| c.1 += 1);
+    }
+}
+
+/// Before the shared committer detaches a file.
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) fn at_detach() {
+    detach_gate::enter();
+}
+
+#[cfg(not(any(test, feature = "failpoints")))]
+pub(crate) fn at_detach() {}
+
+/// After the shared committer has handled a detach.
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) fn detached() {
+    detach_gate::done();
+}
+
+#[cfg(not(any(test, feature = "failpoints")))]
+pub(crate) fn detached() {}
+
 /// Gates a test can close in front of one store's snapshot file write, after
 /// its entries are captured: puts a compaction between the two with no
 /// timing guess. Keyed by store directory and point.

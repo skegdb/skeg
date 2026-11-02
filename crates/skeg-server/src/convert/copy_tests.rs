@@ -802,3 +802,39 @@ fn a_rotation_past_the_budget_is_refused_before_its_segment() {
     rt.block_on(s.shutdown()).unwrap();
     drop((s, open));
 }
+
+/// Under the shared committer, the credit for a converting store's new
+/// segments outlives the committer's state for them: the store's worker
+/// gone and a detach held at the committer, the credit stays; let go, it
+/// comes back once every detach is done.
+#[test]
+fn a_new_segment_s_credit_outlives_the_shared_committer_s_state() {
+    use skeg_core::failpoint::detach_gate;
+    if crate::convert::alone_in_a_child("convert::copy::tests::a_new_segment_s_credit_outlives_the_shared_committer_s_state") {
+        return;
+    }
+    skeg_platform::durability::set_durability_model_for_tests(skeg_platform::DurabilityModel::DeviceGlobal);
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let budget = Budget::new(1 << 32).unwrap();
+    let (_src, _out, dest, s, open) = rotating_destination(&budget, &rt);
+    let (opened, at_open) = (budget.reserved(), segment_files(dest.path()));
+    for i in 0..40 {
+        rt.block_on(write_record(&s, &budget, i)).unwrap();
+    }
+    rt.block_on(crate::convert::trace::drained(&budget));
+    assert!(segment_files(dest.path()) - at_open >= 3, "the fixture rotated too little");
+    let segments = budget.reserved() - opened;
+    let gate = detach_gate::close();
+    let (entered, _) = detach_gate::counts();
+    rt.block_on(s.shutdown()).unwrap();
+    drop((s, open));
+    // The worker has exited; the committer is held on one of its detaches.
+    detach_gate::wait(|e, _| e > entered);
+    let held = budget.reserved();
+    assert!(held >= segments, "the new segments' credit went ({held} B of {segments} B) while the shared committer still holds their state");
+    drop(gate);
+    let mut done = detach_gate::counts().1;
+    while budget.reserved() != 0 {
+        done = detach_gate::wait(|_, d| d > done).1;
+    }
+}

@@ -635,7 +635,10 @@ pub(super) async fn on_set_converted(cx: WorkerCx<'_>, key: Bytes, value: Bytes)
     );
     match cx.vlog.set(&key, &value, Durability::Kernel).await {
         Ok(()) => ShardResp::Done,
-        Err(e) => ShardResp::Err(e.to_string()),
+        Err(e) => match super::memory_refused(&e) {
+            Some(why) => ShardResp::Refused(ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(why))),
+            None => ShardResp::Err(e.to_string()),
+        },
     }
 }
 

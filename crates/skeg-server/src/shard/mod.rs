@@ -1022,6 +1022,17 @@ async fn stage_payload_blob(
         })
 }
 
+/// The governor's refusal a store's write comes back with when its value log
+/// was refused the memory of a new segment.
+pub(crate) fn memory_refused(e: &skeg_core::Error) -> Option<crate::memory::MemoryRejected> {
+    match e {
+        skeg_core::Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory => {
+            io.get_ref()?.downcast_ref::<crate::memory::MemoryRejected>().copied()
+        }
+        _ => None,
+    }
+}
+
 /// One place a `skeg_core::Error::DiskQuota` becomes the typed refusal both
 /// the KV `SET`/`APPEND` path and the payload blob path answer with
 /// (one place, not a second classification duplicated at the
