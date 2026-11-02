@@ -212,6 +212,9 @@ pub(super) fn run_shard(
     // signalling (a panic) unblocks the waiter with a recv error.
     ready: std::sync::mpsc::Sender<Result<ShardReady, String>>,
 ) -> Result<(), String> {
+    // First, so it goes last: the worker's exit, whatever path it takes.
+    #[cfg(test)]
+    let _exit = crate::shard::spawn_fault::started(shard_id);
     skeg_platform::pin_current_thread_to_performance_core();
 
     let vsearch_pool = match (workers > 0).then(|| VsearchPool::new(workers)) {

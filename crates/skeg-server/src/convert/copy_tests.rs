@@ -659,3 +659,54 @@ async fn a_run_refused_at_its_verifying_reopen_is_resources() {
     assert!(dest.path().join(crate::conversion_marker::CONVERTING).exists(), "the destination stopped being a conversion in progress");
     assert!(ShardSet::open(dest.path(), 2).is_err(), "an ordinary open activated the destination");
 }
+
+/// A shard whose thread cannot be spawned fails the destination's open with
+/// that error, but only once every shard already started has exited: its
+/// inbox closed, its worker joined, and the open's credit held until then.
+/// Shard 0 starts and is held at its start; shard 1's spawn fails.
+#[test]
+fn a_failed_spawn_returns_only_after_the_started_shards_exit() {
+    use crate::shard::spawn_fault::{self, Event};
+    if crate::convert::alone_in_a_child("convert::copy::tests::a_failed_spawn_returns_only_after_the_started_shards_exit") {
+        return;
+    }
+    let src = unpack("store-0.7.2.tgz");
+    let locks = lock_source(&src.path().join("data")).unwrap();
+    let out = tempfile::TempDir::new().unwrap();
+    let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+    let budget = super::super::budget::Budget::new(1 << 32).unwrap();
+    let charged = 2 * skeg_core::vlog::empty_open_bound().resident;
+    let (events, rx) = spawn_fault::arm(1);
+    let opening = {
+        let (dest, budget) = (dest.path().to_path_buf(), budget.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let opened = rt.block_on(open_destination(&dest, 2, false, &budget)).map(|_| ());
+            let _ = events.send(Event::Returned);
+            (opened, budget.reserved())
+        })
+    };
+    // The open back already, or shard 0 held alive at its start and the open
+    // joining it: each comes without the release.
+    let mut seen = Vec::new();
+    while !(seen.contains(&Event::Returned) || seen.contains(&Event::Started(0)) && seen.contains(&Event::Joining(0))) {
+        seen.push(rx.recv().unwrap());
+    }
+    if seen.contains(&Event::Returned) {
+        let (opened, _) = opening.join().unwrap();
+        assert!(opened.as_ref().is_err_and(|e| e.to_string().contains("spawn_fault")), "the open ended before its spawns: {opened:?}");
+        // Shard 0 was spawned before shard 1 failed: it comes to its start,
+        // and stays there.
+        while !seen.contains(&Event::Started(0)) {
+            seen.push(rx.recv().unwrap());
+        }
+        panic!("the open returned while shard 0's worker was still alive: {seen:?} {opened:?}");
+    }
+    assert!(budget.reserved() >= charged, "the open's credit gone while shard 0's worker is alive: {} B of {charged}", budget.reserved());
+    spawn_fault::release();
+    let (opened, after) = opening.join().unwrap();
+    let err = opened.unwrap_err().to_string();
+    assert!(err.contains("spawn_fault: shard 1's thread not spawned"), "{err}");
+    assert_eq!(after, 0, "the open's credit outlived it");
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Exited(0), Event::Returned], "after {seen:?}");
+}

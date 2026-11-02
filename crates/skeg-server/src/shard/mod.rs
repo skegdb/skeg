@@ -6019,6 +6019,100 @@ pub(crate) static OPEN_PROBES: Mutex<Vec<OpenProbe>> = Mutex::new(Vec::new());
 pub(crate) static OPEN_DECISIONS: Mutex<Vec<(std::path::PathBuf, Vec<String>, Vec<String>)>> =
     Mutex::new(Vec::new());
 
+/// A test's partial spawn: an open fails to spawn shard `at`, and each
+/// started shard's worker waits at its start until the test lets it go,
+/// then says when it has exited. Process-wide: its test runs alone in a
+/// child.
+#[cfg(test)]
+pub(crate) mod spawn_fault {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Condvar, Mutex};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Event {
+        /// Shard `k`'s worker is running, held at its start.
+        Started(usize),
+        /// Shard `k`'s worker has returned, everything it held dropped.
+        Exited(usize),
+        /// The open is about to join shard `k`'s worker.
+        Joining(usize),
+        /// The open has returned to its caller.
+        Returned,
+    }
+
+    struct Armed {
+        at: usize,
+        events: Sender<Event>,
+        released: bool,
+    }
+
+    static ARMED: Mutex<Option<Armed>> = Mutex::new(None);
+    static RELEASED: Condvar = Condvar::new();
+
+    /// Fail the spawn of shard `at`; the events come to the receiver.
+    pub(crate) fn arm(at: usize) -> (Sender<Event>, Receiver<Event>) {
+        let (tx, rx) = channel();
+        *ARMED.lock().unwrap() = Some(Armed { at, events: tx.clone(), released: false });
+        (tx, rx)
+    }
+
+    /// Let every held worker go on.
+    pub(crate) fn release() {
+        if let Some(a) = ARMED.lock().unwrap().as_mut() {
+            a.released = true;
+        }
+        RELEASED.notify_all();
+    }
+
+    fn send(e: Event) {
+        if let Some(a) = ARMED.lock().unwrap().as_ref() {
+            let _ = a.events.send(e);
+        }
+    }
+
+    /// The spawn of shard `id`, refused when armed for it.
+    pub(crate) fn spawn(id: usize) -> std::io::Result<()> {
+        match ARMED.lock().unwrap().as_ref() {
+            Some(a) if a.at == id => Err(std::io::Error::other(format!("spawn_fault: shard {id}'s thread not spawned"))),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn joining(shard: usize) {
+        send(Event::Joining(shard));
+    }
+
+    /// Shard `shard`'s worker at its start: held there until released. The
+    /// guard says when the worker has exited.
+    pub(crate) fn started(shard: usize) -> Exit {
+        send(Event::Started(shard));
+        let mut armed = ARMED.lock().unwrap();
+        while armed.as_ref().is_some_and(|a| !a.released) {
+            armed = RELEASED.wait(armed).unwrap();
+        }
+        Exit(shard)
+    }
+
+    pub(crate) struct Exit(usize);
+
+    impl Drop for Exit {
+        fn drop(&mut self) {
+            send(Event::Exited(self.0));
+        }
+    }
+}
+
+/// Stop the shards an open started and wait for them: every inbox closed
+/// first, so each worker leaves its loop, then every worker joined.
+fn stop_started(senders: Vec<tokio::sync::mpsc::Sender<ShardMsg>>, handles: Vec<std::thread::JoinHandle<Result<(), String>>>) {
+    drop(senders);
+    for (_shard, h) in handles.into_iter().enumerate() {
+        #[cfg(test)]
+        spawn_fault::joining(_shard);
+        let _ = h.join();
+    }
+}
+
 /// Whether the workers note themselves in the test registries (each loop
 /// entered, each log's active segment), which keep what they note for the
 /// process: a gate of the whole process's heap, in a process of its own,
@@ -6483,9 +6577,13 @@ impl ShardSet {
             let snapshot_tick = snapshot_tick.clone();
             #[cfg(test)]
             let compaction_tick = compaction_tick.clone();
-            let handle = std::thread::Builder::new()
-                .name(format!("skeg-shard-{id}"))
-                .spawn(move || {
+            #[cfg(test)]
+            let refused = spawn_fault::spawn(id).err();
+            #[cfg(not(test))]
+            let refused: Option<std::io::Error> = None;
+            let spawned = match refused {
+                Some(e) => Err(e),
+                None => std::thread::Builder::new().name(format!("skeg-shard-{id}")).spawn(move || {
                     worker::run_shard(
                         id,
                         dir,
@@ -6509,7 +6607,17 @@ impl ShardSet {
                         admitted,
                         ready_tx,
                     )
-                })?;
+                }),
+            };
+            let handle = match spawned {
+                Ok(handle) => handle,
+                // The shards already started hold their stores, which the
+                // caller's credit covers until this returns: they stop first.
+                Err(e) => {
+                    stop_started(senders, handles);
+                    return Err(e);
+                }
+            };
             senders.push(tx);
             handles.push(handle);
         }
@@ -6534,13 +6642,9 @@ impl ShardSet {
             }
         }
         if let Some(msg) = fatal {
-            // Abort startup. Dropping the senders closes each shard's inbox, so
-            // the shard threads exit and release their store locks; joining makes
-            // that deterministic before we return (and free the lock for a retry).
-            drop(senders);
-            for h in handles {
-                let _ = h.join();
-            }
+            // Abort startup: the shard threads exit and release their store
+            // locks before we return (and free the lock for a retry).
+            stop_started(senders, handles);
             return Err(std::io::Error::other(format!(
                 "shard startup failed: {msg}"
             )));

@@ -2020,7 +2020,7 @@ pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: P
     }
     // Engine floor: charged before the destination opens, held until
     // verification closes it.
-    let floor = match budget.charge_size("the engine's floor (caches, key index, recovery)", counts.floor().and_then(|(f, t)| floor_bytes(&f, t))) {
+    let floor = match budget.charge_size("the engine's floor (value and row caches, key index)", counts.floor().and_then(|(f, t)| floor_bytes(&f, t))) {
         Ok(c) => c,
         Err(refused) => {
             super::trace::refused(&refused);
