@@ -839,3 +839,39 @@ fn a_new_segment_s_credit_outlives_the_shared_committer_s_state() {
         done = detach_gate::wait(|_, d| d > done).1;
     }
 }
+
+/// A shard worker keeps its stores' task-cell credit past its runtime's
+/// work, and releases it itself: on its thread, after the work has returned
+/// and the runtime is gone, before the worker returns - not whenever the
+/// last of the store's holders happens to go.
+#[test]
+fn a_worker_keeps_the_cells_credit_until_its_runtime_is_gone() {
+    use crate::shard::RuntimeEnd;
+    if crate::convert::alone_in_a_child("convert::copy::tests::a_worker_keeps_the_cells_credit_until_its_runtime_is_gone") {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let budget = std::sync::Arc::new(Budget::new(1 << 32).unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (_src, _out, dest, s, open) = rotating_destination(&budget, &rt);
+    let at_open = segment_files(dest.path());
+    for i in 0..40 {
+        rt.block_on(write_record(&s, &budget, i)).unwrap();
+    }
+    rt.block_on(crate::convert::trace::drained(&budget));
+    assert!(segment_files(dest.path()) - at_open >= 3, "the fixture rotated too little");
+    {
+        let (seen, budget) = (std::sync::Arc::clone(&seen), std::sync::Arc::clone(&budget));
+        *crate::shard::RUNTIME_PROBE.lock() = Some(Box::new(move |at| seen.lock().unwrap().push((at, budget.reserved()))));
+    }
+    rt.block_on(s.shutdown()).unwrap();
+    *crate::shard::RUNTIME_PROBE.lock() = None;
+    let seen = seen.lock().unwrap().clone();
+    let order: Vec<RuntimeEnd> = seen.iter().map(|&(at, _)| at).collect();
+    assert_eq!(
+        order,
+        [RuntimeEnd::Ran, RuntimeEnd::Gone, RuntimeEnd::Released, RuntimeEnd::Returned],
+        "the cells' credit not released by the worker after its runtime: {seen:?}"
+    );
+    drop((s, open));
+}

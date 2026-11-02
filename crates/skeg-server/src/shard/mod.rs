@@ -6024,6 +6024,30 @@ pub(crate) type OpenProbe = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
 pub(crate) static OPEN_PROBES: Mutex<Vec<OpenProbe>> = Mutex::new(Vec::new());
 
+/// Where a shard's worker is in its runtime's end: its work has returned,
+/// its runtime is gone too, the task cells' credit it kept is released, or
+/// it is returning.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeEnd {
+    Ran,
+    Gone,
+    Released,
+    Returned,
+}
+
+/// Called on a worker's own thread at each [`RuntimeEnd`], with all the
+/// worker still holds: a test reads the budget there.
+#[cfg(test)]
+pub(crate) static RUNTIME_PROBE: Mutex<Option<Box<dyn Fn(RuntimeEnd) + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn runtime_probe(at: RuntimeEnd) {
+    if let Some(probe) = RUNTIME_PROBE.lock().as_ref() {
+        probe(at);
+    }
+}
+
 /// Test probe: per store, what an open decided about unfinished catalogue
 /// operations - the names it removes and those it blocks - once it decided.
 #[cfg(test)]

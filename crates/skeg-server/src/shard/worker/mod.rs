@@ -216,8 +216,10 @@ pub(super) fn run_shard(
     #[cfg(test)]
     let _exit = crate::shard::spawn_fault::started(shard_id);
     // The task cells of this shard's new segments, paid until the runtime
-    // that frees them has ended: made before it, so dropped after it.
-    let cells: std::rc::Rc<std::cell::RefCell<Option<crate::memory::MemoryReservation>>> = std::rc::Rc::default();
+    // that frees them has ended. This one stays here; the runtime's work
+    // gets its own handle, and the credit is taken out here once the
+    // runtime is gone, whoever else still holds a handle.
+    let cells: std::rc::Rc<std::cell::RefCell<Cells>> = std::rc::Rc::default();
     skeg_platform::pin_current_thread_to_performance_core();
     let vsearch_pool = match (workers > 0).then(|| VsearchPool::new(workers)) {
         Some(Ok(pool)) => Some(pool),
@@ -245,7 +247,8 @@ pub(super) fn run_shard(
         }
     };
 
-    rt.block_on(async move {
+    let store_cells = std::rc::Rc::clone(&cells);
+    let ran = rt.block_on(async move {
         #[cfg(test)]
         crate::shard::open_probe(&dir);
         let opened = match (read_only, lock) {
@@ -280,7 +283,7 @@ pub(super) fn run_shard(
         // task cells' by this worker until its runtime is gone.
         if converting && !read_only {
             let memory = Arc::clone(&memory);
-            let cells = std::rc::Rc::clone(&cells);
+            let cells = std::rc::Rc::clone(&store_cells);
             vlog.hold_growth(move |bytes, keeper| {
                 let credit = memory
                     .try_reserve(bytes)
@@ -289,9 +292,9 @@ pub(super) fn run_shard(
                     skeg_core::vlog::Keeper::Store => Ok(Box::new(credit) as Box<dyn Send>),
                     skeg_core::vlog::Keeper::Runtime => {
                         let mut kept = cells.borrow_mut();
-                        match kept.as_mut() {
+                        match kept.0.as_mut() {
                             Some(kept) => kept.merge(credit).expect("one governor"),
-                            None => *kept = Some(credit),
+                            None => kept.0 = Some(credit),
                         }
                         Ok(Box::new(()))
                     }
@@ -860,7 +863,29 @@ pub(super) fn run_shard(
                 }
             })
             .await
-    })
+    });
+    #[cfg(test)]
+    crate::shard::runtime_probe(crate::shard::RuntimeEnd::Ran);
+    drop(rt);
+    #[cfg(test)]
+    crate::shard::runtime_probe(crate::shard::RuntimeEnd::Gone);
+    drop(std::mem::take(&mut *cells.borrow_mut()));
+    #[cfg(test)]
+    crate::shard::runtime_probe(crate::shard::RuntimeEnd::Returned);
+    ran
+}
+
+/// The task cells' credit a worker keeps for its stores.
+#[derive(Default)]
+struct Cells(Option<crate::memory::MemoryReservation>);
+
+#[cfg(test)]
+impl Drop for Cells {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            crate::shard::runtime_probe(crate::shard::RuntimeEnd::Released);
+        }
+    }
 }
 
 /// True for requests that change durable state. A serve-mode shard rejects
