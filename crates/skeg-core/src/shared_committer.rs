@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use skeg_platform::PlatformFile;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::{Duration, Instant, sleep_until};
 
 use crate::failpoint::{self, CommitFailpoint};
@@ -36,8 +36,14 @@ use crate::group_commit::{Durability, FlushKind, count_failure};
 
 /// Inbox cap. Matches the design doc `SharedCommitter` budget; full
 /// inbox makes `send().await` block, propagating backpressure up to
-/// the connection handler (same pattern as the shard inbox).
+/// the connection handler (same pattern as the shard inbox). Each attached
+/// file keeps one slot for its detach.
 const BATCH_INBOX_CAP: usize = 8192;
+/// Files attached at once, at most. Past it an attach waits for a detach,
+/// holding no slot of the inbox: what is left of it stays with the writes,
+/// flushes and detaches of the files admitted, however many there are.
+const MAX_ATTACHED_FILES: usize = 4096;
+const _: () = assert!(MAX_ATTACHED_FILES < BATCH_INBOX_CAP);
 /// Maximum number of write entries aggregated into one batch.
 const MAX_BATCH_ENTRIES: usize = 256;
 /// Maximum total payload bytes aggregated into one batch.
@@ -104,6 +110,8 @@ enum Msg {
 #[derive(Clone)]
 pub struct SharedCommitter {
     tx: mpsc::Sender<Msg>,
+    /// One permit per file attached: the admission, outside the inbox.
+    files: Arc<Semaphore>,
 }
 
 impl SharedCommitter {
@@ -144,7 +152,7 @@ impl SharedCommitter {
                 rt.block_on(committer_loop(rx));
             })
             .expect("shared committer thread spawn");
-        Self { tx }
+        Self { tx, files: Arc::new(Semaphore::new(MAX_ATTACHED_FILES)) }
     }
 
     /// Register `file` with the committer; appends through the returned
@@ -175,6 +183,21 @@ impl SharedCommitter {
     ) -> SharedCommitterEntry {
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let frontier = Arc::new(std::sync::atomic::AtomicU64::new(initial_offset));
+        // Admitted before it takes anything of the inbox. Then the file's
+        // detach has its place, and its entry exists, before the file is
+        // attached: whatever becomes of this future from here on, the detach
+        // follows the attach.
+        let admitted = Arc::clone(&self.files).acquire_owned().await.ok();
+        let detach = self.tx.clone().reserve_owned().await.ok();
+        let entry = SharedCommitterEntry {
+            inner: Arc::new(EntryInner {
+                file_id,
+                tx: self.tx.clone(),
+                frontier: Arc::clone(&frontier),
+                detach,
+                _admitted: admitted,
+            }),
+        };
         let (tx, rx) = oneshot::channel();
         if self
             .tx
@@ -195,13 +218,7 @@ impl SharedCommitter {
             // fail with the usual "shut down" error.
             let _ = rx.await;
         }
-        SharedCommitterEntry {
-            inner: Arc::new(EntryInner {
-                file_id,
-                tx: self.tx.clone(),
-                frontier,
-            }),
-        }
+        entry
     }
 }
 
@@ -220,6 +237,12 @@ struct EntryInner {
     file_id: FileId,
     tx: mpsc::Sender<Msg>,
     frontier: Arc<std::sync::atomic::AtomicU64>,
+    /// One slot of the inbox, kept for this file's detach: its last handle
+    /// going can neither fail to send it nor wait. `None` once the loop is gone.
+    detach: Option<mpsc::OwnedPermit<Msg>>,
+    /// Given back after the detach is sent: the next file admitted finds it
+    /// queued, or gone.
+    _admitted: Option<OwnedSemaphorePermit>,
 }
 
 impl SharedCommitterEntry {
@@ -240,12 +263,9 @@ impl SharedCommitterEntry {
 
 impl Drop for EntryInner {
     fn drop(&mut self) {
-        // Best-effort detach; if the inbox is full the FileState
-        // sticks around (bounded leak: at most one stale state per
-        // entry that was ever attached, finite by construction).
-        let _ = self.tx.try_send(Msg::Detach {
-            file_id: self.file_id,
-        });
+        if let Some(slot) = self.detach.take() {
+            let _ = slot.send(Msg::Detach { file_id: self.file_id });
+        }
     }
 }
 
@@ -397,21 +417,21 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
                     }
                     Some(Msg::Detach { file_id }) => {
                         crate::failpoint::at_detach();
-                        // Remove only when no pending entries reference
-                        // this file in the current batch; otherwise
-                        // the in-flight writes would lose their target.
-                        if !batch.iter().any(|e| e.file_id == file_id) {
-                            // The table shrinks to the files it still holds
-                            // before this one's credits go, its room among them.
-                            let gone = state.remove(&file_id);
-                            state.shrink_to_fit();
-                            drop(gone);
+                        // Nothing repeats a detach, and writes in the pending
+                        // batch would lose their target: the batch goes first.
+                        if batch.iter().any(|e| e.file_id == file_id) {
+                            if let Err(e) = flush_batch(&mut state, &mut batch, FlushKind::Batch).await {
+                                tracing::error!(error = %e, "shared committer: batch flush did not land");
+                            }
+                            batch_bytes = 0;
+                            batch_deadline = None;
                         }
+                        // The table shrinks to the files it still holds
+                        // before this one's credits go, its room among them.
+                        let gone = state.remove(&file_id);
+                        state.shrink_to_fit();
+                        drop(gone);
                         crate::failpoint::detached(state.len(), state.capacity());
-                        // If there are pending entries the file state
-                        // is kept alive; the next batch flush will
-                        // drain them and a subsequent detach attempt
-                        // (or shutdown) can collect the FileState.
                     }
                     Some(Msg::Append { file_id, data, durability, reply, hold }) => {
                         batch_bytes += data.len();
@@ -1649,4 +1669,164 @@ mod tests {
             "a Power entry must force the batch to flush"
         );
     }
+
+    /// A committer on `tx`'s loop, at most `files` attached at once.
+    fn committer_on(tx: &mpsc::Sender<Msg>, files: usize) -> SharedCommitter {
+        SharedCommitter { tx: tx.clone(), files: Arc::new(Semaphore::new(files)) }
+    }
+
+    /// A shared committer on its own loop, a file to attach, and an attached
+    /// one for [`park`] to detach.
+    async fn unparked_committer(dir: &TempDir) -> (mpsc::Sender<Msg>, SharedCommitter, Arc<PlatformFile>, SharedCommitterEntry, tokio::task::JoinHandle<()>) {
+        let (tx, task) = queued_loop();
+        let sc = committer_on(&tx, 8);
+        let first = sc.attach(Arc::new(PlatformFile::create(&dir.path().join("first.bin")).unwrap()), 0).await;
+        let file = Arc::new(PlatformFile::create(&dir.path().join("second.bin")).unwrap());
+        (tx, sc, file, first, task)
+    }
+
+    /// The committer's loop stopped at the detach gate on `first`'s detach, with
+    /// room for a test to line things up behind it. The guard reopens it.
+    fn park(first: SharedCommitterEntry) -> std::sync::MutexGuard<'static, ()> {
+        let gate = failpoint::detach_gate::close();
+        let entered = failpoint::detach_gate::counts().0;
+        drop(first);
+        failpoint::detach_gate::wait(|e, _| e > entered);
+        gate
+    }
+
+    /// Past every message queued so far, and every file's removal among them.
+    async fn barrier(tx: &mpsc::Sender<Msg>) {
+        let (flush, done) = flush_msg();
+        tx.send(flush).await.unwrap();
+        done.await.unwrap().unwrap();
+    }
+
+    /// Nothing of the file left: its hold gone, the table empty and freed.
+    fn assert_removed(token: &Arc<()>, path: &str) {
+        assert_eq!(Arc::strong_count(token), 1, "{path}: the file's state and its credit stayed");
+        assert_eq!(failpoint::detach_gate::table(), (0, 0), "{path}: the table after the last detach");
+    }
+
+    /// A file's last handle going while the inbox is full still detaches it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_detach_past_a_full_inbox_still_removes_its_file() {
+        let dir = TempDir::new().unwrap();
+        let (tx, sc, file, first, _task) = unparked_committer(&dir).await;
+        let token = Arc::new(());
+        let entry = sc.attach_held(file, 0, Some(Box::new(Arc::clone(&token))), None).await;
+        let gate = park(first);
+        let mut queued = Vec::new();
+        loop {
+            let (flush, done) = flush_msg();
+            match tx.try_send(flush) {
+                Ok(()) => queued.push(done),
+                Err(mpsc::error::TrySendError::Full(_)) => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(!queued.is_empty(), "the inbox was full before the fixture filled it");
+        drop(entry);
+        drop(gate);
+        for done in queued {
+            done.await.unwrap().unwrap();
+        }
+        barrier(&tx).await;
+        assert_removed(&token, "inbox full");
+    }
+
+    /// A detach that finds its file in the pending batch removes it all the
+    /// same, and the write in the batch lands and is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_detach_during_a_batch_removes_its_file_after_the_batch() {
+        let dir = TempDir::new().unwrap();
+        let (tx, sc, file, first, _task) = unparked_committer(&dir).await;
+        let token = Arc::new(());
+        let entry = sc.attach_held(file, 0, Some(Box::new(Arc::clone(&token))), None).await;
+        let gate = park(first);
+        let (append, answer) = append_msg(entry.file_id(), vec![5u8; 16], Durability::Kernel);
+        tx.send(append).await.unwrap();
+        drop(entry);
+        drop(gate);
+        let landed = answer.await.unwrap();
+        assert!(landed.is_ok(), "the write queued before the detach did not land: {landed:?}");
+        barrier(&tx).await;
+        assert_removed(&token, "detach during a batch");
+    }
+
+    /// An attach abandoned once its message is queued leaves nothing behind:
+    /// nothing else would ever detach that file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_attach_leaves_no_state_behind() {
+        let dir = TempDir::new().unwrap();
+        let (tx, sc, file, first, _task) = unparked_committer(&dir).await;
+        let token = Arc::new(());
+        let gate = park(first);
+        {
+            let mut attaching = Box::pin(sc.attach_held(file, 0, Some(Box::new(Arc::clone(&token))), None));
+            tokio::select! {
+                biased;
+                _ = &mut attaching => panic!("the attach ended with its loop parked"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(Arc::strong_count(&token), 2, "the attach was not queued when it was abandoned");
+        drop(gate);
+        barrier(&tx).await;
+        assert_removed(&token, "attach abandoned");
+    }
+
+
+    /// At the file limit the next attach waits outside the inbox. With it at
+    /// the door and the inbox empty, the files admitted still write, flush and
+    /// detach, and a detach lets it in. An inbox of three, two files: an attach
+    /// taking a slot before its admission would take the last one, and nothing
+    /// queued would ever give it back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_file_limit_leaves_the_inbox_to_the_files_admitted() {
+        let dir = TempDir::new().unwrap();
+        let (tx, rx) = mpsc::channel(3);
+        let _task = tokio::spawn(committer_loop(rx));
+        let sc = committer_on(&tx, 2);
+        let file = |name: &str| Arc::new(PlatformFile::create(&dir.path().join(name)).unwrap());
+        let (a, b) = (sc.attach(file("a.bin"), 0).await, sc.attach(file("b.bin"), 0).await);
+        let mut next = Box::pin(sc.attach(file("c.bin"), 0));
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("a third file admitted past a limit of two"),
+            () = std::future::ready(()) => {}
+        }
+        // Immediate, and no queue to wait for: both attaches have been answered.
+        let (flush, done) = flush_msg();
+        tx.try_send(flush).unwrap_or_else(|e| panic!("with the next file waiting, the empty inbox refuses a flush: {e}"));
+        done.await.unwrap().unwrap();
+        // The bound only ends a failure: nothing here waits for it to pass.
+        let bound = Duration::from_secs(60);
+        tokio::time::timeout(bound, a.append(vec![1u8; 16], Durability::Kernel, None)).await.expect("an admitted file's write hung at the limit").unwrap();
+        tokio::time::timeout(bound, a.flush()).await.expect("an admitted file's flush hung at the limit").unwrap();
+        drop(b);
+        let c = tokio::time::timeout(bound, &mut next).await.expect("the next file stayed out after a detach");
+        tokio::time::timeout(bound, c.append(vec![2u8; 16], Durability::Kernel, None)).await.expect("the file let in could not write").unwrap();
+        drop((a, c));
+        barrier(&tx).await;
+        assert_eq!(failpoint::detach_gate::table(), (0, 0), "the table after the last detach");
+    }
+
+    /// A detach that flushes its file's batch keeps what each write asked for:
+    /// a write at `Power` is synced before it is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_detach_during_a_batch_keeps_its_writes_durability() {
+        let dir = TempDir::new().unwrap();
+        let (tx, sc, file, first, _task) = unparked_committer(&dir).await;
+        let entry = sc.attach(Arc::clone(&file), 0).await;
+        let gate = park(first);
+        let (append, answer) = append_msg(entry.file_id(), vec![6u8; 16], Durability::Power);
+        tx.send(append).await.unwrap();
+        drop(entry);
+        drop(gate);
+        answer.await.unwrap().unwrap();
+        assert!(file.sync_count() >= 1, "a write at Power answered before its sync");
+        barrier(&tx).await;
+    }
+
 }
