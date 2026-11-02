@@ -759,6 +759,31 @@ mod tests {
     // are sized in those units.
     const KIB: usize = 1024;
 
+    /// A one-byte cache refuses every entry before it allocates for it: its
+    /// heap is the unscoped tenant's slot, at its peak too, however many
+    /// tenants write, read and remove. This thread's bytes, after the hash
+    /// maps' process-wide seeds, which the first one made keeps for good.
+    #[test]
+    fn a_one_byte_cache_holds_its_tenant_slot_and_nothing_else() {
+        use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+        drop(S3Fifo::<&[u8]>::new(1));
+        let value = vec![7u8; 4 * KIB];
+        let before = live_bytes();
+        reset_peak();
+        let mut c: S3Fifo<&[u8]> = S3Fifo::new(1);
+        for i in 0..10_000u32 {
+            let key = i.to_le_bytes();
+            c.insert_for(&key, &value, value.len(), u128::from(i % 7));
+            c.insert_for(&key, &value[..0], 0, 0);
+            assert_eq!(c.get(&key), None);
+            assert!(!c.remove(&key));
+        }
+        let slot = std::mem::size_of::<(u128, usize)>() as isize;
+        assert_eq!(live_bytes() - before, slot);
+        assert_eq!(peak_bytes() - before, slot);
+        assert_eq!((c.len(), c.current_bytes(), c.evictions()), (0, 0, 0));
+    }
+
     #[test]
     fn test_cache_hit_after_set() {
         let mut c: S3Fifo<u32> = S3Fifo::new(4 * KIB);

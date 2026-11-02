@@ -155,7 +155,8 @@ fn a_floor_past_the_sorts_is_refused_at_the_floor_before_any_write() {
     let Outcome::OutOfBudget(crate::convert::budget::Refusal::Exceeds { what, requested, reserved, cap }) = &report.outcome else { panic!("{report:?}") };
     // The verdict's sorts were charged and passed: the floor is what its
     // counts make, and it is what was refused.
-    assert!(what.contains("floor") && !what.contains("sorts"), "{what}");
+    // Named for what it holds: recovery is the open's charge, not the floor's.
+    assert_eq!(&**what, "the engine's floor (value and row caches, key index)");
     assert_eq!(*requested, floor, "{report:?}");
     assert_eq!(*cap, CAP);
     assert!(requested.saturating_add(*reserved) > CAP, "{report:?}");

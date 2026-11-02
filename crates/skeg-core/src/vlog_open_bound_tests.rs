@@ -343,3 +343,37 @@ async fn a_cut_batch_followed_by_another_is_in_the_bound_from_a_snapshot_and_wit
         assert!(b.scratch >= held, "snapshot {snapshot}: a scratch of {} B for {held} B held by the gate", b.scratch);
     }
 }
+
+/// A store with a one-byte value cache, as a conversion's destination keeps
+/// it, holds its own structures, a first read's buffer, its cache and its
+/// index inside [`OpenBound::resident`] once written and read: the cache
+/// takes no share of the allowance the rest needs. Bytes of the whole
+/// process, so run alone.
+#[tokio::test]
+async fn a_store_with_a_one_byte_cache_holds_it_inside_the_resident_allowance() {
+    use crate::counting_allocator::{global_live_bytes, global_peak_bytes, reset_global_peak};
+    const KEYS: usize = 64;
+    const VALUE: usize = 8 << 10;
+    let d = tempfile::TempDir::new().unwrap();
+    let before = global_live_bytes();
+    reset_global_peak();
+    let v = VLog::open(d.path()).await.unwrap();
+    v.set_cache_budget(1);
+    let opened = global_peak_bytes() - before;
+    for round in 0..3u8 {
+        for i in 0..KEYS {
+            v.set(format!("k{i:04}").as_bytes(), &vec![round; VALUE], Durability::Relaxed).await.unwrap();
+        }
+    }
+    v.flush().await.unwrap();
+    for i in 0..KEYS {
+        assert_eq!(v.get(format!("k{i:04}").as_bytes()).await.unwrap().map(|b| b.len()), Some(VALUE));
+    }
+    let held = (global_live_bytes() - before) as u64;
+    let (cached, _, keys, budget) = v.cache_stats();
+    let allowance = OPEN_FIXED + OPEN_PER_SEGMENT * v.segment_count() as u64;
+    println!("RESIDENT opened={opened} held={held} allowance={allowance} segments={} keys={keys}", v.segment_count());
+    drop(v);
+    assert_eq!((cached, budget), (0, 1), "the cache keeps nothing");
+    assert!(held <= allowance, "the store held {held} B past an allowance of {allowance} B");
+}
