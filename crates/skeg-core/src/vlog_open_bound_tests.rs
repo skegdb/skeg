@@ -726,3 +726,218 @@ async fn rotations_cover_every_write_s_peak_per_file() {
 async fn rotations_cover_every_write_s_peak_device_global() {
     rotations_cover_every_write_s_peak(skeg_platform::DurabilityModel::DeviceGlobal).await;
 }
+
+/// A key of `tenant`.
+fn owned(tenant: usize) -> Vec<u8> {
+    let mut k = (1 + tenant as u128).to_le_bytes().to_vec();
+    k.extend_from_slice(b"k");
+    k
+}
+
+/// One growth of a tenant table as its hold saw it, on the growing thread:
+/// the credit before it, the credit asked for it, the most the thread
+/// allocated past where it started, its net change, the credit after.
+#[derive(Clone, Copy, Debug)]
+struct Growth {
+    old: u64,
+    asked: u64,
+    peak: isize,
+    net: isize,
+    settled: u64,
+}
+
+/// A test's table hold: refuses from ask `refuse_at` on, sees each growth.
+#[derive(Debug)]
+struct TableProbe {
+    credit: u64,
+    asks: usize,
+    refuse_at: usize,
+    growing: Option<(u64, u64, isize)>,
+    growths: Vec<Growth>,
+}
+
+/// Dropped with the hold: the thread's live bytes at that moment.
+struct HoldGone(std::sync::Arc<std::sync::atomic::AtomicIsize>);
+
+impl Drop for HoldGone {
+    fn drop(&mut self) {
+        self.0.store(crate::counting_allocator::live_bytes(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+type Probed = std::sync::Arc<std::sync::Mutex<TableProbe>>;
+
+/// A held shared disk and what its hold sees; `gone` set when the hold goes.
+fn probed_disk(refuse_at: usize) -> (SharedTenantDisk, Probed, std::sync::Arc<std::sync::atomic::AtomicIsize>) {
+    use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+    let probe = std::sync::Arc::new(std::sync::Mutex::new(TableProbe { credit: 0, asks: 0, refuse_at, growing: None, growths: Vec::with_capacity(64) }));
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(isize::MIN));
+    let (seen, guard) = (std::sync::Arc::clone(&probe), HoldGone(std::sync::Arc::clone(&gone)));
+    let disk = new_shared_disk_held(Box::new(move |total| {
+        let _guard = &guard;
+        let mut t = seen.lock().unwrap();
+        t.asks += 1;
+        if t.asks >= t.refuse_at {
+            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "the test's table hold refuses"));
+        }
+        if total > t.credit {
+            let old = t.credit;
+            t.credit = total;
+            t.growing = Some((old, total, live_bytes()));
+            reset_peak();
+        } else {
+            let (peak, live) = (peak_bytes(), live_bytes());
+            let (old, asked, mark) = t.growing.take().expect("a credit lowered with no growth under way");
+            t.credit = total;
+            t.growths.push(Growth { old, asked, peak: peak - mark, net: live - mark, settled: total });
+        }
+        Ok(())
+    }));
+    (disk, probe, gone)
+}
+
+/// Each growth a hold saw covered: the new table fits what was asked beside
+/// the old one, at its peak, and the credit left covers the table left.
+fn check_growths(probe: &Probed, at_least: usize) {
+    let t = probe.lock().unwrap();
+    assert!(t.growths.len() >= at_least, "{} growths reached the hold, at least {at_least} expected: {t:?}", t.growths.len());
+    assert_eq!(t.growths[0].old, 0, "the first growth was not from nothing: {:?}", t.growths[0]);
+    for g in &t.growths {
+        assert!(g.peak > 0, "a growth that allocated nothing: {g:?}");
+        assert!(g.peak as u64 <= g.asked - g.old, "the new table past what was asked beside the old one: {g:?}");
+        let (paid, grew) = ((g.settled - g.old) as isize, g.net);
+        assert!(grew <= paid && paid - grew <= 16, "the credit left does not follow the table left: {g:?}");
+    }
+}
+
+/// A read-only open's recovery asks for the table as it fills it, from its
+/// first entry, each resize covered at its peak, both tables together.
+#[tokio::test]
+async fn recovery_pays_for_the_tenant_table_as_it_grows() {
+    let d = tempfile::TempDir::new().unwrap();
+    {
+        let v = VLog::open(d.path()).await.unwrap();
+        for t in 0..300 {
+            v.set(&owned(t), b"v", Durability::Relaxed).await.unwrap();
+        }
+        v.flush().await.unwrap();
+    }
+    let (disk, probe, _) = probed_disk(usize::MAX);
+    let v = VLog::open_read_only_with_shared_disk(d.path(), disk.clone()).await.unwrap();
+    check_growths(&probe, 8);
+    let (room, credit) = disk.lock().table();
+    assert!(room >= 300, "room for {room} tenants");
+    assert_eq!(credit, probe.lock().unwrap().credit);
+    drop(v);
+}
+
+/// A write for a new tenant asks before its table grows. A refusal fails the
+/// write, as what the hold said, with nothing of it counted or written; the
+/// table and its credit stay as they were, and tenants already in it write on.
+#[tokio::test]
+async fn a_new_tenant_past_the_hold_is_refused_before_it_is_counted() {
+    let d = tempfile::TempDir::new().unwrap();
+    // Two asks for each of the first two growths: the third refused.
+    let (disk, probe, _) = probed_disk(5);
+    let v = VLog::open_with_shared_disk(d.path(), disk.clone()).await.unwrap();
+    let mut refused = None;
+    for t in 0..64 {
+        if let Err(e) = v.set(&owned(t), b"v", Durability::Relaxed).await {
+            refused = Some((t, e));
+            break;
+        }
+    }
+    let (t, e) = refused.expect("no write was refused although the hold refuses");
+    assert!(matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory), "tenant {t}: {e}");
+    assert_eq!(v.tenant_disk_bytes(1 + t as u128), 0, "the refused tenant was counted");
+    assert_eq!(v.get(&owned(t)).await.unwrap(), None, "the refused write landed");
+    check_growths(&probe, 2);
+    let (room, credit) = disk.lock().table();
+    assert_eq!(room, t, "the refused growth moved the table");
+    assert_eq!(credit, probe.lock().unwrap().credit);
+    v.set(&owned(0), b"again", Durability::Relaxed).await.unwrap();
+}
+
+/// A tenant's entry going at zero gives nothing of the table back: the
+/// capacity stays, on all of its credit, until the table itself goes, and
+/// only then does the hold.
+#[tokio::test]
+async fn tenants_leaving_give_nothing_of_the_table_back() {
+    use crate::counting_allocator::live_bytes;
+    let d = tempfile::TempDir::new().unwrap();
+    let (disk, probe, gone) = probed_disk(usize::MAX);
+    let v = VLog::open_with_shared_disk(d.path(), disk.clone()).await.unwrap();
+    for t in 0..300 {
+        v.set(&owned(t), b"v", Durability::Relaxed).await.unwrap();
+    }
+    check_growths(&probe, 8);
+    let (asks, credit) = {
+        let t = probe.lock().unwrap();
+        (t.asks, t.credit)
+    };
+    for t in 0..300 {
+        v.del(&owned(t), Durability::Relaxed).await.unwrap();
+        assert_eq!(v.tenant_disk_bytes(1 + t as u128), 0, "tenant {t} stayed");
+    }
+    assert_eq!(probe.lock().unwrap().asks, asks, "a tenant leaving asked its hold for something");
+    assert_eq!(disk.lock().table().1, credit, "the table's credit moved with its entries");
+    assert!(disk.lock().table().0 >= 300, "the table shrank");
+    drop(v);
+    assert_eq!(gone.load(std::sync::atomic::Ordering::SeqCst), isize::MIN, "the hold went while its table is there");
+    drop(disk);
+    let left = gone.load(std::sync::atomic::Ordering::SeqCst) - live_bytes();
+    assert!(left < credit as isize, "{left} B still live when the hold went, of a table of {credit} B: it went before the table");
+}
+
+/// A write that grew the table and then failed, or was abandoned, takes its
+/// tenant's entry with it and leaves the capacity, which stays paid.
+#[tokio::test]
+async fn a_failed_or_abandoned_write_leaves_its_table_growth_paid() {
+    use crate::failpoint::{ReclaimFailpoint, arm_reclaim_at, disarm_reclaim_at, rotation_gate};
+    let d = tempfile::TempDir::new().unwrap();
+    let (disk, probe, _) = probed_disk(usize::MAX);
+    let v = VLog::open_shared_mode(d.path(), 64 << 10, disk.clone(), false, None).await.unwrap();
+    // Every write past the first rotates.
+    let value = vec![9u8; 40 << 10];
+    let mut next = 0;
+    let room = |disk: &SharedTenantDisk, used: usize| disk.lock().table().0 - used;
+    let fill = async |next: &mut usize| {
+        while *next == 0 || room(&disk, *next) > 0 {
+            v.set(&owned(*next), &value, Durability::Relaxed).await.unwrap();
+            *next += 1;
+        }
+    };
+    fill(&mut next).await;
+    // The tenant that grows the table fails at its rotation.
+    let before = disk.lock().table();
+    arm_reclaim_at(ReclaimFailpoint::RotationSync, 0);
+    let failed = v.set(&owned(next), &value, Durability::Relaxed).await;
+    disarm_reclaim_at(ReclaimFailpoint::RotationSync, 0);
+    assert!(failed.is_err(), "the rotation failpoint did not fail the write");
+    let after = disk.lock().table();
+    assert!(after.0 > before.0, "the failed write did not grow the table: {before:?} {after:?}");
+    assert_eq!(v.tenant_disk_bytes(1 + next as u128), 0, "the failed write's tenant stayed");
+    assert!(after.1 > before.1, "the grown table's credit went with the failed write: {before:?} {after:?}");
+    check_growths(&probe, 2);
+    fill(&mut next).await;
+    // The tenant that grows it next is abandoned at its rotation.
+    let before = disk.lock().table();
+    let gate = rotation_gate::close();
+    let entered = rotation_gate::entered();
+    {
+        let key = owned(next);
+        let mut writing = Box::pin(v.set(&key, &value, Durability::Relaxed));
+        while rotation_gate::entered() == entered {
+            tokio::select! {
+                biased;
+                _ = &mut writing => panic!("the write ended before its rotation"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    }
+    let after = disk.lock().table();
+    drop(gate);
+    assert!(after.0 > before.0, "the abandoned write did not grow the table: {before:?} {after:?}");
+    assert_eq!(v.tenant_disk_bytes(1 + next as u128), 0, "the abandoned write's tenant stayed");
+    assert!(after.1 > before.1, "the grown table's credit went with the abandoned write: {before:?} {after:?}");
+}

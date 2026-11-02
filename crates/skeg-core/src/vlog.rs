@@ -279,18 +279,19 @@ impl Drop for Reservation {
 /// concurrent charges stay. The segment's [`Reservation`] is separate and
 /// travels with the write job.
 struct DiskHold<'a> {
-    disk: &'a Mutex<AHashMap<u128, u64>>,
+    disk: &'a Mutex<TenantDisk>,
     added: AHashMap<u128, u64>,
 }
 
 impl<'a> DiskHold<'a> {
-    /// Add `added` to `disk`'s counters; the caller holds `disk`'s lock.
-    fn take(disk: &'a Mutex<AHashMap<u128, u64>>, held: &mut AHashMap<u128, u64>, added: AHashMap<u128, u64>) -> Self {
+    /// Add `added` to `disk`'s counters; the caller holds `disk`'s lock. A
+    /// table that cannot grow for them adds none of them.
+    fn take(disk: &'a Mutex<TenantDisk>, held: &mut TenantDisk, added: AHashMap<u128, u64>) -> std::io::Result<Self> {
+        held.room_for_tenants(added.keys())?;
         for (t, bytes) in &added {
-            let e = held.entry(*t).or_insert(0);
-            *e = e.saturating_add(*bytes);
+            held.add(*t, *bytes)?;
         }
-        Self { disk, added }
+        Ok(Self { disk, added })
     }
 
     /// The write is in the index: its charge stays.
@@ -306,12 +307,7 @@ impl Drop for DiskHold<'_> {
         }
         let mut disk = self.disk.lock();
         for (t, bytes) in &self.added {
-            if let Some(e) = disk.get_mut(t) {
-                *e = e.saturating_sub(*bytes);
-                if *e == 0 {
-                    disk.remove(t);
-                }
-            }
+            disk.sub(*t, *bytes);
         }
     }
 }
@@ -372,7 +368,7 @@ struct VLogInner {
     /// tenant (a tenant's keys spread over shards by hash); the lock is held only
     /// for a single map op, negligible against the append I/O around it. A
     /// standalone `VLog` gets its own counter (single shard = already global).
-    tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
+    tenant_disk: SharedTenantDisk,
     active: RefCell<ActiveState>,
     /// The committers of segments a rotation sealed, while they can still owe
     /// a sync for bytes a `Relaxed` batch left behind. A barrier over the
@@ -1118,12 +1114,80 @@ const fn tail_summary_cost(key_len: usize) -> usize {
 
 /// A per-tenant live-disk-byte counter shared across a shard set, so the disk
 /// quota is global per tenant. Create with [`new_shared_disk`].
-pub type SharedTenantDisk = Arc<Mutex<AHashMap<u128, u64>>>;
+pub type SharedTenantDisk = Arc<Mutex<TenantDisk>>;
+
+/// Asked to make the credit it holds for a [`TenantDisk`]'s table this many
+/// bytes in all: more before the table grows, an error refusing the growth;
+/// less once the old table is gone. It keeps the credit, and goes after the
+/// table does.
+pub type TableHold = Box<dyn FnMut(u64) -> std::io::Result<()> + Send>;
+
+/// Live disk bytes per tenant. Its table only grows, one way: a tenant's
+/// entry goes at zero and the capacity stays.
+#[derive(Default)]
+pub struct TenantDisk {
+    counts: AHashMap<u128, u64>,
+    credit: u64,
+    /// After the table, so it goes after it.
+    hold: Option<TableHold>,
+}
+
+impl TenantDisk {
+    /// The entries the table has room for, and the credit held for it.
+    #[cfg(any(test, feature = "failpoints"))]
+    #[must_use]
+    pub fn table(&self) -> (usize, u64) {
+        (self.counts.capacity(), self.credit)
+    }
+
+    /// The bytes charged to `tenant`.
+    #[must_use]
+    pub fn get(&self, tenant: &u128) -> Option<&u64> {
+        self.counts.get(tenant)
+    }
+
+    /// Make room for the entries of `tenants` not yet in the table.
+    fn room_for_tenants<'a>(&mut self, tenants: impl Iterator<Item = &'a u128>) -> std::io::Result<()> {
+        let new = tenants.filter(|t| !self.counts.contains_key(*t)).count();
+        self.room_for(new)
+    }
+
+    /// Make room for `more` new entries.
+    fn room_for(&mut self, more: usize) -> std::io::Result<()> {
+        self.counts.reserve(more);
+        Ok(())
+    }
+
+    /// Add `bytes` to `tenant`'s count, its entry made if it has none.
+    fn add(&mut self, tenant: u128, bytes: u64) -> std::io::Result<()> {
+        self.room_for_tenants(std::iter::once(&tenant))?;
+        let e = self.counts.entry(tenant).or_insert(0);
+        *e = e.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Take `bytes` from `tenant`'s count; at zero its entry goes.
+    fn sub(&mut self, tenant: u128, bytes: u64) {
+        if let Some(e) = self.counts.get_mut(&tenant) {
+            *e = e.saturating_sub(bytes);
+            if *e == 0 {
+                self.counts.remove(&tenant);
+            }
+        }
+    }
+}
 
 /// A fresh, empty shared disk counter for a shard set.
 #[must_use]
 pub fn new_shared_disk() -> SharedTenantDisk {
-    Arc::new(Mutex::new(AHashMap::new()))
+    Arc::new(Mutex::new(TenantDisk::default()))
+}
+
+/// [`new_shared_disk`], `hold` asked for its table's bytes from its first
+/// entry on: made before any open fills it.
+#[must_use]
+pub fn new_shared_disk_held(hold: TableHold) -> SharedTenantDisk {
+    Arc::new(Mutex::new(TenantDisk { hold: Some(hold), ..TenantDisk::default() }))
 }
 
 /// What one store-wide reclaim did.
@@ -1650,11 +1714,12 @@ fn tenant_from_key(key: &[u8]) -> u128 {
 /// Add a recovered index's live disk bytes into the (possibly shared) per-tenant
 /// counter. Called once per shard at open, so a shared counter accumulates the
 /// whole shard set's totals.
-fn recover_tenant_disk(index: &Index, disk: &Mutex<AHashMap<u128, u64>>) {
+fn recover_tenant_disk(index: &Index, disk: &Mutex<TenantDisk>) -> std::io::Result<()> {
     let mut g = disk.lock();
     for (key, entry) in index.iter() {
-        *g.entry(tenant_from_key(key)).or_insert(0) += u64::from(entry.size);
+        g.add(tenant_from_key(key), u64::from(entry.size))?;
     }
+    Ok(())
 }
 
 impl VLog {
@@ -1675,7 +1740,7 @@ impl VLog {
     /// Returns an error on IO failure.
     pub async fn open_with_shared_disk(
         dir: &Path,
-        tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
+        tenant_disk: SharedTenantDisk,
     ) -> Result<Self> {
         Self::open_shared_mode(dir, MAX_SEGMENT_SIZE, tenant_disk, false, None).await
     }
@@ -1708,7 +1773,7 @@ impl VLog {
     /// A lock that does not exclude other writers from `dir`, or IO failure.
     pub async fn open_with_shared_disk_locked(
         dir: &Path,
-        tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
+        tenant_disk: SharedTenantDisk,
         lock: skeg_platform::ExclusiveDirLock,
     ) -> Result<Self> {
         let lock = lock.for_dir(dir)?;
@@ -1726,7 +1791,7 @@ impl VLog {
         Self::open_shared_mode(
             dir,
             max_seg_size,
-            Arc::new(Mutex::new(AHashMap::new())),
+            new_shared_disk(),
             false,
             None,
         )
@@ -1814,7 +1879,7 @@ impl VLog {
     async fn open_shared_mode(
         dir: &Path,
         max_seg_size: u64,
-        tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
+        tenant_disk: SharedTenantDisk,
         read_only: bool,
         held: Option<skeg_platform::DirLock>,
     ) -> Result<Self> {
@@ -1828,7 +1893,7 @@ impl VLog {
         dir: &Path,
         anchor: Option<&skeg_platform::Dir>,
         max_seg_size: u64,
-        tenant_disk: Arc<Mutex<AHashMap<u128, u64>>>,
+        tenant_disk: SharedTenantDisk,
         read_only: bool,
         held: Option<skeg_platform::DirLock>,
     ) -> Result<Self> {
@@ -2100,7 +2165,7 @@ impl VLog {
         };
 
         // Add this shard's recovered live bytes into the (shared) disk counter.
-        recover_tenant_disk(&index, &tenant_disk);
+        recover_tenant_disk(&index, &tenant_disk)?;
 
         Ok(Self {
             inner: Rc::new(VLogInner {
@@ -2387,13 +2452,7 @@ impl VLog {
     /// Release `bytes` of `dtenant`'s disk charge: the copy a write or a
     /// delete removed, taken from the index at its publication.
     fn release_disk(&self, dtenant: u128, bytes: u64) {
-        let mut disk = self.inner.tenant_disk.lock();
-        if let Some(e) = disk.get_mut(&dtenant) {
-            *e = e.saturating_sub(bytes);
-            if *e == 0 {
-                disk.remove(&dtenant);
-            }
-        }
+        self.inner.tenant_disk.lock().sub(dtenant, bytes);
     }
 
     /// SET key = value at the given durability.
@@ -2499,7 +2558,7 @@ impl VLog {
             {
                 return Err(Error::DiskQuota);
             }
-            DiskHold::take(&self.inner.tenant_disk, &mut disk, [(dtenant, new_disk)].into_iter().collect())
+            DiskHold::take(&self.inner.tenant_disk, &mut disk, [(dtenant, new_disk)].into_iter().collect())?
         };
 
         let ts = self.next_ts();
@@ -2762,7 +2821,7 @@ impl VLog {
                     return Err(Error::DiskQuota);
                 }
             }
-            DiskHold::take(&self.inner.tenant_disk, &mut disk, added)
+            DiskHold::take(&self.inner.tenant_disk, &mut disk, added)?
         };
 
         let blob_len = blob.len() as u64;
@@ -3299,6 +3358,13 @@ impl VLog {
     #[must_use]
     pub fn tenant_cache_bytes(&self, tenant: u128) -> usize {
         self.inner.cache.borrow().charged_bytes(tenant)
+    }
+
+    /// The entries this store's tenant table has room for, and its credit.
+    #[cfg(any(test, feature = "failpoints"))]
+    #[must_use]
+    pub fn tenant_table(&self) -> (usize, u64) {
+        self.inner.tenant_disk.lock().table()
     }
 
     /// Live on-disk bytes (padded KV records) charged to `tenant` (0 if none).

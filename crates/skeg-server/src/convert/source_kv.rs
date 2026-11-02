@@ -253,6 +253,68 @@ mod credit_tests {
         assert_eq!(budget.reserved(), 0);
         assert_eq!(seen.deficit, 0, "source open bookkeeping escaped credit");
     }
+
+    /// A source of `tenants` tenants, one key each, locked; its directory
+    /// with it.
+    fn source_of_tenants(rt: &tokio::runtime::Runtime, tenants: u128) -> (tempfile::TempDir, crate::convert::SourceLocks) {
+        let root = tempfile::TempDir::new().unwrap();
+        crate::convert::test_store::write(root.path(), 1, &[]);
+        rt.block_on(async {
+            let log = VLog::open(&root.path().join("shard-0")).await.unwrap();
+            for t in 0..tenants {
+                log.set(&skeg_core::keyspace::stored(t + 1, b"k"), b"v", skeg_core::Durability::Relaxed).await.unwrap();
+            }
+            log.flush().await.unwrap();
+        });
+        let locks = crate::convert::lock_reopened(root.path()).unwrap();
+        (root, locks)
+    }
+
+    /// A source shard whose tenants' table does not fit is refused as a
+    /// budget refusal that names it, not as a storage error, with nothing
+    /// left held: on a budget with room for the open's whole charge and what
+    /// measuring it held, nothing more.
+    #[test]
+    fn a_source_shard_s_tenant_table_past_the_budget_is_a_budget_refusal() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (root, locks) = source_of_tenants(&rt, 15_000);
+        let mut window = 0;
+        let bound = skeg_core::vlog::open_bound_within(skeg_core::vlog::Root::Path(&root.path().join("shard-0")), &mut |total| {
+            window = window.max(total);
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+        let (_, opening) = open_bytes(&bound).unwrap();
+        let measuring = MEASURING_FIXED + window;
+        // 15 000 tenants grow a table from 16 384 buckets to 32 768, both at
+        // once, of 33 B and more each.
+        assert!(measuring < (16_384 + 32_768) * 33, "the fixture's room of {measuring} B holds its table");
+        let budget = Budget::new(opening + measuring).unwrap();
+        match rt.block_on(SourceKv::open(&locks, 0, &budget)) {
+            Ok(_) => panic!("opened with no room for its table of tenants"),
+            Err(StreamError::Refused(r)) => assert!(r.to_string().contains("table of tenants"), "refused for another reason: {r}"),
+            Err(StreamError::Io(e)) => panic!("a storage error for a table past the budget: {e}"),
+        }
+        assert_eq!(budget.reserved(), 0, "a refused open left credit held");
+    }
+
+    /// An open source shard holds a credit for its tenants' table beside its
+    /// index's, and both go with it.
+    #[test]
+    fn a_source_shard_holds_credit_for_its_tenant_table() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (root, locks) = source_of_tenants(&rt, 300);
+        let bound = skeg_core::vlog::open_bound(&root.path().join("shard-0")).unwrap();
+        let (index, _) = open_bytes(&bound).unwrap();
+        let budget = Budget::new(1 << 30).unwrap();
+        let kv = rt.block_on(SourceKv::open(&locks, 0, &budget)).map_err(|_| "the open failed").unwrap();
+        let (room, credit) = kv.vlog.tenant_table();
+        assert!(room >= 300, "room for {room} tenants");
+        assert!(credit >= 32 * room as u64, "{credit} B of credit for a table with room for {room} tenants");
+        assert_eq!(budget.reserved(), index + credit, "index {index} B, table {credit} B");
+        drop(kv);
+        assert_eq!(budget.reserved(), 0, "the credit outlived the store");
+    }
 }
 
 /// Each source store opened while a test watches the process: what its

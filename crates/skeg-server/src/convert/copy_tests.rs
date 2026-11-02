@@ -875,3 +875,139 @@ fn a_worker_keeps_the_cells_credit_until_its_runtime_is_gone() {
     );
     drop((s, open));
 }
+
+/// A destination of `n` shards opened for writing on `budget`, its segments
+/// the default size: its source, its set, the open's charge.
+fn destination_of(n: usize, budget: &Budget, rt: &tokio::runtime::Runtime) -> (tempfile::TempDir, tempfile::TempDir, Destination, ShardSet, super::super::budget::Charge) {
+    let src = unpack("store-0.7.2.tgz");
+    let locks = lock_source(&src.path().join("data")).unwrap();
+    let out = tempfile::TempDir::new().unwrap();
+    let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+    drop(locks);
+    let (s, open) = rt.block_on(open_destination(dest.path(), n, false, budget)).unwrap();
+    (src, out, dest, s, open)
+}
+
+/// One small record of `tenant` on `shard`, through the conversion's write.
+async fn write_owner(s: &ShardSet, shard: usize, tenant: u128, i: usize) -> Result<(), crate::shard::ShardError> {
+    let key = bytes::Bytes::from(stored(tenant, format!("k{i}").as_bytes()));
+    s.set_converted_on(shard, key, bytes::Bytes::from_static(b"v")).await
+}
+
+/// The shards of a destination share one tenant table and pay for it once:
+/// the same tenants written from both shards grow it as one, the budget moves
+/// by exactly the table's credit, and a reopen recovering them on both shards
+/// holds that one credit again.
+#[test]
+fn a_destination_pays_for_its_tenant_table_once_across_its_shards() {
+    if crate::convert::alone_in_a_child("convert::copy::tests::a_destination_pays_for_its_tenant_table_once_across_its_shards") {
+        return;
+    }
+    const TENANTS: u128 = 300;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let budget = Budget::new(1 << 32).unwrap();
+    let (_src, _out, dest, s, open) = destination_of(2, &budget, &rt);
+    let (at_open, _) = (budget.reserved(), s.tenant_table());
+    for t in 1..=TENANTS {
+        for shard in 0..2 {
+            rt.block_on(write_owner(&s, shard, t, shard)).unwrap();
+        }
+    }
+    rt.block_on(crate::convert::trace::drained(&budget));
+    let (room, credit) = s.tenant_table();
+    assert!(room >= TENANTS as usize, "room for {room} tenants");
+    assert!(credit >= 32 * room as u64, "{credit} B of credit for a table with room for {room} tenants");
+    assert_eq!(budget.reserved() - at_open, credit, "the budget moved past the one table's credit");
+    // A tenant already there, from the other shard, moves nothing.
+    rt.block_on(write_owner(&s, 1, 1, 7)).unwrap();
+    rt.block_on(crate::convert::trace::drained(&budget));
+    assert_eq!(s.tenant_table().1, credit);
+    rt.block_on(s.shutdown()).unwrap();
+    drop((s, open));
+    assert_eq!(budget.reserved(), 0, "the credit outlived the set");
+    let (reopened, open) = rt.block_on(open_destination(dest.path(), 2, true, &budget)).unwrap();
+    assert_eq!(reopened.tenant_table().1, credit, "a reopen recovering them on both shards paid differently");
+    assert_eq!(budget.reserved() - open.bytes(), credit, "the budget holds other than one table beside the open's charge");
+    rt.block_on(reopened.shutdown()).unwrap();
+    drop((reopened, open));
+    assert_eq!(budget.reserved(), 0);
+}
+
+/// A new tenant whose table does not fit is refused at its write as a budget
+/// refusal, with nothing of it counted; the tenants already there write on.
+#[test]
+fn a_new_tenant_past_the_budget_is_refused_at_its_write() {
+    if crate::convert::alone_in_a_child("convert::copy::tests::a_new_tenant_past_the_budget_is_refused_at_its_write") {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    // Room for what the open holds and a write's credit, and 8 KiB for the
+    // table: past 128 buckets the old and the new together do not fit.
+    let cap = {
+        let probe = Budget::new(1 << 32).unwrap();
+        let (_src, _out, _dest, s, open) = destination_of(1, &probe, &rt);
+        let opening = probe.peak();
+        rt.block_on(s.shutdown()).unwrap();
+        drop((s, open));
+        opening + (1 << 20) + (8 << 10)
+    };
+    let budget = Budget::new(cap).unwrap();
+    let (_src, _out, _dest, s, open) = destination_of(1, &budget, &rt);
+    let mut refused = None;
+    for t in 1..=256u128 {
+        if let Err(e) = rt.block_on(write_owner(&s, 0, t, 0)) {
+            refused = Some((t, e));
+            break;
+        }
+        rt.block_on(crate::convert::trace::drained(&budget));
+    }
+    let (t, e) = refused.expect("no write was refused although the table outgrows the budget");
+    assert!(
+        matches!(e, crate::shard::ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(_))),
+        "tenant {t}: {e:?}"
+    );
+    assert_eq!(s.tenant_disk_bytes(t), 0, "the refused tenant was counted");
+    rt.block_on(crate::convert::trace::drained(&budget));
+    rt.block_on(write_owner(&s, 0, 1, 1)).unwrap();
+    rt.block_on(s.shutdown()).unwrap();
+    drop((s, open));
+}
+
+/// A reopen to verify whose tenants' table does not fit is refused by name,
+/// with nothing left held however far its shards had come. Every cap tried on
+/// the way down to the least that opens gets a refusal of the budget.
+#[test]
+fn a_verifying_reopen_past_the_budget_is_refused_by_name() {
+    if crate::convert::alone_in_a_child("convert::copy::tests::a_verifying_reopen_past_the_budget_is_refused_by_name") {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let budget = Budget::new(1 << 32).unwrap();
+    let (_src, _out, dest, s, open) = destination_of(2, &budget, &rt);
+    for t in 1..=4096u128 {
+        rt.block_on(write_owner(&s, (t % 2) as usize, t, 0)).unwrap();
+    }
+    rt.block_on(s.shutdown()).unwrap();
+    drop((s, open));
+    let (mut low, mut high) = (1u64, 1u64 << 32);
+    let mut named = 0;
+    while low + 1 < high {
+        let cap = low + (high - low) / 2;
+        let budget = Budget::new(cap).unwrap();
+        match rt.block_on(open_destination(dest.path(), 2, true, &budget)) {
+            Ok((set, open)) => {
+                high = cap;
+                rt.block_on(set.shutdown()).unwrap();
+                drop((set, open));
+            }
+            Err(e) => {
+                low = cap;
+                let refusal = e.get_ref().and_then(|e| e.downcast_ref::<Refusal>());
+                let refusal = refusal.unwrap_or_else(|| panic!("at a cap of {cap} B, not a refusal of the budget: {e}"));
+                named += usize::from(refusal.to_string().contains("table of tenants"));
+            }
+        }
+        assert_eq!(budget.reserved(), 0, "at a cap of {cap} B, credit left held");
+    }
+    assert!(named > 0, "no cap on the way down to {high} B was refused for the table of tenants");
+}

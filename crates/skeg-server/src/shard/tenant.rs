@@ -272,6 +272,12 @@ impl ShardSet {
         self.inner.quota.count(tenant)
     }
 
+    /// The entries the set's one tenant table has room for, and its credit.
+    #[cfg(test)]
+    pub(crate) fn tenant_table(&self) -> (usize, u64) {
+        self.inner.disk_counter.lock().table()
+    }
+
     /// Live on-disk KV bytes charged to `tenant`, aggregated across shards.
     #[must_use]
     pub fn tenant_disk_bytes(&self, tenant: u128) -> u64 {
