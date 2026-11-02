@@ -431,42 +431,290 @@ async fn a_store_s_resident_bytes_by_what_grows_them() {
     assert!(per(rotated, unrotated, segments - 1) <= OPEN_PER_SEGMENT as f64, "a segment's growth past {OPEN_PER_SEGMENT} B");
 }
 
-/// What a store asked for its rotations covers, under `model`, the most the
-/// process holds while each write runs: from the window's start, the peak of
-/// every write is at most what the rotations asked so far plus the write's
-/// own bytes (its padded record, the value's write-through copy and the key's
-/// index copy), which the writer's credit pays. One key overwritten, so
-/// nothing else grows; after one discarded store, so the process's one-time
-/// bytes are out of the window. Process bytes, so run alone.
+/// The credits a store's rotations hold cover, under `model`, the most the
+/// process holds while each write runs. A write's own bytes are measured,
+/// not assumed: the most any write before the first rotation peaks over
+/// what was live before it. From the window's start, every write's peak is
+/// then at most the most credit held during it plus that. A credit counts
+/// while its holder keeps it. One key overwritten, so nothing else grows;
+/// after one discarded store, so the process's one-time bytes are out of the
+/// window. Process bytes, so run alone.
 async fn rotations_cover_every_write_s_peak(model: skeg_platform::DurabilityModel) {
     use crate::counting_allocator::{global_live_bytes, global_peak_bytes, reset_global_peak};
     skeg_platform::durability::set_durability_model_for_tests(model);
     held_by(MAX_SEGMENT_SIZE, 1025, 257, 8 << 10).await;
     let d = tempfile::TempDir::new().unwrap();
     let value = vec![7u8; 8 << 10];
-    let own = (crate::record::checked_padded_record_size(1, value.len()).unwrap() + value.len() + 1) as isize;
     let v = VLog::open_with_max_segment(d.path(), 64 << 10).await.unwrap();
     v.set_cache_budget(1);
     v.set(b"k", &value, Durability::Relaxed).await.unwrap();
-    let asked = std::rc::Rc::new(std::cell::Cell::new(0u64));
-    let counted = asked.clone();
-    v.hold_growth(move |bytes| {
-        counted.set(counted.get() + bytes);
-        Ok(())
-    });
+    let credits = std::sync::Arc::new(Credits::default());
+    v.hold_growth(asking(&credits));
+    // (peak, live before, most credit, rotated) per write; made before the
+    // window opens.
+    let mut writes = Vec::with_capacity(200);
     let (start, at_start) = (global_live_bytes(), v.segment_count());
-    let mut least = isize::MAX;
-    for i in 0..200 {
+    for _ in 0..200 {
+        let (before, segments) = (global_live_bytes() - start, v.segment_count());
         reset_global_peak();
+        credits.reset_most();
         v.set(b"k", &value, Durability::Relaxed).await.unwrap();
-        let peak = global_peak_bytes() - start;
-        let covered = asked.get() as isize + own;
-        least = least.min(covered - peak);
-        assert!(peak <= covered, "{model:?} write {i}: the process peaked {peak} B past the window's start, covered {covered} B");
+        writes.push((global_peak_bytes() - start, before, credits.most() as isize, v.segment_count() > segments));
     }
+    let first = writes.iter().position(|w| w.3).expect("a rotation");
+    assert!(first >= 2, "{first} writes before the first rotation");
+    let own = writes[..first].iter().map(|&(peak, before, _, _)| peak - before).max().unwrap();
+    let mut least = isize::MAX;
+    for (i, &(peak, before, most, rotated)) in writes.iter().enumerate() {
+        least = least.min(most + own - peak);
+        assert!(peak <= most + own, "{model:?} write {i} (rotated: {rotated}): peaked {peak} B, credits {most} B and its own {own} B");
+    }
+    let past_own = writes.iter().filter(|w| w.3).map(|&(peak, before, _, _)| peak - before - own).max().unwrap();
     let rotations = v.segment_count() - at_start;
-    println!("PEAKS {model:?} rotations={rotations} asked={} least_margin={least}", asked.get());
+    println!("PEAKS {model:?} rotations={rotations} own={own} held={} least_margin={least} rotation_past_own={past_own}", credits.held());
     assert!(rotations >= 20, "{rotations} rotations");
+}
+
+/// A store's hold for a test: every credit it hands out counted by `credits`,
+/// those for the runtime kept by `credits` itself.
+fn asking(credits: &std::sync::Arc<Credits>) -> impl FnMut(u64, Keeper) -> std::io::Result<Box<dyn Send>> + 'static {
+    let credits = std::sync::Arc::clone(credits);
+    move |bytes, keeper| {
+        let credit = credits.hold(bytes);
+        match keeper {
+            Keeper::Store => Ok(credit),
+            Keeper::Runtime => {
+                credits.for_runtime.fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+                credits.kept.lock().unwrap().push(credit);
+                Ok(Box::new(()))
+            }
+        }
+    }
+}
+
+/// The credits a test's hold hands out: what is held now, and the most held
+/// since the last reset; the committer shares held now; once watched, what
+/// each release left.
+#[derive(Default)]
+struct Credits {
+    held: std::sync::atomic::AtomicU64,
+    most: std::sync::atomic::AtomicU64,
+    committers: std::sync::atomic::AtomicU64,
+    watching: std::sync::atomic::AtomicBool,
+    /// Per release while watched: the process's live bytes, then after it
+    /// the credit the store's structures hold, the credit kept for the
+    /// runtime, and the committer shares.
+    releases: std::sync::Mutex<Vec<(isize, u64, u64, u64)>>,
+    /// What the hold keeps for the runtime: the test's runtime outlives it.
+    kept: std::sync::Mutex<Vec<Box<dyn Send>>>,
+    /// Bytes of those.
+    for_runtime: std::sync::atomic::AtomicU64,
+}
+
+impl Credits {
+    fn hold(self: &std::sync::Arc<Self>, bytes: u64) -> Box<dyn Send> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.held.fetch_add(bytes, SeqCst) + bytes;
+        self.most.fetch_max(now, SeqCst);
+        if bytes == SEGMENT_COMMITTER {
+            self.committers.fetch_add(1, SeqCst);
+        }
+        Box::new(Credit(std::sync::Arc::clone(self), bytes))
+    }
+
+    /// From here on, each release records what it left; room made first.
+    fn watch(&self) {
+        self.releases.lock().unwrap().reserve(1024);
+        self.watching.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn releases(&self) -> Vec<(isize, u64, u64, u64)> {
+        self.releases.lock().unwrap().clone()
+    }
+
+    /// What the store's structures keep: all held but the runtime's.
+    fn by_store(&self) -> u64 {
+        self.held() - self.for_runtime.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn committers(&self) -> u64 {
+        self.committers.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn held(&self) -> u64 {
+        self.held.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn most(&self) -> u64 {
+        self.most.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn reset_most(&self) {
+        self.most.store(self.held(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct Credit(std::sync::Arc<Credits>, u64);
+
+impl Drop for Credit {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.held.fetch_sub(self.1, SeqCst);
+        if self.1 == SEGMENT_COMMITTER {
+            self.0.committers.fetch_sub(1, SeqCst);
+        }
+        if self.0.watching.load(SeqCst) {
+            // Its own box is freed right after: not what it covered.
+            let live = crate::counting_allocator::global_live_bytes() - std::mem::size_of::<Self>() as isize;
+            let after = (self.0.by_store(), self.0.for_runtime.load(SeqCst), self.0.committers());
+            self.0.releases.lock().unwrap().push((live, after.0, after.1, after.2));
+        }
+    }
+}
+
+/// A store of 64 KiB segments holding `credits`, and an 8 KiB value.
+async fn rotating(dir: &std::path::Path, credits: &std::sync::Arc<Credits>) -> (VLog, Vec<u8>) {
+    let v = VLog::open_with_max_segment(dir, 64 << 10).await.unwrap();
+    v.set_cache_budget(1);
+    v.hold_growth(asking(credits));
+    (v, vec![7u8; 8 << 10])
+}
+
+/// A rotation whose preparation fails leaves the segment list's grown
+/// capacity paid: the list keeps the capacity, so a credit stays for it.
+#[tokio::test]
+async fn a_failed_preparation_leaves_the_list_s_growth_paid() {
+    use crate::failpoint::{ReclaimFailpoint, arm_reclaim_at, disarm_reclaim_at};
+    let d = tempfile::TempDir::new().unwrap();
+    let credits = std::sync::Arc::new(Credits::default());
+    let (v, value) = rotating(d.path(), &credits).await;
+    let full = |v: &VLog| {
+        let segs = v.inner.read_segments.borrow();
+        segs.len() == segs.capacity()
+    };
+    for _ in 0..400 {
+        if full(&v) {
+            break;
+        }
+        v.set(b"k", &value, Durability::Relaxed).await.unwrap();
+    }
+    assert!(full(&v), "the list never filled");
+    let (capacity, held) = (v.inner.read_segments.borrow().capacity(), credits.by_store());
+    arm_reclaim_at(ReclaimFailpoint::RotationSync, 0);
+    let mut failed = false;
+    for _ in 0..20 {
+        if v.set(b"k", &value, Durability::Relaxed).await.is_err() {
+            failed = true;
+            break;
+        }
+    }
+    disarm_reclaim_at(ReclaimFailpoint::RotationSync, 0);
+    assert!(failed, "no rotation was tried");
+    let grown = v.inner.read_segments.borrow().capacity() - capacity;
+    assert!(grown > 0, "the failed rotation did not grow the list");
+    let paid = credits.by_store() - held;
+    let owed = (grown * std::mem::size_of::<ReadSegment>()) as u64;
+    assert!(paid >= owed, "the list grew by {owed} B and {paid} B of credit stayed after its rotation failed");
+}
+
+/// A write abandoned while its rotation's preparation is parked leaves the
+/// preparation its credit: held while the preparation runs, given back once
+/// it is done.
+#[tokio::test]
+async fn an_abandoned_preparation_keeps_its_credit_while_it_runs() {
+    use crate::failpoint::rotation_gate;
+    let d = tempfile::TempDir::new().unwrap();
+    let credits = std::sync::Arc::new(Credits::default());
+    let (v, value) = rotating(d.path(), &credits).await;
+    let held = credits.by_store();
+    let gate = rotation_gate::close();
+    let entered = rotation_gate::entered();
+    {
+        let mut writing = Box::pin(async {
+            loop {
+                v.set(b"k", &value, Durability::Relaxed).await.unwrap();
+            }
+        });
+        while rotation_gate::entered() == entered {
+            tokio::select! {
+                biased;
+                _ = &mut writing => unreachable!(),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    }
+    // The write is gone; its preparation is parked at the gate.
+    let parked = credits.by_store();
+    drop(gate);
+    assert!(parked >= held + SEGMENT_STORE, "the preparation runs on {} B of credit, past the {held} B held before it", parked - held);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while credits.by_store() > parked - SEGMENT_STORE {
+        assert!(std::time::Instant::now() < deadline, "the preparation's credit stayed after it ended: {} B", credits.by_store());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Under `model`, every credit a store's rotations hold outlives what it
+/// covers. From the store's end, each release leaves held at least what is
+/// live then and freed by the time every committer of the store is gone -
+/// the task cell a scheduler frees after its future, the table a shared
+/// committer keeps. What counts as held: the store's credits, and of those
+/// kept for the runtime only the cells of the committers still there and
+/// of the one going, which are all that can be live in the window: every
+/// preparation ended before it. Detaches are held back until the store is
+/// dropped, so what the store frees itself is out of the window. Process
+/// bytes, so run alone.
+async fn credits_outlive_what_they_cover(model: skeg_platform::DurabilityModel) {
+    use crate::failpoint::detach_gate;
+    skeg_platform::durability::set_durability_model_for_tests(model);
+    let device_global = model == skeg_platform::DurabilityModel::DeviceGlobal;
+    let d = tempfile::TempDir::new().unwrap();
+    let credits = std::sync::Arc::new(Credits::default());
+    let detached = detach_gate::counts().1;
+    let (v, value) = rotating(d.path(), &credits).await;
+    for _ in 0..120 {
+        v.set(b"k", &value, Durability::Relaxed).await.unwrap();
+    }
+    v.flush().await.unwrap();
+    // The open's segment and each rotation's: each attached once.
+    let attached = v.segment_count() as u64;
+    assert!(attached > MAX_SEALING as u64 + 2, "{attached} segments");
+    let gate = detach_gate::close();
+    drop(v);
+    credits.watch();
+    drop(gate);
+    while credits.committers() > 0 || device_global && detach_gate::counts().1 < detached + attached {
+        tokio::task::yield_now().await;
+        std::thread::yield_now();
+    }
+    let after = crate::counting_allocator::global_live_bytes();
+    let releases = credits.releases();
+    assert!(!releases.is_empty(), "nothing released after the store");
+    let cell = GroupCommitter::task_cell();
+    for (i, &(live, by_store, for_runtime, committers)) in releases.iter().enumerate() {
+        let held = by_store + for_runtime.min((committers + 1) * cell);
+        assert!(
+            live - after <= held as isize,
+            "{model:?} release {i} of {}: {} B live then and freed later, {held} B of credit held",
+            releases.len(),
+            live - after
+        );
+    }
+    if device_global {
+        let (files, room) = detach_gate::table();
+        assert_eq!(files, 0, "files left in the shared committer");
+        assert!(room == 0 || credits.by_store() > 0, "the shared committer's empty table keeps room for {room} files on no credit");
+    }
+}
+
+#[tokio::test]
+async fn credits_outlive_what_they_cover_per_file() {
+    credits_outlive_what_they_cover(skeg_platform::DurabilityModel::PerFile).await;
+}
+
+#[tokio::test]
+async fn credits_outlive_what_they_cover_device_global() {
+    credits_outlive_what_they_cover(skeg_platform::DurabilityModel::DeviceGlobal).await;
 }
 
 #[tokio::test]

@@ -69,6 +69,10 @@ enum Msg {
         /// without asking the loop.
         frontier: Arc<std::sync::atomic::AtomicU64>,
         reply: oneshot::Sender<()>,
+        /// Kept by the file's state, dropped when the state is removed.
+        hold: Option<Box<dyn Send>>,
+        /// Kept by the file's state, for its room in the table.
+        room: Option<Box<dyn Send>>,
     },
     Detach {
         file_id: FileId,
@@ -149,10 +153,25 @@ impl SharedCommitter {
     /// Awaited so the caller can pair the registration with the next
     /// append without a race window. The bg task acknowledges
     /// registration immediately (no IO).
+    #[cfg(test)]
     pub async fn attach(
         &self,
         file: Arc<PlatformFile>,
         initial_offset: u64,
+    ) -> SharedCommitterEntry {
+        self.attach_held(file, initial_offset, None, None).await
+    }
+
+    /// [`Self::attach`], `hold` kept by the file's state in the committer
+    /// and dropped when that state is removed, however late that is; `room`,
+    /// for the file's room in the table ([`FILE_ROOM`]), with it, once the
+    /// table has shrunk without it.
+    pub async fn attach_held(
+        &self,
+        file: Arc<PlatformFile>,
+        initial_offset: u64,
+        hold: Option<Box<dyn Send>>,
+        room: Option<Box<dyn Send>>,
     ) -> SharedCommitterEntry {
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let frontier = Arc::new(std::sync::atomic::AtomicU64::new(initial_offset));
@@ -165,6 +184,8 @@ impl SharedCommitter {
                 initial_offset,
                 frontier: Arc::clone(&frontier),
                 reply: tx,
+                hold,
+                room,
             })
             .await
             .is_ok()
@@ -299,7 +320,18 @@ struct FileState {
     /// alternative is trusting that premise in the one place where being
     /// wrong loses data.
     dirty_bytes: u64,
+    /// After the file, so it goes after it: what the attach was charged.
+    _hold: Option<Box<dyn Send>>,
+    /// What the attach was charged for the file's room in the table.
+    _room: Option<Box<dyn Send>>,
 }
+
+/// A file's room in the committer's table, at most: a bucket is its entry
+/// and a control byte. Shrunk after every removal, the table keeps fewer
+/// than seven buckets per file it holds, the old table and the new counted
+/// together while it grows or shrinks, and two control groups; eight per
+/// file, and the groups.
+pub const FILE_ROOM: u64 = 8 * (std::mem::size_of::<(FileId, FileState)>() as u64 + 1) + 32;
 
 struct BatchEntry {
     file_id: FileId,
@@ -352,12 +384,14 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
                         }
                         return;
                     }
-                    Some(Msg::Attach { file_id, file, initial_offset, frontier, reply }) => {
+                    Some(Msg::Attach { file_id, file, initial_offset, frontier, reply, hold, room }) => {
                         state.insert(file_id, FileState {
                             file,
                             next_offset: initial_offset,
                             frontier,
                             dirty_bytes: 0,
+                            _hold: hold,
+                            _room: room,
                         });
                         let _ = reply.send(());
                     }
@@ -367,9 +401,13 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
                         // this file in the current batch; otherwise
                         // the in-flight writes would lose their target.
                         if !batch.iter().any(|e| e.file_id == file_id) {
-                            state.remove(&file_id);
+                            // The table shrinks to the files it still holds
+                            // before this one's credits go, its room among them.
+                            let gone = state.remove(&file_id);
+                            state.shrink_to_fit();
+                            drop(gone);
                         }
-                        crate::failpoint::detached();
+                        crate::failpoint::detached(state.len(), state.capacity());
                         // If there are pending entries the file state
                         // is kept alive; the next batch flush will
                         // drain them and a subsequent detach attempt
@@ -799,6 +837,8 @@ mod tests {
             file,
             initial_offset: 0,
             reply,
+            hold: None,
+            room: None,
         }
     }
 

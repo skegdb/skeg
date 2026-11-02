@@ -215,12 +215,10 @@ pub(super) fn run_shard(
     // First, so it goes last: the worker's exit, whatever path it takes.
     #[cfg(test)]
     let _exit = crate::shard::spawn_fault::started(shard_id);
+    // The task cells of this shard's new segments, paid until the runtime
+    // that frees them has ended: made before it, so dropped after it.
+    let cells: std::rc::Rc<std::cell::RefCell<Option<crate::memory::MemoryReservation>>> = std::rc::Rc::default();
     skeg_platform::pin_current_thread_to_performance_core();
-    // A converting store's credit for the segments it makes while written.
-    // Before the runtime, so it goes after it: after every committer task
-    // and the store itself.
-    let segments: Arc<parking_lot::Mutex<Option<crate::memory::MemoryReservation>>> = Arc::default();
-
     let vsearch_pool = match (workers > 0).then(|| VsearchPool::new(workers)) {
         Some(Ok(pool)) => Some(pool),
         Some(Err(e)) => {
@@ -247,7 +245,6 @@ pub(super) fn run_shard(
         }
     };
 
-    let segments_held = Arc::clone(&segments);
     rt.block_on(async move {
         #[cfg(test)]
         crate::shard::open_probe(&dir);
@@ -278,16 +275,27 @@ pub(super) fn run_shard(
         if converting {
             vlog.set_cache_budget(super::CONVERSION_VALUE_CACHE);
         }
-        // A converting store's new segments, charged before it makes them.
+        // A converting store's new segments, charged before it makes them;
+        // each credit is held by what it covers and goes when that does, the
+        // task cells' by this worker until its runtime is gone.
         if converting && !read_only {
-            let (held, memory) = (Arc::clone(&segments_held), Arc::clone(&memory));
-            vlog.hold_growth(move |bytes| {
-                let mut held = held.lock();
-                let grown = match held.as_mut() {
-                    Some(credit) => credit.resize(credit.bytes().saturating_add(bytes)),
-                    None => memory.try_reserve(bytes).map(|credit| *held = Some(credit)),
-                };
-                grown.map_err(|why| std::io::Error::new(std::io::ErrorKind::OutOfMemory, why))
+            let memory = Arc::clone(&memory);
+            let cells = std::rc::Rc::clone(&cells);
+            vlog.hold_growth(move |bytes, keeper| {
+                let credit = memory
+                    .try_reserve(bytes)
+                    .map_err(|why| std::io::Error::new(std::io::ErrorKind::OutOfMemory, why))?;
+                match keeper {
+                    skeg_core::vlog::Keeper::Store => Ok(Box::new(credit) as Box<dyn Send>),
+                    skeg_core::vlog::Keeper::Runtime => {
+                        let mut kept = cells.borrow_mut();
+                        match kept.as_mut() {
+                            Some(kept) => kept.merge(credit).expect("one governor"),
+                            None => *kept = Some(credit),
+                        }
+                        Ok(Box::new(()))
+                    }
+                }
             });
         }
 

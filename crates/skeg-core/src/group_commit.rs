@@ -114,17 +114,56 @@ impl GroupCommitter {
     ///
     /// [`resolve_durability_model`]: skeg_platform::resolve_durability_model
     pub async fn start(file: Arc<PlatformFile>, initial_offset: u64) -> Self {
+        Self::start_held(file, initial_offset, None, None).await
+    }
+
+    /// [`Self::start`], `hold` kept by the committer's state for `file` and
+    /// dropped only once that state is gone: the per-file committer's task
+    /// drops it last, the shared committer when it removes the file. `room`
+    /// pays the file's room in the shared committer's table
+    /// ([`Self::table_room`]) and goes only after the table has given it back.
+    pub async fn start_held(
+        file: Arc<PlatformFile>,
+        initial_offset: u64,
+        hold: Option<Box<dyn Send>>,
+        room: Option<Box<dyn Send>>,
+    ) -> Self {
         let model = skeg_platform::resolve_durability_model();
         let inner = match model {
             skeg_platform::DurabilityModel::PerFile => {
-                CommitterImpl::PerFile(PerFileCommitter::start(file, initial_offset))
+                drop(room);
+                CommitterImpl::PerFile(PerFileCommitter::start(file, initial_offset, hold))
             }
             skeg_platform::DurabilityModel::DeviceGlobal => {
-                let entry = SharedCommitter::global().attach(file, initial_offset).await;
+                let entry = SharedCommitter::global().attach_held(file, initial_offset, hold, room).await;
                 CommitterImpl::DeviceGlobal(entry)
             }
         };
         Self { inner }
+    }
+
+    /// The task cell a new committer takes under the model in force, by its
+    /// types: the per-file committer runs a task per file, the shared one
+    /// none.
+    #[must_use]
+    pub fn task_cell() -> u64 {
+        fn future<F>(_: fn(Option<Box<dyn Send>>, Arc<PlatformFile>, mpsc::UnboundedReceiver<Msg>, u64, Arc<std::sync::atomic::AtomicU64>) -> F) -> u64 {
+            std::mem::size_of::<F>() as u64
+        }
+        match skeg_platform::resolve_durability_model() {
+            skeg_platform::DurabilityModel::PerFile => crate::vlog::TASK_HEADER + future(committer_task),
+            skeg_platform::DurabilityModel::DeviceGlobal => 0,
+        }
+    }
+
+    /// A new committer's room in the shared committer's table under the
+    /// model in force; none for the per-file committer.
+    #[must_use]
+    pub fn table_room() -> u64 {
+        match skeg_platform::resolve_durability_model() {
+            skeg_platform::DurabilityModel::PerFile => 0,
+            skeg_platform::DurabilityModel::DeviceGlobal => crate::shared_committer::FILE_ROOM,
+        }
     }
 
     /// A committer for a store opened read-only, at `frontier`: no task,
@@ -227,10 +266,11 @@ struct PerFileCommitter {
 }
 
 impl PerFileCommitter {
-    fn start(file: Arc<PlatformFile>, initial_offset: u64) -> Self {
+    fn start(file: Arc<PlatformFile>, initial_offset: u64, hold: Option<Box<dyn Send>>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let frontier = Arc::new(std::sync::atomic::AtomicU64::new(initial_offset));
         tokio::spawn(committer_task(
+            hold,
             file,
             rx,
             initial_offset,
@@ -295,6 +335,8 @@ pub(crate) enum FlushKind {
 }
 
 async fn committer_task(
+    // First, so it is the last the task drops.
+    _hold: Option<Box<dyn Send>>,
     file: Arc<PlatformFile>,
     mut rx: mpsc::UnboundedReceiver<Msg>,
     mut w_offset: u64,
@@ -660,6 +702,7 @@ mod tests {
     ) -> (mpsc::UnboundedSender<Msg>, tokio::task::JoinHandle<()>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = tokio::spawn(committer_task(
+            None,
             file,
             rx,
             initial_offset,

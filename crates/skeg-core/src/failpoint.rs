@@ -378,8 +378,19 @@ pub mod detach_gate {
         drop(GATE.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
-    /// Called by the committer once it has.
-    pub(crate) fn done() {
+    /// The files the committer's table held after the last detach, and the
+    /// files it had room for.
+    static TABLE: Mutex<(usize, usize)> = Mutex::new((0, 0));
+
+    /// The table as the last detach left it: (files, room).
+    #[must_use]
+    pub fn table() -> (usize, usize) {
+        *TABLE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Called by the committer once it has, with its table's files and room.
+    pub(crate) fn done(files: usize, room: usize) {
+        *TABLE.lock().unwrap_or_else(PoisonError::into_inner) = (files, room);
         moved(|c| c.1 += 1);
     }
 }
@@ -393,14 +404,15 @@ pub(crate) fn at_detach() {
 #[cfg(not(any(test, feature = "failpoints")))]
 pub(crate) fn at_detach() {}
 
-/// After the shared committer has handled a detach.
+/// After the shared committer has handled a detach: its table's files and
+/// the room it keeps.
 #[cfg(any(test, feature = "failpoints"))]
-pub(crate) fn detached() {
-    detach_gate::done();
+pub(crate) fn detached(files: usize, room: usize) {
+    detach_gate::done(files, room);
 }
 
 #[cfg(not(any(test, feature = "failpoints")))]
-pub(crate) fn detached() {}
+pub(crate) fn detached(_files: usize, _room: usize) {}
 
 /// Gates a test can close in front of one store's snapshot file write, after
 /// its entries are captured: puts a compaction between the two with no

@@ -187,6 +187,9 @@ struct ReadSegment {
     /// nothing" would hide its dead bytes for the life of the store - so
     /// until it has been read, it is always worth reading.
     verified: Cell<bool>,
+    /// What a rotation asked for this segment's place in the store, held as
+    /// long as the segment is: after its file, which drops first.
+    _credit: Option<Box<dyn Send>>,
 }
 
 /// A reading of segment `seg_id` that stopped at `offset` reached the end of
@@ -317,11 +320,41 @@ impl Drop for DiskHold<'_> {
 /// flushes the oldest itself.
 const MAX_SEALING: usize = 8;
 
-/// What a rotation makes besides the segment list's growth, at most: the
-/// new segment's shared file, its committer (task and channel) and the
-/// sealing list's share. The runtime's task and channel are past what types
-/// bound, so an allocator check holds every rotation to this allowance.
-pub const SEGMENT_STATE: u64 = 1024;
+/// What a rotation makes for the store besides the segment list's growth,
+/// at most: the new segment's shared file, the sealing list's share, and
+/// the preparation's path and result while it runs. Past what types bound,
+/// so an allocator check holds every write's peak to it.
+pub const SEGMENT_STORE: u64 = 1024;
+
+/// What a rotation makes for the new segment's committer outside its task
+/// cell and its table room, at most: under the per-file committer its
+/// channel's first block of messages, under the shared one its entry and
+/// its messages. Held by the committer's state itself, so it lasts as long
+/// as that state does.
+pub const SEGMENT_COMMITTER: u64 = 4096;
+
+/// A spawned task's own header and trailer, beside its future and output.
+pub const TASK_HEADER: u64 = 256;
+
+/// The cell a task running `job` takes, bounded by its types: the header,
+/// and the job and its output, which the cell holds one at a time.
+fn task_cell<F: FnOnce() -> R, R>(_: &F) -> u64 {
+    TASK_HEADER + (std::mem::size_of::<F>() + std::mem::size_of::<R>()) as u64
+}
+
+/// Who keeps a credit a store's hold hands out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeper {
+    /// The store: the credit comes back, and goes with what it covers.
+    Store,
+    /// The runtime the store's tasks run on, for task cells: the scheduler
+    /// frees a cell at a point no public API shows, so the hold keeps the
+    /// credit until that runtime has ended and hands back a token.
+    Runtime,
+}
+
+/// A store's hold: asked for bytes and who keeps their credit.
+type Hold = Box<dyn FnMut(u64, Keeper) -> std::io::Result<Box<dyn Send>>>;
 
 struct VLogInner {
     dir: PathBuf,
@@ -347,8 +380,13 @@ struct VLogInner {
     /// a flush of it has succeeded. At most [`MAX_SEALING`].
     sealing: RefCell<std::collections::VecDeque<GroupCommitter>>,
     /// Asked for a rotation's bytes before the new segment's structures are
-    /// made; its refusal refuses the rotation. None: nothing is asked.
-    growth: RefCell<Option<Box<dyn FnMut(u64) -> std::io::Result<()>>>>,
+    /// made, each answer a credit held as long as what it covers; its
+    /// refusal refuses the rotation. None: nothing is asked.
+    growth: RefCell<Option<Hold>>,
+    /// The segment list's capacity when a hold was set, and the credit for
+    /// what it has grown past that since: the list keeps its capacity, so
+    /// the credit stays with it, whatever became of the rotation that grew it.
+    list_growth: RefCell<(usize, Option<Box<dyn Send>>)>,
     /// Serialises segment rotation. Appends run concurrently (the shard spawns a
     /// task per request, plus the compaction/reclaim drivers), so two of them
     /// can both observe the active segment full and both try to create the same
@@ -1860,6 +1898,7 @@ impl VLog {
                     // Set by whichever recovery path reads this segment; left
                     // false for the ones a snapshot lets recovery skip.
                     verified: Cell::new(false),
+                    _credit: None,
                 })
             })
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -2046,6 +2085,7 @@ impl VLog {
                 tombs: Cell::new(0),
                 // Created here and empty: nothing in it is unknown.
                 verified: Cell::new(true),
+                _credit: None,
             });
             (0u16, 0u64, pf)
         };
@@ -2078,6 +2118,7 @@ impl VLog {
                 }),
                 sealing: RefCell::new(std::collections::VecDeque::new()),
                 growth: RefCell::new(None),
+                list_growth: RefCell::new((0, None)),
                 snapshotted: Cell::new(None),
                 publication: tokio::sync::RwLock::new(()),
                 rotate_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -3271,10 +3312,15 @@ impl VLog {
             .unwrap_or(0)
     }
 
-    /// Ask `hold` for each rotation's bytes before it makes anything: the
-    /// segment list's capacity growth and [`SEGMENT_STATE`]. An error from
-    /// it fails the rotation, and the append that needed it, with that error.
-    pub fn hold_growth(&self, hold: impl FnMut(u64) -> std::io::Result<()> + 'static) {
+    /// Ask `hold` for each rotation's bytes before it makes anything, each
+    /// credit kept by what it covers: the segment list's growth past its
+    /// capacity now, by the list; [`SEGMENT_STORE`], by the preparation and
+    /// then the new segment; [`SEGMENT_COMMITTER`] and the committer's table
+    /// room, by its state; the task cells, by the runtime ([`Keeper::Runtime`]).
+    /// An error from any fails the rotation, and the append that needed it,
+    /// with that error.
+    pub fn hold_growth(&self, hold: impl FnMut(u64, Keeper) -> std::io::Result<Box<dyn Send>> + 'static) {
+        *self.inner.list_growth.borrow_mut() = (self.inner.read_segments.borrow().capacity(), None);
         *self.inner.growth.borrow_mut() = Some(Box::new(hold));
     }
 
@@ -4492,18 +4538,36 @@ impl VLog {
         let new_id = old_id.checked_add(1).ok_or(Error::InvalidRecord {
             msg: "segment id overflow",
         })?;
-        // The new segment's structures, asked for before any is made: the
-        // list's growth when it is full, at the capacity reserved below, and
-        // the rest of what a segment keeps.
+        // The new segment's structures, asked for before any is made, each
+        // credit for its keeper: the list's growth when it is full, at the
+        // capacity reserved below, past the capacity the hold found; the
+        // segment's share, for the preparation and then the segment; the
+        // committer's, and its room in a shared committer's table.
         let slots = {
             let segs = self.inner.read_segments.borrow();
             if segs.len() < segs.capacity() { 0 } else { (segs.capacity() * 2).max(4) - segs.capacity() }
         };
-        let bytes = (slots * std::mem::size_of::<ReadSegment>()) as u64 + SEGMENT_STATE;
-        if let Some(hold) = self.inner.growth.borrow_mut().as_mut() {
-            hold(bytes)?;
-        }
-        self.inner.read_segments.borrow_mut().reserve_exact(slots);
+        let mut growth = self.inner.growth.borrow_mut();
+        let (list, segment, committer_credit, room) = match growth.as_mut() {
+            Some(hold) => {
+                let list = match slots {
+                    0 => None,
+                    _ => {
+                        let base = self.inner.list_growth.borrow().0;
+                        let grown = self.inner.read_segments.borrow().capacity() + slots - base;
+                        Some(hold((grown * std::mem::size_of::<ReadSegment>()) as u64, Keeper::Store)?)
+                    }
+                };
+                let segment = hold(SEGMENT_STORE, Keeper::Store)?;
+                let committer = hold(SEGMENT_COMMITTER, Keeper::Store)?;
+                let room = match GroupCommitter::table_room() {
+                    0 => None,
+                    room => Some(hold(room, Keeper::Store)?),
+                };
+                (list, Some(segment), Some(committer), room)
+            }
+            None => (None, None, None, None),
+        };
         let path = segment_path(&self.inner.dir, new_id);
         let dir = self.inner.dir.clone();
         let cap = self.inner.max_seg_size;
@@ -4521,58 +4585,37 @@ impl VLog {
         // serialises rotations of THIS store; a store that is dropped while a
         // preparation runs would otherwise let another process open the
         // directory and rotate into the same id.
+        // The segment's credit travels with them, and comes back after the
+        // path and before the result: the preparation runs on it whatever
+        // becomes of the caller, and only a published segment keeps it.
         let store_lock = Arc::clone(&self.inner._lock);
-        let prepared = tokio::task::spawn_blocking(move || {
-            crate::failpoint::wait_at_rotation_prep();
-            let file = match PlatformFile::create(&path) {
-                Ok(file) => file,
-                // A rotation cancelled between creating this file and
-                // publishing it leaves the file behind: the id was chosen
-                // under this same lock, so the only writer that could have
-                // made it is that abandoned rotation. Adopt it - but only if
-                // it holds no record, because anything else means this id is a
-                // segment that was never retired, and reusing it would
-                // overwrite data.
-                Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let existing = PlatformFile::open(&path)?;
-                    let used = scan_file(&existing, |_, _| {})?;
-                    if used != 0 {
-                        return Err(std::io::Error::other(
-                            "rotation target already holds records",
-                        ));
-                    }
-                    existing
-                }
-                Err(why) => return Err(why),
-            };
-            // Fix the new segment's length at the rotation cap up front: later
-            // appends into it never change its length, so the Power tier can
-            // downgrade to fdatasync on Linux (see `PlatformFile::preallocate`).
-            // The old segment is deliberately left untouched (not truncated to
-            // its true used length) - shrinking it here would race a write
-            // that is still in flight through its own committer; the wasted
-            // tail is reclaimed whenever that segment is later compacted away.
-            file.preallocate_sync(cap)?;
-            // Keyed 0: a test arms this before the file it would name exists.
-            if crate::failpoint::reclaim_hit(crate::failpoint::ReclaimFailpoint::RotationSync, 0) {
-                return Err(std::io::Error::other("rotation failpoint: sync refused"));
+        let job = move || {
+            let prepared = prepare_segment(&path, &dir, cap);
+            drop((path, dir));
+            (prepared.map(|file| (file, rotating, store_lock)), segment)
+        };
+        // The cells of the preparation's task and the committer's, which
+        // the runtime keeps: last, so a refusal leaves nothing made.
+        if let Some(hold) = growth.as_mut() {
+            hold(task_cell(&job) + GroupCommitter::task_cell(), Keeper::Runtime)?;
+        }
+        drop(growth);
+        if slots > 0 {
+            self.inner.read_segments.borrow_mut().reserve_exact(slots);
+            // The old credit goes once the new one covers the grown list.
+            if let Some(list) = list {
+                self.inner.list_growth.borrow_mut().1 = Some(list);
             }
-            // Persist the new segment's directory entry before any
-            // Power-durable write lands in it. fsync of the file alone does
-            // not commit the dirent on ext4/APFS, so without this a
-            // just-rotated segment (and the acked record it holds) could
-            // vanish on power loss.
-            skeg_platform::sync_dir(&dir)?;
-            Ok((file, rotating, store_lock))
-        })
-        .await
-        .map_err(|why| Error::Io(std::io::Error::other(why)))?;
+        }
+        let (prepared, segment) = tokio::task::spawn_blocking(job)
+            .await
+            .map_err(|why| Error::Io(std::io::Error::other(why)))?;
         // A preparation that failed publishes nothing: the active segment is
         // the one it was, and the next append tries again.
         let (pf, _rotating, _store_lock) = prepared?;
         let pf = Arc::new(pf);
         skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogPreallocations);
-        let committer = GroupCommitter::start(pf.clone(), 0).await;
+        let committer = GroupCommitter::start_held(pf.clone(), 0, committer_credit, room).await;
         self.inner.read_segments.borrow_mut().push(ReadSegment {
             id: new_id,
             file: pf,
@@ -4582,6 +4625,7 @@ impl VLog {
             // Empty, and everything appended to it from here on is counted as
             // it is written.
             verified: Cell::new(true),
+            _credit: segment,
         });
         // VlogSegmentsLive + VlogTotalBytes are refreshed from the
         // server's STATS handler, which has cheap access to both via
@@ -4599,6 +4643,52 @@ impl VLog {
             .set(self.inner.layout_revision.get() + 1);
         Ok(())
     }
+}
+
+/// Make segment `path` in `dir`, `cap` bytes long and durable in the
+/// directory, on a blocking thread: a rotation's preparation.
+fn prepare_segment(path: &Path, dir: &Path, cap: u64) -> std::io::Result<PlatformFile> {
+    crate::failpoint::wait_at_rotation_prep();
+    let file = match PlatformFile::create(path) {
+        Ok(file) => file,
+        // A rotation cancelled between creating this file and
+        // publishing it leaves the file behind: the id was chosen
+        // under this same lock, so the only writer that could have
+        // made it is that abandoned rotation. Adopt it - but only if
+        // it holds no record, because anything else means this id is a
+        // segment that was never retired, and reusing it would
+        // overwrite data.
+        Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = PlatformFile::open(path)?;
+            let used = scan_file(&existing, |_, _| {})?;
+            if used != 0 {
+                return Err(std::io::Error::other(
+                    "rotation target already holds records",
+                ));
+            }
+            existing
+        }
+        Err(why) => return Err(why),
+    };
+    // Fix the new segment's length at the rotation cap up front: later
+    // appends into it never change its length, so the Power tier can
+    // downgrade to fdatasync on Linux (see `PlatformFile::preallocate`).
+    // The old segment is deliberately left untouched (not truncated to
+    // its true used length) - shrinking it here would race a write
+    // that is still in flight through its own committer; the wasted
+    // tail is reclaimed whenever that segment is later compacted away.
+    file.preallocate_sync(cap)?;
+    // Keyed 0: a test arms this before the file it would name exists.
+    if crate::failpoint::reclaim_hit(crate::failpoint::ReclaimFailpoint::RotationSync, 0) {
+        return Err(std::io::Error::other("rotation failpoint: sync refused"));
+    }
+    // Persist the new segment's directory entry before any
+    // Power-durable write lands in it. fsync of the file alone does
+    // not commit the dirent on ext4/APFS, so without this a
+    // just-rotated segment (and the acked record it holds) could
+    // vanish on power loss.
+    skeg_platform::sync_dir(dir)?;
+    Ok(file)
 }
 
 /// What the last snapshot to succeed says about the store.
@@ -9816,6 +9906,7 @@ mod tests {
             used: Cell::new(0),
             tombs: Cell::new(0),
             verified: Cell::new(false),
+            _credit: None,
         };
         let segs = vec![seg(0), seg(1), seg(3), seg(7), seg(65_535)];
         assert!(segment_at(&[], 0).is_none(), "empty inventory");
@@ -9981,6 +10072,7 @@ mod tests {
                         used: Cell::new(0),
                         tombs: Cell::new(0),
                         verified: Cell::new(false),
+                        _credit: None,
                     }
                 })
                 .collect();
