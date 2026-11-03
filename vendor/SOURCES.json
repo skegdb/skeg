@@ -1,9 +1,9 @@
 {
   "repositories": {
-    "skeg-rigging": "516756f9cf860cf35c1752c9f323b4f73d1e73fd",
+    "skeg-rigging": "016b6ea64b14bce6b6a7dbcc0768b4016c972344",
     "skeg-rigging-net": "99879ec11e5e72a99c5dcb1bce9232ea8713f3df"
   },
-  "modifications": "Workspace members narrowed to the four included crates; crate sources unchanged.",
+  "modifications": "Workspace members narrowed to the four included crates; crate sources unchanged. skeg-rigging at a local commit on fix/delete-reaches-the-index, not pushed: delete reaches the index.",
   "files": {
     "vendor/skeg-rigging/Cargo.toml": "4b619b3418841b5ae4de7355a2fa0a51d40f16820dcb23d5ffa9eae791b98daa",
     "vendor/skeg-rigging/README.md": "768e913f36431b643c1723443d86d99752ad94fb3ebb85d14746a77b2d4758de",
@@ -12,12 +12,12 @@
     "vendor/skeg-rigging/crates/skeg-rigging-skeg/benches/tenant_query.rs": "6d0cdb65494d6983d15becd45c48c4de36824928ed331c3398b4c9ea7c0ca504",
     "vendor/skeg-rigging/crates/skeg-rigging-skeg/src/lib.rs": "7de96eb07e6c7d28e91e85e876e886bc23804ba8f9181df1c9fb579a27e595b6",
     "vendor/skeg-rigging/crates/skeg-rigging-skeg/src/meta_sidecar.rs": "b1d299da7e1a7292cf9832747525a00e34690bc2b0361c0e2be42c8b5242c44d",
-    "vendor/skeg-rigging/crates/skeg-rigging-skeg/src/tenant.rs": "38b0bde82b00013f48ff44a6e31e98bddee6a99ab082987050ea81ceea239cbb",
+    "vendor/skeg-rigging/crates/skeg-rigging-skeg/src/tenant.rs": "ed1d6d5b3db845ef1326f4269e753c86d4f4c470e19e0f61a7769a74f706de34",
     "vendor/skeg-rigging/crates/skeg-rigging-skeg/tests/accounting.rs": "1f1305624a092f4dff4a9d259700fd3811607c3ac35135025b38ea619bc2a0f4",
     "vendor/skeg-rigging/crates/skeg-rigging-skeg/tests/events.rs": "2dadac7cd4d5df00e0c022f462bb6570591bf80042d9fde9d8ddac15c892fe38",
     "vendor/skeg-rigging/crates/skeg-rigging-skeg/tests/gates.rs": "310962f19f047e782cbfdbc56d6b540398eb3495bc2bd5d461df8518a29c5d03",
     "vendor/skeg-rigging/crates/skeg-rigging-skeg/tests/lifecycle.rs": "35f21229258481c9b7bdd8490f45faa54d2c0c512fe852c6147c8215d4ecc2e1",
-    "vendor/skeg-rigging/crates/skeg-rigging-skeg/tests/roundtrip_tenant.rs": "b13b39296257713816da233add3f8a18be7bfc3a5c8a163f2e658f2a5dcfb41f",
+    "vendor/skeg-rigging/crates/skeg-rigging-skeg/tests/roundtrip_tenant.rs": "2edcccc1d10e561283a19018566248f2ea6e75f51d063bc3f4a9d38b1ab2613a",
     "vendor/skeg-rigging/crates/skeg-rigging/Cargo.toml": "8df1e9c879bb7bd147238f32d8b3eb5faec8aa73a70d18055a36f48f0868616b",
     "vendor/skeg-rigging/crates/skeg-rigging/src/accounting.rs": "b12ab7eab5cde56529cc9cc026b8f70e86f3491dcc802419672dff28fc195b15",
     "vendor/skeg-rigging/crates/skeg-rigging/src/asyncs.rs": "b7573f580675048b1e6379e56da20a1955586b6c18952f21af47c1fdee359b01",

@@ -195,7 +195,6 @@ fn an_insert_and_a_delete_past_a_flush_agree_on_every_read_after_a_reopen() {
 /// `delete` changes the adapter's metadata and not the index, and a query oversamples
 /// by a fixed amount: rows deleted around a query must still not cost it its answer.
 #[test]
-#[ignore = "red: delete leaves the row in the index, so rows deleted around a query fill its fixed oversample"]
 fn many_deletes_near_a_query_do_not_cost_it_its_answer() {
     let dir = tempfile::tempdir().unwrap();
     let t = RiggingTenant::open(dir.path(), TenantId::from_bytes([7; 16]), DIM as u32).unwrap();

@@ -150,3 +150,31 @@ fn create_writes_the_sidecar_at_once() {
     let _t = Tenant::open(dir.path(), TenantId::from_bytes([8; 16]), 4).unwrap();
     assert!(Tenant::meta_path(dir.path()).exists());
 }
+
+/// A deleted row leaves the index as well as the sidecar: with many rows deleted
+/// around a query, the ones still live are its answer.
+#[test]
+fn rows_deleted_around_a_query_do_not_fill_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Tenant::open(dir.path(), TenantId::from_bytes([9; 16]), 8).unwrap();
+    let row = |i: u64| -> Vec<f32> {
+        let mut v: Vec<f32> = (0..8).map(|j| (((i + 1) * (j + 3) * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter_mut().for_each(|x| *x /= n);
+        v
+    };
+    for i in 0..200u64 {
+        t.insert(RecordId(i), row(i), true, vec![], vec![]).unwrap();
+    }
+    let query = row(100_000);
+    let mut by_score: Vec<(f32, u64)> = (0..200).map(|i| (row(i).iter().zip(&query).map(|(a, b)| a * b).sum::<f32>(), i)).collect();
+    by_score.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, id) in &by_score[..70] {
+        assert!(t.delete(RecordId(*id)).unwrap());
+    }
+    assert_eq!(<Tenant as IterVectors>::record_count(&t), 130);
+    let hits = t.query_filtered(&query, 10, &|_: &RecordMeta<'_>| true).unwrap();
+    assert_eq!(hits.len(), 10, "{:?}", hits.iter().map(|h| h.record_id.0).collect::<Vec<_>>());
+    assert!(hits.iter().all(|h| by_score[70..].iter().any(|(_, id)| *id == h.record_id.0)), "a deleted row answered");
+}
+
