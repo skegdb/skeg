@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::base_protocol_trace::{Caller, maintain, replay_matches_disk};
-use super::crash_model::{Tree, explore};
+use super::crash_model::{Op, Tree, explore};
 use super::fsx::record;
 use super::ivf::{self, BaseIdentity, IvfSidecarVerdict as V, SidecarPublish, base_generation_id, check_sidecar, encode_sidecar, sidecar_limit};
 use super::{DiskVamanaIndex, VamanaConfig, VamanaIndex};
@@ -189,7 +189,14 @@ fn every_crash_of<T>(root: &Path, f: impl FnOnce() -> T, check: &mut dyn FnMut(&
     let report = explore(&trace.initial, &ops, BUDGET, &mut |point, tree| check(&found, point == last, tree));
     assert!(report.complete, "the exploration stopped early: {report:?}");
     assert!(report.violations.is_empty(), "{:?}", report.violations);
-    assert!(report.states > report.points, "the crash found nothing to choose between: {report:?}");
+    // Right after an entry is created, renamed or removed, and before any sync, a
+    // crash has at least two states to choose between. A global count would be
+    // satisfied by one choice anywhere; this holds at every such point.
+    for (i, op) in ops.iter().enumerate() {
+        if matches!(op, Op::Create { .. } | Op::Mkdir { .. } | Op::Rename { .. } | Op::Unlink { .. } | Op::Rmdir { .. }) {
+            assert!(report.states_by_point[i + 1] > 1, "after {op:?}, a crash had nothing to choose between: {:?}", report.states_by_point);
+        }
+    }
 }
 
 /// Replacing a router: a crash leaves the old sidecar or the new, whole; the

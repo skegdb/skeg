@@ -94,6 +94,8 @@ pub(super) struct Report {
     pub points: usize,
     /// Distinct crash states handed to the oracle.
     pub states: usize,
+    /// The same, per crash point: what each point had to choose between.
+    pub states_by_point: Vec<usize>,
     /// Enumeration nodes visited, over all points: every include/exclude
     /// decision on a pending entry, every fate chosen for a pending change,
     /// every state built.
@@ -130,11 +132,13 @@ pub(super) fn explore(
             fs.apply(&trace[point - 1]);
         }
         report.points += 1;
+        report.states_by_point.push(0);
         let mut seen = std::collections::HashSet::new();
         let mut e = Enumeration::new(&fs, budget);
         e.dirs(0, 0, &mut |tree| {
             if seen.insert(tree.clone()) {
                 report.states += 1;
+                *report.states_by_point.last_mut().expect("this point") += 1;
                 if let Err(v) = check(point, &tree)
                     && report.violations.len() < 20
                 {

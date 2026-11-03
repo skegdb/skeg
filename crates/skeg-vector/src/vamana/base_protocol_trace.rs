@@ -358,11 +358,17 @@ fn saved_base(dir: &Path) {
     save_segment(&VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default()), dir, &versions).unwrap();
 }
 
+/// A copy with each file's modification time kept: the tier cache is keyed on
+/// its source's mtime, and `std::fs::copy` keeps it on one platform and not on
+/// another, which is not what these tests are about.
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
-        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        let target = to.join(e.file_name());
+        std::fs::copy(e.path(), &target).unwrap();
+        let modified = e.metadata().unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&target).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
     }
 }
 
