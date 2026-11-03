@@ -60,6 +60,8 @@ mod open_bound;
 pub use open_bound::open_heap_bound;
 #[cfg(test)]
 mod base_protocol_trace;
+#[cfg(test)]
+mod ivf_protocol_tests;
 mod precedence;
 mod reclaim;
 mod search;
@@ -1478,7 +1480,7 @@ fn install_base_generation(dir: &Path, built_tmp: &Path) -> io::Result<Installed
     // Flat base files are dead once there is a CURRENT. Checked on every
     // install, not only the first: an install that could not certify its
     // CURRENT leaves them in place.
-    for f in [GRAPH_FILE, VECTORS_FILE, TIER_CACHE_FILE, BASE_ID_FILE] {
+    for f in [GRAPH_FILE, VECTORS_FILE, TIER_CACHE_FILE, BASE_ID_FILE, format::ATTR_FILE, format::ATTR_TMP_FILE] {
         note(gone(fsx::remove_file(&dir.join(f))));
     }
     // A router sidecar at the index level is dead once there is a CURRENT:

@@ -238,10 +238,6 @@ impl DiskVamanaIndex {
         }
     }
 
-    /// Survivor locations that are not a segment index: the in-RAM layers.
-    const LOC_DELTA: usize = usize::MAX;
-    /// The staging map an in-flight flush moved the delta into.
-    const LOC_FLUSHING: usize = usize::MAX - 1;
 
     /// Fold the base, every run, the delta, and tombstones into one fresh
     /// on-disk graph, then re-open. The newest version of each id wins (delta,
@@ -256,9 +252,7 @@ impl DiskVamanaIndex {
     /// newer layer has already claimed through `seen`.
     ///
     /// This is the LSM precedence rule for the on-disk layers, and it exists
-    /// once: `consolidate` and `consolidate_begin` both call it. A rule
-    /// stated twice drifts into two rules, so the fold paths do not keep
-    /// their own copies of it.
+    /// once: every fold goes through `consolidate_begin`, which calls it.
     ///
     /// `seen` is threaded in rather than created here because the caller has
     /// already claimed the newer layers (delta, and any in-flight flush
@@ -317,9 +311,8 @@ impl DiskVamanaIndex {
                 }
             }
         }
-        // Hash order here, but both callers sort the survivor list by id
-        // before they build (re-rank cache locality), so the fold is still
-        // deterministic.
+        // Hash order here, but the build sorts the survivor list by id (re-rank
+        // cache locality), so the fold is still deterministic.
         for (id, (seg, row, version)) in best {
             seen.insert(id);
             out.push((id, seg, row, version));
@@ -327,203 +320,15 @@ impl DiskVamanaIndex {
     }
 
     pub fn consolidate(&mut self) -> FinishResult {
-        // Not while a heavy job of this index is in flight: this fold would
-        // replace what that job read.
-        self.heavy_slot_free()?;
-        let dim = self.dim;
-        // Collect the surviving (id, location) refs only - ~24 B each, not the
-        // full 2 GB of vectors. Precedence (newest wins): delta > runs (newest
-        // first) > base; `seen` keeps each id once, tombstoned ids never enter.
-        // `loc`: usize::MAX => delta, else index into `segs` (0 = base, 1.. = runs).
-        let segs: Vec<&Segment> = std::iter::once(&self.base)
-            .chain(self.runs.iter())
-            .collect();
-        let mut seen: AHashSet<u64> = AHashSet::new();
-        let mut survivors: Vec<(u64, usize, u32, u64)> = Vec::new();
-        // `delta`, then `flushing`: the documented precedence is
-        // `delta > flushing > runs > base`. Skipping the staging map here loses
-        // every vector an in-flight `flush_begin` moved out of the delta, since
-        // this function truncates the WAL and reopens from disk, which drops
-        // the in-memory map too. The window is reachable: the engine releases
-        // the write lock while a flush builds off-thread, and the client
-        // command `SKEG.VINDEX.CONSOLIDATE` takes that lock and lands here.
-        for &id in self.delta.keys() {
-            if seen.insert(id) {
-                let v = self.delta_ver.get(&id).copied().unwrap_or(0);
-                survivors.push((id, Self::LOC_DELTA, 0, v));
-            }
-        }
-        for &id in self.flushing.keys() {
-            if seen.insert(id) {
-                let v = self.flushing_ver.get(&id).copied().unwrap_or(0);
-                survivors.push((id, Self::LOC_FLUSHING, 0, v));
-            }
-        }
-        self.append_persisted_survivors(&mut seen, &mut survivors);
-        if survivors.is_empty() {
+        let Some(job) = self.consolidate_begin()? else {
             // Nothing to fold, so nothing committed and nothing left behind.
             return Ok(FinishOutcome::Committed);
-        }
-        // Rebuild in id order so a query's near-neighbours land at nearby
-        // vectors.bin rows and the re-rank's f32 reads stay cache-local. Without
-        // it the fold order scatters them and 500k+ search latency regresses ~1.5x
-        // (root-caused: the re-rank is disk-read bound at scale).
-        survivors.sort_unstable_by_key(|&(id, _, _, _)| id);
-        let mut vectors: Vec<f32> = Vec::with_capacity(survivors.len() * dim);
-        let mut ids: Vec<u64> = Vec::with_capacity(survivors.len());
-        let mut versions: Vec<u64> = Vec::with_capacity(survivors.len());
-        for (id, loc, row, version) in survivors {
-            match loc {
-                Self::LOC_DELTA => vectors.extend_from_slice(&self.delta[&id]),
-                Self::LOC_FLUSHING => vectors.extend_from_slice(&self.flushing[&id]),
-                seg => vectors.extend_from_slice(&self.read_vector(segs[seg], row)?),
-            }
-            ids.push(id);
-            versions.push(version);
-        }
-        let dir = self.dir.clone();
-        let tier = self.tier;
-        // The router is not rebuilt here: consolidate runs INLINE on the
-        // ingest path, and a router build (every vector re-read, k-means)
-        // would stall ingest. The new base has no sidecar - its router lives
-        // in the old slot - and the maintenance task rebuilds one off the
-        // request path. Until then a filtered search above the scan threshold
-        // does a quantised scan of the matches with a bounded re-rank.
-        // Env-gated phase timing to find the real consolidate cost
-        // before optimizing it. Off unless SKEG_CONSOLIDATE_TIMING is set.
-        let timing = std::env::var("SKEG_CONSOLIDATE_TIMING").is_ok();
-        let t = std::time::Instant::now();
-        let rebuilt = build_disk_graph(tier, vectors, ids, dim, &disk_build_config(self.l_search));
-        let build_ms = t.elapsed().as_millis();
-        // Build the new generation BESIDE the live one, then publish it with a
-        // single rename - the same protocol the background fold uses, and the
-        // reason the generation slots exist.
-        //
-        // Never into the slot CURRENT names: overwriting it in place (graph
-        // first, then vectors) can fail between the two and leave a graph and
-        // vectors that disagree on n/dim, with no earlier generation to fall
-        // back to - an index that no longer opens.
-        // Through the SAME guard the background build uses, not a raw
-        // remove-then-create pair. Two reasons, both found by attacking this
-        // change rather than the code it replaced: an earlier commit
-        // introduced this guard precisely so a build that dies part-way leaves
-        // no half-written sidecar behind, and writing the pair out again here
-        // reintroduced that in a second place; and both paths name the same
-        // `consolidating` directory, so the raw `remove_dir_all` could have
-        // deleted a directory a background build was writing into.
-        let staging = BuildDirGuard::create(&dir, "consolidating")?;
-        let staging_path = staging.start(&dir)?.to_path_buf();
-        // `save` resolves through `base_dir`, and a staging directory has no
-        // CURRENT of its own, so this writes straight into it.
-        save_segment(&rebuilt, &staging_path, &versions)?;
-        // THE COMMIT: one atomic rename publishes the whole generation.
-        //
-        // The guard is deliberately NOT preserved. A successful install has
-        // renamed the directory away, and the guard treats `NotFound` as
-        // nothing to do; a failed one leaves it, and the guard removes it.
-        // Preserving before the install - which is how this was first written
-        // - would have left a half-built generation behind on exactly the
-        // failure the guard exists for.
-        //
-        // Nothing below may leave this function early, for the same reason
-        // `consolidate_finish` may not: the in-memory state has to be brought
-        // in line with what was published, or the process serves a base the
-        // store no longer has.
-        self.check_incarnation()?;
-        let committed = install_base_generation(&dir, &staging_path)?;
-        drop(staging);
-        let save_ms = t.elapsed().as_millis();
-
-        // Post-commit, and the same rules as the background path: nothing
-        // below returns early. Taking the runs out clears `runs` and
-        // `run_dirs` before any retirement can fail, so an early return would
-        // leave the old base in memory with no runs beside it - the live
-        // process serving fewer rows than it holds, until a restart.
-        let mut cleanup_error: Option<io::Error> = None;
-        // Takes either shape: a plain `io::Result` from a cleanup step, and a
-        // `FinishResult` from one that has its own commit boundary. Both end
-        // up in the same place, because from here everything is post-commit.
-        let mut note = |r: io::Result<()>| {
-            if let Err(e) = r
-                && cleanup_error.is_none()
-            {
-                cleanup_error = Some(e);
-            }
         };
-        self.base_uncertified = matches!(committed, Installed::Uncertified(_));
-        if let Some(e) = committed.error() {
-            note(Err(e));
-        }
-        let folded = self.take_out_runs_upto(self.run_seq);
-        if let Some(e) = self.settle_retirements(folded) {
-            note(Err(e));
-        }
-        // The delta and runs are folded into the graph, so the WAL must start
-        // empty or the reopen replays stale records - but ONLY once no
-        // retirement is pending. A surviving marker means a reopen brings that
-        // run back, and the WAL is the only thing still masking what this fold
-        // deleted. Through `replace_wal`, so a failure leaves the previous WAL
-        // whole instead of truncating it in place.
-        if may_drop_folded_wal(&self.retiring, !self.base_uncertified) {
-            note(match self.replace_wal(&[]) {
-                Ok(FinishOutcome::Committed) => Ok(()),
-                Ok(FinishOutcome::CommittedCleanupFailed(e)) | Err(e) => Err(e),
-            });
-        }
-        // ALWAYS: this is what realigns memory with the published base.
-        // Pending retirements are not on disk as such: carried across the
-        // reopen, or their protection would end with this object.
-        let retiring = std::mem::take(&mut self.retiring);
-        let base_uncertified = self.base_uncertified;
-        // The entry cache too, carried as `adopt_base` carries it: the reopen
-        // would start it empty.
-        // Only the seeds' ids are kept across it, not the old base's.
-        let carried = self.entry_cache.take().map(|c| c.into_inner().expect("entry cache poisoned"));
-        let old_epoch = self.base_epoch;
-        let seeds = carried.as_ref().map(|c| super::ivf::entry_seed_ids(c, &self.base.ids, old_epoch));
-        // A held inline-flush fault is not state the reopen can see: carried,
-        // or a fold would lift the suspension. Moved only once the reopen has
-        // succeeded, so a failed one leaves it where it was.
-        let reopened = DiskVamanaIndex::open_placed(&dir, tier, self.placement)?;
-        let flush_fault = self.flush_fault.take();
-        *self = reopened;
-        self.flush_fault = flush_fault;
-        self.retiring = retiring;
-        self.base_uncertified = base_uncertified;
-        self.base_epoch = old_epoch + 1;
-        if let (Some(mut cache), Some(seeds), Some(slot)) = (carried, seeds, &self.entry_cache) {
-            super::ivf::place_entry_seeds(&mut cache, seeds, &self.base, |id| self.tombstones.contains_key(&id), old_epoch + 1);
-            *slot.lock().expect("entry cache poisoned") = cache;
-        }
-        // The reopen served every marked run again, pending ones included.
-        // They are folded into the base just adopted and stay on disk only
-        // for a crash that falls back to the old base. Served as well, they
-        // would shadow the base copies of their rows: a delete patch drops
-        // those, and the retirement that follows leaves the rows in no layer.
-        // Their rows are all in the base or deleted, so the live count the
-        // reopen computed does not change.
-        if !self.retiring.is_empty() {
-            let pending: AHashSet<u64> = self.retiring.iter().map(|(seq, _)| *seq).collect();
-            let (runs, run_dirs) = std::mem::take(&mut self.runs)
-                .into_iter()
-                .zip(std::mem::take(&mut self.run_dirs))
-                .filter(|(_, seq)| !pending.contains(seq))
-                .unzip();
-            self.runs = runs;
-            self.run_dirs = run_dirs;
-        }
-        if timing {
-            let reopen_ms = t.elapsed().as_millis() - save_ms;
-            eprintln!(
-                "consolidate n={} build={build_ms}ms save={}ms reopen(reread+requant)={reopen_ms}ms",
-                self.base.main_n,
-                save_ms - build_ms,
-            );
-        }
-        Ok(match cleanup_error {
-            Some(e) => FinishOutcome::CommittedCleanupFailed(e),
-            None => FinishOutcome::Committed,
-        })
+        let dir = self.dir.clone();
+        // Inline: the caller is waiting on this fold, and nothing queries this
+        // index while it holds `&mut self`.
+        let built = job.build_with_threads(&dir, super::ConsolidatePace::Idle)?;
+        self.consolidate_finish(built)
     }
 
     /// Begin a background consolidate: the short, exclusive phase.

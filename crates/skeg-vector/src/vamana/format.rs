@@ -186,8 +186,11 @@ pub(super) fn save_segment(index: &VamanaIndex, dir: &Path, versions: &[u64]) ->
 }
 
 /// Optional per-base-row u64 attribute column (little-endian), for range-filtered
-/// search. Absent unless [`DiskVamanaIndex::set_attr`] was called.
+/// search. In the base's directory, so it goes with its base. Absent unless
+/// [`DiskVamanaIndex::set_attr`] was called on this base.
 pub(super) const ATTR_FILE: &str = "attr.bin";
+/// The column being replaced, before its rename.
+pub(super) const ATTR_TMP_FILE: &str = "attr.bin.tmp";
 
 /// Persists which tier-1 quantiser a read-write disk index rebuilds at `open`
 /// and `consolidate`. Absent => `Int8` (the historical default). Only the KIND

@@ -239,8 +239,10 @@ impl Router {
         // is never chosen, and a table of them sends every row to shard 0
         // while the file looks intact. Refused here, where the answer is
         // still "this file cannot be used", rather than discovered later as
-        // rows placed on a shard nobody will look for them on.
-        if !centroids.iter().all(|c| c.is_finite()) {
+        // rows placed on a shard nobody will look for them on. A finite centroid
+        // whose norm overflows does the same, and the decoder of the IVF sidecar
+        // holds the same limit.
+        if !skeg_vector::centroids_admitted(&centroids, dim) {
             return Err(bad());
         }
         Ok(Router {
@@ -656,5 +658,82 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["router-docs.bin".to_owned()]);
+    }
+
+    /// The squares of this centroid sum to a finite number in the scalar order
+    /// and to infinity in NEON's lanes. Its checksum is right: a row in its own
+    /// direction would go to the other shard, because the score is zero.
+    const ACROSS_KERNELS: [u32; 16] = [
+        1582664078, 1566915964, 1577759030, 1586753495, 1574847990, 1585177475, 1540509947, 1590000910, 1589977758, 1566245053, 1588451734,
+        1590121473, 1584022913, 1589163919, 1570116344, 1579196985,
+    ];
+
+    /// `c` and the unit vector on the first axis: two shards.
+    fn two_shards(c: &[f32]) -> Router {
+        let mut centroids = c.to_vec();
+        let mut other = vec![0.0f32; c.len()];
+        other[0] = 1.0;
+        centroids.extend(other);
+        Router { k: 2, dim: c.len(), epoch: 7, generation: IndexGeneration::new(GEN), centroids }
+    }
+
+    fn direction(c: &[f32]) -> Vec<f32> {
+        let norm = c.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+        c.iter().map(|&x| (f64::from(x) / norm) as f32).collect()
+    }
+
+    #[test]
+    fn a_centroid_finite_in_one_kernel_s_order_and_not_in_another_s_is_refused() {
+        let c = ACROSS_KERNELS.map(f32::from_bits);
+        assert!(c.iter().map(|x| x * x).sum::<f32>().is_finite(), "the fixture is finite in the scalar order");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        two_shards(&c).save(&path).expect("save");
+        match Router::load(&path, expect(2, 16)) {
+            Ok(r) => panic!("adopted: a row in the first centroid's own direction goes to shard {}", r.assign(&direction(&c))),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+        }
+    }
+
+    /// The same centroid in the format that names no generation.
+    #[test]
+    fn the_same_centroid_is_refused_from_a_v1_sidecar() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        let legacy = Router { generation: IndexGeneration::LEGACY, ..two_shards(&ACROSS_KERNELS.map(f32::from_bits)) };
+        std::fs::write(&path, v1_bytes(&legacy)).unwrap();
+        let refused = Router::load(&path, Expected { shards: 2, dim: 16, generation: IndexGeneration::LEGACY }).expect_err("adopted");
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// Around the kernels' block sizes, with magnitudes that differ widely: just
+    /// under the limit a centroid loads and takes the rows in its own direction.
+    /// Just over, it is refused.
+    #[test]
+    fn a_centroid_at_the_limit_places_right_and_past_it_is_refused() {
+        // The figure itself, not the constant: this holds the policy in place.
+        const LIMIT: f64 = f32::MAX as f64 / 2.0;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        for dim in [2usize, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 1024] {
+            for seed in 0..16u64 {
+                let mixed: Vec<f64> = (0..dim as u64)
+                    .map(|i| {
+                        let h = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(seed.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                        let h = (h ^ (h >> 29)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                        1.0 + (h % 1000) as f64
+                    })
+                    .collect();
+                let squared: f64 = mixed.iter().map(|x| x * x).sum();
+                let scaled = |to: f64| -> Vec<f32> { mixed.iter().map(|x| (x * (to / squared).sqrt()) as f32).collect() };
+                let what = format!("dim {dim}, seed {seed}");
+                let under = scaled(LIMIT * (1.0 - 1e-6));
+                two_shards(&under).save(&path).expect("save");
+                let loaded = Router::load(&path, expect(2, dim)).unwrap_or_else(|e| panic!("{what}: under the limit, refused: {e}"));
+                assert_eq!(loaded.assign(&direction(&under)), 0, "{what}: a row went to the other shard");
+                two_shards(&scaled(LIMIT * (1.0 + 1e-6))).save(&path).expect("save");
+                assert!(Router::load(&path, expect(2, dim)).is_err(), "{what}: over the limit, admitted");
+            }
+        }
     }
 }

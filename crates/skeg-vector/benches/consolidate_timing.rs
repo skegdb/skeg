@@ -1,6 +1,6 @@
 //! Consolidate phase timing on the cached 500k tq2 index: build (graph) vs save
 //! vs reopen(reread+requant). Answers where consolidate's ~220-250s goes.
-//!   SKEG_STUDY_DIR=<cache> SKEG_BENCH_N=500000 SKEG_CONSOLIDATE_TIMING=1
+//!   SKEG_STUDY_DIR=<cache> SKEG_BENCH_N=500000
 use skeg_vector::{DiskVamanaIndex, QuantKind};
 use std::path::PathBuf;
 fn main() {

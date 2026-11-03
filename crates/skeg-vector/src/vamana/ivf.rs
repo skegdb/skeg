@@ -6,12 +6,12 @@
 //! same type. The router itself lives in `crate::ivf_router` - this file is
 //! only the segment's side of that relationship.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::ivf_router::IvfRouter;
 
-use super::format::{ATTR_FILE, BASE_ID_FILE, IVF_FILE};
+use super::format::{ATTR_FILE, ATTR_TMP_FILE, BASE_ID_FILE, IVF_FILE};
 use smallvec::SmallVec;
 
 use super::{DiskVamanaIndex, FinishOutcome, FinishResult, IvfBuilt, IvfJob, Segment, VecId};
@@ -140,10 +140,25 @@ pub(super) fn check_sidecar(bytes: &[u8], base: BaseIdentity) -> Result<IvfRoute
         return Err(V::Generation);
     }
     let router = IvfRouter::from_bytes(&bytes[SIDECAR_HEAD..end]).ok_or(V::Body)?;
-    if router.len() != base.n || router.dim() != base.dim {
+    if router.len() != base.n || router.dim() != base.dim || router.n_cells() > base.n {
         return Err(V::Shape);
     }
     Ok(router)
+}
+
+/// The most a sidecar of a base of `n` rows of `dim` can hold: a cell per row at
+/// most, as [`check_sidecar`] requires. The header's own sizes are not read yet.
+pub(super) fn sidecar_limit(n: usize, dim: usize) -> u64 {
+    let (n, dim) = (n as u64, dim as u64);
+    SIDECAR_HEAD as u64 + 4 + 12 + n.saturating_mul(dim).saturating_mul(4).saturating_add(n.saturating_mul(4))
+}
+
+/// The file at `path`, or `None` if it holds more than `limit` bytes: no byte
+/// past the limit is read or allocated, whatever the file says it is.
+fn read_bounded(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
 /// Publish `bytes` as the sidecar in the base directory `bdir`: temporary,
@@ -452,8 +467,9 @@ impl DiskVamanaIndex {
     /// The live base's sidecar, `None` if it has none.
     fn read_ivf_sidecar(&self) -> Result<Option<IvfRouter>, IvfSidecarVerdict> {
         let bdir = super::base_dir(&self.dir).map_err(|_| IvfSidecarVerdict::Unreadable)?;
-        let bytes = match std::fs::read(sidecar_path(&bdir)) {
-            Ok(b) => b,
+        let bytes = match read_bounded(&sidecar_path(&bdir), sidecar_limit(self.base.main_n as usize, self.dim)) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Err(IvfSidecarVerdict::Shape),
             // A router at the index level of a slot layout predates the
             // binding: a migration to report, not a store without a router.
             // The next base install reclaims the file.
@@ -478,15 +494,18 @@ impl DiskVamanaIndex {
         self.ivf_verdict
     }
 
-    /// Load the persisted attribute column, if present + sized to the base.
-    /// Best-effort: a missing / stale sidecar just leaves `attr` unset.
+    /// Load the live base's attribute column, if present and sized to it.
+    /// Best-effort: a missing or wrong-sized file just leaves `attr` unset.
     pub(super) fn load_attr(&mut self) {
-        let Ok(bytes) = std::fs::read(self.dir.join(ATTR_FILE)) else {
+        let Ok(bdir) = super::base_dir(&self.dir) else {
             return;
         };
         let n = self.base.main_n as usize;
+        let Ok(Some(bytes)) = read_bounded(&bdir.join(ATTR_FILE), n as u64 * 8) else {
+            return;
+        };
         if bytes.len() != n * 8 {
-            return; // stale (base resized) - ignore
+            return;
         }
         let attr: Vec<u64> = bytes
             .chunks_exact(8)
@@ -507,8 +526,9 @@ impl DiskVamanaIndex {
     }
 
     /// Attach a u64 attribute column (one value per BASE row, in row order) for
-    /// range-filtered search. Persists a sidecar and builds the router zone-map
-    /// if the IVF router is present. The column is opaque - a time axis, an
+    /// range-filtered search. Persists it beside this base, and builds the
+    /// router zone-map if the IVF router is present. A replaced base has rows in
+    /// another order and no column until this is called on it. The column is opaque - a time axis, an
     /// importance score, any monotone-comparable key.
     ///
     /// # Errors
@@ -526,7 +546,15 @@ impl DiskVamanaIndex {
         for &a in attr {
             bytes.extend_from_slice(&a.to_le_bytes());
         }
-        std::fs::write(self.dir.join(ATTR_FILE), &bytes)?;
+        // Whole or not at all: a crash must not leave a column of the right
+        // length with another column's rows in it.
+        let bdir = super::base_dir(&self.dir)?;
+        let tmp = bdir.join(ATTR_TMP_FILE);
+        let mut f = super::fsx::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        super::fsx::rename(&tmp, &bdir.join(ATTR_FILE))?;
+        super::fsx::sync_dir(&bdir)?;
         self.attr = Some(attr.to_vec());
         self.refresh_zonemap();
         Ok(())

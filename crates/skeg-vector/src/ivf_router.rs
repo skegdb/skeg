@@ -119,6 +119,31 @@ pub(crate) fn bit_tests_taken() -> u64 {
     BIT_TESTS.with(|n| n.replace(0))
 }
 
+/// The largest squared norm of a centroid read from a file.
+const MAX_CENTROID_SQUARED_NORM: f64 = f32::MAX as f64 / 2.0;
+
+/// Whether every centroid of `dim` read from a file can be scored, on any kernel.
+///
+/// A checksum says the bytes are the ones written, not that a cosine can use
+/// them. A squared norm past `f32` gives a NaN score or a zero one, in silence:
+/// the IVF probe ranks with `total_cmp`, which puts NaN above every real score,
+/// so that cell is read first and spends the budget; placement compares with `>`,
+/// and a row goes to a shard nobody will look for it on. NaN and infinite
+/// components are refused by the same check.
+///
+/// Not asked of an `f32` sum: each kernel adds these squares in its own order and
+/// lanes, and rounding carries a sum over `f32::MAX` in one order and not in
+/// another. Summed in `f64` and held under half of it, every order stays finite:
+/// `k` additions round by less than `(1 + 2^-24)^k`, below 2 for any `dim` under
+/// 2^23.
+#[must_use]
+pub fn centroids_admitted(centroids: &[f32], dim: usize) -> bool {
+    dim != 0 && !centroids.chunks_exact(dim).any(|c| {
+        let squared: f64 = c.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        squared.is_nan() || squared > MAX_CENTROID_SQUARED_NORM
+    })
+}
+
 impl IvfRouter {
     /// A sensible cell count for `n` vectors: ~√n, clamped to [64, 65536].
     #[must_use]
@@ -590,16 +615,7 @@ impl IvfRouter {
         if cell_of.iter().any(|&c| c as usize >= n_cells) {
             return None;
         }
-        // A centroid that is not a finite number degrades the probe in
-        // silence. `probe` ranks the cells holding the matches by cosine and
-        // sorts descending with `total_cmp`, which orders NaN ABOVE every
-        // real score: the poisoned cell is visited FIRST and spends the
-        // budget, so the cells actually nearest the query never get read and
-        // their rows fall out of the shortlist. The search answers with rows
-        // chosen by the damage instead of by the distance, and nothing
-        // reports it. Refused here, for the same reason the placement router
-        // refuses it: a file can be intact and still be unusable.
-        if !centroids.iter().all(|c| c.is_finite()) {
+        if !centroids_admitted(&centroids, dim) {
             return None;
         }
         Some(IvfRouter {

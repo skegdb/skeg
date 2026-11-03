@@ -124,7 +124,7 @@ pub type Exclude<'a> = &'a dyn Fn(u64, VectorVersion) -> bool;
 
 pub use balance::{balanced_kmeans, nearest_centroid};
 pub use flat::FlatIndex;
-pub use ivf_router::IvfRouter;
+pub use ivf_router::{IvfRouter, centroids_admitted};
 pub use quant::{
     MAX_VECTOR_DIM, QuantKind, QuantizedVectors, QueryCode, TQ1_HYBRID_MIN_DIM, Tq1ProxyMode,
     tq1_proxy_mode_for,

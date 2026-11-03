@@ -43,13 +43,13 @@ fn add_rows(idx: &mut DiskVamanaIndex, from: u64) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Caller {
+pub(super) enum Caller {
     Inline,
     Finish,
     DeletePatch,
 }
 
-fn maintain(idx: &mut DiskVamanaIndex, dir: &Path, caller: Caller) -> FinishResult {
+pub(super) fn maintain(idx: &mut DiskVamanaIndex, dir: &Path, caller: Caller) -> FinishResult {
     match caller {
         Caller::Inline => idx.consolidate(),
         Caller::Finish => {
@@ -66,7 +66,7 @@ fn maintain(idx: &mut DiskVamanaIndex, dir: &Path, caller: Caller) -> FinishResu
 /// Not converted to `fsx` yet: compared neither way.
 fn outside_protocol(path: &str) -> bool {
     let first = path.split('/').next().unwrap_or("");
-    first.starts_with("delta.log") || first.starts_with("run-") || first == "attr.bin"
+    first.starts_with("delta.log") || first.starts_with("run-")
 }
 
 /// Files and directories under `dir`, by path relative to it.
@@ -90,7 +90,7 @@ fn on_disk(dir: &Path) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>) {
 
 /// The recorded operations, replayed on the recorded starting state, give
 /// the protocol's files on disk: none missing, none extra, same bytes.
-fn replay_matches_disk(dir: &Path, trace: &super::fsx::Trace, what: &str) -> Vec<Op> {
+pub(super) fn replay_matches_disk(dir: &Path, trace: &super::fsx::Trace, what: &str) -> Vec<Op> {
     let ops = trace.ops().unwrap_or_else(|e| panic!("{what}: {e}"));
     let replayed = live(&trace.initial, &ops);
     let (files, dirs) = on_disk(dir);
