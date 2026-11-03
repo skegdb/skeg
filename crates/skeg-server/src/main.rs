@@ -153,7 +153,12 @@ ENV:      SKEG_SHARDS=<N> overrides the shard count (default: performance cores)
           SKEG_MEMORY__LIMIT_BYTES=<N> (0.8: SKEG_MEMORY_LIMIT_BYTES) caps the memory
           budget; SKEG_MEMORY__RESERVE_BYTES=<N> (0.8: SKEG_MEMORY_RESERVE_BYTES) is
           the margin held back from it. File: memory.limit_bytes, reserve_bytes.
-          A value that does not parse, or a limit of 0, refuses the start.
+          SKEG_MEMORY__INGRESS_FRACTION=<1-100> (0.8: SKEG_INGRESS_FRACTION) or
+          SKEG_MEMORY__INGRESS_BUDGET_BYTES=<N> (0.8: SKEG_INGRESS_BUDGET_BYTES), not
+          both, size the network's share; SKEG_MEMORY__INGRESS_STALL_MS=<N> (0.8:
+          SKEG_INGRESS_STALL_MS) is how long a connection waits for room. File:
+          memory.ingress_fraction, ingress_budget_bytes, ingress_stall_ms.
+          A value that does not parse or falls out of range refuses the start.
 WIRES:    resp3 is the application API. native v1 supports f32, int8, binary;
           native v2 adds tq1, tq2, tq4 after NativeHello.
 DOCS:     https://github.com/skegdb/skeg
@@ -551,9 +556,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     let data_dir = std::path::Path::new(&cfg.data_dir);
-    let memory = std::sync::Arc::new(
-        skeg_server::memory::MemoryGovernor::platform(cfg.memory_limit, cfg.memory_reserve).map_err(std::io::Error::other)?,
-    );
+    let (memory, _) = skeg_server::memory_on_this_platform(cfg.memory_limit, cfg.memory_reserve, cfg.ingress).map_err(std::io::Error::other)?;
     let server = if cfg.serve {
         tracing::info!(
             "{} serve mode (read-only) on {} over {}, tier {:?}",
@@ -570,6 +573,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             codes_pageable,
             graph_pageable,
             memory,
+            cfg.ingress,
         )
         .await?
     } else {
@@ -589,6 +593,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             graph_pageable,
             cfg.tier,
             memory,
+            cfg.ingress,
         )
         .await?
     };
@@ -1004,6 +1009,8 @@ struct Config {
     /// `memory.limit_bytes` and `memory.reserve_bytes`: `None` is no opinion.
     memory_limit: Option<u64>,
     memory_reserve: Option<u64>,
+    /// `memory.ingress_*`.
+    ingress: skeg_server::IngressSettings,
 }
 
 /// What the command line said, and nothing else: every flag validated, no
@@ -1127,19 +1134,21 @@ fn query_cache_bytes(flag: Option<u64>, file: &FileLayer, profile: MemoryProfile
     Ok(file.uint("memory.query_cache_bytes").unwrap_or(profile.query_cache_bytes()))
 }
 
-/// `memory.limit_bytes` (`lo` 1) or `memory.reserve_bytes` (`lo` 0): the
-/// environment (its canonical name, then the 0.8 `legacy` one), else the
-/// file, else no opinion. A value that does not parse, or falls below `lo`,
-/// refuses the start: read as absent, a bad limit would leave the process
-/// with no ceiling at all.
-fn memory_bytes(key: &str, legacy: &str, lo: u64, file: &FileLayer) -> Result<Option<u64>, String> {
+/// A `memory.*` number in `lo..=hi`: the environment (its canonical name, then
+/// the 0.8 `legacy` one), else the file, else no opinion. A value that does
+/// not parse, or falls outside the range, refuses the start: read as absent, a
+/// bad limit would leave the process with no ceiling at all.
+fn memory_uint(key: &str, legacy: &str, lo: u64, hi: u64, file: &FileLayer) -> Result<Option<u64>, String> {
     let parse = |name: &str, v: String| -> Result<Option<u64>, String> {
         if v.is_empty() {
             return Ok(None);
         }
-        let n: u64 = v.parse().map_err(|_| format!("{name}={v}: not a byte count"))?;
+        let n: u64 = v.parse().map_err(|_| format!("{name}={v}: not a whole number"))?;
         if n < lo {
             return Err(format!("{name}={v}: {key} is at least {lo}"));
+        }
+        if n > hi {
+            return Err(format!("{name}={v}: {key} is at most {hi}"));
         }
         Ok(Some(n))
     };
@@ -1529,13 +1538,29 @@ impl Config {
             limits: Limits::resolve(&cli.limits, &file)?,
             query_cache_bytes: query_cache_bytes(cli.query_cache_bytes, &file, profile)?,
             memory_profile: profile,
-            memory_limit: memory_bytes("memory.limit_bytes", "SKEG_MEMORY_LIMIT_BYTES", 1, &file)?,
-            memory_reserve: memory_bytes("memory.reserve_bytes", "SKEG_MEMORY_RESERVE_BYTES", 0, &file)?,
+            memory_limit: memory_uint("memory.limit_bytes", "SKEG_MEMORY_LIMIT_BYTES", 1, u64::MAX, &file)?,
+            memory_reserve: memory_uint("memory.reserve_bytes", "SKEG_MEMORY_RESERVE_BYTES", 0, u64::MAX, &file)?,
+            ingress: skeg_server::IngressSettings {
+                fraction_percent: memory_uint("memory.ingress_fraction", "SKEG_INGRESS_FRACTION", 1, 100, &file)?,
+                budget_bytes: memory_uint("memory.ingress_budget_bytes", "SKEG_INGRESS_BUDGET_BYTES", skeg_server::ingress::FLOOR_BYTES, u64::MAX, &file)?,
+                stall_ms: memory_uint("memory.ingress_stall_ms", "SKEG_INGRESS_STALL_MS", 0, u64::MAX, &file)?,
+            },
         };
-        if let (Some(limit), Some(reserve)) = (cfg.memory_limit, cfg.memory_reserve)
+        // The reserve the governor will hold, named or not.
+        let held = cfg.memory_limit.map(|limit| (limit, skeg_server::memory::effective_reserve(cfg.memory_reserve, Some(limit))));
+        if let Some((limit, reserve)) = held
             && reserve >= limit
         {
             return Err(format!("memory.reserve_bytes {reserve} is not below memory.limit_bytes {limit}"));
+        }
+        // The schema's two rules on one file, over whichever layers named them.
+        if cfg.ingress.fraction_percent.is_some() && cfg.ingress.budget_bytes.is_some() {
+            return Err("memory.ingress_fraction and memory.ingress_budget_bytes are mutually exclusive".to_owned());
+        }
+        if let (Some((limit, reserve)), Some(budget)) = (held, cfg.ingress.budget_bytes)
+            && budget > limit - reserve
+        {
+            return Err(format!("memory.ingress_budget_bytes {budget} exceeds available memory: {limit} less {reserve}"));
         }
 
         // The engine reads this diagnostic build knob when maintenance makes
@@ -1636,6 +1661,9 @@ const FILE_APPLIED: &[&str] = &[
     "memory.profile",
     "memory.limit_bytes",
     "memory.reserve_bytes",
+    "memory.ingress_fraction",
+    "memory.ingress_budget_bytes",
+    "memory.ingress_stall_ms",
 ];
 
 impl FileLayer {
@@ -1846,7 +1874,8 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         None => Value::Null,
     };
     let yes = |b: bool| b.then(|| "true".to_owned());
-    // key, flag, the flag's raw value, legacy env names, boolean, effective
+    // key, flag, the flag's raw value, legacy env names, whether resolution
+    // takes an empty variable as no opinion, effective
     type Row<'a> = (&'static str, &'a str, Option<String>, &'a [&'a str], bool, Value);
     let addr_legacy: &[&str] = match cfg.protocol {
         Protocol::Resp3 => &["SKEG_ADDR", "SKEG_RESP3_ADDR"],
@@ -1867,9 +1896,12 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         ("search.speed", "--speed", yes(cli.speed), &["SKEG_SPEED"], true, json!(cfg.speed)),
         ("observability.metrics_port", "--metrics-port", cli.metrics_port.map(|p| p.to_string()), &["SKEG_METRICS_PORT"], false, cfg.metrics_port.map_or(Value::Null, Value::from)),
         ("memory.query_cache_bytes", "--query-cache-bytes", cli.query_cache_bytes.map(|b| b.to_string()), &["SKEG_QUERY_CACHE_BYTES", "SKEG_RERANK_CACHE_MB"], false, json!(cfg.query_cache_bytes)),
-        ("memory.profile", "--memory-profile", cli.memory_profile.map(|p| p.name().to_owned()), &["SKEG_MEMORY_PROFILE"], false, json!(cfg.memory_profile.name())),
-        ("memory.limit_bytes", "", None, &["SKEG_MEMORY_LIMIT_BYTES"], false, json!(cfg.memory_limit)),
-        ("memory.reserve_bytes", "", None, &["SKEG_MEMORY_RESERVE_BYTES"], false, json!(cfg.memory_reserve)),
+        ("memory.profile", "--memory-profile", cli.memory_profile.map(|p| p.name().to_owned()), &["SKEG_MEMORY_PROFILE"], true, json!(cfg.memory_profile.name())),
+        ("memory.limit_bytes", "", None, &["SKEG_MEMORY_LIMIT_BYTES"], true, json!(cfg.memory_limit)),
+        ("memory.reserve_bytes", "", None, &["SKEG_MEMORY_RESERVE_BYTES"], true, json!(cfg.memory_reserve)),
+        ("memory.ingress_fraction", "", None, &["SKEG_INGRESS_FRACTION"], true, json!(cfg.ingress.fraction_percent)),
+        ("memory.ingress_budget_bytes", "", None, &["SKEG_INGRESS_BUDGET_BYTES"], true, json!(cfg.ingress.budget_bytes)),
+        ("memory.ingress_stall_ms", "", None, &["SKEG_INGRESS_STALL_MS"], true, json!(cfg.ingress.stall_ms)),
     ];
     let l = &cfg.limits;
     let mut rows = rows;
@@ -1886,14 +1918,14 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         rows.push((key, flag, cli.limits.get(key).map(u64::to_string), legacy, false, json!(value)));
     }
     rows.into_iter()
-        .map(|(key, flag, flag_raw, legacy, boolean, value)| {
+        .map(|(key, flag, flag_raw, legacy, blank_is_none, value)| {
             let mut chain = Vec::new();
             if let Some(raw) = flag_raw {
                 chain.push((format!("flag:{flag}"), raw));
             }
             let canonical = format!("SKEG_{}", key.to_ascii_uppercase().replace('.', "__"));
             for name in std::iter::once(canonical.as_str()).chain(legacy.iter().copied()) {
-                if let Some(raw) = std::env::var_os(name).filter(|v| !(boolean && v.is_empty())) {
+                if let Some(raw) = std::env::var_os(name).filter(|v| !(blank_is_none && v.is_empty())) {
                     chain.push((format!("env:{name}"), raw.to_string_lossy().into_owned()));
                 }
             }
@@ -1920,6 +1952,8 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
             (Some(l), "server.protocol") => listener_origin(o, &l.protocol, |p| format!("{p:?}").to_ascii_lowercase(), auto_label),
             (Some(l), "server.addr") => listener_origin(o, &l.address, |a| a.to_string(), auto_label),
             (Some(l), "observability.metrics_port") => listener_origin(o, &l.metrics_port, |p| p.map_or("null".to_owned(), |p| p.to_string()), auto_label),
+            // A budget replaces the fraction: its default is not in force.
+            (_, "memory.ingress_fraction") if cfg.ingress.budget_bytes.is_some() => Origin { value: Value::Null, ..o },
             _ => o,
         })
         .collect()
@@ -2045,19 +2079,28 @@ fn config_main(args: &[String]) -> i32 {
     if sub == "check" {
         // The server's own refusals before a bind: what this build cannot
         // serve, then the exposure of a numeric address; no port is tried.
-        if let Err(msg) = unsupported_by_this_build(&cfg).and_then(|()| exposure(&cfg).map(drop)) {
-            if json {
-                println!("{}", serde_json::json!({ "valid": false, "error": msg }));
-            } else {
-                eprintln!("{msg}");
+        // Then what the start asks of this platform: the configuration may be
+        // sound and this host still leave it too little.
+        let checked = unsupported_by_this_build(&cfg)
+            .and_then(|()| exposure(&cfg).map(drop))
+            .and_then(|()| skeg_server::memory_on_this_platform(cfg.memory_limit, cfg.memory_reserve, cfg.ingress));
+        let cap = match checked {
+            Ok((_, cap)) => cap,
+            Err(msg) => {
+                if json {
+                    println!("{}", serde_json::json!({ "valid": false, "error": msg }));
+                } else {
+                    eprintln!("{msg}");
+                }
+                return 2;
             }
-            return 2;
-        }
+        };
         if json {
-            println!("{}", serde_json::json!({ "valid": true, "data_dir": cfg.data_dir, "source": data_dir.source(), "auto_revision": cfg.auto_revision }));
+            println!("{}", serde_json::json!({ "valid": true, "data_dir": cfg.data_dir, "source": data_dir.source(), "auto_revision": cfg.auto_revision, "ingress_cap_bytes": cap.bytes(), "ingress_state": cap.state_name() }));
         } else {
             println!("valid");
             println!("data_dir {} ({})", cfg.data_dir, data_dir.source());
+            println!("ingress cap {} bytes ({}), on this platform now", cap.bytes(), cap.state_name());
             if let Some(r) = cfg.auto_revision {
                 println!("auto file revision {r}");
             }

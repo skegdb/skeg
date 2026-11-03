@@ -161,6 +161,7 @@ async fn stats_reports_every_gauge_the_metrics_dump_reports() {
         "skeg_ingress_cap_bytes",
         "skeg_ingress_held_bytes",
         "skeg_ingress_per_connection_max_bytes",
+        "skeg_ingress_stall_ms",
         "skeg_vindex_heap_bytes",
         "skeg_vindex_mapped_bytes",
         "skeg_vindex_query_cache_bytes",

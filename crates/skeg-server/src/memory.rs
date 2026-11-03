@@ -213,6 +213,18 @@ fn default_reserve(limit: u64) -> u64 {
     MIN_RESERVE.max(limit / RESERVE_DIVISOR)
 }
 
+/// The reserve held back from `known`, the headroom known now: the one named,
+/// or the default. One rule for the governor and for the checks made before it
+/// exists, so `config check` and the start cannot disagree.
+#[must_use]
+pub fn effective_reserve(explicit: Option<u64>, known: Option<u64>) -> u64 {
+    match (explicit, known) {
+        (Some(r), _) => r,
+        (None, Some(l)) => default_reserve(l),
+        (None, None) => MIN_RESERVE,
+    }
+}
+
 /// How long a cgroup reading is reused.
 ///
 /// Sized against the reserve it can overshoot, not picked round. At the
@@ -310,11 +322,7 @@ impl MemoryGovernor {
         // Sized once, from whatever is known now: the reserve is a
         // configuration choice, not a live measurement.
         let known_now = effective_headroom(explicit, source.headroom()).unwrap_or(None);
-        let reserve = match (explicit_reserve, known_now) {
-            (Some(r), _) => r,
-            (None, Some(l)) => default_reserve(l),
-            (None, None) => MIN_RESERVE,
-        };
+        let reserve = effective_reserve(explicit_reserve, known_now);
         if let Some(l) = known_now
             && reserve >= l
         {

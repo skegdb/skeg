@@ -182,7 +182,8 @@ fn endpoints_and_memory_combinations_fail_closed() {
         "version: 1\nobservability: {trace_otlp_endpoint: 'http://localhost:70000'}",
         "version: 1\nobservability: {trace_otlp_endpoint: 'http://localhost:abc'}",
         "version: 1\nobservability: {trace_otlp_endpoint: 'http://[::1]:70000'}",
-        "version: 1\nmemory: {limit_bytes: 100, reserve_bytes: 0, ingress_budget_bytes: 101}",
+        "version: 1\nmemory: {limit_bytes: 10000, reserve_bytes: 0, ingress_budget_bytes: 10001}",
+        "version: 1\nmemory: {ingress_budget_bytes: 8191}",
         "version: 1\nmemory: {limit_bytes: 100, reserve_bytes: 100}",
     ] {
         assert!(check(text, Format::Yaml).is_err(), "{text}");

@@ -162,7 +162,9 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         path: "memory.ingress_budget_bytes",
-        kind: Uint(1, u64::MAX),
+        // The ingress floor: a connection is admitted by reserving 8192 bytes,
+        // so less refuses every one. `skeg_server::ingress::FLOOR_BYTES`.
+        kind: Uint(8192, u64::MAX),
         default: "null",
     },
     Setting {

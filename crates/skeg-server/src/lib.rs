@@ -57,7 +57,24 @@ pub use bind_policy::{ALLOW_ENV, ALLOW_FLAG, check_unauthenticated_bind};
 pub mod admin_channel;
 pub use admin_channel::AdminChannel;
 use handler::handle_connection;
-pub use ingress::{ConnectionBudget, IngressBudget, IngressCap, IngressRejected};
+pub use ingress::{ConnectionBudget, IngressBudget, IngressCap, IngressRejected, IngressSettings};
+
+/// What a start asks of this platform before it opens anything, and what
+/// `skeg config check` asks with it: the governor on the headroom read now, and
+/// the ingress cap the resolved values give on it.
+///
+/// # Errors
+///
+/// The reserve leaves the governor nothing, or a named ingress budget does not fit.
+pub fn memory_on_this_platform(
+    limit: Option<u64>,
+    reserve: Option<u64>,
+    ingress: IngressSettings,
+) -> Result<(std::sync::Arc<memory::MemoryGovernor>, IngressCap), String> {
+    let governor = memory::MemoryGovernor::platform(limit, reserve)?;
+    let cap = IngressBudget::configured_cap(&governor, ingress, resp3_handler::MAX_CONN_BUFFER as u64)?;
+    Ok((std::sync::Arc::new(governor), cap))
+}
 pub use quota::{TenantLimits, TenantQos, TenantVectorQuota};
 use shard::ShardSet;
 pub use shard::{ControlHandle, IndexStat};
@@ -188,7 +205,7 @@ impl Server {
         tier: QuantKind,
     ) -> std::io::Result<Self> {
         let memory = Arc::new(memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?);
-        Self::bind_full_governed(addr, data_dir, n_shards, workers, mmap_tier, mmap_graph, tier, memory).await
+        Self::bind_full_governed(addr, data_dir, n_shards, workers, mmap_tier, mmap_graph, tier, memory, IngressSettings::default()).await
     }
 
     /// [`bind_full_mmap`](Self::bind_full_mmap) under the governor the
@@ -207,6 +224,7 @@ impl Server {
         mmap_graph: bool,
         tier: QuantKind,
         memory: Arc<memory::MemoryGovernor>,
+        ingress: IngressSettings,
     ) -> std::io::Result<Self> {
         // Recover shards before binding so the port only opens once queries can
         // be served (see bind_serve_full_mmap for the phantom-stall rationale).
@@ -217,10 +235,11 @@ impl Server {
             data_dir, n_shards, false, tier, workers, mmap_tier, mmap_graph, memory,
         )?;
         let listener = TcpListener::bind(addr).await?;
-        let ingress = Arc::new(ingress::IngressBudget::from_env(
+        let ingress = Arc::new(ingress::IngressBudget::configured(
             Arc::clone(shards.memory()),
+            ingress,
             resp3_handler::MAX_CONN_BUFFER as u64,
-        ));
+        ).map_err(std::io::Error::other)?);
         ingress.register_metrics();
         Ok(Self {
             listener,
@@ -389,7 +408,7 @@ impl Server {
         mmap_graph: bool,
     ) -> std::io::Result<Self> {
         let memory = Arc::new(memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?);
-        Self::bind_serve_governed(addr, data_dir, tier, workers, mmap_tier, mmap_graph, memory).await
+        Self::bind_serve_governed(addr, data_dir, tier, workers, mmap_tier, mmap_graph, memory, IngressSettings::default()).await
     }
 
     /// [`bind_serve_full_mmap`](Self::bind_serve_full_mmap) under the
@@ -398,6 +417,7 @@ impl Server {
     /// # Errors
     ///
     /// Returns an error if the address cannot be bound or the shard cannot start.
+    #[allow(clippy::too_many_arguments)]
     pub async fn bind_serve_governed(
         addr: impl tokio::net::ToSocketAddrs,
         data_dir: &Path,
@@ -406,6 +426,7 @@ impl Server {
         mmap_tier: bool,
         mmap_graph: bool,
         memory: Arc<memory::MemoryGovernor>,
+        ingress: IngressSettings,
     ) -> std::io::Result<Self> {
         // Open (and eagerly recover) the shard BEFORE binding, so the listen
         // port only comes up once the index is queryable. Otherwise the kernel
@@ -429,10 +450,11 @@ impl Server {
             ShardSet::open_mode_full_governed(data_dir, n, true, tier, workers, mmap_tier, mmap_graph, memory)?
         };
         let listener = TcpListener::bind(addr).await?;
-        let ingress = Arc::new(ingress::IngressBudget::from_env(
+        let ingress = Arc::new(ingress::IngressBudget::configured(
             Arc::clone(shards.memory()),
+            ingress,
             resp3_handler::MAX_CONN_BUFFER as u64,
-        ));
+        ).map_err(std::io::Error::other)?);
         ingress.register_metrics();
         Ok(Self {
             listener,

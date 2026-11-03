@@ -242,10 +242,16 @@ impl IngressBudget {
         stall: Option<Duration>,
         per_connection_ceiling: u64,
     ) -> Self {
+        let cap = Self::derive_cap(&governor, fraction_percent, explicit_bytes, per_connection_ceiling);
+        Self::with_cap(governor, cap, stall, per_connection_ceiling)
+    }
+
+    /// The cap these values give, on one reading of what the governor has.
+    fn derive_cap(governor: &MemoryGovernor, fraction_percent: Option<u64>, explicit_bytes: Option<u64>, per_connection_ceiling: u64) -> IngressCap {
         let fraction = fraction_percent
             .filter(|f| *f > 0 && *f <= 100)
             .unwrap_or(DEFAULT_FRACTION);
-        let cap = match (explicit_bytes.filter(|b| *b > 0), governor.budget()) {
+        match (explicit_bytes.filter(|b| *b > 0), governor.budget()) {
             // An operator's figure replaces the fraction outright - the two
             // are alternatives, not a pair to be intersected - but it is
             // never a licence above the governor: the reservation behind it
@@ -267,7 +273,10 @@ impl IngressBudget {
                 UNLIMITED_DEFAULT_CAP.max(4 * per_connection_ceiling.saturating_mul(PARSE_FACTOR)),
             ),
             (None, Budget::Unreadable) => IngressCap::FloorOnly,
-        };
+        }
+    }
+
+    fn with_cap(governor: Arc<MemoryGovernor>, cap: IngressCap, stall: Option<Duration>, per_connection_ceiling: u64) -> Self {
         if matches!(cap, IngressCap::FloorOnly) {
             // Said out loud, once, at startup. A server quietly serving only
             // small frames looks to a client like refusals it cannot explain,
@@ -297,21 +306,45 @@ impl IngressBudget {
         }
     }
 
-    /// [`IngressBudget::new`] reading the operator's environment.
-    #[must_use]
-    pub fn from_env(governor: Arc<MemoryGovernor>, per_connection_ceiling: u64) -> Self {
-        let num = |k: &str| {
-            std::env::var(k)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-        };
-        Self::new(
-            governor,
-            num("SKEG_INGRESS_FRACTION"),
-            num("SKEG_INGRESS_BUDGET_BYTES"),
-            num("SKEG_INGRESS_STALL_MS").map(Duration::from_millis),
-            per_connection_ceiling,
-        )
+    /// The cap the resolved values give on this governor now, or why a budget the
+    /// operator named does not fit it. [`IngressBudget::new`] clamps; a figure
+    /// given in the configuration is refused instead of being reduced in silence.
+    ///
+    /// # Errors
+    ///
+    /// The named budget is above what the governor has: the limit or the
+    /// platform's headroom, whichever is less, and the reserve.
+    pub fn configured_cap(governor: &MemoryGovernor, settings: IngressSettings, per_connection_ceiling: u64) -> Result<IngressCap, String> {
+        let cap = Self::derive_cap(governor, settings.fraction_percent, settings.budget_bytes, per_connection_ceiling);
+        match settings.budget_bytes {
+            Some(named) if cap.bytes() < named => Err(format!(
+                "memory.ingress_budget_bytes {named} does not fit: the memory limit and this platform's headroom leave {} after the reserve",
+                cap.bytes()
+            )),
+            _ => Ok(cap),
+        }
+    }
+
+    /// The budget over the values the configuration resolved.
+    ///
+    /// # Errors
+    ///
+    /// As [`IngressBudget::configured_cap`].
+    pub fn configured(governor: Arc<MemoryGovernor>, settings: IngressSettings, per_connection_ceiling: u64) -> Result<Self, String> {
+        let cap = Self::configured_cap(&governor, settings, per_connection_ceiling)?;
+        let budget = Self::with_cap(governor, cap, settings.stall_ms.map(Duration::from_millis), per_connection_ceiling);
+        // A fraction of nothing: with no headroom known the cap comes from
+        // elsewhere, and the operator's figure would otherwise pass in silence.
+        if let (Some(fraction), None, false) =
+            (settings.fraction_percent, settings.budget_bytes, matches!(budget.cap, IngressCap::Room(_)))
+        {
+            tracing::warn!(
+                "memory.ingress_fraction {fraction} is not applied: no memory limit is known, so the ingress cap is {:?}. \
+                 Set memory.limit_bytes for it to apply, or memory.ingress_budget_bytes for a figure.",
+                budget.cap
+            );
+        }
+        Ok(budget)
     }
 
     /// The governor this budget reserves through. One process, one total.
@@ -456,11 +489,22 @@ impl skeg_telemetry::GaugeSource for IngressBudget {
         }
         out.push(S::new("skeg_ingress_cap_bytes", cap.bytes()));
         out.push(S::new("skeg_ingress_held_bytes", self.held_bytes()));
+        out.push(S::new("skeg_ingress_stall_ms", self.stall.as_millis() as u64));
         out.push(S::new(
             "skeg_ingress_per_connection_max_bytes",
             self.per_connection_max(),
         ));
     }
+}
+
+/// `memory.ingress_fraction`, `memory.ingress_budget_bytes` and
+/// `memory.ingress_stall_ms` as the configuration resolved them: `None` is no
+/// opinion, and all three none is the defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IngressSettings {
+    pub fraction_percent: Option<u64>,
+    pub budget_bytes: Option<u64>,
+    pub stall_ms: Option<u64>,
 }
 
 impl IngressBudget {
@@ -839,6 +883,35 @@ mod tests {
             None,
             u64::from(u32::MAX),
         ))
+    }
+
+    /// The schema takes any stall: one past what the clock can add waits for
+    /// room like any other, on a connection whose panic would end the process.
+    #[tokio::test]
+    async fn a_stall_past_what_a_clock_can_add_waits_for_room() {
+        let cap = 64 * CHUNK_BYTES;
+        let budget = Arc::new(IngressBudget::new(
+            governor(Headroom::Known(cap * 4)),
+            None,
+            Some(cap),
+            Some(Duration::from_millis(u64::MAX)),
+            u64::from(u32::MAX),
+        ));
+        let quarter = usize::try_from(cap / 4 / PARSE_FACTOR).expect("quarter fits");
+        let mut stalled = budget.try_accept().expect("the floor");
+        let _floor = budget.try_accept().expect("the floor");
+        let mut full = Vec::new();
+        for _ in 0..3 {
+            let mut c = budget.try_accept().expect("the floor");
+            c.grow_to(quarter).expect("a quarter");
+            full.push(c);
+        }
+        stalled.grow_to(quarter).expect_err("the class is full");
+        drop(full.pop());
+        tokio::time::timeout(Duration::from_secs(30), grow_or_stall(&mut stalled, quarter, ""))
+            .await
+            .expect("room had come back")
+            .expect("the room was granted");
     }
 
     #[test]
