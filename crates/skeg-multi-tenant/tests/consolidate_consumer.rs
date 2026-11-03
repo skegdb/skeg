@@ -156,3 +156,60 @@ fn recall_after_a_small_fold_over_a_large_base() {
     println!("RECALL {recall:.4}");
     assert!(recall > 0.5, "recall {recall}");
 }
+
+/// Past `flush`, the boundary `TenantWrite` promises persistence at: an insert and a
+/// delete, on enumeration, count and query, the same after a reopen.
+#[test]
+fn an_insert_and_a_delete_past_a_flush_agree_on_every_read_after_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let tenant = TenantId::from_bytes([6; 16]);
+    let expected: Vec<u64> = (0..21).filter(|id| *id != 7).collect();
+    let reads = |t: &RiggingTenant, what: &str| {
+        assert_eq!(ids(t), expected, "{what}: enumeration");
+        assert_eq!(IterVectors::record_count(t), expected.len() as u64, "{what}: count");
+        assert_eq!(nearest(t, 20), 20, "{what}: the insert is found");
+        let hits = t.query_filtered(&row(7), 10, &|_: &RecordMeta<'_>| true).unwrap();
+        assert!(hits.iter().all(|h| h.record_id.0 != 7), "{what}: the deleted row is found");
+        assert_eq!(hits.len(), 10, "{what}: the deleted row took a place in the answer");
+    };
+    {
+        let t = RiggingTenant::open(dir.path(), tenant, DIM as u32).unwrap();
+        insert(&t, 0..20);
+        t.flush().unwrap();
+        insert(&t, 20..21);
+        assert!(t.delete(RecordId(7)).unwrap());
+        t.flush().unwrap();
+        reads(&t, "flushed");
+    }
+    {
+        let t = RiggingTenant::open(dir.path(), tenant, DIM as u32).unwrap();
+        reads(&t, "reopened");
+        t.consolidate().unwrap();
+        t.flush().unwrap();
+        reads(&t, "folded");
+    }
+    let t = RiggingTenant::open(dir.path(), tenant, DIM as u32).unwrap();
+    reads(&t, "folded and reopened");
+}
+
+/// `delete` changes the adapter's metadata and not the index, and a query oversamples
+/// by a fixed amount: rows deleted around a query must still not cost it its answer.
+#[test]
+#[ignore = "red: delete leaves the row in the index, so rows deleted around a query fill its fixed oversample"]
+fn many_deletes_near_a_query_do_not_cost_it_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = RiggingTenant::open(dir.path(), TenantId::from_bytes([7; 16]), DIM as u32).unwrap();
+    insert(&t, 0..200);
+    t.flush().unwrap();
+    let query = row(1_000_000);
+    let mut by_distance: Vec<(f32, u64)> = (0..200).map(|id| (row(id).iter().zip(&query).map(|(a, b)| a * b).sum::<f32>(), id)).collect();
+    by_distance.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, id) in &by_distance[..70] {
+        assert!(t.delete(RecordId(*id)).unwrap());
+    }
+    t.flush().unwrap();
+    assert_eq!(IterVectors::record_count(&t), 130, "the count");
+    let hits = t.query_filtered(&query, 10, &|_: &RecordMeta<'_>| true).unwrap();
+    assert_eq!(hits.len(), 10, "130 rows are live, and the query found these: {:?}", hits.iter().map(|h| h.record_id.0).collect::<Vec<_>>());
+}
+
