@@ -854,6 +854,21 @@ mod tests {
         ((r * 31 + j * 7) % 89) as f32 / 89.0 - 0.5
     }
 
+    /// Rows whose squared norm is finite in `f32`, which is all the server asks
+    /// of a row, train a router the next open must adopt. Training does not
+    /// normalize, so a centroid is as long as its rows.
+    #[test]
+    fn a_router_trained_on_admitted_rows_is_adopted_by_the_next_open() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let long = |r: usize, j: usize| if j == 0 { 1.5e19 } else { wave(r, j) };
+        let squared: f32 = (0..8).map(|j| long(0, j) * long(0, j)).sum();
+        assert!(squared.is_finite(), "the fixture's row would be refused at ingress");
+        let idx = index_of(tmp.path(), &ids(64), long);
+        drop(idx);
+        let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted, "the open refused what training wrote");
+    }
+
     /// A base with no rows has nothing to route, so nothing
     /// is written and nothing is read back.
     #[test]
