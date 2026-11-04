@@ -5,9 +5,8 @@
 //! bounded reads the admission preflight uses to size a reply before it
 //! fetches it.
 //!
-//! Split out of the `ShardSet` impl; these are the same methods on the same
-//! type. The `_scoped` variants carry the tenant and the disk limit; the
-//! public ones are the single-tenant face over them.
+//! Methods of `ShardSet`. The `_scoped` variants carry the tenant and the disk
+//! limit; the public ones are the single-tenant face over them.
 
 use bytes::Bytes;
 use skeg_core::Durability;

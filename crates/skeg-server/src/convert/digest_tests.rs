@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! The source digest: a stable listing of a locked tree, changed by every
+//! recorded change, following nothing.
+
 use std::path::Path;
 
 use crate::convert::{SourceEvent, events_of, lock_source};

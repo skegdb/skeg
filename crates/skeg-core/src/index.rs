@@ -1,6 +1,8 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! In-RAM key index: where each key's record sits in the value log.
+
 #![deny(unsafe_code)]
 
 use ahash::AHashMap;

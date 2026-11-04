@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! The conversion's copy step, proved by serving what it wrote from the 0.7
+//! store fixtures.
+
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;

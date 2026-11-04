@@ -3,15 +3,13 @@
 
 //! `VDEL` of an id the index never held must not allocate persistent memory.
 //!
-//! `ShardSet::vdel` used to allocate a version for EVERY delete, including one
-//! for an id nothing had ever written, and send it to the backend as a
-//! versioned delete. The flat backend records that as a 16-byte entry in
-//! `absent_tombstones`; the disk (vamana) backend records it as a WAL append
-//! plus an entry in `tombstones`. Neither ever reclaims it or caps it: a
-//! client authorised to write can grow either structure without bound and
-//! without consuming `max_vectors`.
+//! A versioned delete of an absent id would cost a 16-byte entry in the flat
+//! backend's `absent_tombstones`, and a WAL append plus an entry in `tombstones`
+//! on the disk (vamana) backend. Neither reclaims or caps it: a client authorised
+//! to write could grow either structure without bound and without consuming
+//! `max_vectors`.
 //!
-//! The fix: under the id's owner stripe, an id absent from the owner map (a
+//! So under the id's owner stripe, an id absent from the owner map (a
 //! routed index that has not migrated it here, or has never held it) defers
 //! to the shard `point_shard` would place it on. That shard's own
 //! `backend.contains(id)` is the only authority on whether the row exists at

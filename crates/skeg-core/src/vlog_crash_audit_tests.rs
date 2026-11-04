@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! The value log around cancelled appends, delayed write errors and failed
+//! syncs: capacity reservations, acknowledged data and snapshots.
+
 use super::*;
 use tempfile::TempDir;
 

@@ -4,12 +4,11 @@
 //! What do the admin paths on a vindex cost, and what do those costs scale
 //! with? DROP, and the LIST that an operator's TUI polls.
 //!
-//! The blob reclamation inside a DROP used to enumerate the index's own
-//! `live_ids`: O(vectors), no walk. It now selects blobs by walking the shard's
+//! The blob reclamation inside a DROP selects blobs by walking the shard's
 //! key index and matching the key shape exactly - which is what lets a DROP
 //! reclaim the blobs of an index that will not OPEN, and what stops a name from
 //! eating the blobs of a name it prefixes. The walk visits every live key on
-//! the shard, so the question this bench exists to answer is whether that made
+//! the shard, so the question this bench exists to answer is whether that makes
 //! DROP O(whole keyspace).
 //!
 //! Two sweeps pin it down:

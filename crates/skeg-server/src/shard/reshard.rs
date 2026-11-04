@@ -5,11 +5,10 @@
 //! reconciles owners after it, the IVF router that decides where a vector
 //! goes and the training and dropping of its state.
 //!
-//! Split out of the `ShardSet` impl; these are the same methods on the same
-//! type. Measured before the cut: the group is the impl's heaviest caller
-//! into placement - twelve edges - and is entered from the vector and vindex
-//! planes through `reshard`, `overlap` and `router`, and from the tenant
-//! plane and shutdown through the two `drop_router_state` methods.
+//! Methods of `ShardSet`, and the impl's heaviest caller into placement. Entered
+//! from the vector and vindex planes through `reshard`, `overlap` and `router`,
+//! and from the tenant plane and shutdown through the two `drop_router_state`
+//! methods.
 
 use std::future::Future;
 use std::sync::Arc;

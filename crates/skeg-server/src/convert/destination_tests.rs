@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Creating the conversion's destination: born marked, never replacing an
+//! existing path, never inside the source.
+
 use std::path::{Path, PathBuf};
 
 use super::*;

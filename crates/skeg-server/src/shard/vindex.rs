@@ -4,10 +4,9 @@
 //! Vindex lifecycle on a shard set: create, drop, list, consolidate, and the
 //! snapshot that writes every shard's payload index.
 //!
-//! Split out of the `ShardSet` impl; these are the same methods on the same
-//! type. Like the vector data path, this group receives no calls from the
-//! rest of the impl: it orchestrates the per-shard workers and the placement
-//! registry beneath it.
+//! Methods of `ShardSet`. Like the vector data path, this group receives no
+//! calls from the rest of the impl: it orchestrates the per-shard workers and
+//! the placement registry beneath it.
 
 #[cfg(test)]
 use skeg_vector::QuantKind;

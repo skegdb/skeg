@@ -6,8 +6,7 @@
 //!
 //! `rebuild_owner_maps` scans every shard and then REPLACES an index's whole
 //! owner map. Point ops read that map to decide which shard holds a row, and
-//! write it back to record where they put one. Nothing used to order the two,
-//! so:
+//! write it back to record where they put one. Left unordered:
 //!
 //!   - a VDEL that removed the row AND its map entry had the entry restored by
 //!     a publish whose scan predated it - a row the tenant no longer has, still

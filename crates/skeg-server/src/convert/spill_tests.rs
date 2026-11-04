@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! The conversion's spilling sorter: order among keys, what it holds against its
+//! charge, and the records it refuses.
+
 use super::*;
 use crate::convert::budget::Budget;
 use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};

@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Precedence among configuration layers, over every combination of present
+//! values.
+
 use skeg_config::layers::*;
 fn c(present: bool, value: bool) -> Option<Candidate<bool>> {
     present.then_some(Candidate {

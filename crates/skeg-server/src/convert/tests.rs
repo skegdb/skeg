@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Locking the conversion's source: nothing is read before the locks are held,
+//! and a failure midway releases what it took.
+
 use std::path::Path;
 
 use super::*;

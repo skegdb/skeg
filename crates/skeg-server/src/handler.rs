@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Native protocol connection handler: reads frames, dispatches them to the
+//! shard set and maps the results to responses.
+
 use bytes::Bytes;
 use bytes::BytesMut;
 use skeg_proto::{

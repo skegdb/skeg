@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! A whole conversion run: budget refusals, publication, a source changed midway
+//! and activation waiting for the declarations.
+
 use std::path::Path;
 
 use super::*;

@@ -1,6 +1,8 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Resolving scalar configuration layers needs no heap.
+
 use skeg_config::layers::*;
 use std::{
     alloc::{GlobalAlloc, Layout, System},

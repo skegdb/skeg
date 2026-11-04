@@ -5,11 +5,10 @@
 //! the health of one vindex, the consistency check, the control-plane
 //! handle, and the broadcast that fans a request to every shard.
 //!
-//! Split out of the `ShardSet` impl; these are the same methods on the same
-//! type. Measured before the cut: the group receives nothing from the rest
-//! of the impl except `broadcast`, which the vindex plane uses to reach
-//! every shard, and `control_handle`, which the vector and vindex planes use
-//! to read what is resident.
+//! Methods of `ShardSet`. The rest of the impl enters here only through
+//! `broadcast`, which the vindex plane uses to reach every shard, and
+//! `control_handle`, which the vector and vindex planes use to read what is
+//! resident.
 
 
 use super::{

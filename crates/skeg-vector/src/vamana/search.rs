@@ -4,9 +4,7 @@
 //! The read path: the graph walk, its filtered and adaptive variants, the
 //! range query and the traces that explain a search after the fact.
 //!
-//! Split out of the `DiskVamanaIndex` impl. An inherent impl may span several
-//! modules of the same crate, so these are the same methods on the same type,
-//! in a file that holds one subject.
+//! Methods of `DiskVamanaIndex`.
 
 use std::io;
 use std::time::Instant;

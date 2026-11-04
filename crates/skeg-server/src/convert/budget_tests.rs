@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! The conversion's memory budget: the floor, charges and refusals against the
+//! common cap.
+
 use std::sync::Arc;
 
 use super::*;

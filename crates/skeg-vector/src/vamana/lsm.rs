@@ -5,10 +5,8 @@
 //! runs, fold everything into a fresh base, patch deletes in place, and the
 //! begin/finish pairs that let each of those run off-thread.
 //!
-//! Split out of the `DiskVamanaIndex` impl; these are the same methods on the
-//! same type. This is the orchestrator - it reaches into the WAL, the segment
-//! format, the graph builder and the read path - which is why it was the last
-//! of the six to be separated, against boundaries that had already settled.
+//! Methods of `DiskVamanaIndex`. This is the orchestrator: it reaches into the
+//! WAL, the segment format, the graph builder and the read path.
 
 use std::fs::File;
 use std::io;

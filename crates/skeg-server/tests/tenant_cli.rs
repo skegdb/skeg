@@ -4,10 +4,7 @@
 //! The one server binary serves both profiles, and the bind guard tells
 //! them apart.
 //!
-//! There used to be a second binary for the authenticated profile, in its own
-//! crate, which an operator could start by mistake - or, worse, forget to
-//! start, serving the unauthenticated engine on the port the multi-tenant
-//! deployment was meant to be on. Now `skeg` is both: no tenant flags is the
+//! `skeg` is both: no tenant flags is the
 //! single profile, `--tenant-auth --tenant-strict` is the authenticated
 //! multi-tenant one, and only the second counts as authenticated for the
 //! non-loopback guard.

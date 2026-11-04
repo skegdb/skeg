@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Declarations on a converted store: what an update replaces, what `none`
+//! means, and what is refused.
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

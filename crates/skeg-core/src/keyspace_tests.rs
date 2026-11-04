@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! How a stored key encodes its owner: the tenant prefix and the anonymous
+//! subject.
+
 use super::*;
 
 const T: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;

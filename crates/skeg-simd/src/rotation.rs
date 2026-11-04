@@ -7,24 +7,17 @@
 //!
 //! ## Why `fwht_f32_avx2` does not vectorise every stage
 //!
-//! The plan for this slice called for the FWHT's small-`h` stages (`h < 8`,
-//! where the butterfly pair `(x[j], x[j+h])` sits *inside* one 8-lane
-//! register) to be vectorised too, via an in-register shuffle/permute
-//! network. That code was deliberately kept out of the initial implementation:
-//! cross-compilation only proves it *compiles*, not that a lane-shuffle network
-//! computes the right answer. Later Zen 4/Zen 5 validation covers the shipped
-//! scalar-small-stage/vector-wide-stage implementation. A subtly wrong permute
-//! is exactly the kind of bug that survives a clean compile and passes nothing
-//! until it is run.
+//! The FWHT's small-`h` stages (`h < 8`, where the butterfly pair
+//! `(x[j], x[j+h])` sits *inside* one 8-lane register) would need an
+//! in-register shuffle/permute network. A subtly wrong permute survives a clean
+//! compile and shows only when run, so these stages stay scalar.
 //!
 //! `h >= 8` stages need no shuffle at all: `x[j]` and `x[j+h]` are `h`
 //! elements apart with `h` a multiple of 8, so they land in two whole,
 //! disjoint 8-lane loads - a plain vectorised add/sub, trivially checkable
-//! by inspection and safe to ship without ever having run it. The `h < 8`
-//! stages (at most 3, however large the block) are left as the exact
-//! existing scalar code. This is a deliberate, documented scope reduction
-//! from the plan, not an oversight: the risk of an unverifiable in-register
-//! shuffle bug outweighs the win of vectorising three fixed-cost stages.
+//! by inspection. The `h < 8` stages number at most 3, however large the block:
+//! the risk of an in-register shuffle bug outweighs the win of vectorising three
+//! fixed-cost stages.
 
 #[inline]
 fn assert_fwht_layout(x: &[f32]) {

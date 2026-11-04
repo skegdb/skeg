@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! The value-log record: its kinds, padded size, encoding and decoding, with
+//! a CRC32C checksum.
+
 #![deny(unsafe_code)]
 
 use crc32c::crc32c;

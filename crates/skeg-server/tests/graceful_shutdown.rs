@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Shutdown as the process sees it: the final flush, the connection deadline,
+//! SIGTERM, the store lock and the exit code.
+
 use std::io;
 use std::time::Duration;
 

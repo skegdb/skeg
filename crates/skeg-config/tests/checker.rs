@@ -1,6 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! What the offline checker refuses and accepts: invalid and ambiguous documents,
+//! size bounds, aliases and templates.
+
 use skeg_config::checker::{Format, check};
 
 #[test]

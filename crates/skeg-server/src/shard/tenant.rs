@@ -4,10 +4,7 @@
 //! A tenant as the shard set sees it: the scoped view, its cache and disk
 //! accounting, erasure by tenant or by prefix, and the reclaim that follows.
 //!
-//! Split out of the `ShardSet` impl; these are the same methods on the same
-//! type. Measured before the cut: no other method of the impl calls into
-//! this group - the earlier count of thirty was comments and field accesses,
-//! not calls.
+//! Methods of `ShardSet`. No other method of the impl calls into this group.
 
 use skeg_core::Durability;
 
