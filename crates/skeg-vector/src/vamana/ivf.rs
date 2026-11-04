@@ -869,6 +869,34 @@ mod tests {
         assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted, "the open refused what training wrote");
     }
 
+    /// `iters = 0` publishes the seeds as they are bounded, and training leaves
+    /// the saved rows byte for byte as they were.
+    #[test]
+    fn a_router_with_no_iteration_is_adopted_and_the_rows_stay_as_saved() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let long = |r: usize, j: usize| if j == 0 { 1.5e19 } else { wave(r, j) };
+        let mut idx = index_of(tmp.path(), &ids(64), long);
+        let vectors = super::super::base_dir(tmp.path()).unwrap().join(super::super::VECTORS_FILE);
+        let saved = std::fs::read(&vectors).unwrap();
+        idx.build_ivf(4, 0).unwrap().expect_clean();
+        drop(idx);
+        let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted, "the open refused the seeds");
+        assert_eq!(std::fs::read(&vectors).unwrap(), saved, "training changed the rows");
+    }
+
+    /// Identical rows all go to the first cell and leave the rest empty: an
+    /// empty cell keeps its seed, which must already be within the limit.
+    #[test]
+    fn a_cell_left_empty_keeps_a_seed_the_next_open_adopts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let same = |_: usize, j: usize| if j == 0 { 1.5e19 } else { 0.0 };
+        let idx = index_of(tmp.path(), &ids(64), same);
+        drop(idx);
+        let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted, "the open refused an empty cell's seed");
+    }
+
     /// A base with no rows has nothing to route, so nothing
     /// is written and nothing is read back.
     #[test]
