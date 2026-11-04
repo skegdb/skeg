@@ -651,8 +651,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// - `turboquant-N` where N in {1, 2, 4}: TurboQuant data-oblivious tier
 ///   (`turboquant-1` matches the PQ-128 footprint without k-means training)
 ///
-/// An unknown value is an error: it used to fall back to int8 with a
-/// warning, which is a tier the operator did not ask for.
+/// An unknown value is an error: falling back to int8 with a warning
+/// would give the operator a tier they did not ask for.
 ///
 /// `Err` is the reason alone, without a source: the same values arrive from
 /// `--tier` and from `SKEG_TIER`, and the caller names the one the operator
@@ -1380,10 +1380,11 @@ impl Config {
     /// error the caller turns into an exit before the store is opened or a
     /// socket bound.
     ///
-    /// This parser used to skip what it did not understand: `--protcol
-    /// native` ran RESP3, `--tenant-strict` without `--tenant-auth` ran
-    /// lenient, `--metrics-port nope` ran with no exporter, and `--addr`
-    /// with no value swallowed the next flag. None of that is a default.
+    /// A parser that skips what it does not understand would run
+    /// `--protcol native` as RESP3, `--tenant-strict` without
+    /// `--tenant-auth` as lenient and `--metrics-port nope` with no
+    /// exporter, and let `--addr` with no value swallow the next flag.
+    /// None of that is a default.
     fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
         Self::resolve(args, false)
     }

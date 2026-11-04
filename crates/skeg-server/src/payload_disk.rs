@@ -105,9 +105,10 @@ pub(crate) fn directory_heap_bound<'a, V: ExactSizeIterator<Item = &'a Value>>(
 }
 
 /// The V2 directory stores every on-disk span and text length as a `u32`.
-/// Refuse rather than truncate: a final posting list used to evade the
-/// following entry's offset check, so its length could wrap after 4 GiB and
-/// publish a file whose directory described different bytes from the body.
+/// Refuse rather than truncate: a final posting list has no following entry
+/// whose offset check would catch it, so its length could wrap after 4 GiB
+/// and publish a file whose directory describes different bytes from the
+/// body.
 fn u32_len(len: usize, what: &str) -> std::io::Result<u32> {
     u32::try_from(len)
         .map_err(|_| std::io::Error::other(format!("payload index {what} exceeds 4 GiB")))
@@ -452,19 +453,17 @@ impl DiskPostings {
     /// or the directory's own well-formedness, which `open` still checks in
     /// full when it is actually called.
     ///
-    /// `dir_len` alone used to be the answer here, on the reasoning that
-    /// `open` slices the body to exactly that many bytes before parsing
-    /// it, so the parse could not cost more than the bytes it reads. True
-    /// for the RAW BYTES, false for what parsing them allocates: 4,000
-    /// short field names measured 118,894 bytes serialized and 1,861,034
-    /// parsed - `BTreeMap` node overhead does not shrink just because the
-    /// text inside each node is short. This walks the same bytes
+    /// `dir_len` alone is not the answer here, even though `open` slices
+    /// the body to exactly that many bytes before parsing it. That bounds
+    /// the RAW BYTES, not what parsing them allocates: 4,000 short field
+    /// names measured 118,894 bytes serialized and 1,861,034 parsed -
+    /// `BTreeMap` node overhead does not shrink just because the text
+    /// inside each node is short. This walks the same bytes
     /// `parse_directory` does - skipping field and value text with slice
     /// bounds instead of copying it into `String`s and `BTreeMap`s - and
     /// folds the walk through the SAME per-collection floor
     /// `directory_heap_bytes` reports after the real parse, via the
-    /// shared constants above: the two can no longer drift into two
-    /// formulas the way `dir_len` alone silently did.
+    /// shared constants above, so the two cannot drift into two formulas.
     #[must_use]
     pub fn peek_directory_heap_bytes(
         dir: &Path,

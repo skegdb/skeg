@@ -91,17 +91,17 @@ impl ShardSet {
         //
         // WRITE THE NEW COPY FIRST, then move the reader, then delete the old.
         //
-        // It used to delete first, on the reasoning that set-then-delete would
-        // duplicate under a same-id race. That race is now impossible: the
-        // stripe lock below serialises the whole span for this id. What
-        // delete-first cost instead was durability - a VSET that failed for
-        // ANY reason (quota, WAL I/O, a missing index, an unavailable shard)
-        // returned an error with the previously acknowledged version already
-        // deleted. A refused write that destroys the value it was overwriting
-        // is worse than either outcome a client can plan for. Reproduced
-        // deterministically in tests/semantic_overwrite.rs.
+        // Deleting first has nothing to gain. It would avoid a duplicate under
+        // a same-id race, and that race is impossible: the stripe lock below
+        // serialises the whole span for this id. What delete-first would cost
+        // is durability - a VSET that failed for ANY reason (quota, WAL I/O, a
+        // missing index, an unavailable shard) would return an error with the
+        // previously acknowledged version already deleted. A refused write
+        // that destroys the value it was overwriting is worse than either
+        // outcome a client can plan for. Pinned deterministically in
+        // tests/semantic_overwrite.rs.
         //
-        // `reshard` already writes then deletes, for exactly this reason: a
+        // `reshard` writes then deletes too, for exactly this reason: a
         // duplicate is recoverable (the search path dedups, and the owner map
         // says which copy is live) and a hole is not.
         if let Some(router) = self.router(name) {
@@ -478,12 +478,12 @@ impl ShardSet {
     }
 
     pub async fn vdel(&self, name: &str, id: u64, tenant: u128) -> Result<bool, ShardError> {
-        // ONE placement authority for the whole delete. This used to read the
-        // owner map FOUR times - shard, version, replica slot, and the removal
-        // - each an independent acquisition with shard round trips between
-        // them, and a rebuild publishing in any of those gaps made the delete
-        // address a shard the row had already left: `Existed(false)` to the
-        // client, the entry never removed, and the row still live and
+        // ONE placement authority for the whole delete. The owner map is
+        // consulted FOUR times - shard, version, replica slot, and the
+        // removal. As independent acquisitions with shard round trips between
+        // them, a rebuild publishing in any of those gaps would make the
+        // delete address a shard the row had already left: `Existed(false)` to
+        // the client, the entry never removed, and the row still live and
         // searchable.
         let placement = self.placement_shared(name).await?;
         // Serialise against a concurrent vset on the same id. Taken whether or
@@ -628,16 +628,15 @@ impl ShardSet {
     /// orthogonal to semantics and can live anywhere. `probe = 0` (or no
     /// router) keeps the full fan-out, and is the default.
     ///
-    /// EXPERIMENTAL, and the default says so. A partial fan-out was measured
-    /// on the real corpus in 2026-08 and did not pass its bars: probe 2
-    /// without overlap recalled 0,9235 on the hard set and 0,956 on the
-    /// probe set, against bars of 0,955 and 0,98; adding 24% overlap gave
-    /// 0,927/0,972 and probe 3 gave 0,9445/0,981. The 0,9965 figure this
-    /// comment used to quote is the analytical model's CEILING, which assumed perfect
-    /// local recall and held only with two-way overlap - not a measurement
-    /// of this path. The work was parked, not finished, and reopening it
-    /// needs the original corpus, queries and ground truth, not a fresh
-    /// number from whatever data is at hand.
+    /// EXPERIMENTAL, and the default says so. A partial fan-out was measured on
+    /// the real corpus in 2026-08 and did not pass its bars: probe 2 without overlap
+    /// recalled 0,9235 on the hard set and 0,956 on the probe set, against bars
+    /// of 0,955 and 0,98; adding 24% overlap gave 0,927/0,972 and probe 3 gave
+    /// 0,9445/0,981. The analytical model's 0,9965 figure is a CEILING, which
+    /// assumes perfect local recall and holds only with two-way overlap - not a
+    /// measurement of this path. This path is parked, not finished, and
+    /// reopening it needs the original corpus, queries and ground truth, not a
+    /// fresh number from whatever data is at hand.
     #[allow(clippy::too_many_arguments)] // vsearch's params plus the probe
     pub async fn vsearch_with_probe(
         &self,
@@ -944,13 +943,13 @@ impl ShardSet {
         }
         // FAIL-CLOSED: any shard failing fails the search.
         //
-        // It used to surface an error only when the merged set came back
-        // EMPTY, so a shard that failed while others returned hits produced a
-        // shorter top-k that looks exactly like a complete one. The client
-        // cannot tell the difference - not from the shape of the answer, not
-        // from the scores, not from the count, since k is a maximum and a
-        // genuine query can legitimately return fewer. An incomplete top-k is
-        // not a slightly worse answer; it is a wrong answer that cannot be
+        // Surfacing an error only when the merged set comes back EMPTY would
+        // let a shard fail while others return hits, producing a shorter
+        // top-k that looks exactly like a complete one. The client cannot
+        // tell the difference - not from the shape of the answer, not from
+        // the scores, not from the count, since k is a maximum and a genuine
+        // query can legitimately return fewer. An incomplete top-k is not a
+        // slightly worse answer; it is a wrong answer that cannot be
         // recognised as one, and it silently corrupts anything built on top:
         // a RAG context missing its best passage, a dedup that misses the
         // duplicate, a recommendation that omits the obvious.
@@ -1337,11 +1336,11 @@ pub(in crate::shard) mod tests {
         );
     }
 
-    /// The client-reachable half of the same defect: `SKEG.VDEL` on a flat
+    /// The client-reachable half of the same case: `SKEG.VDEL` on a flat
     /// vindex with an id nobody ever inserted. Every routed delete carries a
-    /// real version, so this used to allocate a dead row per call - unbounded
-    /// growth from one command, and the reported RAM counted live rows only,
-    /// so nothing anywhere showed it.
+    /// real version, so a tombstone for it would allocate a dead row per
+    /// call - unbounded growth from one command, and the reported RAM counts
+    /// live rows only, so nothing anywhere would show it.
     #[tokio::test]
     async fn deleting_unknown_ids_on_a_flat_vindex_does_not_grow_the_reported_ram() {
         const DIM: u32 = 256;
@@ -1936,11 +1935,11 @@ pub(in crate::shard) mod tests {
         assert_eq!(pooled_ids, inline_ids);
     }
 
-    /// The plain-query equivalence above misses the two branches where the
-    /// pooled and inline routes used to be written separately: the payload
-    /// index rebuild that a filter triggers, and the payload fetch. Those are
-    /// exactly where a fix applied to one route and not the other would hide,
-    /// because a dev run has `workers == 0` and production does not.
+    /// The plain-query equivalence above misses the two branches a plain
+    /// query does not take: the payload index rebuild that a filter triggers,
+    /// and the payload fetch. Those are exactly where a change applied to one
+    /// route and not the other would hide, because a dev run has `workers ==
+    /// 0` and production does not.
     #[tokio::test]
     async fn worker_pool_matches_inline_vsearch_with_filter_and_payload() {
         let inline_dir = TempDir::new().unwrap();
@@ -2103,16 +2102,16 @@ pub(in crate::shard) mod tests {
         );
     }
 
-    /// A DROP credited what each shard PHYSICALLY held, and a routed index
-    /// keeps a second physical copy of every boundary row - so dropping one
-    /// gave back more slots than the tenant ever spent, `sub` saturated at
-    /// zero, and the tenant could then write a WHOLE `max_vectors` on top of
-    /// what it already held, until the next restart.
+    /// A DROP must not credit what each shard PHYSICALLY holds: a routed
+    /// index keeps a second physical copy of every boundary row, so dropping
+    /// one would give back more slots than the tenant ever spent, `sub` would
+    /// saturate at zero, and the tenant could then write a WHOLE
+    /// `max_vectors` on top of what it already holds, until the next restart.
     ///
-    /// Measured on this fixture before the fix: 70 logical rows counted, 59
-    /// replicas, 0 counted after the drop against 10 rows still on disk, then
-    /// 100 more writes accepted for 110 held under a limit of 100. The whole
-    /// sequence is client-reachable: create, reshard, overlap, drop.
+    /// Measured on this fixture with that crediting: 70 logical rows counted,
+    /// 59 replicas, 0 counted after the drop against 10 rows still on disk,
+    /// then 100 more writes accepted for 110 held under a limit of 100. The
+    /// whole sequence is client-reachable: create, reshard, overlap, drop.
     ///
     /// Asserted BEFORE any reopen: the reopen repairs it, and a repair that
     /// arrives at the next restart is not a limit.
@@ -2181,12 +2180,12 @@ pub(in crate::shard) mod tests {
     /// the count must not be a leftover of how the rows happened to be laid
     /// out.
     ///
-    /// A CONTROL, green before the fix as well as after, and green for the
-    /// wrong reason today: the same over-credit the test above is about
-    /// saturates at zero, which happens to be the right answer here. What it
-    /// guards is the fix - stop the shards crediting a routed index and the
-    /// erase leaves the tenant counted at 65 unless the coordinator zeroes
-    /// it, which is the opposite error and just as wrong.
+    /// A CONTROL. With shards crediting what they physically hold, the same
+    /// over-credit the test above is about saturates at zero, which happens
+    /// to be the right answer here. What it guards is the other direction:
+    /// with the shards not crediting a routed index, the erase leaves the
+    /// tenant counted at 65 unless the coordinator zeroes it, which is the
+    /// opposite error and just as wrong.
     #[tokio::test]
     async fn test_quota_erase_tenant_zeroes_only_that_tenant() {
         const A: u128 = 0x53;
@@ -3364,9 +3363,10 @@ pub(in crate::shard) mod tests {
 
     /// A two-shard disk index "rs" with two orthogonal clusters and a trained
     /// router, evicted, dropped on `absent_on` alone: what a drop that did
-    /// not reach every shard leaves behind. (It used to delete the registry
-    /// file under the running server, which the shard's own catalogue does
-    /// not see, by decision: an identity probe reads no file.)
+    /// not reach every shard leaves behind. (Deleting the registry file under
+    /// the running server would not build this state: the shard's own
+    /// catalogue does not see that, by decision, since an identity probe
+    /// reads no file.)
     async fn routed_index_absent_on(dir: &std::path::Path, absent_on: usize) -> ShardSet {
         let shards = ShardSet::open_mode_with_workers(
             dir,
@@ -3753,12 +3753,13 @@ pub(in crate::shard) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn damage_to_an_unsearched_copy_surfaces_when_that_copy_is_searched() {
-        // The identity probe reads no file, by decision
-        // (it used to read the registry and the graph header on the shard's
-        // single-threaded runtime). So a copy whose files are damaged is
-        // served around by the searches that do not touch it, and refused
-        // by the search that does. The verdict is the same either way: the
-        // client never gets a partial answer from the damaged copy.
+        // The identity probe reads no file, by decision (reading the
+        // registry and the graph header would put filesystem latency on the
+        // shard's single-threaded runtime). So a copy whose files are
+        // damaged is served around by the searches that do not touch it,
+        // and refused by the search that does. The verdict is the same
+        // either way: the client never gets a partial answer from the
+        // damaged copy.
         for damage in ["corrupt-graph", "missing-dir"] {
             let dir = tempfile::tempdir().unwrap();
             let shards = routed_index_complete(dir.path()).await;
@@ -3897,12 +3898,12 @@ pub(in crate::shard) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hits_of_one_incarnation_are_never_certified_by_probes_of_another() {
-        // The identity used to be read after the
-        // search. A drop and a create between the two left probes that
-        // agreed with each other and hits from an index that no longer
-        // existed. The answer now carries the identity of the copy that
-        // produced its hits; the probes see the new incarnation; they
-        // differ, and the search is a fault, never the old hits.
+        // The answer carries the identity of the copy that produced its
+        // hits. Read after the search instead, a drop and a create
+        // between the two would leave probes that agree with each other
+        // and hits from an index that no longer exists. Here the probes
+        // see the new incarnation; they differ, and the search is a
+        // fault, never the old hits.
         use crate::failpoint::{
             SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
         };

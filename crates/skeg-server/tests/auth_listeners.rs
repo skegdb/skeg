@@ -188,7 +188,7 @@ fn wait(what: &str, until: impl Fn() -> bool) {
     }
 }
 
-/// AU1-1. Two listeners in one process share its password slots: with both
+/// Two listeners in one process share its password slots: with both
 /// taken by logins whose clients then disconnected, a storm of new logins on
 /// either listener is answered busy, once its wait for a slot ends, without
 /// reaching the backend. Listener a
@@ -261,7 +261,7 @@ async fn password_slots_are_the_process_s_and_outlast_their_callers() {
     drop(dir_a);
 }
 
-/// AU1-3. A login whose caller went away completes into nothing: a session
+/// A login whose caller went away completes into nothing: a session
 /// opened meanwhile on the same listener is not authenticated by it, before
 /// or after it succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -292,7 +292,7 @@ async fn a_login_whose_caller_left_authenticates_no_other_session() {
     let _ = server.task.await;
 }
 
-/// AU1-4. A connection that does not authenticate is closed at the pre-auth
+/// A connection that does not authenticate is closed at the pre-auth
 /// deadline, not before, and its slot serves the next client: here the only
 /// one, held by a client that sends nothing while a login waits in the
 /// backlog. A session that authenticated outlives the deadline.
@@ -327,7 +327,7 @@ async fn an_unauthenticated_connection_is_closed_at_the_pre_auth_deadline() {
     let _ = server.task.await;
 }
 
-/// AU1-5. The deadline closes connections whose logins are still verifying,
+/// The deadline closes connections whose logins are still verifying,
 /// and leaves those verifications their password slots and memory until
 /// they end: a login meanwhile waits for a slot and is refused at its own
 /// pre-auth deadline, and goes through after.
@@ -369,7 +369,7 @@ async fn the_pre_auth_deadline_mid_verification_keeps_the_password_slots() {
     let _ = server.task.await;
 }
 
-/// AU1-6. The deadline counts from the accept, not from when the
+/// The deadline counts from the accept, not from when the
 /// connection's task first runs: a task held past it closes its connection
 /// at its first poll, and a login that arrived before the deadline, read only
 /// after it, starts no verification.
@@ -400,7 +400,7 @@ async fn a_connection_whose_task_starts_late_keeps_its_accept_deadline() {
     let _ = server.task.await;
 }
 
-/// AU1-7. At the boundary, on a listener whose runtime is starved across the
+/// At the boundary, on a listener whose runtime is starved across the
 /// deadline: a login whose verification ended before the deadline signs in
 /// though the connection is seen only after it; one that ended after the
 /// deadline does not, though the connection is polled before the timer.
@@ -449,7 +449,7 @@ fn a_login_counts_from_when_its_verification_ended() {
     }
 }
 
-/// AU1-8. The pre-auth deadline ends with the first sign-in: a session past
+/// The pre-auth deadline ends with the first sign-in: a session past
 /// it logs in again, and a second login that fails leaves it signed in as
 /// the tenant it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

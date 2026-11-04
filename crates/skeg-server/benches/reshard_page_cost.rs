@@ -1,8 +1,8 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What a reshard page actually costs, now that a page bounds what it
-//! EXAMINES rather than only what it emits (E08).
+//! What a reshard page actually costs: a page bounds what it EXAMINES rather
+//! than only what it emits.
 //!
 //! Six targeted points, not a full matrix: a reshard where most rows still
 //! have to move, an immediate second reshard where almost none do (the

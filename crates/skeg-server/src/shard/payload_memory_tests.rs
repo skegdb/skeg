@@ -157,19 +157,17 @@ fn directory_admission_covers_chunk_boundaries() {
 /// A governor shared by shards can grant released room to another index.
 /// Reproduce that ordering deterministically, without scheduler timing.
 ///
-/// Room raised from 3 to 5 MiB against the original reproducer, because at
-/// 3 MiB its three requirements cannot hold at once and no production fix
-/// can make them: `live` chunks to the whole 3 MiB, so the only way another
-/// debtor can take 2 MiB is if preparing the candidate first RELEASED it,
-/// and once released into a full governor no restore can demand it back
-/// (`NoHeadroom { reserved: 3145728, requested: 2097152, usable: 3145728 }`
-/// was the original failure, and it is arithmetic, not a defect in the
-/// restore). That is the proof the shrink-then-restore shape is wrong
-/// rather than mistuned - which is what the fix replaces it with a separate
-/// candidate promise for. With room for both promises the same ordering is
-/// still exercised: a live promise, a candidate beside it, another debtor
-/// taking what is genuinely left, a refused swap - and now nothing to buy
-/// back.
+/// Room is 5 MiB, because at 3 MiB the three requirements cannot hold at
+/// once and no implementation can make them: `live` chunks to the whole 3
+/// MiB, so the only way another debtor can take 2 MiB is if preparing the
+/// candidate first RELEASES it, and once released into a full governor no
+/// restore can demand it back (`NoHeadroom { reserved: 3145728, requested:
+/// 2097152, usable: 3145728 }` is the failure, and it is arithmetic, not a
+/// defect in the restore). That is the proof a shrink-then-restore shape is
+/// wrong rather than mistuned, and why the candidate holds a separate
+/// promise. With room for both promises the same ordering is exercised: a
+/// live promise, a candidate beside it, another debtor taking what is
+/// genuinely left, a refused swap - and nothing to buy back.
 #[test]
 fn skipped_fold_can_restore_credit_when_another_shard_takes_released_room() {
     let dir = tempfile::TempDir::new().unwrap();

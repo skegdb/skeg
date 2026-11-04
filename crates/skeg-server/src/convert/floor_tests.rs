@@ -631,12 +631,12 @@ async fn legacy_mixed(root: &Path, rows: u64) {
     }
 }
 
-/// F4b, third block: the whole write of a conversion - both writers, a
+/// The whole write of a conversion - both writers, a
 /// legacy source of two indexes, unbalanced shards, payloads and records,
 /// and the routed one - every thread of a child of its own watched against
 /// the run's budget, with the floor and the inboxes charged as `convert`
 /// charges them and the rerank budget at zero: no credit the write does not
-/// own covers it. The source is read whole before the watch (F5/F6).
+/// own covers it. The source is read whole before the watch.
 #[test]
 #[ignore = "F4b measurement: --include-ignored, in a process of its own (SKEG_RERANK_CACHE_MB=0 set for the child)"]
 fn the_whole_write_holds_its_heap_within_its_credit() {

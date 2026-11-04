@@ -28,8 +28,8 @@ async fn a_dimension_the_quantiser_cannot_pack_is_refused_not_fatal() {
 
     // Wire kind 4 IS the 2-bit TurboQuant a client gets by default
     // (`DEFAULT_KIND_TQ2 = 4` in the RESP handler - the byte is not the bit
-    // count, and reading it as one is how the first version of this test
-    // measured a different tier than it thought). Backend 1 = disk.
+    // count, and reading it as one measures a different tier than
+    // intended). Backend 1 = disk.
     for dim in [1u32, 2, 3, 5, 7, 17, 31, 33, 1023, 1024] {
         let name = format!("d{dim}");
         let created = shards.vindex_create(&name, dim, 4, 1).await;

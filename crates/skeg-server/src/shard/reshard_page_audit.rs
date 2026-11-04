@@ -18,7 +18,8 @@ use crate::shard::{ShardReq, ShardResp, ShardSet};
 const DIM: usize = 4;
 
 /// Everything lands on shard zero: asked with `own: 0`, nothing moves, which
-/// is the shape that used to walk the whole population in one page.
+/// is the shape that would walk the whole population in one page without an
+/// examine limit.
 fn router_to_zero() -> Arc<Router> {
     Arc::new(Router {
         generation: super::IndexGeneration::LEGACY,

@@ -69,7 +69,7 @@ async fn an_absent_id_vdel_allocates_no_resident_memory() {
     );
 }
 
-/// Same claim, disk (vamana) backend, where the cost used to be a WAL append
+/// Same claim, disk (vamana) backend, where the cost would be a WAL append
 /// plus a `tombstones` entry rather than a hash-map row.
 #[tokio::test]
 async fn an_absent_id_vdel_on_disk_backend_allocates_no_resident_memory() {

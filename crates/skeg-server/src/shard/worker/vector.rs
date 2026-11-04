@@ -175,15 +175,14 @@ pub(in crate::shard) async fn on_vset(
             } else {
                 limit
             };
-            // Counted whether or not a ceiling exists, because the
-            // ceiling can arrive later: `SKEG.QUOTA.SET` on a tenant
-            // that wrote while it had none used to find a counter at
-            // zero and hand it another `max_vectors` rows on top of
-            // the ones it already held - a hard quota that only became
-            // one at the next restart, when the readiness barrier
-            // recounted the store. `u64::MAX` is "no ceiling": the
-            // charge still happens, and only the comparison is
-            // vacuous.
+            // Counted whether or not a ceiling exists, because the ceiling
+            // can arrive later: without the count, `SKEG.QUOTA.SET` on a
+            // tenant that wrote while it had none would find a counter at
+            // zero and hand it another `max_vectors` rows on top of the
+            // ones it already holds - a hard quota that only becomes one
+            // at the next restart, when the readiness barrier recounts the
+            // store. `u64::MAX` is "no ceiling": the charge still happens,
+            // and only the comparison is vacuous.
             if was_new && quota.try_add(tenant, 1, limit.unwrap_or(u64::MAX)).is_err() {
                 let max = limit.unwrap_or(u64::MAX);
                 skeg_telemetry::tick_counter(skeg_telemetry::Counter::QuotaRefused);
@@ -279,7 +278,7 @@ pub(in crate::shard) async fn on_vset(
         // lookup for a blob that cannot exist.
         //
         // Charged against the same limit as a supplied payload: the
-        // carried copy is a second physical key until the commit reclaims the
+        // carried copy is a second physical key until the reclaim after the commit frees the
         // one it supersedes (`docs/adr-payload-transaction.md`, "Disk
         // quota"), so a tenant sitting exactly at its limit can see a
         // payload-less overwrite refused for the width of that
@@ -697,10 +696,10 @@ async fn vsearch_on_shard(
         ..
     } = cx;
 
-    // One path whether or not there is a worker pool. The pooled and
-    // inline versions used to be written out separately, which meant a
-    // fix to one could miss the other and only show up in production,
-    // where `workers > 0`, and never in a dev run, where it is 0.
+    // One path whether or not there is a worker pool. Written out
+    // separately, the pooled and inline versions would let a change to
+    // one miss the other and only show up in production, where
+    // `workers > 0`, and never in a dev run, where it is 0.
     let arc = match resolve_vindex(
         vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
     )
@@ -1041,7 +1040,7 @@ pub(in crate::shard) async fn on_live_ids(cx: WorkerCx<'_>, name: String) -> Sha
                 high_water: idx.backend.max_version().get(),
             })
         }
-        // Absent, or present and unopenable: `get_or_reopen` now says which.
+        // Absent, or present and unopenable: `get_or_reopen` says which.
         Ok(None) => ShardResp::LiveIds(LiveIdsAnswer::Absent),
         Err(why) => ShardResp::LiveIds(LiveIdsAnswer::Unreadable(why)),
     }
@@ -1087,9 +1086,10 @@ pub(in crate::shard) async fn on_collect_moves(
                 let idx = arc.read_async().await;
                 // Two limits, because the expensive one is not the rows this
                 // page RETURNS. Every id looked at costs a row read and an
-                // assignment, so a shard whose rows all stay put used to read
-                // its whole population under this lock before answering, and
-                // then say `None` - "finished" - with nothing paged at all.
+                // assignment, so with a limit on returned rows alone a shard
+                // whose rows all stay put would read its whole population
+                // under this lock before answering, and then say `None` -
+                // "finished" - with nothing paged at all.
                 let examine = super::super::reshard_page::examine_limit(limit);
                 let ids = idx.backend.live_ids_after(after, examine);
                 skeg_telemetry::tick_counter(skeg_telemetry::Counter::ReshardPagesServed);

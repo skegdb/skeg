@@ -1,24 +1,24 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! B2: an `MSET` that spans shards must be refused BEFORE the
-//! first write, not committed shard by shard.
+//! An `MSET` that spans shards must be refused BEFORE the first
+//! write, not committed shard by shard.
 //!
 //! `MSET` is exposed as a Redis-compatible command, and what that name means
-//! in public is all-or-nothing. The engine only ever promised it per shard:
+//! in public is all-or-nothing. The engine can promise it only per shard:
 //! keys route by `xxh3_64(key) % n_shards`, each shard's portion is its own
-//! `VLog::set_many` commit, and the portions run in sequence. So a batch
-//! whose keys land on two shards could have the first shard's keys already
-//! durable when the second shard's disk quota - or its I/O - refused, and the
-//! client was told `ERR`. A durable write acknowledged as a failure is the
-//! one answer a store must never give.
+//! `VLog::set_many` commit, and the portions run in sequence. So committed
+//! shard by shard, a batch whose keys land on two shards could have the first
+//! shard's keys already durable when the second shard's disk quota - or its
+//! I/O - refuses, and the client would be told `ERR`. A durable write
+//! acknowledged as a failure is the one answer a store must never give.
 //!
-//! The fix is the prudent semantics of a sharded system, and the one Redis
-//! Cluster itself uses: refuse the whole command up front, with `CROSSSLOT`,
-//! before any of it runs. No two-phase commit, no cross-shard coordination,
-//! and nothing that can be half-applied. A batch whose keys all route to one
-//! shard keeps exactly what it had - one atomic `set_many`, its disk quota
-//! reserved before the first byte.
+//! The answer is the prudent semantics of a sharded system, and the one
+//! Redis Cluster itself uses: refuse the whole command up front, with
+//! `CROSSSLOT`, before any of it runs. No two-phase commit, no cross-shard
+//! coordination, and nothing that can be half-applied. A batch whose keys
+//! all route to one shard keeps exactly what it has - one atomic `set_many`,
+//! its disk quota reserved before the first byte.
 //!
 //! There are no hash tags: `{tag}` does not change where a key routes, so a
 //! client cannot force two keys onto one shard the way a Redis Cluster client
@@ -89,9 +89,9 @@ async fn n_keys_per_shard(shards: &ShardSet) -> Vec<u64> {
 /// EITHER shard, and says so with a typed refusal rather than an `ERR`
 /// string.
 ///
-/// The first key is deliberately the one that would have been committed
-/// first: under the old code its shard's portion was already durable by the
-/// time the second shard's was even looked at.
+/// The first key is deliberately the one that would be committed first:
+/// committed shard by shard, its portion would be durable by the time the
+/// second shard's is even looked at.
 #[tokio::test]
 async fn a_cross_shard_mset_writes_nothing_on_either_shard() {
     let dir = tempfile::TempDir::new().unwrap();

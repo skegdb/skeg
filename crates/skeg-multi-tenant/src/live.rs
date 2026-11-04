@@ -1,7 +1,7 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! F.41 - Live attach mode: route ops to a running skeg-server-tenant.
+//! Live attach mode: route ops to a running authenticated `skeg` server.
 //!
 //! The on-disk path ([`crate::MultiTenantRoot`]) opens tenants as
 //! local directories backed by `skeg-rigging-skeg::Tenant`. In a

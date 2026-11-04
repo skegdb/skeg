@@ -365,8 +365,8 @@ fn source_stores() -> String {
 
 /// In the child: the destination open on a governor of its own, its
 /// enumeration on a fresh budget under a process watch, from the first
-/// window to the drain. What the old whole read held, measured the same
-/// way, beside it.
+/// window to the drain. What a whole read holds, measured the same way,
+/// beside it.
 fn measure_verification(scale: u64) {
     use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak, process_reset_work_peak, process_work_bytes, process_work_peak_bytes};
     // Every sort spilled at any scale: what is held is the windows' and
@@ -567,9 +567,9 @@ fn measured(scale: u64) -> BTreeMap<String, i64> {
 /// store's bytes set aside at every allocation, the workspace (windows,
 /// sorts, buffers) peaks at a size that does not grow with the destination.
 /// Each store opens within what it was admitted for, holds no more than its
-/// index's credit, one at a time, and leaves nothing once closed. The old
-/// whole read grows with the destination. The reopen before it, on a budget
-/// of its own, allocates nothing past what it was admitted for, its indexes
+/// index's credit, one at a time, and leaves nothing once closed. A whole
+/// read grows with the destination. The reopen before it, on a budget of
+/// its own, allocates nothing past what it was admitted for, its indexes
 /// and key index included, to its close.
 #[test]
 #[ignore = "integral memory gate of the verification, measured in a child process; run serially: cargo test -p skeg-server --features failpoints --lib convert::copy::verify_fault_tests::the_verifications_memory_is_its_window_at_any_scale -- --exact --include-ignored --nocapture --test-threads=1"]

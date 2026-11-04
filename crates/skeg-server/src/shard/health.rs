@@ -161,9 +161,9 @@ impl ShardSet {
         let mut max_run_rows = 0u64;
         let mut present: Vec<usize> = Vec::new();
         let mut assessed = 0usize;
-        // Shards that could not answer. CHECK names them; this used to collapse
-        // them into `Unavailable`, so the one command an operator runs to find
-        // out what is wrong went dark on the shard that was wrong.
+        // Shards that could not answer. CHECK names them; collapsing them into
+        // `Unavailable` would make the one command an operator runs to find out
+        // what is wrong go dark on the shard that is wrong.
         let mut unlisted: Vec<String> = Vec::new();
         for shard in 0..self.inner.n {
             let rows = match self.call(shard, ShardReq::VindexList).await? {

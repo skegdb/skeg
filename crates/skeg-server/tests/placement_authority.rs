@@ -276,11 +276,11 @@ async fn a_vset_during_the_owner_map_publish_survives_the_publish() {
 /// SD4. A DROP that lands during a reshard must credit the tenant every
 /// LOGICAL row, not the ones the reshard loop happened to have moved.
 ///
-/// `vindex_drop` counts rows as `owners[name].len()`. A first reshard used to
-/// publish one entry per row it moved, into a map nothing had built - so the
-/// count was the migration's progress, and the tenant stayed charged for the
-/// rest. Under the authority the map is built before the first row moves and
-/// the count cannot be read halfway through a publish.
+/// `vindex_drop` counts rows as `owners[name].len()`. A first reshard
+/// publishing one entry per row it moves, into a map nothing has built, would
+/// make that count the migration's progress and leave the tenant charged for
+/// the rest. Under the authority the map is built before the first row moves
+/// and the count cannot be read halfway through a publish.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drop_during_a_reshard_credits_every_logical_row() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -423,8 +423,8 @@ async fn last_acked_op_wins(kind: Maintenance, run: usize) {
                         .vset(&n, id, other_cluster(id), T, LIMIT, None)
                         .await
                         .unwrap(),
-                    // A live row. `false` here IS the B0 defect: the delete
-                    // addressed a shard the row had already left.
+                    // A live row. `false` here means the delete addressed a
+                    // shard the row had already left.
                     Expect::Deleted => assert!(
                         s.vdel(&n, id, T).await.unwrap(),
                         "VDEL of a live id {id} answered false"

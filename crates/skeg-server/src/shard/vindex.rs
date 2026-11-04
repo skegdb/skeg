@@ -448,11 +448,11 @@ impl ShardSet {
 
     /// Per-SHARD LSM state for one vindex, one line per shard.
     ///
-    /// `VINDEX.LIST` sums across shards, and that sum has already cost real
-    /// time: "33 runs" read as a crisis when it was four per shard - under
-    /// every per-shard threshold in the engine - and the fix aimed at it
-    /// could not fire. Aggregates hide exactly the quantity the thresholds
-    /// are written against.
+    /// `VINDEX.LIST` sums across shards, and that sum misleads: "33 runs"
+    /// reads as a crisis when it is four per shard - under every per-shard
+    /// threshold in the engine - and a remedy aimed at the sum could not
+    /// fire. Aggregates hide exactly the quantity the thresholds are
+    /// written against.
     ///
     /// # Errors
     ///
@@ -1043,13 +1043,12 @@ mod tests {
 
     /// `resident=k/n` is only worth printing if `n` is the store's shard count.
     /// Counting the shards that ANSWERED makes an index open on three shards of
-    /// four read as 3/3 - complete - which is the exact failure the field was
-    /// added to prevent, one level up.
+    /// four read as 3/3 - complete - which is the exact failure the field
+    /// exists to prevent, one level up.
     ///
     /// The state is built by evicting ONE shard, which is the ordinary way an
-    /// index ends up unevenly resident. It used to be built from a create that
-    /// failed on one shard; that is no longer constructible, because such a
-    /// create is now undone.
+    /// index ends up unevenly resident. A create that fails on one shard
+    /// cannot build it, because such a create is undone.
     #[tokio::test]
     async fn an_unevenly_resident_index_does_not_read_as_complete() {
         let dir = TempDir::new().unwrap();
@@ -1099,11 +1098,12 @@ mod tests {
         );
     }
 
-    /// A CREATE that fails on one shard commits on the others and rolls nothing
-    /// back, so the store keeps an index the client was told does not exist -
-    /// and it accepts writes. Recreating the name then splits the catalogue:
-    /// the shard that failed takes the new dim, the rest keep the old one, and
-    /// LIST reports whichever it aggregated first as if the store agreed.
+    /// A CREATE that fails on one shard must leave nothing behind. Committed on
+    /// the others with nothing rolled back, the store would keep an index the
+    /// client was told does not exist - and it would accept writes. Recreating
+    /// the name would then split the catalogue: the shard that failed takes the
+    /// new dim, the rest keep the old one, and LIST reports whichever it
+    /// aggregated first as if the store agreed.
     #[tokio::test]
     async fn a_create_that_fails_on_one_shard_leaves_nothing_behind() {
         let dir = TempDir::new().unwrap();
@@ -1680,9 +1680,10 @@ mod tests {
 
     #[tokio::test]
     async fn create_after_evict_keeps_evicted_reopenable() {
-        // Regression: persist_registry used to rebuild from the resident map, so a
-        // create/drop after an evict rewrote the registry WITHOUT the evicted
-        // vindex -> its dir stayed but it was no longer reopenable ("not found").
+        // persist_registry must not rebuild from the resident map alone: a
+        // create/drop after an evict would rewrite the registry WITHOUT the
+        // evicted vindex -> its dir stays but it is no longer reopenable ("not
+        // found").
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
         for n in ["a", "b"] {
@@ -1698,7 +1699,8 @@ mod tests {
         shards.control_handle().evict(0, "a").await.unwrap(); // a: out of map, dir stays
         shards.vindex_create("c", 4, 1, 1).await.unwrap(); // triggers persist_registry (the bug trigger)
 
-        // Without the fix, "a" was dropped from the registry here -> not found.
+        // Rebuilt from the resident map, the registry would lose "a" here ->
+        // not found.
         let q = vec![20.0f32, 0., 0., 0.];
         let hits = shards.vsearch("a", q, 5, 0, 0, false, None).await.unwrap();
         assert!(
@@ -1811,7 +1813,8 @@ mod tests {
             8,
             "an eight-shard set must report eight shards"
         );
-        // Reopening sees every row; the old hardcoded 1 would see an eighth.
+        // Reopening sees every row; a hardcoded count of 1 would see an
+        // eighth.
         let n = layout.shard_count().get();
         let re = ShardSet::open_mode_with_workers(
             dir.path(),

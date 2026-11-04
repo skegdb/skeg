@@ -318,7 +318,7 @@ async fn a_current_payload_at_a_version_not_live_is_an_orphan() {
     assert!(names(&why, &[&format!("payload of row {id} of fresh at version {}", version + 5), "an orphan blob"]), "{why:?}");
 }
 
-/// CC2 "generation ignored", on the product path, with no second read: a
+/// A generation ignored, on the product path, with no second read: a
 /// payload of the row's live version on the row's own shard, at a generation
 /// no index has. The verdict leaves it undecided; a verdict that took it for
 /// the row's payload would be found out by the verification, the run an
@@ -1247,7 +1247,7 @@ fn an_io_error_in_the_verdict_releases_every_credit() {
     assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "scratch left after the error");
 }
 
-/// F6-d: the sorts a routed verdict keeps alive together - the classifier's,
+/// The sorts a routed verdict keeps alive together - the classifier's,
 /// the routed copies', a replay's - share one sort's charge, with the
 /// production sorts: the verdict's peak credit stays under two sorts' (three
 /// of them held whole are three).
@@ -1269,7 +1269,7 @@ fn a_routed_verdict_keeps_its_sorts_within_one_sorts_charge() {
     assert_eq!(budget.reserved(), 0);
 }
 
-/// F6-c: the verdict's sorts are admitted as one phase before any of them is
+/// The verdict's sorts are admitted as one phase before any of them is
 /// made - refused by that name, not by whichever sort would have run out.
 #[test]
 fn the_verdict_s_sorts_are_refused_as_their_phase_before_any_is_made() {

@@ -683,7 +683,8 @@ async fn drive_native(cond: Condition) -> Outcome {
         Condition::OverConnectionAllowance => {
             // The native form of the same refusal is taken on the HEADER: 24
             // bytes declare a payload larger than the parser's limit, and
-            // nothing is buffered. It used to close the socket without a word.
+            // nothing is buffered. It answers rather than closing the socket
+            // without a word.
             let ingress = budget(256 * 1024, Duration::from_millis(50));
             let server = native_server(&ingress, 16).await;
             let mut conn = TcpStream::connect(server.addr).await.expect("connect");
@@ -884,9 +885,9 @@ async fn every_admission_refusal_says_the_same_thing_on_both_wires() {
     }
 }
 
-/// The one the audit named: a frame the connection may never hold used to
-/// close the socket without a word, which a client reads as a network fault
-/// and answers with a reconnect.
+/// A frame the connection may never hold must not close the socket without
+/// a word, which a client reads as a network fault and answers with a
+/// reconnect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_frame_over_the_connection_allowance_is_refused_by_name_not_by_silence() {
     let ingress = budget(256 * 1024, Duration::from_millis(50));

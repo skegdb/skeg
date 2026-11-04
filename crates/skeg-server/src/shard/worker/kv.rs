@@ -187,7 +187,7 @@ pub(in crate::shard) async fn on_mget_bounded(
             // Counted HERE, at the fetch, and not in the handler that
             // decides whether to allow it: a counter maintained by
             // the code under test would be true by construction, and
-            // what the B1 tests assert is precisely that this line
+            // what the read-preflight tests assert is precisely that this line
             // was not reached.
             Ok(got) => {
                 if let skeg_core::BoundedGet::Found(v) = &got {

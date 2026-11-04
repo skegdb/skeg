@@ -151,10 +151,10 @@ fn free_port() -> u16 {
 
 /// Start the binary and wait until it ANSWERS, not until it says it will.
 ///
-/// The old shape of this test scraped "listening on" out of the child's log:
-/// a gate that depends on a log line's wording, on the log level, and on the
-/// pipe being drained fast enough. A connect loop asks the thing the test
-/// actually needs.
+/// Scraping "listening on" out of the child's log would make a gate that
+/// depends on a log line's wording, on the log level, and on the pipe being
+/// drained fast enough. A connect loop asks the thing the test actually
+/// needs.
 fn spawn_ready(args: &[&str], port: u16) -> ChildGuard {
     eprintln!("phase: spawn_ready port={port}");
     let log = tempfile::NamedTempFile::new().expect("child log");

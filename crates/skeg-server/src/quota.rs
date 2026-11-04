@@ -254,7 +254,7 @@ mod tests {
     /// admission decision and has nothing to refuse: the rows are already on
     /// disk, and a count over the tenant's limit is a fact about the store,
     /// not a request to be denied. Refusing it would leave the counter at
-    /// zero, which is the bug it exists to close.
+    /// zero, the very state it exists to prevent.
     #[test]
     fn test_rebuild_sets_a_count_nothing_reserved() {
         let q = TenantVectorQuota::new();

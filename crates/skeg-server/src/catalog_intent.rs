@@ -6,22 +6,22 @@
 //! `VINDEX CREATE` and `VINDEX DROP` reach every shard, and each shard commits
 //! into its own registry independently. Nothing coordinates them: a shard that
 //! fails leaves the shards that succeeded committed, and the caller gets an
-//! error describing a store it no longer has. Measured, on four shards with one
-//! of them unable to write:
+//! error describing a store it no longer has. Without a durable record,
+//! measured on four shards with one of them unable to write:
 //!
-//! * a failed CREATE left the index on three shards, accepting writes the
-//!   caller believed impossible - and recreating the name with a different dim
-//!   then took on the failed shard while the others refused it, leaving one
-//!   name with two dims that LIST reported as a single agreed row;
-//! * a failed DROP had already removed the data from three shards, so the
-//!   remainder was unreachable through search, still on disk, still catalogued,
+//! * a failed CREATE leaves the index on three shards, accepting writes the
+//!   caller believes impossible - and recreating the name with a different dim
+//!   then takes on the failed shard while the others refuse it, leaving one
+//!   name with two dims that LIST reports as a single agreed row;
+//! * a failed DROP has already removed the data from three shards, so the
+//!   remainder is unreachable through search, still on disk, still catalogued,
 //!   and back at the next open.
 //!
-//! The fix is one durable fact recorded before the fan-out starts: this NAME is
-//! in flight, under this OPERATION. The file's presence means exactly "not
-//! acknowledged as successful", which is why it is cleared BEFORE a success is
-//! returned: if the clear fails the caller is told the operation failed, and
-//! the next open makes that true.
+//! What closes both is one durable fact recorded before the fan-out starts:
+//! this NAME is in flight, under this OPERATION. The file's presence means
+//! exactly "not acknowledged as successful", which is why it is cleared BEFORE
+//! a success is returned: if the clear fails the caller is told the operation
+//! failed, and the next open makes that true.
 //!
 //! The operation is recorded because the two do not resolve the same way, and
 //! they differ in exactly one case. Read `k` as the number of shards whose
@@ -34,9 +34,9 @@
 //!   started, the caller was told it failed, and the index is whole. Removing
 //!   it would turn a refused drop into a silent deletion.
 //!
-//! That second case is why this is not just a list of names. It was, until an
-//! existing single-shard test failed on it: one shard means every failure is
-//! `k == n`, so the ambiguity is not a corner, it is the common case.
+//! That second case is why this is not just a list of names: one shard means
+//! every failure is `k == n`, so the ambiguity is not a corner, it is the
+//! common case.
 //!
 //! Read-only opens never resolve and never write; they decline to serve an
 //! in-flight name instead, which is the same refusal to publish a half-state.

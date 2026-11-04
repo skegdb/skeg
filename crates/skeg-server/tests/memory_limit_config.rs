@@ -418,7 +418,7 @@ fn config_show_reports_the_ingress_values_and_their_sources() {
     assert!(shown["memory.ingress_fraction"]["value"].is_null(), "{shown}");
 }
 
-/// The old parser trimmed: a value with spaces around it is now not a number.
+/// The parser does not trim: a value with spaces around it is not a number.
 #[test]
 fn an_ingress_value_with_spaces_around_it_refuses_the_start() {
     for name in [FRACTION, CANONICAL_FRACTION, BUDGET_BYTES, CANONICAL_BUDGET, STALL, CANONICAL_STALL] {

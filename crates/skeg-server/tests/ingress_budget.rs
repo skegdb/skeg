@@ -411,8 +411,8 @@ async fn the_budget_is_released_when_a_connection_closes() {
 
 /// A frame bigger than one connection may ever hold is refused, by name, and
 /// the bytes of it that already arrived are not kept while it is decided.
-/// Buffering it first and refusing afterwards is the bug: the refusal costs
-/// exactly what admitting it would have.
+/// Buffering it first and refusing afterwards would be wrong: the refusal
+/// costs exactly what admitting it would have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_frame_larger_than_the_connection_allowance_is_refused_not_buffered() {
     let cap = 8 * CHUNK_BYTES;
@@ -1608,14 +1608,13 @@ fn vgraph_cmd(name: &str, count: usize) -> Vec<u8> {
 ///
 /// # Why the failpoint
 ///
-/// This test used to depend on the kernel. The connection loop drains its
-/// pipeline whenever the decoder runs out of bytes, so whether several
-/// reservations were ever outstanding AT ONCE was decided by whether the
-/// server happened to drain between two of the client's writes. Under a
-/// parallel build it did: all eight requests were admitted one at a time,
-/// `refused` was 0 and the test failed - six times green in isolation, once
-/// red under load, which is exactly the evidence a release gate must not
-/// produce.
+/// Left to the kernel, this test would be a race. The connection loop
+/// drains its pipeline whenever the decoder runs out of bytes, so whether
+/// several reservations are ever outstanding AT ONCE is decided by whether
+/// the server happens to drain between two of the client's writes. Under a
+/// parallel build it does: all eight requests are admitted one at a time,
+/// `refused` is 0 and the test fails - green in isolation, red under load,
+/// which is exactly the evidence a release gate must not produce.
 ///
 /// `HoldPipelineDrain` replaces that race with an event the test owns. While
 /// it is armed the pipeline is not drained at a dry buffer, so every one of

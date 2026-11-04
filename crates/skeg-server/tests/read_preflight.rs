@@ -290,7 +290,7 @@ const VALUE: usize = 256 * 1024;
 
 // ------------------------------------------------------------- RESP3 reads
 
-/// The B1 exit criterion: an `MGET` whose values do not fit the connection's
+/// An `MGET` whose values do not fit the connection's
 /// allowance is refused BEFORE the store is read, and the proof that nothing
 /// was fetched is the counter of value bytes materialised by a read staying
 /// at zero across the whole request.
@@ -404,7 +404,7 @@ async fn a_get_over_the_allowance_is_refused_before_the_value_is_fetched() {
     fx.stop().await;
 }
 
-/// The multiplication B1 names: not one big request, but N connections each
+/// The multiplication: not one big request, but N connections each
 /// asking at the same time. Under a class that cannot hold all of them the
 /// budget must REFUSE (typed, before the fetch) rather than let every reply be
 /// built and then count the overshoot - which is what
@@ -531,8 +531,8 @@ async fn native_seed(addr: std::net::SocketAddr, n: usize, value_len: usize) -> 
     keys
 }
 
-/// A native `MGET` is the same request on the other wire, and B1 asks for the
-/// same order there: the sizes first, the reservation second, the fetch last.
+/// A native `MGET` is the same request on the other wire, with the same order
+/// there: the sizes first, the reservation second, the fetch last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_native_mget_over_the_allowance_is_refused_before_the_fetch() {
     let _turn = COUNTER_TESTS.lock().await;
@@ -579,7 +579,7 @@ async fn a_native_mget_over_the_allowance_is_refused_before_the_fetch() {
 /// size as the reservation it imposes on the way out, and native has no
 /// `APPEND` to build one incrementally. What the counter shows is that the
 /// bytes handed back were fetched through the bounded path and counted there,
-/// which is the thing the old `shards.get` route could not do.
+/// which a plain `shards.get` route could not do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_native_get_is_served_through_the_bounded_read() {
     let _turn = COUNTER_TESTS.lock().await;
@@ -606,8 +606,7 @@ async fn a_native_get_is_served_through_the_bounded_read() {
 }
 
 /// `SKEG.VGET` on RESP3 reserves `MAX_VGET_VECTOR_BYTES` before dispatch.
-/// The native `Op::Vget` answers with the same vector and had
-/// no bound at all: B1 asks for the native equivalents to match.
+/// The native `Op::Vget` answers with the same vector, so it has the same bound.
 ///
 /// Proven against an index that does NOT exist, so a real shard call would
 /// answer "vector not found" and only a pre-dispatch refusal answers
@@ -647,23 +646,21 @@ async fn a_native_vget_is_reserved_before_the_shard_call() {
 
 // ------------------------------------------- the read must survive a writer
 
-/// The stale-length guard fails closed (CWE-703), which is the
-/// right direction - but it used to fail closed on a legitimate request. If
-/// another client rewrote the key between this read's measurement and its
-/// fetch, the read was refused outright, with no retry and with a message
-/// (`... send it in smaller pieces`) that a four-byte `GET` cannot act on.
-/// The reproducer observed 14 refusals in 4000 reads under a writer alternating
-/// 1 KiB and 256 KiB, and 8 in 4000 under `DEL`+`SET`, where an absent key
-/// measures as `0` and any value written in the window is therefore refused
-/// with certainty.
+/// The stale-length guard fails closed (CWE-703), which is the right
+/// direction - but it must not fail closed on a legitimate request. If another
+/// client rewrites the key between this read's measurement and its fetch,
+/// refusing outright, with no retry and with a message (`... send it in smaller
+/// pieces`), gives a four-byte `GET` nothing to act on. Measured without a
+/// retry: 14 refusals in 4000 reads under a writer alternating 1 KiB and 256
+/// KiB, and 8 in 4000 under `DEL`+`SET`, where an absent key measures as `0`
+/// and any value written in the window is therefore refused with certainty.
 ///
 /// A budget is allowed to refuse a request that does not fit. It is not
 /// allowed to refuse one that does, because somebody else was writing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_value_rewritten_under_a_read_is_still_answered() {
     // Four thousand reads of real values move `KvReadBytesFetched`, which
-    // three tests in this file assert a zero delta on: F3's rule, applied to
-    // the test F1 adds.
+    // three tests in this file assert a zero delta on, so they take turns.
     let _turn = COUNTER_TESTS.lock().await;
     const READS: usize = 4000;
     // Generous: nothing here may be refused for SIZE, so any refusal at all

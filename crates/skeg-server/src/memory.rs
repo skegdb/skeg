@@ -538,20 +538,20 @@ impl MemoryGovernor {
 /// get its budget back just because its job object went away.
 /// The governor reports its own gauges, pulled at dump time.
 ///
-/// The alternative is what `SKEG.STATS` used to do: read the governor by hand
-/// in one handler and format the lines there, which is why `/metrics` - the
-/// surface an operator actually scrapes - could not see the budget at all.
-/// Nothing on the reserve path changes; this is a reader.
+/// The alternative is to read the governor by hand in one handler and format
+/// the lines there, which leaves `/metrics` - the surface an operator
+/// actually scrapes - unable to see the budget at all. Nothing on the reserve
+/// path is involved; this is a reader.
 impl skeg_telemetry::GaugeSource for MemoryGovernor {
     fn sample(&self, out: &mut Vec<skeg_telemetry::GaugeSample>) {
         use skeg_telemetry::GaugeSample as S;
         // A STATE SET: all three series, every time, exactly one at 1.
         //
-        // This used to emit only the state that was true. Two things go wrong
-        // with that in production: an alert on "the budget went unreadable"
-        // can only be written with `absent()`, and after a transition the
-        // series that WAS true keeps its last value until it goes stale, so a
-        // dashboard shows two states at once.
+        // Emitting only the state that is true goes wrong in two ways in
+        // production: an alert on "the budget went unreadable" can only be
+        // written with `absent()`, and after a transition the series that WAS
+        // true keeps its last value until it goes stale, so a dashboard shows
+        // two states at once.
         let budget = self.budget();
         for (labels, matches) in [
             ("state=\"known\"", matches!(budget, Budget::Room(_))),
@@ -927,9 +927,9 @@ mod tests {
     fn shrinking_headroom_tightens_admission_without_a_restart() {
         // The figure moves with every allocation this process AND its cgroup
         // siblings make, so it is re-read on each attempt. A governor that
-        // latched it at startup would keep admitting against memory a sibling
-        // has since taken - which is what the constructor used to do, by
-        // caching the cgroup reading in the same field as the override.
+        // latched it at startup, for instance by caching the cgroup reading
+        // in the same field as the override, would keep admitting against
+        // memory a sibling has since taken.
         #[derive(Debug)]
         struct Shrinking(AtomicU64);
         impl MemorySource for Shrinking {

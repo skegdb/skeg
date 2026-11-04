@@ -382,14 +382,13 @@ fn frame_bound(frame: &Frame) -> Option<usize> {
 /// Encode one reply into `out`, write it, and account for what it cost.
 ///
 /// The reply buffer is a per-connection buffer exactly like the decoder's,
-/// and it used to be in no budget at all - see `frame_upper_bound`, which
-/// this reserves BEFORE `encode_frame` runs rather than after, so the
-/// governor sees the peak coming instead of reading it off a `BytesMut` that
-/// already grew to hold it. `other_capacity` is what the rest of this
-/// connection holds (the decoder's buffer, plus any reply still queued
-/// ahead of this one in the pipeline): the charge is the connection's whole
-/// footprint, ingress and egress in one figure, because they are one
-/// socket's memory.
+/// and it is budgeted like one - see `frame_upper_bound`, which this
+/// reserves BEFORE `encode_frame` runs rather than after, so the governor
+/// sees the peak coming instead of reading it off a `BytesMut` that already
+/// grew to hold it. `other_capacity` is what the rest of this connection
+/// holds (the decoder's buffer, plus any reply still queued ahead of this
+/// one in the pipeline): the charge is the connection's whole footprint,
+/// ingress and egress in one figure, because they are one socket's memory.
 ///
 /// A reservation taken here can still be refused - the bound is an
 /// ESTIMATE, taken without knowing whether other connections have since
@@ -2450,12 +2449,11 @@ const MAX_VMSET_ITEMS: usize = 4096;
 
 /// The longest one item's error may be in a VMSET reply.
 ///
-/// The reply carries one per item, so what used to be a single error is now up
-/// to `MAX_VMSET_ITEMS` of them. 256 bytes is longer than every error this
-/// path produces (the longest names a vindex, two dimensions and a reason) and
-/// the product is checked against `MAX_CONN_BUFFER` in the tests: a reply the
-/// connection buffer cannot hold kills the connection instead of telling the
-/// client which item failed.
+/// The reply carries one per item, so up to `MAX_VMSET_ITEMS` of them. 256
+/// bytes is longer than every error this path produces (the longest names a
+/// vindex, two dimensions and a reason) and the product is checked against
+/// `MAX_CONN_BUFFER` in the tests: a reply the connection buffer cannot hold
+/// kills the connection instead of telling the client which item failed.
 const MAX_VMSET_ERROR_LEN: usize = 256;
 
 /// Vector bytes one VMSET may carry, summed across its items.
@@ -2569,9 +2567,8 @@ async fn skeg_vmset(
         .vmset_with_disk_limit(&scoped, items, tenant_u128(tenant), limit, disk_limit)
         .await;
     // An array of n, one per item, in request order: `+OK` or that item's
-    // error. The count this used to return could not name the item that
-    // failed, and the single error it returned instead said nothing about the
-    // n-1 items that did not.
+    // error. A bare count could not name the item that failed, and a single
+    // error would say nothing about the n-1 items that did not.
     Frame::Array(
         results
             .iter()
@@ -3779,14 +3776,14 @@ async fn skeg_stats(shards: &ShardSet) -> Frame {
             // Descriptors: one per vlog segment and per vindex segment file,
             // so an operator needs to see headroom BEFORE "too many open
             // files" turns into a failed open.
-            // The memory budget and the ingress class used to be assembled
-            // by hand, right here, which is why `/metrics` - the surface an
-            // operator actually scrapes - could not see either of them: the
-            // two numbers that say whether the server is about to start
-            // refusing were visible only to whoever typed a Redis command.
-            // They report themselves now, through the same dump both
-            // surfaces read, so parity is a property of the code rather than
-            // of somebody remembering to copy a block.
+            // The memory budget and the ingress class report themselves,
+            // through the same dump both surfaces read, rather than being
+            // assembled by hand here. Assembled here, `/metrics` - the
+            // surface an operator actually scrapes - could not see either of
+            // them: the two numbers that say whether the server is about to
+            // start refusing would be visible only to whoever typed a Redis
+            // command. Parity is a property of the code rather than of
+            // somebody remembering to copy a block.
             let (fd_soft, _fd_hard) = skeg_platform::fd_limit();
             let fd_open = skeg_platform::open_fd_count();
             let process = format!(
@@ -3820,14 +3817,13 @@ async fn skeg_stats(shards: &ShardSet) -> Frame {
 /// should not, which is the whole difference between backpressure and an
 /// error.
 ///
-/// This used to be decided by looking at the FIRST FOURTEEN BYTES of a string
-/// a shard had written, against a table of known code words. Two things were
-/// wrong with that beyond the obvious: a refusal that forgot to write the
-/// word lost its classification silently (the quota did, for its whole life),
-/// and the native handler had no equivalent - a prefix is not something an
-/// error code byte can be derived from. Now the refusal arrives typed and
-/// composes its own line, and the native handler derives its byte from the
-/// same classification.
+/// Deciding this by looking at the FIRST FOURTEEN BYTES of a string a shard
+/// wrote, against a table of known code words, would be wrong in two ways
+/// beyond the obvious: a refusal that forgets to write the word loses its
+/// classification silently, and the native handler has no equivalent - a
+/// prefix is not something an error code byte can be derived from. So the
+/// refusal arrives typed and composes its own line, and the native handler
+/// derives its byte from the same classification.
 ///
 /// Exhaustive: a variant added to `ShardError` does not compile until
 /// somebody says which code word it carries.
@@ -4679,16 +4675,16 @@ mod tests {
         assert!(copied <= 2 * total, "{copied} bytes copied for a {total}-byte frame");
     }
 
-    /// The per-connection ceiling tracks the two caps it is built from, not
-    /// the old 512 MiB default - a silent bump of any constant must fail this
-    /// test - and it admits a VMSET at the vector cap with payloads attached.
+    /// The per-connection ceiling tracks the two caps it is built from - a
+    /// silent bump of any constant must fail this test - and it admits a
+    /// VMSET at the vector cap with payloads attached.
     #[test]
     fn max_conn_buffer_is_bounded_to_one_frame() {
         const { assert!(super::MAX_CONN_BUFFER <= 130 * 1024 * 1024) };
         const { assert!(super::MAX_CONN_BUFFER > super::MAX_VMSET_BYTES + 1024) };
     }
 
-    /// A VMSET reply is now one line per item, so the worst case is every item
+    /// A VMSET reply is one line per item, so the worst case is every item
     /// failing with the longest error each. That has to fit in what a
     /// connection will hold, or the reply that says which item failed is the
     /// thing that kills the connection.
@@ -4746,9 +4742,9 @@ mod tests {
         for id in 0..(MAX_VMSET_ITEMS + 1) {
             args.push(Bytes::from(id.to_string()));
             // Three bytes: not a multiple of four, so `parse_vector` refuses
-            // it. The first version of this used "not a vector", which is
-            // TWELVE bytes and parses cleanly as three floats - so the batch
-            // was walked without complaint and the test proved nothing.
+            // it. "not a vector" would not do: it is TWELVE bytes and parses
+            // cleanly as three floats, so the batch would be walked without
+            // complaint and the test would prove nothing.
             args.push(Bytes::from_static(b"abc"));
             args.push(Bytes::new());
         }
@@ -6902,11 +6898,10 @@ mod tests {
         }
     }
 
-    /// A client that keeps sending a refused MSET keeps being
-    /// refused, and the branch that made CROSSSLOT the ordinary answer must
-    /// not turn that into one log line per request. Measured before the fix:
-    /// 36 832 refusals/s from one anonymous connection = 4.38 MB/s of log,
-    /// 2.2x the bytes the client sent.
+    /// A client that keeps sending a refused MSET keeps being refused, and
+    /// CROSSSLOT being the ordinary answer must not turn that into one log
+    /// line per request. Logged that way, one anonymous connection measured
+    /// 36 832 refusals/s = 4.38 MB/s of log, 2.2x the bytes the client sent.
     ///
     /// The counter is asserted as a lower-bounded delta: it is a process-wide
     /// static and this binary runs its tests in parallel, so an equality
@@ -7440,7 +7435,7 @@ mod tests {
 
     /// No silent downgrade: what comes back describes what was asked for,
     /// and an ephemeral index is not quietly made durable (nor the reverse)
-    /// to fit the old single flag.
+    /// to fit a single flag.
     #[tokio::test]
     async fn an_ephemeral_flat_index_is_reported_as_what_it_is() {
         let (_dir, shards) = fresh_shards().await;

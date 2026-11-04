@@ -245,7 +245,7 @@ fn show_gives_the_whole_chain_flag_env_auto_file_default() {
     assert!(text.contains("shadows 0 (default)"), "--sources stops short of the default: {text}");
 }
 
-// LP1: both formats resolve the same listeners; bad values are refused in both.
+// Both formats resolve the same listeners; bad values are refused in both.
 
 #[test]
 fn yaml_and_toml_ask_for_the_same_listeners() {
@@ -277,7 +277,7 @@ fn yaml_and_toml_ask_for_the_same_listeners() {
     }
 }
 
-// LP2: precedence across layers; the address is never rewritten by the protocol.
+// Precedence across layers; the address is never rewritten by the protocol.
 
 #[test]
 fn an_explicit_address_survives_a_protocol_from_another_layer() {
@@ -301,7 +301,7 @@ fn an_explicit_address_survives_a_protocol_from_another_layer() {
     assert_eq!(native["settings"]["server.addr"]["value"], "127.0.0.1:7379", "the RESP-only name read under native");
 }
 
-// LP3: real listeners on port 0.
+// Real listeners on port 0.
 
 struct Started {
     guard: Guard,
@@ -547,7 +547,7 @@ fn port_zero_is_bound_by_the_os_and_reported_without_rust_log() {
     native.stop();
 }
 
-// LP4: failures and security.
+// Failures and security.
 
 #[test]
 fn an_occupied_port_fails_the_start_with_no_fallback() {
@@ -591,7 +591,7 @@ fn the_address_cannot_be_changed_at_runtime() {
     s.stop();
 }
 
-// LP5: lifecycle.
+// Lifecycle.
 
 #[test]
 fn a_file_edit_waits_for_a_restart_and_the_restart_applies_it() {

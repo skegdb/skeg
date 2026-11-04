@@ -149,7 +149,7 @@ fn counts(p: &PreAuthConnections) -> (usize, usize) {
 /// The contract's refusal: a NOAUTH line, best effort, then the close.
 const REFUSED: &str = "-NOAUTH too many unauthenticated connections";
 
-/// C1, C2. A source at its cap is refused while another passes, as long as
+/// A source at its cap is refused while another passes, as long as
 /// the global cap has room; then the global cap refuses every source. IPv4
 /// and IPv4-mapped IPv6 from one host are one source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -176,7 +176,7 @@ async fn a_saturated_source_is_refused_while_another_passes() {
     server.stop().await;
 }
 
-/// C2. The source is the accepted peer's address: what the client sends
+/// The source is the accepted peer's address: what the client sends
 /// once connected, a name or a claimed origin, does not move it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_the_client_sends_moves_its_source() {
@@ -199,7 +199,7 @@ async fn nothing_the_client_sends_moves_its_source() {
     server.stop().await;
 }
 
-/// C3. The place is taken at accept, before the connection's task runs: a
+/// The place is taken at accept, before the connection's task runs: a
 /// task held at its start already holds it, and gives it back once released
 /// and closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -220,7 +220,7 @@ async fn the_place_is_taken_before_the_connection_s_task_runs() {
     server.stop().await;
 }
 
-/// C4. Only the first successful login gives the place back: a failed one
+/// Only the first successful login gives the place back: a failed one
 /// keeps it, and a later login, right or wrong, neither takes nor gives back
 /// a place, nor does the signed-in session's end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -256,7 +256,7 @@ async fn only_the_first_successful_login_gives_the_place_back() {
     server.stop().await;
 }
 
-/// C5. A disconnect, the pre-auth deadline and a reconnect storm each give
+/// A disconnect, the pre-auth deadline and a reconnect storm each give
 /// every place back; nothing is left in the table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disconnects_deadlines_and_reconnects_leave_nothing_behind() {
@@ -283,7 +283,7 @@ async fn disconnects_deadlines_and_reconnects_leave_nothing_behind() {
     server.stop().await;
 }
 
-/// C5. Shutdown, with places held by silent connections and by one whose
+/// Shutdown, with places held by silent connections and by one whose
 /// login is verifying: every place comes back once the server has stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_gives_every_place_back() {
@@ -317,7 +317,7 @@ impl MemorySource for Fixed {
     }
 }
 
-/// C5. A connection refused before its task, here by the ingress budget,
+/// A connection refused before its task, here by the ingress budget,
 /// takes no place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_refused_at_accept_takes_no_place() {

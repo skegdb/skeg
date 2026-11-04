@@ -1729,10 +1729,10 @@ pub enum ShardError {
     /// The request was REFUSED before any of it happened, and the refusal
     /// carries its own classification.
     ///
-    /// Typed rather than rendered. Both of these used to travel as a
-    /// `Storage` string with a code word written into the front of it, which
-    /// left the RESP3 handler matching on a prefix and the native handler
-    /// with nothing to match on at all.
+    /// Typed rather than rendered. As a `Storage` string with a code word
+    /// written into the front of it, the RESP3 handler would have to match
+    /// on a prefix and the native handler would have nothing to match on at
+    /// all.
     #[error("{0}")]
     Admission(#[from] crate::admission::AdmissionError),
     /// The request itself is wrong for this index - a vector of the wrong
@@ -2448,8 +2448,7 @@ enum ShardReq {
     /// copies it did not search are known to be the same index (present,
     /// same incarnation, same configuration) and not merely registered.
     /// Resident: read off the open index. Evicted: the registry entry plus
-    /// the live base graph's 64-byte header. Never a reopen (ADR, A5 round
-    /// 7).
+    /// the live base graph's 64-byte header. Never a reopen.
     VindexIdentity {
         name: String,
     },
@@ -2759,9 +2758,9 @@ pub struct VindexInfoRow {
     /// Heap this fragment holds and cannot give back on its own:
     /// `IndexMemory::estimated_heap_bytes()` plus this fragment's share of
     /// the payload index's directory and mutable maps. NOT `resident_bytes`
-    /// any more where the two differ - a graph or tier opened `--*-mmap`
-    /// used to count its full logical size here as if it were owned heap;
-    /// what the kernel can reclaim is `bytes_mapped` now, not this.
+    /// where the two differ: a graph or tier opened `--*-mmap` would
+    /// otherwise count its full logical size here as if it were owned heap.
+    /// What the kernel can reclaim is `bytes_mapped`, not this.
     pub bytes_ram: u64,
     /// Mapped file bytes this fragment's graph and quantised tier occupy:
     /// not owned RAM, reclaimable by the kernel under pressure. Zero unless
@@ -3565,10 +3564,10 @@ async fn ensure_payload_loaded(
         let file_generation = scope.generation.get();
         // Admitted against BEFORE the directory is built, not after: see
         // `peek_directory_heap_bytes`. A cache too large for the budget is
-        // refused without a single byte of it landing on the heap - the
-        // previous shape opened and parsed the file FIRST and only then
-        // measured what it had built, so a refusal here used to arrive
-        // after the allocation it was meant to prevent.
+        // refused without a single byte of it landing on the heap -
+        // opening and parsing the file FIRST and only then measuring what
+        // it built would make a refusal here arrive after the allocation
+        // it is meant to prevent.
         if let Some(estimate) = crate::payload_disk::DiskPostings::peek_directory_heap_bytes(
             vdir,
             rec.stamp,
@@ -4044,7 +4043,7 @@ fn vindex_entry(vindexes: &RwLock<VindexSet>, scoped: &str) -> Option<VectorEntr
 /// stamp it was written at, the incarnation and epoch it DESCRIBES, and
 /// whether the fold that adopts it has happened.
 ///
-/// The last field is why this is a struct and not the stamp it used to be.
+/// The last field is why this is a struct and not just a stamp.
 /// Writing the file and adopting it are two steps that can fail
 /// independently - the adoption needs credit the writing does not - and a
 /// memo that records only the write makes a refused fold indistinguishable
@@ -4594,21 +4593,20 @@ fn refused_for_memory(e: crate::memory::MemoryRejected) -> ShardError {
 /// reserved before they exist. A credit the governor refuses refuses the
 /// whole search: no partial answer.
 ///
-/// The reads overlap, within the read slots of [`payload_budget`]: a
-/// search for `k` hits used to wait for each blob before asking for the next,
-/// which is `k` round trips to the value log for `k` independent reads. They
-/// may now complete in any order; the answer is in the order of the hits
-/// either way.
+/// The reads overlap, within the read slots of [`payload_budget`]: waiting
+/// for each blob before asking for the next would be `k` round trips to the
+/// value log for `k` independent reads. They may complete in any order; the
+/// answer is in the order of the hits either way.
 ///
-/// The keys are the ones the sequential version built: the same `scope` - the
-/// tenant and the generation captured under the guard that produced the hits -
-/// and each hit's own version. An index that changes underneath answers with
-/// nothing for that id, never with another incarnation's blob.
+/// The keys are built from the same `scope` - the tenant and the generation
+/// captured under the guard that produced the hits - and each hit's own
+/// version. An index that changes underneath answers with nothing for that id,
+/// never with another incarnation's blob.
 ///
 /// Each hit's version comes back WITH its blob rather than being zipped back
 /// on by position afterwards. The two are the same list in the same order, so
-/// the zip was correct; it was correct by a coincidence of ordering that
-/// nothing checked, in the one function whose job is to let the reads finish
+/// a zip would be correct, but correct by a coincidence of ordering that
+/// nothing checks, in the one function whose job is to let the reads finish
 /// in any order they like.
 #[allow(clippy::type_complexity)]
 async fn attach_payloads(
@@ -5314,18 +5312,20 @@ async fn drop_vindex(
         // until the commit lands. The registry is the commit record, so the
         // order decides both what a crash means and what a failure means.
         //
-        // It used to delete the directory and then rewrite the registry. A
-        // crash between the two left the registry naming a directory that no
-        // longer exists, and recovery opens every entry it lists - so the next
-        // start failed outright, on a shard whose data was intact. This way a
-        // crash after the commit leaves a directory nobody references, which
-        // is reclaimable garbage rather than a store that will not open.
+        // Deleting the directory first and rewriting the registry after would
+        // be wrong: a crash between the two would leave the registry naming a
+        // directory that no longer exists, and recovery opens every entry it
+        // lists - so the next start would fail outright, on a shard whose data
+        // is intact. This way a crash after the commit leaves a directory
+        // nobody references, which is reclaimable garbage rather than a store
+        // that will not open.
         //
         // The `arc` is still held and the quota untouched, so a failed commit
-        // can be undone. Doing that work first made a refused DROP incoherent:
-        // the index was gone from this process, still listed in the registry -
-        // so it came back on the next open or lazy reopen - and its quota had
-        // already been returned to the tenant.
+        // can be undone. Doing that work first would make a refused DROP
+        // incoherent: the index would be gone from this process but still
+        // listed in the registry - so it would come back on the next open or
+        // lazy reopen - and its quota would already have been returned to the
+        // tenant.
         //
         // The rewrite drops the entry because the index is out of the resident
         // map; putting it back is what makes the rollback complete.
@@ -6694,11 +6694,11 @@ impl ShardSet {
         report_copies_that_are_not_one_index(&reports, n_shards);
         // ── The vector quota, put back before anything can spend it ──────
         //
-        // `TenantVectorQuota` is process state and used to start every open
-        // empty, so a tenant sitting at its limit got its whole budget back
-        // by restarting the server: the limit was a limit per uptime. The
-        // shards have just counted what they hold; this is where the halves
-        // are added up.
+        // `TenantVectorQuota` is process state and starts every open empty.
+        // Left that way, a tenant sitting at its limit would get its whole
+        // budget back by restarting the server: the limit would be a limit
+        // per uptime. The shards have just counted what they hold; this is
+        // where the halves are added up.
         //
         // Still inside the barrier. Every shard has reported and none has
         // served a request, `open` has not returned, and the listener binds
@@ -7032,14 +7032,14 @@ impl ShardSet {
     /// each shard for its live ids. Called once after open.
     ///
     /// The primary is the copy with the HIGHEST VERSION, not the first one
-    /// seen. It used to be the first, which means the lowest shard number,
-    /// which means a restart promoted whichever copy of a duplicated row
-    /// happened to sit lower - and a duplicate is a normal state here, left by
-    /// a crash mid-move or a cleanup that failed after an overwrite committed
-    /// elsewhere. Half the time the copy it promoted was the one the overwrite
-    /// had replaced, and every read after the restart returned it. Equal
-    /// versions still go to the lowest shard, so a set where nothing is
-    /// versioned reopens exactly as it did.
+    /// seen. The first seen is the lowest shard number, so a restart would
+    /// promote whichever copy of a duplicated row happens to sit lower - and a
+    /// duplicate is a normal state here, left by a crash mid-move or a cleanup
+    /// that failed after an overwrite committed elsewhere. Half the time the
+    /// promoted copy would be the one the overwrite replaced, and every read
+    /// after the restart would return it. Equal versions go to the lowest
+    /// shard, so a set where nothing is versioned still has a deterministic
+    /// primary.
     ///
     /// It also seeds this index's version allocator past everything on disk,
     /// which is what makes a user write after a restart beat every copy that
@@ -7862,7 +7862,7 @@ mod tests {
         );
     }
 
-    /// The bug this format version exists for, end to end: DROP, CREATE the
+    /// The case this format version exists for, end to end: DROP, CREATE the
     /// same name, and a sidecar that survived the unlink. The successor must
     /// not route by the dead index's centroids - those describe rows nobody
     /// has - and it must not silently open unrouted either, which is why the
@@ -8286,7 +8286,7 @@ mod tests {
     /// The fast path's directory is an ordinary heap `BTreeMap`, exactly like
     /// a fold's, and a tail-refreshed row on top of it lands in the delta -
     /// so the credit the fast path ends up holding must be the two summed,
-    /// not the delta alone (which used to be zero at this point).
+    /// not the delta alone.
     #[tokio::test]
     async fn fast_path_cache_load_admits_directory_and_delta_together() {
         use crate::payload::{Filter, Value};
@@ -9039,7 +9039,7 @@ mod tests {
 
         // Each value has its own directory entry.  Make the directory exceed
         // one governor chunk, so this cannot accidentally pass because both
-        // the expected reservation and the old zero reservation round alike.
+        // the expected reservation and a zero reservation round alike.
         for id in 0..512_u64 {
             idx.payload.upsert(
                 id,
@@ -9721,7 +9721,7 @@ mod tests {
 
     #[test]
     fn validate_vindex_name_blocks_path_traversal() {
-        // The traversal vectors the native protocol could previously reach.
+        // The traversal vectors a client can send over the native protocol.
         for bad in [
             "..",
             ".",
@@ -10246,10 +10246,9 @@ mod tests {
         );
     }
 
-    /// The same 40 keys this test used to write in one call, now written as
-    /// one batch per shard - which is what a caller must do since a spanning
-    /// batch is refused. What is being pinned is unchanged: every member of
-    /// every batch is durable across a reopen.
+    /// 40 keys written as one batch per shard - which is what a caller must
+    /// do, since a spanning batch is refused. What is being pinned: every
+    /// member of every batch is durable across a reopen.
     ///
     /// The refusal itself, and that a refused batch writes nothing on either
     /// shard, live in `tests/mset_cross_shard.rs`.
@@ -10810,16 +10809,16 @@ mod tests {
         );
     }
 
-    /// A corrupt semantic-router sidecar used to be a `warn!` and a skip, so
-    /// the index came back UNROUTED: point ops fell through to hash placement
-    /// on a store whose rows had been physically re-partitioned, and the quota
-    /// rebuild counted each shard's rows instead of deduplicating them - 119
-    /// against 60 logical rows on this fixture, after which the tenant is
-    /// refused at half its limit.
+    /// A corrupt semantic-router sidecar must not be a `warn!` and a skip: the
+    /// index would come back UNROUTED, point ops would fall through to hash
+    /// placement on a store whose rows have been physically re-partitioned,
+    /// and the quota rebuild would count each shard's rows instead of
+    /// deduplicating them - 119 against 60 logical rows on this fixture, after
+    /// which the tenant is refused at half its limit.
     ///
-    /// Nothing about that state is serviceable, and the only signal was one
-    /// warning line. Same stance as the registry that will not round-trip: an
-    /// open that cannot know how the store is routed refuses, and names the
+    /// Nothing about that state is serviceable, and the only signal would be
+    /// one warning line. Same stance as the registry that will not round-trip:
+    /// an open that cannot know how the store is routed refuses, and names the
     /// file. A sidecar that is ABSENT is a different thing entirely - an index
     /// that was never resharded has none - and still opens.
     #[tokio::test]
@@ -11266,12 +11265,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_vector_quota_counted_even_without_a_limit() {
-        // Counted whether or not a ceiling exists. This test used to assert
-        // the opposite - "no limit means no quota tracking" - and that was
-        // the defect: a ceiling set later found the counter at zero and gave
-        // the tenant a second allowance on top of the rows it already had,
-        // until a restart recounted the store. The counter is cardinality;
-        // the limit is only what it is compared against.
+        // Counted whether or not a ceiling exists. With "no limit means no
+        // quota tracking", a ceiling set later would find the counter at
+        // zero and give the tenant a second allowance on top of the rows it
+        // already has, until a restart recounts the store. The counter is
+        // cardinality; the limit is only what it is compared against.
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
         shards.vindex_create("idx", 4, 0, 0).await.unwrap();
@@ -11724,12 +11722,12 @@ mod tests {
     // VMSET, like the bench), to catch a payload/consolidate or Relaxed-blob
     // interaction that drops index entries.
     //
-    // What this needs is the folds, not the row count. The old version got
-    // them by WAITING: it wrote 20k rows at 64 dims and took eighty seconds,
-    // long enough for the background maintenance loop to fire a few times -
-    // which is why it cost eighty seconds, why it lived behind `--ignored`,
-    // and why it guarded nothing. The folds are driven explicitly here, so
-    // they are certain instead of merely likely, and the test is fast.
+    // What this needs is the folds, not the row count. Waiting for them
+    // would take 20k rows at 64 dims and eighty seconds, long enough for the
+    // background maintenance loop to fire a few times, and a test that slow
+    // would live behind `--ignored` and guard nothing. The folds are driven
+    // explicitly here, so they are certain instead of merely likely, and the
+    // test is fast.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn vmset_indexes_all_payloads_at_scale() {
         let dir = TempDir::new().unwrap();
@@ -11882,13 +11880,13 @@ mod tests {
     ///
     /// SoL gate: `baseline / concurrent >= 1.2×`. The theoretical
     /// ceiling is 2.0× (perfect parallelism on two cores); a floor of
-    /// 1.2× is enough to distinguish "the lock refactor parallelised
-    /// the work" (always above the floor in practice) from "the
-    /// searches still serialise" (a 1.0× or sub-1.0× ratio, which
-    /// would have been the result on the old single-`RwLock`
-    /// `VindexSet`). The gap below 2.0 absorbs worker scheduling,
-    /// allocator noise from interleaved tests, and CI
-    /// runners with fewer real cores than the developer M1.
+    /// 1.2× is enough to distinguish "the per-vindex locks
+    /// parallelise the work" (always above the floor in practice)
+    /// from "the searches still serialise" (a 1.0× or sub-1.0× ratio,
+    /// which a single `RwLock` over the whole `VindexSet` would
+    /// give). The gap below 2.0 absorbs worker scheduling, allocator
+    /// noise from interleaved tests, and CI runners with fewer real
+    /// cores than the developer M1.
     ///
     /// Measured locally on M1: 1.5×–2.0× depending on warm-up and
     /// concurrent system load; never below 1.4×.
@@ -12324,21 +12322,15 @@ mod tests {
     }
 
     /// The on-disk vindex registry: magics, record layout, bounds.
-    ///
-    /// Grouped here, unchanged, so the split that follows cuts one
-    /// contiguous block of tests instead of hunting them by compiler error.
     mod registry {
         use super::*;
 
         /// A V2 entry naming a wire kind this build does not know is an ERROR.
         ///
-        /// This test used to assert the opposite - "unknown kind falls back to
-        /// legacy tier selection" - and pinned the dangerous behaviour as the
-        /// desired one. The fallback runs through `kind.and_then(from_wire)
-        /// .unwrap_or(tier)`, so an unreadable byte opens the index with the
-        /// PROCESS DEFAULT quantiser: no crash, no warning, every distance
-        /// computed against codes it cannot interpret. It is the same defect
-        /// `read_tier` had for the on-disk tier sidecar, in its second home.
+        /// A fallback through `kind.and_then(from_wire).unwrap_or(tier)` is
+        /// the dangerous behaviour: an unreadable byte would open the index
+        /// with the PROCESS DEFAULT quantiser, with no crash, no warning, and
+        /// every distance computed against codes it cannot interpret.
         ///
         /// `None` still means "V1 format, no tier recorded", which is a real state
         /// and legitimately takes the default. Absent and unreadable are different
@@ -12594,9 +12586,6 @@ mod tests {
     }
 
     /// The LSM ladder and the budgets that gate it.
-    ///
-    /// Grouped here, unchanged, so the split that follows cuts one
-    /// contiguous block of tests instead of hunting them by compiler error.
     mod maintenance {
         use super::*;
 
@@ -12991,9 +12980,9 @@ mod tests {
         ///
         /// `merge_runs_finish` marks the merged run durable and splices it in -
         /// that is the commit - and only then removes the old run directories.
-        /// Those removals used to use `?`, so a failure returned an error, the
-        /// caller ran the abort callback, and the ladder counted a failure: all
-        /// of it over a merge that was already serving queries.
+        /// Propagating a failed removal with `?` would return an error, the
+        /// caller would run the abort callback, and the ladder would count a
+        /// failure: all of it over a merge that is already serving queries.
         ///
         /// The failpoint is targeted at the post-commit step alone: an old run
         /// directory with no write permission cannot have its contents unlinked,
@@ -13251,14 +13240,15 @@ mod tests {
 
         #[test]
         fn the_merge_is_never_planned_twice() {
-            // It used to be. With a due merge and a quiet delta the ladder tried
-            // the merge, took the refusal, fell past a flush that was not due, and
-            // reached a SECOND runs-merge rung where `runs >= RUNS_MERGE_TRIGGER`
-            // was still true - attempting the identical operation for the identical
+            // A ladder with two runs-merge rungs would plan it twice. With a
+            // due merge and a quiet delta it would try the merge, take the
+            // refusal, fall past a flush that is not due, and reach a SECOND
+            // runs-merge rung where `runs >= RUNS_MERGE_TRIGGER` is still
+            // true - attempting the identical operation for the identical
             // refusal. That refusal is not cheap: `merge_runs_begin` builds the
-            // whole survivor set, one hash insert per row of every run, before it
-            // can decide there is nothing to do, holding the write lock readers
-            // contend for.
+            // whole survivor set, one hash insert per row of every run, before
+            // it can decide there is nothing to do, holding the write lock
+            // readers contend for.
             //
             // Swept, not spot-checked: no reachable state may plan it twice.
             for delta in [0, 100, 4095, 4096, 100_000] {
@@ -13311,12 +13301,11 @@ mod tests {
 
         #[test]
         fn a_lightly_tombstoned_base_takes_the_patch() {
-            // The regime where reuse wins - the L3 verdict measured 10.6x at 1%
-            // dead and 4.5x at 3%, and the trigger sits at base/16 (6.25%), well
-            // inside it, with the 25% ceiling above.
+            // The regime where reuse wins - measured 10.6x at 1% dead and 4.5x
+            // at 3%, and the trigger sits at base/16 (6.25%), well inside it,
+            // with the 25% ceiling above.
             //
-            // Both edges pinned, because the first version of this test asserted
-            // the patch at 6% and failed: 6% is BELOW the trigger, not above it.
+            // Both edges pinned: 6% is BELOW the trigger, not above it.
             assert_eq!(
                 ladder_plan(&st(0, 0, 0, 10_000, 100_000), 4096),
                 vec![Rung::DeletePatch]
@@ -13337,17 +13326,17 @@ mod tests {
         }
 
         /// Sustained writes must not starve the runs-merge. Every rung of the
-        /// ladder ends in `return`, so a permanently-hot flush used to hold the
-        /// tick forever while each flush quietly added another run - measured on
-        /// the churn gate as 0 -> 33 runs over ten turnovers, with recall falling
-        /// from 0.9925 to 0.7180 alongside. (The MECHANISM of that fall was never
-        /// isolated; two stale-vector defects found later explain it at least as
-        /// well as the short beam this used to assert. See `ladder_plan`.)
+        /// ladder ends in `return`, so a permanently-hot flush would hold the
+        /// tick forever while each flush quietly adds another run - measured on
+        /// the churn gate as 0 -> 33 runs over ten turnovers, with recall
+        /// falling from 0.9925 to 0.7180 alongside. (The MECHANISM of that fall
+        /// is not isolated; stale-vector scoring explains it at least as well
+        /// as a short beam. See `ladder_plan`.)
         ///
         /// Driven at a SMALL flush threshold. What matters is the sequence of
         /// decisions the ladder makes when both rungs are due, not the size of
-        /// the work it schedules; at the production threshold the same test took
-        /// thirty-two minutes, which meant it sat `#[ignore]` and protected
+        /// the work it schedules; at the production threshold the same test
+        /// takes thirty-two minutes, and behind `#[ignore]` it would protect
         /// nothing at all.
         #[tokio::test]
         async fn sustained_writes_do_not_starve_the_runs_merge() {
@@ -13518,13 +13507,13 @@ mod tests {
             // geometric trigger fires: run_rows >= base.max(IDLE_CONSOLIDATE_MIN).
             // It is the run size that decides, not idleness.
             //
-            // Asserted as a DECISION first, which is what this test is named for
-            // and the only part that is deterministic. Driving it through
-            // `maintenance_tick` is not: the tick deliberately refuses to park on
-            // the process-wide fold budget, so a concurrent test holding it makes
-            // the tick skip. This used to be a hundred retries over five seconds -
-            // mitigation, not determinism, and it still failed about one full-suite
-            // run in four.
+            // Asserted as a DECISION first, which is what this test is named
+            // for and the only part that is deterministic. Driving it through
+            // `maintenance_tick` is not: the tick deliberately refuses to park
+            // on the process-wide fold budget, so a concurrent test holding it
+            // makes the tick skip. Retrying would be mitigation, not
+            // determinism: a hundred retries over five seconds still fail about
+            // one full-suite run in four.
             let state = {
                 let g = arc.read();
                 LsmState::of(&g.backend, g.flush_streak.load(Ordering::Relaxed), true)
@@ -13562,8 +13551,9 @@ mod tests {
 
         /// A quiet store with a little pending work must not rebuild itself.
         ///
-        /// The chain used to fold whenever `idle && delta + run_rows >= 4096`, so a
-        /// store that went quiet with one flush behind it rebuilt its whole base.
+        /// Folding whenever `idle && delta + run_rows >= 4096` would make a
+        /// store that goes quiet with one flush behind it rebuild its whole
+        /// base.
         /// The router's rung: only on a quiet store, and only with nothing else to do.
         #[test]
         fn the_ladder_builds_a_missing_router_last_and_only_when_quiet() {
@@ -13634,7 +13624,7 @@ mod tests {
             )
             .unwrap();
             // A base far larger than what follows it, so the geometric trigger
-            // cannot fire and only the old idle clause could have.
+            // cannot fire and only an idle clause could.
             for id in 0u64..20_000 {
                 idx.insert(id, &tvec(id + 1)).unwrap();
             }
@@ -13642,8 +13632,8 @@ mod tests {
             let base = idx.main_len();
             assert!(base >= 20_000, "base did not build: {base}");
             idx.set_auto_flush(false);
-            // One flush worth of new rows: enough for the old clause, nowhere near
-            // the base.
+            // One flush worth of new rows: enough for an idle clause, nowhere
+            // near the base.
             for id in 20_000u64..(20_000 + FLUSH_ROWS as u64 + 100) {
                 idx.insert(id, &tvec(id + 1)).unwrap();
             }
@@ -14230,12 +14220,12 @@ mod tests {
     #[test]
     fn maintenance_waits_for_a_held_lock_without_stopping_the_runtime() {
         // Every lock the off-thread maintenance takes on the runtime -
-        // begin, finish, abort - used to be a blocking acquisition: with a
-        // search walk holding the index's write lock on the pool, the
-        // shard's single thread parked behind it and every request on the
-        // shard with it. Each of the three is now taken asynchronously; a
-        // thread holding the lock the way a walk does keeps only the job
-        // waiting, and the runtime keeps running.
+        // begin, finish, abort - is taken asynchronously. A blocking
+        // acquisition, with a search walk holding the index's write lock
+        // on the pool, would park the shard's single thread behind it and
+        // every request on the shard with it. A thread holding the lock
+        // the way a walk does keeps only the job waiting, and the runtime
+        // keeps running.
         let dir = TempDir::new().unwrap();
         let vdir = dir.path().join("vindex-mw");
         let arc = disk_entry(&vdir, "mw", 64);
@@ -14760,8 +14750,7 @@ mod tests {
         ));
 
         // Legacy on both, all searched: nothing certifies them as one
-        // index, so they are not merged as one (this
-        // used to pass because nothing was taken on trust).
+        // index, so they are not merged as one.
         let mut legacy_fan_out = FanOut::new("docs");
         legacy_fan_out.served_as(identity(0, 8));
         legacy_fan_out.served_as(identity(0, 8));

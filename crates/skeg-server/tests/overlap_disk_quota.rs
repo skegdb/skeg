@@ -2,23 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `max_disk_bytes` is documented as a HARD tenant quota, and every client
-//! write now goes through it - but one internal path did not: the boundary
-//! replica `SKEG.VINDEX.OVERLAP` writes.
+//! write goes through it. One internal path needs its own answer: the
+//! boundary replica `SKEG.VINDEX.OVERLAP` writes.
 //!
 //! A replica is a second physical copy of the row's payload blob, on a second
 //! shard's vLog, and nothing ever deletes the first: the two stand side by
 //! side for as long as the row's margin keeps it replicated. The shared
 //! per-tenant disk counter SEES that copy (a blob key carries the same
-//! 16-byte tenant prefix a KV key does), but the write passed
-//! `disk_limit: None`, so nothing REFUSED it - and a tenant sitting exactly
-//! at its ceiling could be pushed one blob past it per replicated row, by an
-//! operation it triggers itself.
+//! 16-byte tenant prefix a KV key does), but a write passing `disk_limit:
+//! None` would not be REFUSED - and a tenant sitting exactly at its ceiling
+//! would be pushed one blob past it per replicated row, by an operation it
+//! triggers itself.
 //!
-//! The fix is not "refuse the overlap". A boundary replica is an
+//! The answer is not "refuse the overlap". A boundary replica is an
 //! optimisation - the row is reachable through its primary either way - so
 //! refusing would strand a maintenance run for a tenant whose only offence is
-//! being at its own limit. The replica is SKIPPED instead: the tenant's
-//! limit rides into the replica's `Vset`, the destination's disk-quota check
+//! being at its own limit. The replica is SKIPPED instead: the tenant's limit
+//! rides into the replica's `Vset`, the destination's disk-quota check
 //! refuses before anything is staged, and `overlap` treats that one refusal
 //! as "this row does not get a replica today", counts it, and carries on.
 //!
@@ -26,9 +26,8 @@
 //! completes, the primary is untouched, the skipped rows are exactly the ones
 //! that would have been replicated, a partially-full budget replicates what
 //! fits, nothing is left as a ghost the owner map does not name, the counter
-//! moves once per skip, and the counter rebuilt at reopen agrees. Plus the
-//! control the ADR asserted in prose and never tested: a reshard MOVE does
-//! not duplicate a blob.
+//! moves once per skip, and the counter rebuilt at reopen agrees. Plus a
+//! control: a reshard MOVE does not duplicate a blob.
 //!
 //! See `docs/adr-payload-transaction.md`, "Disk quota".
 

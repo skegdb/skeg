@@ -177,14 +177,13 @@ async fn run_case(cache: Cache) {
     let dim = setting("SKEG_CGROUP_DIM", 16);
     // Calibrated by MEASUREMENT on the gate's own cgroup, not by formula.
     //
-    // The previous numbers (3.600 at 256 MiB, 8.600 at 512) came from
-    // `rows * hex_chars * 2` against ~60% of usable room, and they were
-    // derived while the payload accounting under-counted what a `BTreeMap`
-    // really costs. With the accounting corrected the same rows need
-    // materially more admitted credit, and both cells failed for it: at 512
-    // the ingest itself was refused mid-phase, at 256 the FOLD was refused
-    // because it must now admit its candidate BESIDE the live payload
-    // rather than shrinking the live promise into it.
+    // A formula does not hold: `rows * hex_chars * 2` against ~60% of
+    // usable room gives 3.600 rows at 256 MiB and 8.600 at 512, and both
+    // cells fail, because a `BTreeMap` needs materially more admitted
+    // credit than that counts: at 512 the ingest itself is refused
+    // mid-phase, at 256 the FOLD is refused because it must admit its
+    // candidate BESIDE the live payload rather than shrinking the live
+    // promise into it.
     //
     // What decides feasibility is therefore not the peak but whether the
     // fold's candidate still fits beside everything already held. Measured
@@ -200,7 +199,7 @@ async fn run_case(cache: Cache) {
     // plus the page cache it leaves charged, the fold's candidate, and the
     // margin above. Retune here AND in the runner script together - they
     // are two copies of one decision - and retune by re-measuring, not by
-    // scaling the old formula.
+    // scaling a formula.
     let hex_chars = setting("SKEG_CGROUP_PAYLOAD_HEX", 16_000);
     let rows = setting(
         "SKEG_CGROUP_ROWS",

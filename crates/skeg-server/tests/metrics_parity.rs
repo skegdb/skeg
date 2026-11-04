@@ -3,19 +3,18 @@
 
 //! `/metrics` and `SKEG.STATS` report the same gauges.
 //!
-//! They did not. `SKEG.STATS` assembled the memory and ingress gauges by hand
-//! in its own handler, so an operator scraping Prometheus could not see the
+//! Assembling the memory and ingress gauges by hand in the `SKEG.STATS`
+//! handler would leave an operator scraping Prometheus unable to see the
 //! budget at all: the two numbers that say whether the server is about to
-//! start refusing were visible only to whoever typed a Redis command. And a
-//! three-state gauge was emitted only for the state that was true, so an
-//! alert on "the budget went unreadable" had to be written with `absent()`,
-//! and a dashboard kept showing the previous state for a scrape interval
+//! start refusing would be visible only to whoever typed a Redis command. And
+//! a three-state gauge emitted only for the state that is true would force an
+//! alert on "the budget went unreadable" to be written with `absent()`, and a
+//! dashboard would keep showing the previous state for a scrape interval
 //! after a transition.
 //!
-//! The fix is not to copy the assembly into the exporter. It is to delete the
-//! assembly: the governor and the budget report their own gauges when asked,
-//! and both surfaces ask. Parity by construction rather than by discipline -
-//! which is what this file checks.
+//! So neither surface assembles them: the governor and the budget report
+//! their own gauges when asked, and both surfaces ask. Parity by construction
+//! rather than by discipline - which is what this file checks.
 
 #![cfg(feature = "metrics-http")]
 

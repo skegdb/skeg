@@ -2890,9 +2890,9 @@ fn cell_access_cache_probe() {
     );
 }
 
-// ------------------------------------------------------------ G1 fixtures
-// Contract of the filters and versions for the per-cell access (proposal
-// §4, G1), on real DiskVamanaIndex instances. They assert the invariants the
+// ------------------------------------------------------------ Per-cell fixtures
+// Contract of the filters and versions for the per-cell access, on real
+// DiskVamanaIndex instances. They assert the invariants the
 // integration must keep; none of them changes production to pass.
 
 /// A small folded index with a router: `n` rows of `dim`, ids NOT in row

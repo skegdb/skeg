@@ -5,17 +5,14 @@
 //!
 //! An admission refusal is not an error about what happened; it is a
 //! statement about what did not, and the only thing a client needs from it is
-//! whether sending the same request again is worth doing. That single bit was
-//! spelled in three unrelated places and in two unrelated ways:
+//! whether sending the same request again is worth doing.
 //!
-//! - the ingress budget wrote the word `BACKPRESSURE` at the front of a
-//!   string, and the RESP3 handler passed it through by matching on that
-//!   PREFIX (`SHARD_ERROR_CODES`);
-//! - the shard worker wrote the same word at the front of a different string
-//!   for the memory governor, and wrote nothing at all for the quota;
-//! - the native handler mapped every one of them to
-//!   [`skeg_proto::ErrCode::Internal`], which tells a
-//!   client to give up, and left the word to arrive as prose at byte 16.
+//! Spelling that one bit at each refusal site does not hold. A code word at
+//! the front of a string needs a handler matching on the prefix; a site that
+//! forgets the word loses its classification silently; and the native handler
+//! has no prefix to derive a byte from, so a momentary refusal would reach a
+//! client as [`skeg_proto::ErrCode::Internal`], which tells it to give up,
+//! with the word arriving as prose at byte 16.
 //!
 //! So the classification lives here, once. [`AdmissionError::retryability`]
 //! is THE decision; the RESP3 code word and the native
@@ -38,10 +35,10 @@
 //! whose word it cannot place. It does NOT understand why the backend
 //! refused, and it does not pretend to.
 //!
-//! The straight fix is a typed `Retryability` on `AdmitRejected`. That
+//! The complete answer is a typed `Retryability` on `AdmitRejected`. That
 //! changes a public trait contract and every backend that implements it, so
-//! it belongs to the revision that gets to break one - not to this change,
-//! whose whole point is that nothing outside the engine has to move.
+//! it belongs to a revision allowed to break one; as it stands, nothing
+//! outside the engine has to move.
 //!
 //! # What this is not
 //!

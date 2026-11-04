@@ -146,9 +146,9 @@ async fn the_permit_comes_back_when_the_deadline_fires() {
 /// holds 4,096 requests and its worker admits 1,024 in flight; once both are
 /// full, `send().await` parks the caller until the worker drains. With the
 /// worker parked, a reply-only deadline never fires for those callers,
-/// because they never reach the reply. Measured before the fix: 5,600
-/// searches against a parked worker with a 100 ms deadline left 479 of them
-/// inside `send` 600 ms later.
+/// because they never reach the reply. Measured with a reply-only deadline:
+/// 5,600 searches against a parked worker with a 100 ms deadline left 479
+/// of them inside `send` 600 ms later.
 ///
 /// No pool here on purpose (`workers = 0`): a pool caps concurrency at its
 /// size and the mailbox never fills, which is the one configuration where

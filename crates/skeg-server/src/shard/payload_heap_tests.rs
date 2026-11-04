@@ -122,7 +122,7 @@ async fn cold_entry(vlog: &VLog, memory: &Arc<crate::memory::MemoryGovernor>, n:
     Arc::new(index_lock::IndexLock::new("heap", vindex))
 }
 
-/// P1: the fold's persist of `n` rows.
+/// The fold's persist of `n` rows.
 #[test]
 fn the_fold_s_persist_is_admitted() {
     let Some(n) = child_size() else {
@@ -145,7 +145,7 @@ fn the_fold_s_persist_is_admitted() {
     });
 }
 
-/// P2: a persist the budget refuses writes nothing, allocates nothing the
+/// A persist the budget refuses writes nothing, allocates nothing the
 /// corpus' size, and is written by a later tick once there is room.
 #[test]
 fn a_refused_persist_writes_nothing_and_is_retried() {
@@ -180,7 +180,7 @@ fn a_refused_persist_writes_nothing_and_is_retried() {
     });
 }
 
-/// L1: the rebuild from the log of `n` small rows.
+/// The rebuild from the log of `n` small rows.
 #[test]
 fn the_rebuild_s_row_list_is_admitted() {
     let Some(n) = child_size() else {
@@ -200,7 +200,7 @@ fn the_rebuild_s_row_list_is_admitted() {
     });
 }
 
-/// L2: the rebuild of 64 rows whose blobs are `size` bytes, its reads held
+/// The rebuild of 64 rows whose blobs are `size` bytes, its reads held
 /// until all the ones in flight have their blobs: what a backend whose reads
 /// are pending holds at once.
 #[test]
@@ -227,7 +227,7 @@ fn the_rebuild_s_reads_in_flight_are_admitted() {
     });
 }
 
-/// L3: the load of `n` rows from a valid `payload.idx`.
+/// The load of `n` rows from a valid `payload.idx`.
 #[test]
 fn the_load_from_the_file_is_admitted() {
     let Some(n) = child_size() else {
@@ -265,7 +265,7 @@ fn the_load_from_the_file_is_admitted() {
 }
 
 
-/// D1: an index dropped frees its payload heap before it gives back the
+/// An index dropped frees its payload heap before it gives back the
 /// credit that covered it.
 #[test]
 fn a_dropped_index_frees_its_payload_before_its_credit() {
@@ -296,7 +296,7 @@ fn a_dropped_index_frees_its_payload_before_its_credit() {
     });
 }
 
-/// L4: the row list on its own credit, with no other credit in the process
+/// The row list on its own credit, with no other credit in the process
 /// to hide in: the cases above run under an index whose chunked credits have
 /// room the list fits in.
 #[test]
@@ -322,7 +322,7 @@ fn the_row_list_is_listed_on_its_own_credit() {
     });
 }
 
-/// C1: a rebuild refused half-way gives back every credit it took, each only
+/// A rebuild refused half-way gives back every credit it took, each only
 /// once what it covered is freed. The call runs on its own tight governor,
 /// with room for the row list and the reads but not for the payload's chunk.
 #[test]
@@ -350,7 +350,7 @@ fn a_refused_rebuild_gives_back_what_it_took() {
     });
 }
 
-/// C2: a rebuild dropped half-way, its reads in flight holding their blobs,
+/// A rebuild dropped half-way, its reads in flight holding their blobs,
 /// gives back every credit it took, each only once what it covered is freed.
 #[test]
 fn a_dropped_rebuild_gives_back_what_it_took() {
@@ -391,7 +391,7 @@ fn a_dropped_rebuild_gives_back_what_it_took() {
     });
 }
 
-/// P3: one blob's fields are promised before they are parsed: a blob of
+/// One blob's fields are promised before they are parsed: a blob of
 /// many short fields parses into far more than the chunk an index's credit
 /// rounds to.
 #[test]
@@ -415,7 +415,7 @@ fn a_blob_s_fields_are_promised_before_they_are_parsed() {
 
 const SCALE: u64 = 320_000;
 
-/// W1: the ids a load withdraws (in the file, no longer live) are promised
+/// The ids a load withdraws (in the file, no longer live) are promised
 /// before they are listed and shadowed. The file holds 160 000 ids under one
 /// tag, 80 000 of them still live.
 #[test]
@@ -456,7 +456,7 @@ fn withdrawn_ids_are_promised_before_they_are_shadowed() {
     });
 }
 
-/// P4: what persist allocates stays inside `persist_bytes_bound`, with no
+/// What persist allocates stays inside `persist_bytes_bound`, with no
 /// other credit in the process to hide in: an index all in memory, then one
 /// with a disk half, shadowed ids and a delta over it.
 #[test]
@@ -497,7 +497,7 @@ fn persist_stays_inside_its_bound() {
     });
 }
 
-/// L5: the row list is freed before the credit it was listed on goes back.
+/// The row list is freed before the credit it was listed on goes back.
 #[test]
 fn the_row_list_goes_before_its_credit() {
     if child_size().is_none() {
@@ -520,9 +520,9 @@ fn the_row_list_goes_before_its_credit() {
     });
 }
 
-/// C3: a rebuild dropped after its private payload is built, before
-/// publication, frees that payload before its credit goes back. Unlike C2,
-/// there is accumulated payload heap to destroy.
+/// A rebuild dropped after its private payload is built, before
+/// publication, frees that payload before its credit goes back. Unlike a rebuild dropped
+/// half-way, there is accumulated payload heap to destroy.
 #[test]
 fn a_built_private_rebuild_frees_heap_before_returning_credit() {
     if child_size().is_none() {

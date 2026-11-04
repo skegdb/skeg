@@ -266,7 +266,7 @@ async fn an_overwrite_needs_room_for_both_blobs_and_releases_the_old_one_after_c
 
 // ── Failpoint windows: the counter is refunded, never left stuck ──────────
 
-/// W1: staging itself refused (not by the quota - an arbitrary I/O-shaped
+/// Staging itself refused (not by the quota - an arbitrary I/O-shaped
 /// failure). Nothing was written, so nothing is charged.
 #[tokio::test]
 async fn a_failpoint_at_payload_prepare_leaves_the_disk_counter_untouched() {
@@ -302,12 +302,13 @@ async fn a_failpoint_at_payload_prepare_leaves_the_disk_counter_untouched() {
     );
 }
 
-/// W2: the blob staged, but the WAL commit that would have published it
+/// The blob staged, but the WAL commit that would have published it
 /// failed. No row names the blob, so the failing write retracts it before it
 /// answers: the counter is back where it started immediately, not at the
-/// next open. It used to stay charged until then - "the documented margin" -
-/// and `repeated_failures_at_vector_commit_do_not_turn_into_a_quota_refusal`
-/// below is what that margin cost when the failure recurred.
+/// next open.
+/// `repeated_failures_at_vector_commit_do_not_turn_into_a_quota_refusal`
+/// below shows what staying charged until then would cost when the failure
+/// recurs.
 #[tokio::test]
 async fn a_failpoint_at_vector_commit_retracts_the_staged_blob_at_once() {
     const T: u128 = 0x116;
@@ -356,7 +357,7 @@ async fn a_failpoint_at_vector_commit_retracts_the_staged_blob_at_once() {
     );
 }
 
-/// W2, repeated. One orphan is the documented margin. What the margin does
+/// A failed commit, repeated. One orphan is the documented margin. What the margin does
 /// not say is what happens when the failure recurs without a reopen in
 /// between - a slow disk that times the commit out for a minute, a WAL that
 /// refuses for an interval. If every attempt leaves a charged orphan, a
@@ -424,8 +425,8 @@ async fn repeated_failures_at_vector_commit_do_not_turn_into_a_quota_refusal() {
     );
 }
 
-/// W4: the commit landed, but the cleanup that reclaims the SUPERSEDED blob
-/// failed. Same shape as W2's orphan, reached from the other side of an
+/// The commit landed, but the cleanup that reclaims the SUPERSEDED blob
+/// failed. Same shape as a failed commit's orphan, reached from the other side of an
 /// overwrite: charged until the next open, then refunded exactly.
 #[tokio::test]
 async fn a_failpoint_at_post_commit_cleanup_leaves_the_superseded_blob_reclaimed_at_the_next_open()
@@ -470,7 +471,7 @@ async fn a_failpoint_at_post_commit_cleanup_leaves_the_superseded_blob_reclaimed
     );
 }
 
-/// W8: a drop whose blob sweep failed leaves every blob of the dropped index
+/// A drop whose blob sweep failed leaves every blob of the dropped index
 /// behind, still charged - the next open's reclamation is what finally frees
 /// them, because a dropped index's name no longer resolves to any live row.
 #[tokio::test]
@@ -630,7 +631,7 @@ async fn two_tenants_on_one_disk_a_at_its_limit_cannot_touch_b() {
     );
 }
 
-// ── A2: the refusal is typed, not smuggled in a Storage string ────────────
+// ── The refusal is typed, not smuggled in a Storage string ────────────
 
 /// A disk-quota refusal from `stage_payload_blob` must not come
 /// back as `ShardError::Storage("vset payload failed: tenant disk quota

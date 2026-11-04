@@ -1171,8 +1171,7 @@ mod tests {
         token.key.len()
     }
 
-    /// The ceiling the queues' stale storage has to stay under, from the plan's
-    /// formula: a slice of the budget, never more than a mebibyte.
+    /// The ceiling the queues' stale storage has to stay under: a slice of the budget, never more than a mebibyte.
     fn stale_ceiling(budget: usize) -> usize {
         (budget / 64).clamp(1, 1 << 20)
     }

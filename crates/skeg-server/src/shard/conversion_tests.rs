@@ -701,14 +701,14 @@ async fn census(s: &ShardSet, name: &str) -> std::collections::BTreeMap<&'static
     out
 }
 
-/// F4b, first block: the destination alone - no source replay, no sort - as
-/// the ME3 baseline has it (index `r`, 3 shards, dim 4), each row written
+/// The destination alone - no source replay, no sort - with index `r`, 3 shards,
+/// dim 4, each row written
 /// once by `vset_converted`, with its payload or none, at scales on both
 /// sides of the flush. At each phase - the index empty, the rows written,
 /// after the server's own flush has run to completion, after every shard's
 /// inbox has drained, after shutdown - the process heap, the credit the
 /// destination holds, and each structure's length and capacity. A
-/// measurement, not a gate: one line per phase, read by the F4b report.
+/// measurement, not a gate: one line per phase.
 #[test]
 #[ignore = "F4b measurement: --include-ignored, in a process of its own"]
 fn the_destination_alone_by_phase_and_owner() {
@@ -1049,7 +1049,7 @@ async fn flushed(s: &ShardSet) {
     }
 }
 
-/// F4b, second block. The credit a destination actually holds against its
+/// The credit a destination actually holds against its
 /// heap, every thread of a child of its own watched:
 /// - rows written on the converter's per-row credit and flushed, at a scale
 ///   inside the index's first reservation step and one past it: the deficit
@@ -1059,7 +1059,7 @@ async fn flushed(s: &ShardSet) {
 /// - one authority for both shards: a write held on one leaves the other's
 ///   credit refused, given once the first has drained.
 ///
-/// A measurement: one line per case, read by the F4b report.
+/// A measurement: one line per case.
 #[test]
 #[ignore = "F4b measurement: --include-ignored, in a process of its own"]
 fn the_credit_a_destination_holds_against_its_heap() {
@@ -1129,7 +1129,7 @@ fn the_credit_a_destination_holds_against_its_heap() {
             );
         }
     }
-    // E19: writes parked between their credit's release and their answer.
+    // Writes parked between their credit's release and their answer.
     {
         const PARKED: u64 = 96;
         let budget = Budget::new(1 << 34).unwrap();

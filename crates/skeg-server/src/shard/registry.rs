@@ -188,11 +188,10 @@ fn write_registry_io(dir: &Path, entries: &[(&str, usize, u8, IndexGeneration)])
 /// An ABSENT registry is an empty store - the ordinary state of a fresh data
 /// directory. Everything else that does not parse exactly is an error.
 ///
-/// It used to return "whatever parsed cleanly", which means indexes silently
-/// DISAPPEAR: three of seven entries read back as three indexes, with full
-/// confidence and no warning. That is the serve-mode failure in a different
-/// costume - partial data accepted as complete - and the fix is the same one:
-/// refuse rather than guess.
+/// Returning "whatever parsed cleanly" would make indexes silently DISAPPEAR:
+/// three of seven entries would read back as three indexes, with full
+/// confidence and no warning. That is partial data accepted as complete, so
+/// it refuses rather than guesses.
 ///
 /// `kind: None` still means the old `[u32 count]` format, which recorded no
 /// tier and legitimately takes the caller's default. A V2 entry naming a wire
@@ -346,13 +345,13 @@ pub(super) fn read_registry(dir: &Path) -> std::io::Result<Vec<RegistryEntry>> {
 /// in the resident disk vindexes, then keep only entries whose dir still
 /// exists: create adds (dir + map), evict keeps (dir, not in map).
 ///
-/// A DROP is NOT inferred from the filesystem. It used to be - "drop prunes
-/// (no dir)" - and that only worked while the directory was deleted BEFORE
-/// the publish. Committing first inverted it: at publish time the directory
-/// is still there, so the entry survived, the commit republished the index it
-/// was meant to remove, and the following delete left the registry naming
-/// something gone. The next start then refused to open, which is precisely
-/// the failure commit-first exists to prevent.
+/// A DROP is NOT inferred from the filesystem. "Drop prunes (no dir)" only
+/// works when the directory is deleted BEFORE the publish, and a DROP commits
+/// first: at publish time the directory is still there, so the entry would
+/// survive, the commit would republish the index it is meant to remove, and
+/// the following delete would leave the registry naming something gone. The
+/// next start would then refuse to open, which is precisely the failure
+/// commit-first exists to prevent.
 ///
 /// So a removal is stated, not deduced.
 pub(super) fn persist_registry(

@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_skeg");
 
 /// Kills the child on every exit path, the failing ones included, and only
-/// then lets the data directory go: the first version leaked it with
-/// `mem::forget` and the qualification runner counted two leftover fixtures.
+/// then lets the data directory go: `mem::forget` would leak it, and the
+/// qualification runner counts leftover fixtures.
 struct Guard {
     child: Child,
     /// `None` when the caller owns the data directory and outlives the
@@ -402,7 +402,7 @@ fn a_metrics_port_that_is_not_a_port_is_a_configuration_error() {
 
 #[test]
 fn an_unknown_flag_is_a_configuration_error() {
-    // `--protcol native` used to run as RESP3 in silence.
+    // `--protcol native` must not run as RESP3 in silence.
     refused(&["--protcol", "native"], &[], &["--protcol"]);
 }
 

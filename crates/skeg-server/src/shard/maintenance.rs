@@ -33,14 +33,14 @@ use super::{
 ///      everything into a fresh base and truncates the WAL. This is the one
 ///      that costs O(live), so it goes last.
 ///
-/// The fold used to be checked second, which meant that whenever it was due the
-/// two cheap paths never got a turn. It also had an idle clause, so a store
-/// going quiet with 4096 pending rows rebuilt itself entirely; a quiet store
-/// does not need that, it needs its runs not to pile up, which is (3).
+/// Checked any earlier, the fold would keep the two cheap paths from getting a
+/// turn whenever it is due. It has no idle clause either: with one, a store
+/// going quiet with 4096 pending rows would rebuild itself entirely; a quiet
+/// store does not need that, it needs its runs not to pile up, which is (3).
 ///
-/// The fold stays for the regime the verdicts measured it winning in: above
-/// roughly a quarter of the base dead, delete-patch loses (0,3x at 40%), and
-/// once the runs have grown to base size there is nothing left to reuse.
+/// The fold stays for the regime it was measured winning in: above roughly a
+/// quarter of the base dead, delete-patch loses (0,3x at 40%), and once the
+/// runs have grown to base size there is nothing left to reuse.
 ///
 /// One operation per vindex per tick. Returns whether a consolidate ran, which
 /// is what tells the caller to reset this vindex's idle tracking.
@@ -142,26 +142,26 @@ impl LsmState {
 /// The rungs due this tick, in the order to attempt them. PURE: no I/O, no
 /// lock, no clock.
 ///
-/// Separated from the doing for two reasons, both paid for.
+/// Separated from the doing for two reasons.
 ///
 /// The decision is what the tests care about, and testing it through real
 /// maintenance walks ONE trajectory through the state space at the cost of a
 /// graph build per step. Against a function the space itself can be swept.
 ///
-/// And a list cannot repeat itself by accident. The ladder used to reach
+/// And a list cannot repeat itself by accident. A ladder of branches can reach
 /// `runs-merge` from two places: once as the anti-starvation attempt, and
-/// again further down where `runs >= RUNS_MERGE_TRIGGER` was still true. The
-/// second was reachable ONLY as a duplicate - `runs >= RUNS_MERGE_TRIGGER`
-/// implies `merge_due`, and getting past the flush rung requires `!flush_due`,
-/// which is exactly when the first attempt already fired. So it re-ran an
-/// operation that had just declined, and that refusal costs a full survivor
-/// set - one hash insert per row of every run - under the write lock.
+/// again further down where `runs >= RUNS_MERGE_TRIGGER` is still true. The
+/// second would be reachable ONLY as a duplicate - `runs >=
+/// RUNS_MERGE_TRIGGER` implies `merge_due`, and getting past the flush rung
+/// requires `!flush_due`, which is exactly when the first attempt already
+/// fired. So it would re-run an operation that has just declined, and that
+/// refusal costs a full survivor set - one hash insert per row of every run -
+/// under the write lock.
 ///
 /// Cheap first, expensive last. The fold rebuilds the whole base and costs
 /// O(live); the other three are proportional to what changed. Checking the
-/// fold first meant that whenever it was due the cheap paths never got a turn,
-/// which is why the project's own note says the delete-patch plus runs-merge
-/// cycle was never closed as a replacement for it.
+/// fold first would mean that whenever it is due the cheap paths never get a
+/// turn.
 pub(super) fn ladder_plan(s: &LsmState, flush_rows: usize) -> Vec<Rung> {
     let mut plan = Vec::with_capacity(2);
     // Cardinality bounds query cost; WAL record count bounds recovery and
@@ -183,23 +183,24 @@ pub(super) fn ladder_plan(s: &LsmState, flush_rows: usize) -> Vec<Rung> {
     //
     // Every rung ends the tick, so a permanently hot rung starves every rung
     // below it. Under sustained write churn the delta is ALWAYS over the flush
-    // threshold, so the tick took the flush branch forever - and each flush
-    // adds a run. Measured on the churn gate: runs climbed 0 -> 33 over ten
-    // turnovers and never merged, and recall fell 0.9925 -> 0.7180 alongside.
+    // threshold, so without alternation the tick takes the flush branch
+    // forever - and each flush adds a run. Measured on the churn gate in that
+    // regime: runs climbed 0 -> 33 over ten turnovers and never merged, and
+    // recall fell 0.9925 -> 0.7180 alongside.
     //
-    // The MECHANISM of that fall was never isolated, and this comment used to
-    // assert one: that run graphs are walked with a short beam. Two defects found
-    // later explain it at least as well - unfiltered search scored candidates
-    // against SUPERSEDED vectors, so a shortlist drawn from many runs was
-    // contaminated by stale copies. Run debt certainly exposed the defect;
-    // calling it the cause is a claim nobody measured. What the gate does show
-    // is the correlation and that the fix holds, and the store stayed correct
-    // throughout (0/120 stale) - starvation, not corruption.
+    // The MECHANISM of that fall is not isolated. A short beam over run graphs
+    // is one reading; unfiltered search scoring candidates against SUPERSEDED
+    // vectors explains it at least as well, since a shortlist drawn from many
+    // runs is then contaminated by stale copies. Run debt exposes such a
+    // defect; calling it the cause is a claim nobody measured. What the gate
+    // shows is the correlation and that alternation holds the count flat, and
+    // the store stays correct throughout (0/120 stale) - starvation, not
+    // corruption.
     //
-    // A ceiling alone was NOT enough, and the measurement said so: run counts
-    // an operator reads are SUMMED across shards, so the "33 runs" were four
-    // per shard - under any per-shard ceiling worth having, and already at the
-    // ordinary merge trigger. The rung was due every tick and lost every tick.
+    // A ceiling alone is NOT enough, and the measurement says so: run counts an
+    // operator reads are SUMMED across shards, so the "33 runs" are four per
+    // shard - under any per-shard ceiling worth having, and already at the
+    // ordinary merge trigger. The rung is due every tick and loses every tick.
     //
     // So the flush still wins normally, but it cannot win TWICE in a row while
     // a merge is due. Under sustained churn that gives the merge every other
@@ -482,9 +483,9 @@ pub(super) fn is_budgeted(label: &str) -> bool {
 ///
 /// `Ok(false)` means there was nothing to do (begin returned None).
 /// What a maintenance attempt actually did. "Nothing to do" and "the budget
-/// was busy" used to be the same `false`, which is how a priority rung could
-/// consume a tick without doing anything AND without letting the rung below
-/// it run: starvation traded for starvation.
+/// was busy" are distinct: as one `false`, a priority rung could consume a
+/// tick without doing anything AND without letting the rung below it run:
+/// starvation traded for starvation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MaintenanceOutcome {
     /// The job ran to completion.
@@ -495,10 +496,10 @@ pub(super) enum MaintenanceOutcome {
     /// retry next tick. The caller MUST consider running a cheaper rung
     /// instead of returning.
     BudgetBusy,
-    /// The job ran and FAILED. Distinct from `NotNeeded`, which used to
-    /// swallow it: a failed merge reported as "nothing to do" hides a real
-    /// problem from every signal above it, and made the anti-starvation
-    /// comment ("only a merge that actually ran consumes the tick") untrue.
+    /// The job ran and FAILED. Distinct from `NotNeeded`: a failed merge
+    /// reported as "nothing to do" would hide a real problem from every
+    /// signal above it, and would break the rule that only a merge that
+    /// actually ran consumes the tick.
     Failed,
 }
 

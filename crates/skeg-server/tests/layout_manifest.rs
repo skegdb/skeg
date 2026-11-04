@@ -317,8 +317,8 @@ fn a_manifest_without_shard_directories_is_not_a_read_only_store() {
 
 #[test]
 fn an_empty_read_only_directory_refuses() {
-    // Nothing to serve, and nothing to deduce. The old code called this one
-    // shard and started.
+    // Nothing to serve, and nothing to deduce. Calling this one shard and
+    // starting would be a guess.
     let dir = tempfile::TempDir::new().unwrap();
     let err = LayoutManifest::open_or_migrate(dir.path(), OpenMode::ReadOnly).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
@@ -474,8 +474,8 @@ fn a_caller_asking_for_an_absurd_count_is_refused_too() {
 
 #[test]
 fn zero_shards_from_a_caller_is_an_error_not_a_panic() {
-    // This used to be `assert!(n_shards >= 1)`: a panic, and under
-    // `panic = "abort"` a dead process, for what is an ordinary bad argument.
+    // `assert!(n_shards >= 1)` here would be a panic, and under `panic =
+    // "abort"` a dead process, for what is an ordinary bad argument.
     let dir = tempfile::TempDir::new().unwrap();
     let Err(err) = skeg_server::shard::ShardSet::open(dir.path(), 0) else {
         panic!("zero shards is not a store");

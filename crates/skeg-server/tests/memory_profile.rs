@@ -236,7 +236,7 @@ fn some(a: &str, b: &str) -> (Option<String>, Option<String>) {
     (Some(a.to_owned()), Some(b.to_owned()))
 }
 
-/// P3: each profile's actual backing, on a materialized base.
+/// Each profile's actual backing, on a materialized base.
 #[test]
 fn each_profile_backs_a_base_as_it_says() {
     for (profile, want) in [(None, some("heap", "heap")), (Some("latency"), some("heap", "heap")), (Some("balanced"), some("pageable", "heap")), (Some("capacity"), some("pageable", "pageable"))] {
@@ -249,7 +249,7 @@ fn each_profile_backs_a_base_as_it_says() {
     }
 }
 
-/// P4: the profile's resolver.
+/// The profile's resolver.
 #[test]
 fn an_invalid_profile_refuses_the_start_and_a_flag_wins_over_the_environment() {
     refused(&[], &[("SKEG_MEMORY_PROFILE", "bogus")], "SKEG_MEMORY_PROFILE");
@@ -260,7 +260,7 @@ fn an_invalid_profile_refuses_the_start_and_a_flag_wins_over_the_environment() {
     assert!(server.log().contains("memory profile latency"), "{}", server.log());
 }
 
-/// P5: a tier with no mapped form says heap under a profile that maps codes;
+/// A tier with no mapped form says heap under a profile that maps codes;
 /// the graph is still mapped.
 #[test]
 fn a_tier_with_no_mapped_form_reports_its_codes_on_the_heap() {
@@ -272,7 +272,7 @@ fn a_tier_with_no_mapped_form_reports_its_codes_on_the_heap() {
     assert!(!server.log().contains("tier cache"), "a tier with no mapped form was warned as a fallback\n{}", server.log());
 }
 
-/// P6: the profile's query-cache size, and an explicit one over it.
+/// The profile's query-cache size, and an explicit one over it.
 #[test]
 fn a_profile_sizes_the_query_cache_unless_it_is_set() {
     let show = |args: &[&str]| -> String {

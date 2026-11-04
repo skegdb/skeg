@@ -819,11 +819,10 @@ pub(super) fn run_shard(
                 // Channel closed: flush the active committer for durability.
                 //
                 // The last barrier this shard gets, and the one nobody is
-                // waiting on - which is why its result used to go straight
-                // into `let _`, and exactly why it must not: a shutdown that
-                // could not land its final batch looked identical to a clean
-                // one. The committer counts it in
-                // `skeg_vlog_flush_failures_total`; this line says which
+                // waiting on - which is exactly why its result must not go
+                // into `let _`: a shutdown that could not land its final batch
+                // would look identical to a clean one. The committer counts it
+                // in `skeg_vlog_flush_failures_total`; this line says which
                 // shard, and is the only place the reason is written down.
                 #[cfg(feature = "failpoints")]
                 if let Some(ms) = std::env::var("SKEG_TEST_SHUTDOWN_FLUSH_DELAY_MS")

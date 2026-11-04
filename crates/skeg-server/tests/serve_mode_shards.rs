@@ -3,16 +3,16 @@
 
 //! A read-only replica must serve the WHOLE index, or refuse to start.
 //!
-//! `bind_serve*` opened the shard set with a hardcoded count of 1. A set
-//! written with eight shards therefore served exactly the rows that landed in
-//! shard 0 - an eighth of the index - with no error, no warning and no hint,
-//! answering every query with complete confidence. Measured before the fix:
-//! 597 of 5,000 vectors, and 0.115 recall against the full corpus.
+//! With a hardcoded count of 1 in `bind_serve*`, a set written with eight
+//! shards would serve exactly the rows that landed in shard 0 - an eighth of
+//! the index - with no error, no warning and no hint, answering every query
+//! with complete confidence. Measured with that count: 597 of 5,000 vectors,
+//! and 0.115 recall against the full corpus.
 //!
 //! These tests go through `Server::bind_serve_full_mmap` itself, in read-only
 //! mode, over data written with several shards. A unit test on the discovery
-//! helper cannot do that job: the bug lived in the caller, so a test that does
-//! not cross the caller would let it back in unnoticed.
+//! helper cannot do that job: the count is decided in the caller, so a test
+//! that does not cross the caller would let a wrong one through unnoticed.
 
 use skeg_core::VLog;
 use skeg_server::Server;
@@ -77,7 +77,7 @@ fn inventory(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
 }
 
 /// The real gate: open the SERVE path over an eight-shard set and count what
-/// it can see. The old hardcoded 1 shows up here as roughly an eighth.
+/// it can see. A hardcoded count of 1 shows up here as roughly an eighth.
 #[tokio::test]
 async fn serve_mode_opens_every_shard_it_was_written_with() {
     let dir = tempfile::TempDir::new().unwrap();

@@ -3,22 +3,22 @@
 
 //! A vector and its payload blob are one write, or they are a split brain.
 //!
-//! `VSET name id vector payload` today lands in three places, in this order:
+//! `VSET name id vector payload` lands in three places. In the naive order:
 //!
 //!     1. the engine's delta + WAL append      (the vector becomes visible)
 //!     2. the payload postings, under the lock (the filter can see it)
 //!     3. the blob in the KV vLog, after it    (the payload becomes readable)
 //!
-//! Every step after 1 can fail on its own, and each failure is reported to the
-//! client as a failed write while the vector it wrote stays visible. A search
-//! then returns a row the client was told does not exist, with the payload of
-//! the value it replaced - or with none at all.
+//! Every step after 1 could fail on its own, and each failure would be
+//! reported to the client as a failed write while the vector it wrote stays
+//! visible. A search would then return a row the client was told does not
+//! exist, with the payload of the value it replaced - or with none at all.
 //!
-//! The fix is an ORDER, not a lock: stage the blob where nothing can reach it,
-//! then make the WAL record that names it the single commit point, then clean
-//! up what it superseded WITHOUT being able to fail the call. These tests pin
-//! the windows that order creates, one test per window, plus the reopen that
-//! has to agree with whatever the client was told.
+//! What prevents that is an ORDER, not a lock: stage the blob where nothing
+//! can reach it, then make the WAL record that names it the single commit
+//! point, then clean up what it superseded WITHOUT being able to fail the
+//! call. These tests pin the windows that order creates, one test per window,
+//! plus the reopen that has to agree with whatever the client was told.
 //!
 //! Windows, as the failpoints name them:
 //!
@@ -482,8 +482,8 @@ async fn vdel_error_at_blob_delete_still_reports_the_delete() {
 /// A commit that never happened stages a blob no row names. The failing
 /// write retracts it before answering - eight failures leave eight times
 /// nothing, not eight orphans charged until the next open - and the open
-/// that follows finds nothing to collect. That it used to find eight is what
-/// `tests/payload_disk_quota.rs` shows the cost of.
+/// that follows finds nothing to collect. `tests/payload_disk_quota.rs`
+/// shows what eight orphans would cost.
 #[tokio::test]
 async fn a_failed_commit_retracts_its_blob_and_leaves_nothing_for_the_next_open() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -634,21 +634,22 @@ async fn payload_of_as(shards: &ShardSet, tenant: u128, name: &str, id: u64) -> 
     hits.into_iter().find(|h| h.0 == id).and_then(|h| h.2)
 }
 
-/// A vindex name used to be a client-chosen string in which `[A-Za-z0-9._:-]`
-/// was legal, so a client on tenant 0 could name an index exactly like the
-/// scoped map key of some OTHER tenant. It was still tenant 0's index - created
-/// by tenant 0, blobs written under tenant 0, every read of them using tenant
-/// 0 - but anything that recovered the owner by RE-READING the name disagreed,
-/// and the disagreement was not an error, it was a lookup that missed. The
-/// reclamation at open then found blobs it believed belonged to no index here
-/// and deleted them, leaving live rows with no payload and nothing said.
+/// If a vindex name were a client-chosen string in which `[A-Za-z0-9._:-]` is
+/// legal, a client on tenant 0 could name an index exactly like the scoped map
+/// key of some OTHER tenant. It would still be tenant 0's index - created by
+/// tenant 0, blobs written under tenant 0, every read of them using tenant 0 -
+/// but anything that recovers the owner by RE-READING the name would disagree,
+/// and the disagreement would not be an error, it would be a lookup that
+/// misses. The reclamation at open would then find blobs it believes belong to
+/// no index here and delete them, leaving live rows with no payload and nothing
+/// said.
 ///
-/// That shape is now refused at the door, which is the only fix that holds for
+/// That shape is refused at the door, which is the only answer that holds for
 /// the four other sites reading the same name (erase, warm-up, sweeps, stats).
 /// So this pins the refusal instead of the recovery: nothing can create the
 /// lookalike, on any protocol, so the reclamation can never meet it. The
-/// control below still covers the case that CAN occur - a genuinely scoped
-/// index, whose owner really is the one the key names.
+/// control below covers the case that CAN occur - a genuinely scoped index,
+/// whose owner really is the one the key names.
 #[tokio::test]
 async fn a_name_shaped_like_a_scope_key_cannot_be_created() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -676,8 +677,8 @@ async fn a_name_shaped_like_a_scope_key_cannot_be_created() {
 
 /// The control, and the reason the one above is a bug rather than a rule: a
 /// REAL tenant-scoped index - created by that tenant, read by that tenant -
-/// keeps its blobs across the same restart. Without this the fix could be
-/// "stop reclaiming anything" and both tests would pass.
+/// keeps its blobs across the same restart. Without this, "stop reclaiming
+/// anything" would make both tests pass.
 #[tokio::test]
 async fn a_tenant_scoped_index_keeps_its_blobs_at_open() {
     const TENANT: u128 = 0x2a;

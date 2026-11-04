@@ -4,7 +4,8 @@
 //! An overwrite that moves a row between shards must not lose it when the
 //! write to the new owner fails.
 //!
-//! The routed `vset` deletes the old copies BEFORE writing the new one:
+//! A routed `vset` that deletes the old copies BEFORE writing the new
+//! one runs:
 //!
 //!     1. pick the new owner from the vector
 //!     2. VDEL the old copies on the other shards   <- awaited, propagates
@@ -16,15 +17,15 @@
 //! destroys the value it was overwriting is worse than either outcome the
 //! client can plan for.
 //!
-//! `reshard` in the same file already uses the opposite order - write the new
-//! copy, then delete the source - precisely so a crash leaves a recoverable
-//! duplicate rather than a hole. The search path dedups duplicates; nothing
-//! recovers a hole.
+//! So the routed `vset`, like `reshard`, uses the opposite order - write the
+//! new copy, then delete the source - precisely so a crash leaves a
+//! recoverable duplicate rather than a hole. The search path dedups
+//! duplicates; nothing recovers a hole.
 //!
 //! The failpoint here needs no new machinery: a `limit` below the tenant's
-//! current vector count. The VDEL frees one slot, and the VSET on the new
-//! owner is still over quota, so it fails deterministically at exactly the
-//! moment the old copy is gone.
+//! current vector count. In the delete-first order the VDEL frees one slot
+//! and the VSET on the new owner is still over quota, so it fails
+//! deterministically at exactly the moment the old copy is gone.
 
 use skeg_server::shard::ShardSet;
 use skeg_vector::QuantKind;
@@ -144,11 +145,10 @@ async fn an_overwrite_that_changes_shard_does_not_consume_a_quota_slot() {
     // not change it - the doc on the check says so: "an overwrite never
     // touches the quota".
     //
-    // Across shards it did. The new owner has never seen the id, so it looks
-    // new and takes a slot, and at exactly the limit the write is refused for
-    // a row the tenant already owns. Reordering to write-before-delete made
-    // this worse rather than better: the delete used to free the slot first,
-    // by accident.
+    // Across shards that takes care. The new owner has never seen the id, so
+    // it looks new, and taking a slot for it would refuse the write at
+    // exactly the limit for a row the tenant already owns.
+    // Write-before-delete exposes this: no delete frees the slot first.
     let dir = tempfile::TempDir::new().unwrap();
     let shards = ShardSet::open_mode_with_workers(dir.path(), 2, false, TIER, 1).unwrap();
     shards.vindex_create("q", DIM as u32, 4, 1).await.unwrap();
@@ -183,12 +183,11 @@ async fn an_overwrite_that_changes_shard_does_not_consume_a_quota_slot() {
 async fn search_returns_the_committed_copy_not_the_best_scoring_stale_one() {
     // The cleanup after a committed overwrite is best-effort, so a stale copy
     // can survive on the shard the row moved away from. VGET is safe - it
-    // routes through the owner map - but the search merge deduped by BEST
-    // SCORE, and the two copies hold different vectors: the old one and the
-    // new one. A query resembling the old vector scores the stale copy higher,
-    // so search handed back the value the write had replaced, with a confident
-    // score, while VGET returned the new one. The same shape as the
-    // stale-vector defects found earlier, one level up.
+    // routes through the owner map - but a search merge that dedups by BEST
+    // SCORE is not, because the two copies hold different vectors: the old one
+    // and the new one. A query resembling the old vector scores the stale copy
+    // higher, so search would hand back the value the write replaced, with a
+    // confident score, while VGET returns the new one.
     let dir = tempfile::TempDir::new().unwrap();
     let shards = ShardSet::open_mode_with_workers(dir.path(), 2, false, TIER, 1).unwrap();
     shards.vindex_create("dup", DIM as u32, 4, 1).await.unwrap();
@@ -208,8 +207,7 @@ async fn search_returns_the_committed_copy_not_the_best_scoring_stale_one() {
 
     // Prove the fixture before relying on it: the victim's own vector must
     // find the victim, alone at the top. Without that, the assertion at the
-    // end cannot fail even when the bug is present - which is exactly what the
-    // first version of this test did.
+    // end cannot fail even when search returns the stale copy.
     let baseline = shards
         .vsearch("dup", old_vector.clone(), 3, 0, 0, false, None)
         .await
@@ -457,10 +455,10 @@ async fn a_committed_move_with_a_surviving_old_copy(
 }
 
 /// Interleaving C, without any concurrency at all. Two copies of a row, the
-/// stale one on the lower shard. `rebuild_owner_maps` picks a primary by
-/// iteration order - lowest shard first - so a restart promotes the copy the
-/// overwrite replaced, and every read after it returns the old value with a
-/// confident face.
+/// stale one on the lower shard. A `rebuild_owner_maps` that picks a primary
+/// by iteration order - lowest shard first - would make a restart promote
+/// the copy the overwrite replaced, and every read after it would return the
+/// old value with a confident face.
 #[tokio::test]
 async fn a_reopened_set_names_the_newest_copy_primary_not_the_lowest_shard() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -851,16 +849,18 @@ async fn a_reshard_must_not_republish_a_row_a_concurrent_vdel_removed() {
     );
 }
 
-/// The version allocator is only as good as the rebuild that seeds it, and the
-/// rebuild used to treat a shard that could not open its index as a shard that
-/// did not have it. `get_or_reopen` returns `None` for both - it logs the I/O
-/// error and swallows it - so `LiveIds` answered "not found" either way.
+/// The version allocator is only as good as the rebuild that seeds it, so the
+/// rebuild must not treat a shard that cannot open its index as a shard that
+/// does not have it. A `get_or_reopen` returning `None` for both, logging the
+/// I/O error and swallowing it, would make `LiveIds` answer "not found" either
+/// way.
 ///
-/// The consequence is worse than an incomplete map. That shard contributes no
-/// high-water version either, so the allocator is seeded BELOW the versions it
-/// holds, and the next user write to one of its rows gets a version the copy
-/// there beats: the destination refuses it as superseded, which is correct,
-/// and the client is told `+OK` for a write that never happened.
+/// The consequence would be worse than an incomplete map. That shard would
+/// contribute no high-water version either, so the allocator would be seeded
+/// BELOW the versions it holds, and the next user write to one of its rows
+/// would get a version the copy there beats: the destination refuses it as
+/// superseded, which is correct, and the client is told `+OK` for a write that
+/// never happened.
 ///
 /// Absent and unreadable are different states and only one of them has a safe
 /// answer.
@@ -877,8 +877,8 @@ async fn a_shard_that_cannot_open_its_index_fails_the_owner_map_rebuild() {
     // `recover_vindexes` fails the whole open, which is the right answer and
     // not the window here. The reachable one is an index that becomes
     // unreadable AFTER the shard is serving: evicted from RAM, so the next
-    // access goes through `get_or_reopen`, and that is the path that logs the
-    // I/O error and returns the same `None` as a name nobody ever created.
+    // access goes through `get_or_reopen`, and that is the path where an I/O
+    // error must not read like a name nobody ever created.
     let shards = ShardSet::open_mode_with_workers(dir.path(), 2, false, TIER, 1).unwrap();
     shards.control_handle().evict(0, "un").await.unwrap();
     let blocked = vindex_dir(dir.path(), 1, "un");

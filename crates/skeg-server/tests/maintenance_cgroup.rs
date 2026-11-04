@@ -795,7 +795,7 @@ async fn ingest_and_fold_stay_alive_under_the_cgroup_budget() {
 /// Two shapes, because they fill the ledger differently: long keys, where the
 /// key buffers dominate, and short keys, where the TABLE does - a 16 MiB ledger
 /// of 16-byte keys allocates far more slots than one of 1 KiB keys, which is
-/// exactly the cost an accounting per live key used to miss.
+/// exactly the cost an accounting per live key would miss.
 ///
 /// Every run: the ledger must actually FILL (a pass that never reached the cap
 /// proves nothing about it), what it owns must stay inside the ceiling, the
@@ -1010,8 +1010,9 @@ async fn recovery_fallback_stays_within_the_cgroup_budget() {
     // counted. Generated, never held: a second map of expectations would be the
     // very allocation this case is measuring.
     // The id goes in the first eight bytes and the writer's mark AFTER it: with
-    // an eight-byte value the id overwrote the mark, so the snapshot's value and
-    // the tail's were the same bytes and a recovery that kept the OLD one passed.
+    // an eight-byte value the id would overwrite the mark, so the snapshot's
+    // value and the tail's would be the same bytes and a recovery that keeps
+    // the OLD one would pass.
     assert!(
         value_len >= 9,
         "a value must have room for the id and the mark that tells the writers \
@@ -1616,9 +1617,9 @@ mod the_measurement {
 
     #[test]
     fn an_invalid_reading_at_either_end_fails_the_receipt() {
-        // The ends used to be special: the first turned an incoherent reading
-        // into a zero, the last simply left the maximum alone. Valid samples in
-        // between would then carry a green verdict past a broken end.
+        // The ends must not be special: a first sample that turns an incoherent
+        // reading into a zero, or a last that leaves the maximum alone, would
+        // let valid samples in between carry a green verdict past a broken end.
         for broken_end in ["first", "last"] {
             let mut watch = Watched::default();
             let good = || Ok(charge_and_room(10 << 20, 20 << 20, 0, 1 << 20, 40 << 20));

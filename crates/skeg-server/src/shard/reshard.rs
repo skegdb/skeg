@@ -337,12 +337,11 @@ impl ShardSet {
                     // from a batch collected before this lock existed.
                     let current = self.owner_entry_at(&placement, name, id);
                     if current.is_some_and(|(_, _, live)| live > version) {
-                        // A user write replaced this row while the batch was
-                        // in flight, and was acknowledged. What this loop
-                        // holds is the value that write REPLACED: writing it
-                        // to the new owner and pointing the map at it is how
-                        // an acknowledged write used to disappear. Its own
-                        // cleanup removes the source copy.
+                        // A user write replaced this row while the batch was in
+                        // flight, and was acknowledged. What this loop holds is the
+                        // value that write REPLACED: writing it to the new owner and
+                        // pointing the map at it would make an acknowledged write
+                        // disappear. Its own cleanup removes the source copy.
                         continue;
                     }
                     // And ask the SOURCE whether the row is still the row that
@@ -466,7 +465,7 @@ impl ShardSet {
         Ok(moved)
     }
 
-    /// Targeted 2-way overlap (C5): every live row whose margin between its
+    /// Targeted 2-way overlap: every live row whose margin between its
     /// two nearest centroids is below `tau` gains a replica on the
     /// second-nearest shard, so a probe search finds boundary rows from
     /// either side. Idempotent (a re-run overwrites the same replicas);

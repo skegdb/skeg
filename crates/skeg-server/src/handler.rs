@@ -310,12 +310,11 @@ fn native_vindex_kind_is_allowed(version: u8, kind: u8) -> Result<(), &'static s
 
 /// The native error frame for a shard error.
 ///
-/// Every one of these used to be [`ErrCode::Internal`], which tells a client
-/// to give up - including the two refusals that were momentary and had
-/// written the word `BACKPRESSURE` into their message, where it arrived as
-/// prose at byte 16 of a string a client is not supposed to parse. The
-/// classification is a byte now, and it comes from the same function the
-/// RESP3 code word comes from.
+/// Mapping these to [`ErrCode::Internal`] would tell a client to give up,
+/// including on the refusals that are momentary, and a `BACKPRESSURE` word
+/// written into a message would arrive as prose at byte 16 of a string a
+/// client is not supposed to parse. So the classification is a byte, and it
+/// comes from the same function the RESP3 code word comes from.
 ///
 /// Exhaustive: a variant added to `ShardError` does not compile until
 /// somebody says which code it carries.
@@ -748,8 +747,8 @@ async fn dispatch(
                 hits = tracing::field::Empty,
             );
             let _guard = span.enter();
-            // Native wire stays payload-less in P1a; drop the (always-None)
-            // blob and encode (id, score) pairs as before.
+            // The native wire is payload-less: drop the (always-None) blob and
+            // encode (id, score) pairs.
             match shards
                 .vsearch(name, query, k as usize, l_search, 0, false, None)
                 .await
@@ -882,8 +881,8 @@ mod tests {
 
     /// Feed one encoded request through the real dispatcher and return the
     /// response frame. The native path has no tenant of its own - it is always
-    /// tenant 0 with the client's raw name - so this is the door where a
-    /// crafted scope prefix used to walk straight in.
+    /// tenant 0 with the client's raw name - so this is the door a crafted
+    /// scope prefix would walk through if the name went unchecked.
     async fn native_roundtrip(shards: &ShardSet, request: Bytes) -> Frame {
         native_roundtrip_held(shards, request).await.0
     }

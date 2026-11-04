@@ -1,7 +1,7 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! E05 worker-lifetime regressions. Run with --features failpoints and
+//! Worker-lifetime regressions. Run with --features failpoints and
 //! --ignored --test-threads=1. These test contracts, not timing performance.
 use bytes::Bytes;
 use skeg_server::failpoint::{

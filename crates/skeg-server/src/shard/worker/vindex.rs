@@ -47,12 +47,11 @@ pub(in crate::shard) async fn on_vindex_exists(cx: WorkerCx<'_>, name: String) -
 /// `name`, from the identity catalogue alone. A registered index is in it
 /// from the start (every registry entry is opened at start, fail-closed)
 /// or from its create, until its drop; so "absent" here is "not held on
-/// this shard". No file is read (the earlier probe read the registry and
-/// the base graph header would put filesystem latency on the shard's
-/// single-threaded runtime, and no per-index lock is taken: a search walk
-/// holds that lock for its whole duration. What this cannot
-/// see, by decision: damage to an evicted copy's files,
-/// which surfaces when that copy is searched.
+/// this shard". No file is read (reading the registry and the base graph
+/// header would put filesystem latency on the shard's single-threaded
+/// runtime), and no per-index lock is taken: a search walk holds that
+/// lock for its whole duration. What this cannot see, by decision: damage
+/// to an evicted copy's files, which surfaces when that copy is searched.
 pub(in crate::shard) fn on_vindex_identity(cx: WorkerCx<'_>, name: &str) -> ShardResp {
     let WorkerCx { catalogue, .. } = cx;
     match catalogue.read().get(name) {
@@ -686,12 +685,12 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
             if let Err(e) = arc.with_read(|idx| idx.writable(&name)).await {
                 return ShardResp::Refused(e);
             }
-            // This used to be `arc.write().backend.consolidate()`, which
-            // held the per-vindex write lock for the WHOLE rebuild: every
-            // query to that vindex queued behind it. Measured on 4,000
-            // vectors, a read waited 3.81s on a 3.81s consolidate. The
-            // automatic maintenance path already did this right; the
-            // explicit command did not.
+            // `arc.write().backend.consolidate()` would hold the
+            // per-vindex write lock for the WHOLE rebuild: every query to
+            // that vindex would queue behind it. Measured on 4,000
+            // vectors, a read waited 3.81s on a 3.81s consolidate. So the
+            // explicit command takes the same off-thread path automatic
+            // maintenance does.
             let vdir = dir.join(format!("vindex-{name}"));
             match try_off_thread_maintenance(
                 &arc,
@@ -704,15 +703,13 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
             .await
             {
                 Ok(MaintenanceOutcome::Ran) => {
-                    // Same lesson as the comment above, in a different
-                    // field: the maintenance path rebuilds the IVF
-                    // router after a consolidate and the explicit
-                    // command did not. An index consolidated by hand
-                    // (an operator, a bulk load) was then left with NO
-                    // router, so every filtered search fell back to
-                    // scanning the whole match set - measured: 19,976
-                    // rows scored per shard on a 160k match set, i.e.
-                    // all of it. Rebuild it here too.
+                    // The maintenance path rebuilds the IVF router after a
+                    // consolidate, and so does this command. An index
+                    // consolidated by hand (an operator, a bulk load) with
+                    // NO router would make every filtered search fall back
+                    // to scanning the whole match set - measured: 19,976
+                    // rows scored per shard on a 160k match set, i.e. all
+                    // of it.
                     if arc.with_read(|idx| idx.backend.wants_ivf()).await {
                         let _ = try_off_thread_maintenance(
                             &arc,
