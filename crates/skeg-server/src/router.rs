@@ -12,6 +12,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::failpoint::WriteFailpoint;
+
 const MAGIC: &[u8; 4] = b"SKRT";
 /// The shipped format: no generation, so it says which SET it partitions but
 /// not which INCARNATION of the name. Read, never written.
@@ -92,22 +94,7 @@ impl Router {
         }
         let crc = crc32c::crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
-        let tmp = path.with_extension("bin.tmp");
-        std::fs::write(&tmp, &b)?;
-        std::fs::File::open(&tmp)?.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        // The file's own sync makes its CONTENT durable; the directory entry
-        // the rename created is metadata, and survives a power loss only once
-        // the directory is synced too. Without this a crash just after a
-        // reshard can leave no sidecar at all - and an index with no sidecar
-        // opens as unrouted, placing its point ops by hash over rows the
-        // reshard moved. `load_routers` refuses a sidecar it cannot READ for
-        // exactly that reason; a missing one is the same fault with no
-        // evidence left to refuse. Same rule as the registry, the layout
-        // manifest and the payload index.
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        skeg_platform::sync_dir(dir)?;
-        Ok(())
+        save_through(&mut RealIo { key: path }, path, &b)
     }
 
     /// Load from `path`, for the set and the index that are about to USE it.
@@ -255,6 +242,72 @@ impl Router {
     }
 }
 
+/// The four operations a sidecar's replacement is made of.
+trait SaveIo {
+    fn write(&mut self, tmp: &Path, bytes: &[u8]) -> io::Result<()>;
+    fn sync_file(&mut self, tmp: &Path) -> io::Result<()>;
+    fn rename(&mut self, tmp: &Path, path: &Path) -> io::Result<()>;
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()>;
+}
+
+/// The whole file reaches the disk before its name does, and the name before
+/// this returns: a reshard moves rows only after it does.
+fn save_through(io: &mut impl SaveIo, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("bin.tmp");
+    io.write(&tmp, bytes)?;
+    io.sync_file(&tmp)?;
+    io.rename(&tmp, path)?;
+    // The file's own sync makes its CONTENT durable; the directory entry
+    // the rename created is metadata, and survives a power loss only once
+    // the directory is synced too. Without this a crash just after a
+    // reshard can leave no sidecar at all - and an index with no sidecar
+    // opens as unrouted, placing its point ops by hash over rows the
+    // reshard moved. `load_routers` refuses a sidecar it cannot READ for
+    // exactly that reason; a missing one is the same fault with no
+    // evidence left to refuse. Same rule as the registry, the layout
+    // manifest and the payload index.
+    io.sync_dir(path.parent().unwrap_or_else(|| Path::new(".")))
+}
+
+struct RealIo<'a> {
+    /// The sidecar's path, which keys the failpoints.
+    key: &'a Path,
+}
+
+impl RealIo<'_> {
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        self.key.to_string_lossy()
+    }
+}
+
+impl SaveIo for RealIo<'_> {
+    fn write(&mut self, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+        std::fs::write(tmp, bytes)?;
+        crate::fp_at!(WriteFailpoint::RouterWrite, &self.key(), Err(injected("write")));
+        Ok(())
+    }
+
+    fn sync_file(&mut self, tmp: &Path) -> io::Result<()> {
+        crate::fp_at!(WriteFailpoint::RouterFileSync, &self.key(), Err(injected("file sync")));
+        std::fs::File::open(tmp)?.sync_all()
+    }
+
+    fn rename(&mut self, tmp: &Path, path: &Path) -> io::Result<()> {
+        crate::fp_at!(WriteFailpoint::RouterRename, &self.key(), Err(injected("rename")));
+        std::fs::rename(tmp, path)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        crate::fp_at!(WriteFailpoint::RouterDirSync, &self.key(), Err(injected("directory sync")));
+        skeg_platform::sync_dir(dir)
+    }
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+fn injected(step: &str) -> io::Error {
+    io::Error::other(format!("failpoint: {step}"))
+}
+
 /// Sidecar path for `name` under the shard-set root.
 #[must_use]
 pub fn router_path(root: &Path, name: &str) -> PathBuf {
@@ -264,6 +317,8 @@ pub fn router_path(root: &Path, name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{Expected, HEAD_V1, HEAD_V2, MAGIC, Router, VERSION_V1, VERSION_V2, router_path};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
     use crate::shard::IndexGeneration;
 
     /// What a store with `k` shards expects of a sidecar for a `dim`-wide index.
@@ -353,8 +408,7 @@ mod tests {
             (
                 "a flipped centroid byte, crc unchanged",
                 Box::new(|b: &mut Vec<u8>| {
-                    let i = 25;
-                    b[i] ^= 0x01;
+                    b[HEAD_V2 + 1] ^= 0x01;
                 }),
             ),
         ];
@@ -384,6 +438,148 @@ mod tests {
         // and not that the fixture was broken from the start.
         std::fs::write(&path, &good).unwrap();
         assert!(Router::load(&path, expect(3, 4)).is_ok());
+    }
+
+    #[test]
+    fn a_zero_count_is_refused_even_by_a_caller_expecting_zero() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        router(3, 4).save(&path).expect("save");
+        let good = std::fs::read(&path).unwrap();
+
+        for (case, at, shards, dim) in [("k", 8, 0, 4), ("dim", 12, 3, 0)] {
+            // Header and checksum only: the size a zero count asks for, sealed,
+            // so nothing but the zero check can refuse it.
+            let mut bytes = good[..HEAD_V2 + 4].to_vec();
+            bytes[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+            reseal(&mut bytes);
+            std::fs::write(&path, &bytes).unwrap();
+            let err = Router::load(&path, expect(shards, dim))
+                .expect_err(&format!("{case} of zero must be refused"));
+            assert_eq!(
+                err.to_string(),
+                "corrupt router sidecar",
+                "{case}: refused for the wrong reason"
+            );
+        }
+    }
+
+    /// The four operations, on a model of what a crash keeps: content survives
+    /// only once its file is synced, a new name only once its directory is.
+    /// `states` is every set of files a crash after each operation can leave.
+    #[derive(Default)]
+    struct Model {
+        /// Content a crash keeps, by name.
+        durable: BTreeMap<PathBuf, Vec<u8>>,
+        /// Content written and not synced, by the name it was written under.
+        unsynced: BTreeMap<PathBuf, Vec<u8>>,
+        /// Renames not yet made durable by a directory sync.
+        renames: Vec<(PathBuf, PathBuf)>,
+        states: Vec<Vec<BTreeMap<PathBuf, Vec<u8>>>>,
+    }
+
+    impl Model {
+        /// What a crash now can leave: each pending rename made or not, each
+        /// unsynced file with its content or empty.
+        fn record(&mut self) {
+            let mut out = Vec::new();
+            for made in [false, true] {
+                for kept in [false, true] {
+                    let mut files = self.durable.clone();
+                    let name = |from: &PathBuf| -> PathBuf {
+                        let rename = self.renames.iter().find(|(f, _)| f == from).filter(|_| made);
+                        rename.map_or_else(|| from.clone(), |(_, to)| to.clone())
+                    };
+                    for (file, bytes) in &self.unsynced {
+                        files.insert(name(file), if kept { bytes.clone() } else { Vec::new() });
+                    }
+                    if made {
+                        for (from, to) in &self.renames {
+                            if let Some(bytes) = files.remove(from) {
+                                files.insert(to.clone(), bytes);
+                            }
+                        }
+                    }
+                    out.push(files);
+                }
+            }
+            self.states.push(out);
+        }
+    }
+
+    impl super::SaveIo for Model {
+        fn write(&mut self, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.unsynced.insert(tmp.to_path_buf(), bytes.to_vec());
+            self.record();
+            Ok(())
+        }
+        fn sync_file(&mut self, tmp: &Path) -> std::io::Result<()> {
+            if let Some(bytes) = self.unsynced.remove(tmp) {
+                self.durable.insert(tmp.to_path_buf(), bytes);
+            }
+            self.record();
+            Ok(())
+        }
+        fn rename(&mut self, tmp: &Path, path: &Path) -> std::io::Result<()> {
+            self.renames.push((tmp.to_path_buf(), path.to_path_buf()));
+            self.record();
+            Ok(())
+        }
+        fn sync_dir(&mut self, _: &Path) -> std::io::Result<()> {
+            for (from, to) in std::mem::take(&mut self.renames) {
+                if let Some(bytes) = self.durable.remove(&from) {
+                    self.durable.insert(to.clone(), bytes);
+                }
+                if let Some(bytes) = self.unsynced.remove(&from) {
+                    self.unsynced.insert(to, bytes);
+                }
+            }
+            self.record();
+            Ok(())
+        }
+    }
+
+    /// At every crash point the sidecar is the old file or the whole new one,
+    /// or absent if there was none: never a file `load` refuses, which would
+    /// hold the store shut. Once `save` has returned it is the new one in
+    /// every state a crash can leave, and a reshard moves rows only after that.
+    #[test]
+    fn every_crash_of_a_save_leaves_a_whole_sidecar() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = router_path(tmp.path(), "docs");
+        let old = router(3, 4);
+        let mut new = router(3, 4);
+        new.epoch = old.epoch + 1;
+        let bytes_of = |r: &Router| {
+            let at = tmp.path().join("bytes.bin");
+            r.save(&at).unwrap();
+            std::fs::read(&at).unwrap()
+        };
+        let (old_bytes, new_bytes) = (bytes_of(&old), bytes_of(&new));
+        std::fs::remove_file(tmp.path().join("bytes.bin")).unwrap();
+
+        for before in [None, Some(old_bytes.clone())] {
+            let mut model = Model::default();
+            if let Some(bytes) = &before {
+                model.durable.insert(path.clone(), bytes.clone());
+            }
+            super::save_through(&mut model, &path, &new_bytes).unwrap();
+            let last = model.states.len() - 1;
+            for (step, states) in model.states.iter().enumerate() {
+                for files in states {
+                    let at = files.get(&path);
+                    if at == Some(&new_bytes) {
+                        // A whole file, and one `load` takes.
+                        std::fs::write(&path, &new_bytes).unwrap();
+                        assert_eq!(Router::load(&path, expect(3, 4)).unwrap().epoch, new.epoch);
+                        std::fs::remove_file(&path).unwrap();
+                        continue;
+                    }
+                    assert!(step != last, "after it returned: {:?} bytes where the sidecar should be", at.map(Vec::len));
+                    assert!(at == before.as_ref(), "step {step}: torn target, {:?} bytes", at.map(Vec::len));
+                }
+            }
+        }
     }
 
     /// Rewrite `bytes`'s trailing crc so a deliberately altered body is
@@ -417,7 +613,7 @@ mod tests {
         ] {
             for at in [0usize, 5, 11] {
                 let mut bytes = good.clone();
-                let off = 24 + at * 4;
+                let off = HEAD_V2 + at * 4;
                 bytes[off..off + 4].copy_from_slice(&bad.to_le_bytes());
                 reseal(&mut bytes);
                 std::fs::write(&path, &bytes).unwrap();

@@ -74,6 +74,8 @@ pub(super) struct LsmState {
     /// No write since the previous sweep: the index's write stamp, which
     /// every insert, overwrite and delete moves, did not change.
     pub(super) quiet: bool,
+    /// The base is large enough for a router and has none.
+    pub(super) wants_ivf: bool,
 }
 
 /// One rung of the maintenance ladder.
@@ -83,6 +85,10 @@ pub(super) enum Rung {
     Flush,
     DeletePatch,
     Consolidate,
+    /// The IVF router of a base that lacks one, on a quiet store: a sidecar
+    /// refused at open, or never built, would otherwise stay missing until
+    /// the next fold, and a quiet store folds nothing.
+    Ivf,
 }
 
 impl LsmState {
@@ -98,6 +104,7 @@ impl LsmState {
             base: backend.main_len(),
             flush_streak,
             quiet,
+            wants_ivf: backend.wants_ivf(),
         }
     }
 
@@ -206,6 +213,12 @@ pub(super) fn ladder_plan(s: &LsmState, flush_rows: usize) -> Vec<Rung> {
     }
     if s.consolidate_due() {
         plan.push(Rung::Consolidate);
+    }
+    // Last, and only on a quiet store with nothing else to do: a k-means over
+    // the base, which a fold would also do once it ran, except that a quiet
+    // store does not fold.
+    if plan.is_empty() && s.quiet && s.wants_ivf {
+        plan.push(Rung::Ivf);
     }
     plan
 }
@@ -386,6 +399,19 @@ async fn maintenance_tick_admitted(
                 // reset the caller's idle tracking over work that never
                 // happened. The retry is the next tick.
                 return (ran == MaintenanceOutcome::Ran).then_some(Rung::Consolidate);
+            }
+            Rung::Ivf => {
+                let ran = off_thread_maintenance_admitted(
+                    arc,
+                    "ivf",
+                    shard_id,
+                    wait,
+                    |b| b.ivf_begin(),
+                    |job| job.build(),
+                    |b, built| b.ivf_finish(built),
+                )
+                .await;
+                return (ran == MaintenanceOutcome::Ran).then_some(Rung::Ivf);
             }
         }
     }

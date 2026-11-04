@@ -404,12 +404,20 @@ impl ShardSet {
                 return Err(e);
             }
             Err(e) => {
-                // The sidecar describes an index that is at least partly gone,
-                // and the record above guarantees the rest follows. Leaving it
-                // would let a recreated name inherit centroids and an owner map
-                // for data nobody has.
-                if let Err(sidecar) = self.drop_router_state(&name).await {
-                    error!("router state of partly dropped '{name}' not removed: {sidecar}");
+                // Listed by every shard, the index is whole: the next open
+                // settles the record the same way, and its router still places
+                // its rows. A registry that will not read proves no removal.
+                //
+                // Otherwise the sidecar describes an index that is at least
+                // partly gone, and the record above guarantees the rest
+                // follows. Leaving it would let a recreated name inherit
+                // centroids and an owner map for data nobody has.
+                let n = self.inner.n;
+                let whole = super::shards_listing(writable.path(), n, &name).map_or(true, |listed| listed == n);
+                if !whole {
+                    if let Err(sidecar) = self.drop_router_state(&name).await {
+                        error!("router state of partly dropped '{name}' not removed: {sidecar}");
+                    }
                 }
                 return Err(ShardError::Storage(format!(
                     "{e}; the drop is recorded and the remaining shards are cleared at the next open"
@@ -1251,23 +1259,9 @@ mod tests {
             set_shard_writable(dir.path(), shard, true);
         }
         drop(shards);
-        eprintln!(
-            "SONDA intent dopo il drop rifiutato: {:?}",
-            crate::catalog_intent::pending(dir.path())
-        );
 
         let serve =
             ShardSet::open_mode(dir.path(), 3, true, QuantKind::TurboQuant { bits: 2 }).unwrap();
-        eprintln!(
-            "SONDA residente subito dopo l'apertura: {:?}",
-            serve
-                .vindex_list()
-                .await
-                .unwrap()
-                .iter()
-                .map(|r| format!("{} resident={}", r.name, r.shards_resident))
-                .collect::<Vec<_>>()
-        );
         assert_eq!(
             serve
                 .vsearch("kept", vec![1.0; 4], 15, 0, 0, false, None)

@@ -50,17 +50,19 @@ fn refused(env: &[(&str, &str)], why: &str) {
 
 /// [`refused`], with `extra` arguments; nothing was opened.
 fn refused_given(extra: &[&str], env: &[(&str, &str)], why: &str) {
+    // `config check` first: it ends by itself, so a value it should refuse fails here
+    // by name, and not as a server that outlived the timeout below.
     let dir = tempfile::tempdir().unwrap();
-    let (code, out, err, _) = child::run_within(server(dir.path(), free_port(), extra, env), Duration::from_secs(10));
-    assert_ne!(code, 0, "{env:?}: the server started");
-    assert!(out.contains(why) || err.contains(why), "{env:?}: the refusal does not name {why}: {out} {err}");
     let data = dir.path().join("data");
-    assert!(!data.exists(), "{env:?}: a store was opened before the refusal");
     let source: &[&str] = if extra.is_empty() { &["--no-config"] } else { extra };
     let check = skeg(&[&["config", "check", "--data-dir", data.to_str().unwrap()], source].concat(), env);
     let (code, out, err, _) = child::run_within(check, Duration::from_secs(10));
     assert_ne!(code, 0, "{env:?}: config check accepted it");
     assert!(out.contains(why) || err.contains(why), "{env:?}: check does not name {why}: {out} {err}");
+    let (code, out, err, _) = child::run_within(server(dir.path(), free_port(), extra, env), Duration::from_secs(10));
+    assert_ne!(code, 0, "{env:?}: the server started");
+    assert!(out.contains(why) || err.contains(why), "{env:?}: the refusal does not name {why}: {out} {err}");
+    assert!(!data.exists(), "{env:?}: a store was opened before the refusal");
 }
 
 /// The governor's and the ingress budget's gauges of a server started so, from

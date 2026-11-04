@@ -984,7 +984,8 @@ async fn an_unreadable_record_never_hides_the_keys_after_it() {
 
 /// Reopened to verify, a destination's indexes keep the promise their
 /// files bound before they loaded, not what they came to hold: the budget
-/// holds the open's own credit and every index's bound, until the close.
+/// holds the open's own credit, every index's bound and the table of its one
+/// tenant, until the close.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reopened_index_holds_what_its_files_bound() {
     let _one_destination = crate::convert::DESTINATIONS.lock().await;
@@ -994,7 +995,10 @@ async fn a_reopened_index_holds_what_its_files_bound() {
     assert!(bound > 0, "an index to admit");
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let (s, open) = open_destination(&to, 8, true, &budget).await.unwrap();
-    assert_eq!(budget.reserved(), open.bytes() + bound, "the open's {} and the indexes' {bound}", open.bytes());
+    // Four slots of a tenant's id, its bytes and a control byte, and a group's
+    // worth of control bytes past them.
+    let table = (4 * (std::mem::size_of::<(u128, u64)>() + 1) + 16) as u64;
+    assert_eq!(budget.reserved(), open.bytes() + bound + table, "the open's {}, the indexes' {bound} and the table's {table}", open.bytes());
     s.shutdown().await.unwrap();
     drop((s, open));
     assert_eq!(budget.reserved(), 0);

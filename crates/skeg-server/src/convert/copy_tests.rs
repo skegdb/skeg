@@ -234,18 +234,20 @@ async fn the_verification_catches_an_index_one_shard_does_not_declare() {
     assert!(!wrong.is_empty(), "{name} missing on shard-{empty} not caught");
 }
 
-/// Every file under `dir`, with its bytes.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+/// Every file under `dir`, with its length and checksum: a segment is reserved
+/// at its whole rotation cap, so holding the bytes of 8 shards costs gigabytes.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, (u64, u32)> {
     let mut out = BTreeMap::new();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
         for e in std::fs::read_dir(&d).unwrap() {
             let p = e.unwrap().path();
             if p.is_dir() {
-                out.insert(p.clone(), Vec::new());
+                out.insert(p.clone(), (0, 0));
                 todo.push(p);
             } else {
-                out.insert(p.clone(), std::fs::read(&p).unwrap());
+                let bytes = std::fs::read(&p).unwrap();
+                out.insert(p.clone(), (bytes.len() as u64, crc32c::crc32c(&bytes)));
             }
         }
     }

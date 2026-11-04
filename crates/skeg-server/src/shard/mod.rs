@@ -2923,6 +2923,16 @@ fn registered_dims(
     Ok(seen)
 }
 
+/// How many of the shards' registries name `name`.
+fn shards_listing(base_dir: &Path, n_shards: usize, name: &str) -> std::io::Result<usize> {
+    let mut listed = 0;
+    for id in 0..n_shards {
+        let registry = read_registry(&base_dir.join(format!("shard-{id}")))?;
+        listed += usize::from(registry.iter().any(|e| e.name == name));
+    }
+    Ok(listed)
+}
+
 fn load_routers(
     root: &Path,
     n_shards: usize,
@@ -6532,18 +6542,10 @@ impl ShardSet {
         let in_flight: Vec<String> = {
             let mut remove = Vec::new();
             for (op, name) in crate::catalog_intent::pending(base_dir)? {
-                let mut listed = 0usize;
-                for id in 0..n_shards {
-                    // Fail-closed: a registry that will not parse cannot be
-                    // counted as "does not have it", which would turn a refused
-                    // drop into a deletion. The shard open refuses on it too.
-                    if read_registry(&base_dir.join(format!("shard-{id}")))?
-                        .iter()
-                        .any(|e| e.name == name)
-                    {
-                        listed += 1;
-                    }
-                }
+                // Fail-closed: a registry that will not parse cannot be
+                // counted as "does not have it", which would turn a refused
+                // drop into a deletion. The shard open refuses on it too.
+                let listed = shards_listing(base_dir, n_shards, &name)?;
                 // A drop the store refused on EVERY shard removed nothing and
                 // left its index whole. Everything else needs finishing.
                 let settled = op == crate::catalog_intent::Op::Drop && listed == n_shards;
@@ -7772,6 +7774,9 @@ impl ShardTenantView<'_> {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
+#[path = "router_protocol_tests.rs"]
+mod router_protocol_tests;
 #[cfg(test)]
 #[path = "placement_job_tests.rs"]
 mod placement_job_tests;
@@ -11437,6 +11442,7 @@ mod tests {
 
     fn st(delta: usize, runs: usize, run_rows: usize, tombs: usize, base: usize) -> LsmState {
         LsmState {
+            wants_ivf: false,
             delta,
             wal_records: delta,
             runs,
@@ -13556,6 +13562,61 @@ mod tests {
         ///
         /// The chain used to fold whenever `idle && delta + run_rows >= 4096`, so a
         /// store that went quiet with one flush behind it rebuilt its whole base.
+        /// The router's rung: only on a quiet store, and only with nothing else to do.
+        #[test]
+        fn the_ladder_builds_a_missing_router_last_and_only_when_quiet() {
+            let state = |delta: usize, quiet: bool, wants_ivf: bool| maintenance::LsmState { delta, wal_records: delta, runs: 0, run_rows: 0, tombs: 0, base_dead: 0, base: 100_000, flush_streak: 0, quiet, wants_ivf };
+            let plan = |s: &maintenance::LsmState| maintenance::ladder_plan(s, FLUSH_ROWS);
+            assert_eq!(plan(&state(0, true, true)), vec![Rung::Ivf], "quiet, nothing else");
+            assert_eq!(plan(&state(0, false, true)), vec![], "still being written");
+            assert_eq!(plan(&state(5, true, true)), vec![Rung::Flush], "a flush first");
+            assert_eq!(plan(&state(0, true, false)), vec![], "it has its router");
+        }
+
+        /// A router refused at open leaves the index serving without one, and
+        /// a quiet store folds nothing: the ladder rebuilds it on its own, and
+        /// the rebuilt sidecar replaces the refused one on disk.
+        #[tokio::test]
+        async fn a_quiet_store_rebuilds_a_router_it_refused_at_open() {
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-t");
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(&vdir, 64, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+            // At least the base size a router pays for itself at.
+            for id in 0u64..50_000 {
+                idx.insert(id, &tvec(id + 1)).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            idx.build_ivf(0, 2).unwrap().expect_clean();
+            assert!(!idx.wants_ivf(), "the fixture has its router");
+            drop(idx);
+            // A centroid no kernel can score, its checksum right: header of 24
+            // bytes, then the body's three counts, then the centroids.
+            let path = match std::fs::read_to_string(vdir.join("CURRENT")) {
+                Ok(slot) => vdir.join(format!("g{}", slot.trim())).join("ivf.bin"),
+                Err(_) => vdir.join("ivf.bin"),
+            };
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[36..40].copy_from_slice(&f32::NAN.to_le_bytes());
+            let end = bytes.len() - 4;
+            let crc = crc32c::crc32c(&bytes[..end]);
+            bytes[end..].copy_from_slice(&crc.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+            let idx = DiskVamanaIndex::open_with_tier(&vdir, QuantKind::TurboQuant { bits: 2 }).unwrap();
+            assert!(idx.wants_ivf(), "refused, so wanted");
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new("t", Vindex::new(VectorBackend::Disk(Box::new(idx)), 4)));
+            let mut rebuilt = false;
+            for _ in 0..4 {
+                if maintenance_tick(&arc, &vdir, 0, true).await == Some(Rung::Ivf) {
+                    rebuilt = true;
+                    break;
+                }
+            }
+            assert!(rebuilt, "a quiet store kept its fallback");
+            assert!(!arc.with_read(|idx| idx.backend.wants_ivf()).await, "the router is not installed");
+            assert_ne!(std::fs::read(&path).unwrap(), bytes, "the refused sidecar is still on disk");
+            assert_eq!(maintenance_tick(&arc, &vdir, 0, true).await, None, "a quiet store with its router does work");
+        }
+
         /// That is O(live) work to tidy up a run, and on a large index it is
         /// minutes of it, triggered by nothing more than traffic stopping. A quiet
         /// store needs its runs not to pile up, which is what runs-merge is for.

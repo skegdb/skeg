@@ -109,6 +109,13 @@ pub enum WriteFailpoint {
     PlacementTrainingPanic,
     /// Saving a trained router's sidecar, after the job won publication.
     RouterSave,
+    /// The sidecar's temporary written, not yet synced. The next three are the
+    /// same file's sync, its rename, and the directory's sync. Keyed by the
+    /// sidecar's path.
+    RouterWrite,
+    RouterFileSync,
+    RouterRename,
+    RouterDirSync,
     /// A credentials file (`auth.kdb` or its `.quotas`) being replaced: its
     /// temporary written, not yet synced. Keyed by the file's path.
     CredentialWrite,
@@ -162,6 +169,10 @@ impl WriteFailpoint {
             WriteFailpoint::CredentialDirSync => 1 << 27,
             WriteFailpoint::TenantErase => 1 << 28,
             WriteFailpoint::PayloadBarrier => 1 << 29,
+            WriteFailpoint::RouterWrite => 1 << 30,
+            WriteFailpoint::RouterFileSync => 1 << 31,
+            WriteFailpoint::RouterRename => 1 << 32,
+            WriteFailpoint::RouterDirSync => 1 << 33,
         }
     }
 }

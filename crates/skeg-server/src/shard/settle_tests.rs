@@ -225,7 +225,7 @@ mod plan {
     use super::super::maintenance::{LsmState, Rung, ladder_plan};
 
     fn st(delta: usize, wal: usize, base: usize, quiet: bool) -> LsmState {
-        LsmState { delta, wal_records: wal, runs: 0, run_rows: 0, tombs: 0, base_dead: 0, base, flush_streak: 0, quiet }
+        LsmState { wants_ivf: false, delta, wal_records: wal, runs: 0, run_rows: 0, tombs: 0, base_dead: 0, base, flush_streak: 0, quiet }
     }
 
     #[test]

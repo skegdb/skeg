@@ -55,8 +55,8 @@ pub fn check_unauthenticated_bind(addr: &str, allow_network: bool) -> Result<boo
     Err(format!(
         "refusing to bind {addr}: this server has no authentication - anyone who can reach \
          this address can read, write and drop indices. Bind a loopback address (e.g. \
-         127.0.0.1 or ::1) instead, put an authenticating proxy or `skeg-server-tenant` in \
-         front of it, or pass {ALLOW_FLAG} (env {ALLOW_ENV}=1) to accept the risk."
+         127.0.0.1 or ::1) instead, start with --tenant-auth and --tenant-strict, put an \
+         authenticating proxy in front of it, or pass {ALLOW_FLAG} (env {ALLOW_ENV}=1) to accept the risk."
     ))
 }
 
