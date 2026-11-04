@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(decode_u64_response(&Bytes::from_static(&[1, 2, 3])), 0);
     }
 
-    // ── P0.5: the retryable code on the native wire ─────────────────────────
+    // ── The retryable code on the native wire ───────────────────────────────
 
     /// Every code this build knows, so a new variant is not forgotten by the
     /// tests below. Exhaustive by construction: the match has no `_` arm, so

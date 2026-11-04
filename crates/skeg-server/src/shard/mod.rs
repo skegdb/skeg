@@ -26,7 +26,7 @@
 //!   `vget`, `owners_of`, `check`, the cardinality read of `vindex_drop`, and
 //!   the per-row body of `reshard` and `overlap`;
 //! - **per name, never global**: a global lock would make one tenant's reshard
-//!   stall every other tenant's point ops (SD5).
+//!   stall every other tenant's point ops.
 //!
 //! **Lock order: `placement(read|write)` -> `owner_stripe(name, id)` -> shard
 //! mailbox.** Never re-entered, and never taken in the other order.
@@ -5818,7 +5818,7 @@ struct ShardSetInner {
     /// for a decision-and-commit, exclusive for a rebuild.
     ///
     /// Per name, so a reshard of one tenant's index does not stall another
-    /// tenant's point ops (SD5). The outer `parking_lot::Mutex` guards only the
+    /// tenant's point ops. The outer `parking_lot::Mutex` guards only the
     /// registry lookup - it is never held across an await.
     ///
     /// The `u64` is the epoch: bumped on every publish, asserted equal across a
@@ -6919,8 +6919,8 @@ impl ShardSet {
     /// channel's block: freed by whichever end goes last, the block is
     /// covered by the worker's credit while the worker holds its end and by
     /// this while the caller holds its own.
-    // ponytail: the block is promised twice while both ends live; one promise
-    // would need its last owner known in advance.
+    // The block is promised twice while both ends live; one promise would need
+    // its last owner known in advance.
     fn reply_channel(&self, req: &ShardReq) -> Result<(oneshot::Sender<ShardResp>, Reply), ShardError> {
         let credit = match req {
             ShardReq::Held { .. } => Some(
@@ -7044,7 +7044,7 @@ impl ShardSet {
     ///
     /// Each index is rebuilt under its OWN exclusive placement authority, and
     /// the lock is dropped between names: one tenant's rebuild must not stall
-    /// another tenant's point ops (SD5).
+    /// another tenant's point ops.
     ///
     /// # Errors
     ///
@@ -8804,9 +8804,8 @@ mod tests {
 
     /// Eviction, unlike drop, IS gated on outstanding clones
     /// (`index_is_busy_for_eviction`) - and a warm-time rebuild holds one for
-    /// its whole span, the same way `warm_payload_indexes` does. This is not
-    /// new protection A6a.3b adds; it is the pre-existing eviction gate,
-    /// proven to still compose correctly with the new rebuild path: busy
+    /// its whole span, the same way `warm_payload_indexes` does. This pins the
+    /// eviction gate's composition with the rebuild path: busy
     /// while a caller's clone is outstanding, free again the instant it is
     /// not.
     #[tokio::test]
@@ -8894,7 +8893,7 @@ mod tests {
 
     /// The slow rebuild runs without the index lock. Its final publication
     /// must therefore reject a payload mutation that committed while the
-    /// private index was being built, rather than overwriting that W3 delta.
+    /// private index was being built, rather than overwriting that delta.
     #[tokio::test]
     async fn a_payload_mutation_in_the_rebuild_publish_gap_is_not_overwritten() {
         use crate::failpoint::{
@@ -8928,7 +8927,7 @@ mod tests {
 
         let fields = vec![("tag".into(), Value::Keyword("new".into()))];
         arc.with_write(|g| {
-            // This is W1/W3's payload half: reserve before applying the
+            // The write path's payload half: reserve before applying the
             // mutation, then commit it while the rebuild is parked.
             let want = g
                 .payload

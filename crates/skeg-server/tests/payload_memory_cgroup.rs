@@ -1,4 +1,4 @@
-//! Release gate for A6a.3b's bounded payload memory: fold, warm and rebuild
+//! Release gate for bounded payload memory: fold, warm and rebuild
 //! under a real Linux cgroup, in each of the three states a restart can find
 //! `payload.idx` in.
 //!
@@ -10,7 +10,7 @@
 //!
 //! The fixture is sized to approach the declared budget, not merely survive
 //! it: a payload too small to matter would exercise recovery under a cgroup
-//! rather than the governor under real pressure, which is the risk A6a.3b
+//! rather than the governor under real pressure, which is the risk this gate
 //! exists for. Each row's payload is one field whose value is
 //! [`payload_value`] - deterministic, high-cardinality (unique per id) and
 //! high-entropy (a SplitMix64 stream, not a repeating pattern), so its cost
@@ -230,7 +230,7 @@ async fn run_case(cache: Cache) {
     // showed up entirely as cgroup anon at the first post-reopen touch
     // (`after-vget`, ~20 MiB here) while `reserved_bytes()` stayed exactly
     // at the payload credit throughout - it is backend-owned memory, not
-    // payload's to admit, and A6a.1/A6a.2 are where its own bound lives.
+    // payload's to admit, and it has its own bound.
     // The qualification script's `memory.max` sizing must have headroom for
     // it on top of the payload-only formula below.
     shards

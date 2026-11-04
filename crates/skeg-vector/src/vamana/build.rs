@@ -711,7 +711,7 @@ pub(super) fn patch_connectivity(
         // The nearest candidates are a bounded search: past them, any reachable
         // node with room, then any with an edge off the tree. Full lists hold
         // as many edges as reachable nodes, the tree only one fewer, so one is
-        // always found. ponytail: a scan of the reachable nodes on this rare path.
+        // always found. A scan of the reachable nodes, on this rare path.
         if donor.is_none() {
             donor = (0..n).filter(|&v| v != u && parent[v as usize] != NONE).find(|&v| nodes[v as usize].try_push(u, r));
         }

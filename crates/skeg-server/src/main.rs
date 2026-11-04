@@ -847,8 +847,8 @@ fn env_bool(name: &str) -> Result<bool, String> {
 /// set is parsed, `None` from `parse` being no opinion; two that disagree
 /// once parsed are refused, naming both, rather than one taken over the
 /// other.
-// ponytail: an agreeing legacy name is taken without the design's WARN; no
-// logger is up while the configuration is resolved.
+// An agreeing legacy name is taken without a warning: no logger is up while
+// the configuration is resolved.
 fn env_layer<T: PartialEq>(
     key: &str,
     legacy: &[&str],

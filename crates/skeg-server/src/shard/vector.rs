@@ -173,8 +173,8 @@ impl ShardSet {
         // THE PLACEMENT AUTHORITY, taken FIRST and held to the map commit
         // below. Everything between is one decision: which shard owns this
         // row, and the record that says so. A rebuild publishing in the
-        // middle of it used to leave the record behind and the write
-        // unreadable (SD1).
+        // middle of it would leave the record behind and the write
+        // unreadable.
         //
         // Above the stripe, always: this is where the owner map gets built
         // if it is cold, and that needs the exclusive lock. Taking the

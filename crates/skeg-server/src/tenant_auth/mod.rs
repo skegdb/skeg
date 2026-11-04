@@ -124,7 +124,7 @@ fn open_own(path: &Path) -> std::io::Result<Option<std::fs::File>> {
 /// refused from the rename of their removal on, and the commands of each
 /// admitted and not yet ended. A tenant created again under a removed name
 /// is read at the next start, which begins with nothing revoked.
-// ponytail: one lock taken twice per command; per-tenant counters if it shows in profiles.
+// One lock taken twice per command; per-tenant counters if it shows in profiles.
 #[derive(Default)]
 struct Gate {
     revoked: std::collections::HashSet<TenantId>,
@@ -347,7 +347,7 @@ impl TenantBackend for AuthStoreBackend {
             // The gate is held from before the rename to the revocation, so
             // an admission is ordered before the rename or refused after it;
             // a rename that fails revokes nothing. Lock order: auth, gate.
-            // ponytail: every admission waits out this commit's syncs; a per-tenant pending mark if removals become frequent.
+            // Every admission waits out this commit's syncs; a per-tenant pending mark if removals become frequent.
             let mut gate = self.gate.lock();
             let committed = commit::replace(next.path(), &next.encode()).map_err(not_saved)?;
             *auth = next;

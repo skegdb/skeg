@@ -458,7 +458,8 @@ impl ShardSet {
         //
         // THIS index only. Rebuilding every routed vindex would take every
         // other tenant's placement authority to republish maps nothing here
-        // touched, which is precisely the cross-tenant stall SD5 forbids.
+        // touched, which is precisely the cross-tenant stall per-name authority
+        // prevents.
         self.rebuild_owner_map(name).await?;
         Ok(moved)
     }

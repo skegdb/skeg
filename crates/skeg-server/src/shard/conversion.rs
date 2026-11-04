@@ -162,8 +162,8 @@ pub(crate) fn window_bytes(records: usize, bytes: usize) -> Option<u64> {
 /// side: the box it travels in and the reply's oneshot. The worker's task is
 /// not in it: the worker takes that task's credit itself, from the task's own
 /// size, before it spawns it (`worker::admitted_bytes`).
-// ponytail: an allowance sized when it also covered the task, so it now
-// over-covers the caller's share; narrowing it needs its own measured bound.
+// Sized when it also covered the task, so it over-covers the caller's share;
+// narrowing it needs its own measured bound.
 pub(crate) const REQUEST_IN_FLIGHT: usize = 6 << 10;
 
 /// What a request with no data of its own holds in flight on a store being

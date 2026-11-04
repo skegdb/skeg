@@ -6,7 +6,7 @@ const MIB: u64 = 1 << 20;
 
 #[test]
 fn the_floor_counts_the_process_query_cache_once() {
-    // M2-A made the 64 MiB ceiling common to all segments. Adding another
+    // The 64 MiB ceiling is common to all segments. Adding another
     // segment cannot create another independently spendable 64 MiB.
     let f = Floor { shards: 8, value_cache_per_shard: 0, segments: 16, query_cache_process: 64 * MIB };
     assert_eq!(floor_bytes(&f, &[]), Some(64 * MIB), "one process query-cache ceiling, not sixteen");

@@ -1,4 +1,4 @@
-//! Perf gate for the shared-committer workstream.
+//! Perf gate for the shared committer.
 //!
 //! Drives 4 variants of {durability model × shard count} through the
 //! `GroupCommitter` façade and prints median wall-clock + ops/s for

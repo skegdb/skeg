@@ -151,7 +151,7 @@ struct State<S> {
     free: usize,
     queued: usize,
     /// Sources with a waiter, in turn order; each with its waiters in order.
-    // ponytail: linear scans, bounded by `caps.waiters`; a map if the cap grows past a few thousand.
+    // Linear scans, bounded by `caps.waiters`; a map if the cap grows past a few thousand.
     ring: VecDeque<(S, VecDeque<Ticket>)>,
     /// Granted, not yet taken: each holds a slot.
     granted: Vec<Ticket>,

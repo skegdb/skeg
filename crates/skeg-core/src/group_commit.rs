@@ -255,8 +255,8 @@ impl GroupCommitter {
 /// Single-file group committer: one background task per file, batches
 /// writes from every producer into one `sync_durable` per batch. Used
 /// directly on `PerFile` platforms and as the underlying implementation
-/// of the placeholder `DeviceGlobal` branch until the device-global
-/// path of the shared-committer workstream lands.
+/// of the placeholder `DeviceGlobal` branch, which has no device-global
+/// path of its own.
 #[derive(Clone)]
 struct PerFileCommitter {
     tx: Arc<mpsc::UnboundedSender<Msg>>,

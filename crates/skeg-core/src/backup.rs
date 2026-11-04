@@ -116,8 +116,8 @@ pub struct BackupLimits {
 }
 
 impl Default for BackupLimits {
-    // ponytail: fixed defaults; the server's configuration sets them once it
-    // exposes hot copies.
+    // Fixed defaults; the server's configuration sets them once it exposes
+    // hot copies.
     fn default() -> Self {
         Self { max_leases: 4, retention_bytes: 256 << 30, chunk_bytes: 64 << 20 }
     }

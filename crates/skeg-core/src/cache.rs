@@ -488,9 +488,8 @@ impl<V: Clone> S3Fifo<V> {
     /// every ceiling's worth pays a whole pass over the queues, which is as long
     /// as the live set. A cache holding millions of entries therefore has a
     /// removal that takes milliseconds where its neighbours take nanoseconds.
-    /// Measuring that tail is A6a's job; making it disappear would mean
-    /// draining a few tokens per operation instead, which is a different design
-    /// and not one this task needs.
+    /// Making that tail disappear would mean draining a few tokens per operation
+    /// instead, which is a different design.
     fn max_stale_queue_bytes(&self) -> usize {
         (self.budget_bytes / 64).clamp(1, 1 << 20)
     }
@@ -1156,7 +1155,7 @@ mod tests {
         );
     }
 
-    // ── A5f: the queues must be bounded, and a token must name one incarnation ─
+    // ── The queues must be bounded, and a token must name one incarnation ─
 
     /// A queue token's key. Today a token is the key; the shape may change, and
     /// these two are where the tests say so.

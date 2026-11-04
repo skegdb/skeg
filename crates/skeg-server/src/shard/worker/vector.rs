@@ -81,7 +81,7 @@ pub(in crate::shard) async fn on_vset(
     } = cx;
 
     // Parsed once, here: reused both for the upfront admission estimate
-    // below and for the actual `payload.upsert` in W3, so the fields a
+    // below and for the actual `payload.upsert` after the commit, so the fields a
     // write is admitted for are exactly the fields it indexes - never a
     // second, possibly different, parse of the same blob.
     let fields = payload.as_ref().map(|blob| parse_fields(blob));
@@ -258,7 +258,7 @@ pub(in crate::shard) async fn on_vset(
         }
     };
 
-    // ── W1: stage the blob, before anything is published ─────────
+    // ── Stage the blob, before anything is published ─────────
     //
     // The blob goes to the key of the version this write is ABOUT to
     // take, which no live row carries yet: a search walks live ids and
@@ -276,7 +276,7 @@ pub(in crate::shard) async fn on_vset(
         // lookup for a blob that cannot exist.
         //
         // Charged against the same limit as a supplied payload: the
-        // carried copy is a second physical key until W4 reclaims the
+        // carried copy is a second physical key until the commit reclaims the
         // one it supersedes (`docs/adr-payload-transaction.md`, "Disk
         // quota"), so a tenant sitting exactly at its limit can see a
         // payload-less overwrite refused for the width of that
@@ -317,7 +317,7 @@ pub(in crate::shard) async fn on_vset(
         PayloadRef::Cleared
     };
 
-    // ── W2: the commit point ─────────────────────────────────────
+    // ── The commit point ─────────────────────────────────────
     let committed = {
         let mut idx = arc.write_async().await;
         // The failpoint takes the SAME branch a failing insert takes,
@@ -343,7 +343,7 @@ pub(in crate::shard) async fn on_vset(
         };
         match result {
             Ok(()) => {
-                // ── W3: post-commit ──────────────────────────────
+                // ── Post-commit ──────────────────────────────
                 //
                 // The record is durable. Indexing the payload's fields
                 // is what makes it FILTERABLE, and a filter that
@@ -377,7 +377,7 @@ pub(in crate::shard) async fn on_vset(
                         );
                     }
                 }
-                // W3 can decline to apply fields after the vector has
+                // Applying can decline the fields after the vector has
                 // committed.  In that case the old payload index is still
                 // the truth, so release the speculative admission rather
                 // than making a recoverable post-commit fault consume a
@@ -400,7 +400,7 @@ pub(in crate::shard) async fn on_vset(
         }
     };
     if let Err(e) = committed {
-        // W2 failed after W1 staged the blob. No row names it - the
+        // The commit failed after the blob was staged. No row names it - the
         // version was never published - so it is reclaimable now,
         // not at the next open. Left in place it is the documented
         // margin for ONE failure; but a transient failure that
@@ -429,7 +429,7 @@ pub(in crate::shard) async fn on_vset(
         return ShardResp::Err(e);
     }
 
-    // ── W4: reclaim what the commit superseded ───────────────────
+    // ── Reclaim what the commit superseded ───────────────────
     //
     // Past the commit point. Nothing here may fail the call: the row
     // is durable and readable, and telling the client otherwise

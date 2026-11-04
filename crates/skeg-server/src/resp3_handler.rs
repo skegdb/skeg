@@ -1722,8 +1722,8 @@ async fn run_command(
 }
 
 /// Dispatcher for command names that did not parse into a typed
-/// `Command` variant. After phase 4 every KV / `SKEG.*` verb skeg
-/// supports flows through the typed path; this fallback only handles
+/// `Command` variant. Every KV / `SKEG.*` verb skeg supports flows
+/// through the typed path; this fallback only handles
 /// genuinely unknown command names and unknown `SKEG.*` verbs.
 fn unknown_command(name: &str) -> Frame {
     Frame::Error(format!("ERR unknown command '{name}'"))
@@ -2310,7 +2310,7 @@ async fn tenant_delete_within(
                 "ERR tenant revoked, {running} of its commands still running after {drain:?}: data not erased, retry"
             )));
         }
-        // ponytail: polled; a notify on the last guard's drop if removals become frequent.
+        // Polled; a notify on the last guard's drop if removals become frequent.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let erased = match shards.erase_tenant(tenant_u128(target), DEFAULT_DURABILITY).await {

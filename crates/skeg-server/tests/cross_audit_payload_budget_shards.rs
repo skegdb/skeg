@@ -1,4 +1,4 @@
-//! A6b.5 cross-audit: is the payload read credit genuinely shared across
+//! Is the payload read credit genuinely shared across
 //! shards, or only apparently so because every earlier test used one shard?
 //!
 //! `payload_overlap.rs` and `payload_overlap_audit.rs` both open a

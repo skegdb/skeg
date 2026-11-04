@@ -1,4 +1,4 @@
-//! Public-API regression checks for A6a.R publication and migration.
+//! Public-API regression checks for IVF sidecar publication and migration.
 use skeg_vector::{DiskVamanaIndex, VamanaConfig, VamanaIndex};
 use std::path::Path;
 

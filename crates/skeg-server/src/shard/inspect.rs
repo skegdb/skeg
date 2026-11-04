@@ -1209,7 +1209,7 @@ mod tests {
         assert_eq!(super::merge_ids(vec![vec![(3, 1)], vec![(1, 2)]]).unwrap(), vec![(1, 2, 1), (3, 1, 0)]);
     }
 
-/// The inspection of a store copy, for the campaign: writes the JSON report.
+/// The inspection of a store copy: writes the JSON report.
     ///
     /// ```text
     /// SKEG_INSPECT_DIR=<copy of a stopped store> SKEG_INSPECT_OUT=<file.json> \
