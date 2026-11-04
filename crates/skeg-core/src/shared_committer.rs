@@ -361,8 +361,6 @@ struct BatchEntry {
     data: Vec<u8>,
     durability: Durability,
     reply: oneshot::Sender<io::Result<(u64, u32)>>,
-    #[cfg(feature = "commit-phases")]
-    at: std::time::Instant,
     /// Held until this entry's write is settled, then released before its
     /// reply. It outlives a caller that cancels after submission.
     hold: Option<Box<dyn Send>>,
@@ -446,8 +444,6 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
                             durability,
                             reply,
                             hold,
-                            #[cfg(feature = "commit-phases")]
-                            at: std::time::Instant::now(),
                         });
                         if batch.len() >= MAX_BATCH_ENTRIES || batch_bytes >= MAX_BATCH_BYTES {
                             should_flush = true;
@@ -521,14 +517,6 @@ async fn flush_batch(
     if std::env::var("SKEG_COMMIT_DEBUG").is_ok() {
         eprintln!("shared-commit batch: {} entries", batch.len());
     }
-
-    #[cfg(feature = "commit-phases")]
-    let (began, waited, entries, bytes) = (
-        std::time::Instant::now(),
-        batch[0].at.elapsed(),
-        batch.len(),
-        batch.iter().map(|e| e.data.len()).sum::<usize>(),
-    );
 
     // Group by file_id, preserving append order within each file.
     let mut by_file: HashMap<FileId, Vec<PendingItem>> = HashMap::new();
@@ -638,9 +626,6 @@ async fn flush_batch(
         }
     }
 
-    #[cfg(feature = "commit-phases")]
-    let written = std::time::Instant::now();
-
     // A batch: one sync covers every successful write in it (the whole point
     // of the shared committer on a DeviceGlobal platform). A barrier: every
     // file still carrying unsynced bytes, because the caller asked about all
@@ -682,9 +667,6 @@ async fn flush_batch(
     };
     skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogGroupCommitBatches);
 
-    #[cfg(feature = "commit-phases")]
-    let synced = std::time::Instant::now();
-
     let sync_err = sync_res.as_ref().err().map(|e| (e.kind(), e.to_string()));
     // Released here, before the acks and after every frontier this batch
     // moved: the bytes are on their files and counted. Holding them across
@@ -701,15 +683,6 @@ async fn flush_batch(
         };
         let _ = reply.send(ack);
     }
-    #[cfg(feature = "commit-phases")]
-    crate::commit_phases::record(crate::commit_phases::Row {
-        entries,
-        bytes,
-        waited,
-        write: written - began,
-        sync: synced - written,
-        ack: synced.elapsed(),
-    });
 
     if let Err(e) = sync_res {
         // The sync covers every file that wrote, so its failure is the whole

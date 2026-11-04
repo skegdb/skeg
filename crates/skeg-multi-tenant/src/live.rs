@@ -8,7 +8,7 @@
 //! cluster deployment that doesn't scale: every node needs the same
 //! disk view, durability is the user's problem, and there's no
 //! sharding. `LiveAttachRoot` is the opposite shape - every read
-//! goes over RESP3 to a running `skeg-server-tenant` which owns the
+//! goes over RESP3 to a running authenticated `skeg` server, which owns the
 //! data and applies its own auth/quota/sharding.
 //!
 //! ## Indexing
@@ -59,7 +59,7 @@ use crate::rigging_tenant_id;
 pub const DEFAULT_LIVE_INDEX_PREFIX: &str = "tenant_";
 
 /// Multi-tenant root that dispatches every op to a running
-/// `skeg-server-tenant` over RESP3.
+/// authenticated `skeg` server over RESP3.
 pub struct LiveAttachRoot {
     pool: Arc<Resp3Pool>,
     token_store: Arc<TokenStore>,

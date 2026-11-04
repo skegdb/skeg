@@ -13,7 +13,6 @@ keywords = ["simd", "neon", "vector", "distance", "skeg"]
 categories = ["algorithms", "hardware-support"]
 
 [dependencies]
-thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

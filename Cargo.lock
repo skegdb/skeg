@@ -1611,9 +1611,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "skeg-platform",
- "skeg-proto",
  "skeg-telemetry",
- "smallvec",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1645,7 +1643,6 @@ dependencies = [
  "libc",
  "memmap2",
  "tempfile",
- "thiserror",
  "tokio",
  "tracing",
 ]
@@ -1656,9 +1653,7 @@ version = "0.3.0"
 dependencies = [
  "bitflags",
  "bytes",
- "proptest",
  "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -1757,16 +1752,7 @@ dependencies = [
 name = "skeg-server-tenant"
 version = "0.3.0"
 dependencies = [
- "parking_lot",
- "skeg-platform",
  "skeg-server",
- "skeg-tenant",
- "skeg-vector",
- "tempfile",
- "tikv-jemallocator",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1775,7 +1761,6 @@ version = "0.1.7"
 dependencies = [
  "criterion",
  "proptest",
- "thiserror",
 ]
 
 [[package]]
@@ -1796,13 +1781,11 @@ dependencies = [
  "crc32c",
  "hmac",
  "parking_lot",
- "proptest",
  "rand",
  "sha2",
  "subtle",
  "tempfile",
  "thiserror",
- "tokio",
  "tracing",
  "xxhash-rust",
 ]
@@ -1828,7 +1811,6 @@ dependencies = [
  "skeg-vector",
  "smallvec",
  "tempfile",
- "thiserror",
  "tikv-jemallocator",
  "tracing",
 ]

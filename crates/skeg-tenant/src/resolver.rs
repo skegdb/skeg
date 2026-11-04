@@ -162,10 +162,6 @@ impl ConnectionBoundResolver {
         self.inner.write().by_peer_ip.insert(ip, t);
     }
 
-    #[must_use]
-    pub fn unbind_sni(&self, sni: &str) -> Option<TenantId> {
-        self.inner.write().by_sni.remove(sni)
-    }
 }
 
 impl TenantResolver for ConnectionBoundResolver {

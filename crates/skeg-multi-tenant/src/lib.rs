@@ -44,7 +44,7 @@
 //! Out of scope: cross-machine federation (lives in hansa), event
 //! multiplexing.
 //!
-//! Opt-in: live `skeg-server-tenant` attach is available behind the
+//! Opt-in: live attach to an authenticated `skeg` server is available behind the
 //! `live-attach` feature. See `LiveAttachRoot` when enabled.
 
 use skeg_rigging::TenantId as RiggingTenantId;
@@ -82,9 +82,4 @@ pub mod tenant_primitives {
 /// but the wire form matches.
 pub fn rigging_tenant_id(id: SkegTenantId) -> RiggingTenantId {
     RiggingTenantId::from_bytes(*id.as_bytes())
-}
-
-/// The inverse of [`rigging_tenant_id`].
-pub fn skeg_tenant_id_from_rigging(id: RiggingTenantId) -> SkegTenantId {
-    SkegTenantId::from_bytes(*id.as_bytes())
 }

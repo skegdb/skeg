@@ -38,9 +38,7 @@ crc32c = { workspace = true }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
-proptest = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }
 
 [lints]
 workspace = true

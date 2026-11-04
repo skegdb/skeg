@@ -79,52 +79,6 @@ pub use adc::{tq1_masked_sum_avx2, tq2_adc_i8_avx2, tq4_adc_i8_avx2};
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 pub use adc::{tq1_masked_sum_avx512, tq2_adc_i8_avx512, tq4_adc_i8_avx512};
 
-/// Hardware prefetch hint for the sparse access pattern of the Vamana greedy
-/// walk. Suggests the CPU pull the cache line containing `ptr`
-/// into L1 while it keeps working on something else - hides L2/RAM latency
-/// behind the SIMD compute of the current cosine.
-///
-/// On aarch64 emits `prfm pldl1keep, [ptr]` via inline asm: prefetch for
-/// load into L1 cache, keep (high locality - the data will be touched
-/// soon). The `_prefetch` intrinsic in `core::arch::aarch64` is not yet
-/// stable in Rust (tracking issue #117217), so inline asm (stable since
-/// 1.59) is used instead.
-///
-/// On x86_64 emits `_mm_prefetch` with a temporal L1 locality hint. Other
-/// architectures use a no-op because stable Rust has no portable fallback.
-///
-/// Safety: prefetch is a *hardware hint* - if `ptr` points to unmapped
-/// memory the CPU silently ignores it. It cannot segfault and does not
-/// alter observable program behaviour; the only effect is the hardware
-/// cache state. The safe `pub fn` signature is sound because no caller can
-/// cause unsoundness by passing an arbitrary pointer.
-pub fn prefetch_read(ptr: *const u8) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: PRFM is a hint instruction. The CPU does not raise a fault
-        // on unmapped pointers (ARM spec C5.6.114). `nostack`/`preserves_flags`
-        // guarantee no interaction with the stack or global flag state.
-        unsafe {
-            core::arch::asm!(
-                "prfm pldl1keep, [{p}]",
-                p = in(reg) ptr,
-                options(nostack, preserves_flags, readonly),
-            );
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        // SAFETY: prefetch is a hardware hint. `_mm_prefetch` accepts an
-        // arbitrary address and cannot read or write Rust memory directly.
-        unsafe { _mm_prefetch(ptr.cast(), _MM_HINT_T0) };
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let _ = ptr;
-    }
-}
-
 /// Name of the active SIMD backend, for observability and tests.
 #[must_use]
 pub fn simd_backend() -> &'static str {

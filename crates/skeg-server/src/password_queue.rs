@@ -203,15 +203,6 @@ impl<S: Copy + Eq> State<S> {
 }
 
 impl<S: Copy + Eq> Queue<S> {
-    /// A queue whose next ticket is `next`: for the bounded proofs of the
-    /// ticket counter's wrap.
-    #[cfg(kani)]
-    pub(crate) fn starting_at(caps: Caps, next: u64) -> Self {
-        let q = Self::new(caps);
-        q.lock().next = next;
-        q
-    }
-
     pub(crate) fn new(caps: Caps) -> Self {
         let state = State { free: caps.slots, queued: 0, ring: VecDeque::new(), granted: Vec::new(), wakers: Vec::new(), next: 0, closed: false, counts: Counts::default() };
         Self { caps, state: Mutex::new(state) }

@@ -163,17 +163,6 @@ impl DiskVamanaIndex {
         }
     }
 
-    /// The controller's current proxy mode, if enabled. Observability.
-    #[must_use]
-    pub fn tq1_controller_mode(&self) -> Option<Tq1ProxyMode> {
-        self.tq1
-            .ctl
-            .lock()
-            .expect("tq1 ctl")
-            .as_ref()
-            .map(Tq1ProxyController::mode)
-    }
-
     /// Adaptive search. With the controller enabled it serves the query with the
     /// learned proxy mode (one full walk). On ~1/`SHADOW_EVERY` queries it ALSO
     /// runs a cheap shadow A/B - two SHORT walks (`l_search = SHADOW_L`) of
@@ -795,82 +784,6 @@ impl DiskVamanaIndex {
         (nodes, edges)
     }
 
-    /// Run the main-graph greedy walk for `query` and return the ordered
-    /// sequence of graph node rows it expands - the on-disk access pattern a
-    /// paged graph store would see. For cache-locality analysis (the gate
-    /// before paged storage); not part of a normal search.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error only for signature parity with [`search`](Self::search);
-    /// the walk itself is in-RAM.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `query.len()` does not equal the index dimension.
-    #[allow(clippy::cast_precision_loss)] // proxy is an ordering key, exact value irrelevant
-    pub fn search_node_trace(&self, query: &[f32]) -> io::Result<Vec<VecId>> {
-        assert_eq!(query.len(), self.dim, "query dim mismatch");
-        let mut trace = Vec::new();
-        if self.base.main_n > 0 {
-            let code = self.base.quant.quantize_query(&normalized(query));
-            let mut visited = VisitedBitset::new(self.base.main_n as usize);
-            let mut seen = VisitedBitset::new(self.base.main_n as usize);
-            greedy_search(
-                &[self.base.medoid],
-                self.l_search,
-                None, // trace: want the full walk, no early termination
-                |id| -(self.base.quant.proxy(id as usize, &code) as f32),
-                |id| {
-                    self.base.nodes[id as usize]
-                        .slice()
-                        .iter()
-                        .copied()
-                        .collect()
-                },
-                None, // trace: no filter admission
-                &mut visited,
-                &mut seen,
-                Some(&mut trace),
-            );
-        }
-        Ok(trace)
-    }
-
-    /// BFS node ordering from the medoid: `result[k]` is the original node row
-    /// a page-aware layout would place at position `k`. Graph-adjacent nodes
-    /// land at adjacent positions, so a paged store co-locates them. For the
-    /// cache-locality reorder experiment; not used by a normal search.
-    #[must_use]
-    #[allow(clippy::cast_possible_truncation)] // node count is a u32
-    pub fn bfs_order(&self) -> Vec<VecId> {
-        let n = self.base.main_n as usize;
-        let mut order = Vec::with_capacity(n);
-        let mut seen = vec![false; n];
-        let mut queue = std::collections::VecDeque::new();
-        if n > 0 {
-            seen[self.base.medoid as usize] = true;
-            queue.push_back(self.base.medoid);
-        }
-        while let Some(cur) = queue.pop_front() {
-            order.push(cur);
-            for &nbr in self.base.nodes[cur as usize].slice() {
-                if !seen[nbr as usize] {
-                    seen[nbr as usize] = true;
-                    queue.push_back(nbr);
-                }
-            }
-        }
-        // A node unreachable from the medoid (should not happen after
-        // patch_connectivity) is appended so the permutation stays total.
-        for (id, &s) in seen.iter().enumerate() {
-            if !s {
-                order.push(id as VecId);
-            }
-        }
-        order
-    }
-
     /// Hybrid filtered search over the base. `s` = the filter's SORTED matching
     /// external ids. Planner by |s|: tiny -> exact quantized scan of `s`; larger
     /// -> IVF-routed shortlist (query-nearest S-cells) then quantized scan +
@@ -1190,20 +1103,6 @@ impl DiskVamanaIndex {
             // Narrow: materialise the matching ids, reuse the filtered path.
             let s = self.ids_in_range(lo, hi);
             self.search_filtered_hybrid(query, &s, k, rerank)
-        }
-    }
-
-    /// TEST/BENCH: the range planner's estimate and whether `search_range` would
-    /// take the zone-map (wide) path. Not part of the stable API.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn debug_range_plan(&self, lo: u64, hi: u64) -> (usize, bool) {
-        match &self.ivf {
-            Some(r) => {
-                let est = r.estimate_range_count(lo, hi);
-                (est, est >= 4_096)
-            }
-            None => (0, false),
         }
     }
 

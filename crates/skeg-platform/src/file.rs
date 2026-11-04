@@ -487,19 +487,6 @@ impl PlatformFile {
         write_vectored_at_sync(&self.inner, offset, chunks)
     }
 
-    /// Sync flush to hardware.
-    ///
-    /// # Errors
-    ///
-    /// Returns an IO error if the flush fails.
-    pub fn sync_durable_sync(&self) -> io::Result<()> {
-        let result = sync_durable_sync_inner(&self.inner, self.is_size_fixed());
-        if result.is_ok() {
-            self.sync_count.fetch_add(1, Ordering::Relaxed);
-        }
-        result
-    }
-
     /// Sync truncate.
     ///
     /// # Errors
@@ -618,17 +605,6 @@ impl MappedFile {
     /// platforms that do not implement the hint).
     pub fn advise_random(&self) -> io::Result<()> {
         self.mmap.advise(memmap2::Advice::Random)
-    }
-
-    /// Hint the kernel that the mapping will be accessed sequentially
-    /// (`MADV_SEQUENTIAL`). Enables aggressive read-ahead; useful at build
-    /// time when the whole file is read once.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the underlying `madvise` failure.
-    pub fn advise_sequential(&self) -> io::Result<()> {
-        self.mmap.advise(memmap2::Advice::Sequential)
     }
 
     /// Hint the kernel to back this mapping with transparent huge pages

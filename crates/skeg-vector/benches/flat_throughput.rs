@@ -10,8 +10,8 @@
 //!
 //! Why synthetic: the Rust bench harness does not need the embedding
 //! pipeline. Synthetic isotropic Gaussian vectors give us throughput
-//! numbers per tier kind; real-data recall is covered by tq_flat_gate
-//! and by the Python bench-compare harness.
+//! numbers per tier kind; real-data recall is covered by the Python
+//! bench-compare harness.
 //!
 //! Tunable via env:
 //!   SKEG_FLAT_N            corpus size       (default 100000)

@@ -255,16 +255,6 @@ impl<'a> Manifest<'a> {
         }
     }
 
-    /// Feed a fallible sink, stopping immediately at its first error. A writer
-    /// must discard partial output; it must never publish it as a sealed manifest.
-    pub fn try_visit<E>(&self, mut sink: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
-        sink(&self.header)?;
-        for a in self.attestations {
-            sink(&encode_object(a))?;
-        }
-        Ok(())
-    }
-
     /// SHA-256 of the complete canonical encoding. Not an authentication MAC.
     #[cfg(not(kani))]
     pub fn binding(&self) -> [u8; 32] {

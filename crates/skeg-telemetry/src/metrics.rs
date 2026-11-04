@@ -91,12 +91,6 @@ pub fn op_total(op: Op) -> u64 {
         .sum()
 }
 
-/// Snapshot a single shard's counter.
-pub fn op_shard(op: Op, shard_id: u16) -> u64 {
-    let s = (shard_id as usize) & (MAX_SHARDS - 1);
-    OP_COUNTERS[s][op as usize].load(Ordering::Relaxed)
-}
-
 /// Snapshot a global counter.
 pub fn counter(c: Counter) -> u64 {
     COUNTERS[c as usize].load(Ordering::Relaxed)

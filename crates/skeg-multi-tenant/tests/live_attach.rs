@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! F.41 - live attach mode: bridge routes ops to a running
-//! skeg-server-tenant via RESP3 instead of opening on-disk tenants.
+//! authenticated `skeg` server via RESP3 instead of opening on-disk tenants.
 //!
 //! Uses a tiny mock RESP3 server (copied from the resp3 crate's own
 //! mock_roundtrip, trimmed) so this test runs without a real
-//! skeg-server-tenant binary.
+//! server.
 
 #![cfg(feature = "live-attach")]
 

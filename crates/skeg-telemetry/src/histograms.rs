@@ -127,37 +127,6 @@ pub fn sum_us(op: Op) -> u64 {
     OP_SUM_US[op as usize].load(Ordering::Relaxed)
 }
 
-/// Compute the `q` quantile (0.0..=1.0) for one op from the bucket
-/// counts. Returns `None` if no observations have been recorded.
-///
-/// Bucket midpoints are used as the value for that bucket. This is a
-/// log-linear approximation: accurate to within a power of two, which
-/// is what the bucket layout already implies.
-pub fn quantile_us(op: Op, q: f64) -> Option<u64> {
-    let total = count(op);
-    if total == 0 {
-        return None;
-    }
-    let target = ((total as f64) * q).ceil() as u64;
-    let mut running: u64 = 0;
-    for i in 0..BUCKETS {
-        running += bucket(op, i);
-        if running >= target {
-            // Midpoint of the bucket (or its lower edge for the +Inf one).
-            if i == 0 {
-                return Some(0);
-            }
-            if i == BUCKETS - 1 {
-                return Some(BUCKET_BOUNDS_US[BUCKETS - 2]);
-            }
-            let lo = BUCKET_BOUNDS_US[i - 1];
-            let hi = BUCKET_BOUNDS_US[i];
-            return Some((lo + hi) / 2);
-        }
-    }
-    Some(BUCKET_BOUNDS_US[BUCKETS - 2])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

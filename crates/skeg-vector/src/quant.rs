@@ -413,19 +413,6 @@ impl QueryCode {
         matches!(self, QueryCode::TurboQuant1Hybrid { .. })
     }
 
-    /// True when the proxy score is on the cosine scale (`ip * TQ_PROXY_SCALE`,
-    /// i.e. `-pscore/1e7 ~= cosine`): the asymmetric and bit-plane tq1 arms. The
-    /// adaptive rerank bound relies on this - popcount (Hamming), int8 (raw
-    /// dot), and PQ scores are NOT cosine-scaled, so the bound must not prune
-    /// them (it would compare a ~1e-3 or negative estimate to a ~0.8 threshold
-    /// and skip every remaining candidate).
-    #[must_use]
-    pub fn is_cosine_scale_proxy(&self) -> bool {
-        matches!(
-            self,
-            QueryCode::TurboQuant1BitPlane { .. } | QueryCode::TurboQuant { .. }
-        )
-    }
 }
 
 /// Which proxy the 1-bit TurboQuant tier uses during the graph walk. Both modes

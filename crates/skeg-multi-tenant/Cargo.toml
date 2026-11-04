@@ -20,8 +20,8 @@ categories = ["database"]
 path = "src/lib.rs"
 
 [features]
-# Live-attach mode (F.41): the LiveAttachRoot routes ops to a running
-# skeg-server-tenant over RESP3 instead of opening tenants on-disk.
+# Live-attach mode: the LiveAttachRoot routes ops to a running authenticated
+# `skeg` server over RESP3 instead of opening tenants on-disk.
 # Off by default; turning it on pulls in the network adapter crates
 # and exposes `LiveAttachRoot` / `LiveAttachError` from the lib.
 live-attach = ["dep:skeg-rigging-net", "dep:skeg-rigging-net-resp3"]

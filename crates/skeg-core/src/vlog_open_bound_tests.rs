@@ -468,7 +468,7 @@ async fn rotations_cover_every_write_s_peak(model: skeg_platform::DurabilityMode
     assert!(first >= 2, "{first} writes before the first rotation");
     let own = writes[..first].iter().map(|&(peak, before, _, _)| peak - before).max().unwrap();
     let mut least = isize::MAX;
-    for (i, &(peak, before, most, rotated)) in writes.iter().enumerate() {
+    for (i, &(peak, _, most, rotated)) in writes.iter().enumerate() {
         least = least.min(most + own - peak);
         assert!(peak <= most + own, "{model:?} write {i} (rotated: {rotated}): peaked {peak} B, credits {most} B and its own {own} B");
     }

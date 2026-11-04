@@ -13,14 +13,12 @@ keywords = ["kv-store", "vlog", "lsm", "skeg", "database"]
 categories = ["database", "data-structures"]
 
 [dependencies]
-skeg-proto = { path = "../skeg-proto", version = "0.3" }
 skeg-platform = { path = "../skeg-platform", version = "0.1.6" }
 skeg-telemetry = { path = "../skeg-telemetry", version = "0.3", default-features = false, features = ["stats"] }
 bytes = { workspace = true }
 xxhash-rust = { workspace = true }
 crc32c = { workspace = true }
 parking_lot = { workspace = true }
-smallvec = { workspace = true }
 ahash = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -30,7 +28,6 @@ futures-util = { workspace = true, features = ["alloc"] }
 sha2 = "0.10"
 
 [features]
-commit-phases = []
 # Typed commit-path failpoints (see `src/failpoint.rs`). Off in a normal
 # build: `failpoint::hit` is then a `const false` and the commit path carries
 # no branch. Turned on for this crate's own tests by `cfg(test)`, and exposed
@@ -111,6 +108,3 @@ harness = false
 [lints]
 workspace = true
 
-[[example]]
-name = "commit_phase_probe"
-required-features = ["commit-phases"]

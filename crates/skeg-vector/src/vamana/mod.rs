@@ -826,18 +826,6 @@ impl VamanaIndex {
             + self.nodes.len() * std::mem::size_of::<Node>()
     }
 
-    /// Out-degree histogram of the built graph: `hist[d]` is the number of
-    /// nodes with exactly `d` out-edges. Length is `MAX_R + 1`. Used by the
-    /// graph-layout-compaction gate (does the fixed-width node waste bytes?).
-    #[must_use]
-    pub fn degree_histogram(&self) -> Vec<u32> {
-        let mut hist = vec![0u32; MAX_R + 1];
-        for node in &self.nodes {
-            hist[node.degree as usize] += 1;
-        }
-        hist
-    }
-
     /// Graph entry point (the approximate medoid). Used by an external walk
     /// that drives the graph with its own proxy distance (the PQ-tier gate).
     #[must_use]
@@ -2030,16 +2018,12 @@ mod phase_audit;
 
 #[cfg(test)]
 mod crash_model;
-// The filtered-search probe and its diagnosis are left out of the cost
-// bench's build (`bench-jemalloc`): their hooks sit on the timed path.
+// The filtered-search probe is left out of a `bench-jemalloc` build: its hooks
+// sit on the timed path.
 #[cfg(all(test, not(feature = "bench-jemalloc")))]
 mod filtered_trace;
-#[cfg(all(test, not(feature = "bench-jemalloc")))]
-mod na6_campaign;
 #[cfg(test)]
 mod ref_model;
-#[cfg(all(test, feature = "bench-jemalloc"))]
-mod cost_bench;
 
 /// The row out of its shared handle, copying it only if someone else still
 /// holds it - which, for a read that no cache kept, is nobody.
