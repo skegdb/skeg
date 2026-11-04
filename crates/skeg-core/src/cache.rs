@@ -585,7 +585,8 @@ impl<V: Clone> S3Fifo<V> {
     ///
     /// The entries' own bytes are [`Self::current_bytes`]; this is the
     /// structure around them, which the byte budget does not cover and which a
-    /// store under churn used to grow without limit. Read in O(1), so a gate
+    /// store under churn would grow without limit if stale tokens had no
+    /// ceiling. Read in O(1), so a gate
     /// can sample it per operation.
     #[must_use]
     pub fn queue_state(&self) -> (usize, usize, usize, usize) {

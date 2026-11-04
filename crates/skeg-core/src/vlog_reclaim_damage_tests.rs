@@ -93,9 +93,10 @@ async fn a_reclaim_over_a_segment_it_cannot_read_to_its_end_fails_and_deletes_no
 
 #[tokio::test]
 async fn damage_in_a_segment_without_tombstones_stops_the_reclaim_before_any_rewrite() {
-    // Segment 0 is known to hold no tombstone, so the reclaim used to skip
-    // its survey and meet the damage only when compacting it, after other
-    // segments had been rewritten on a tally that did not include it.
+    // Segment 0 is known to hold no tombstone. A reclaim that skipped its
+    // survey for that reason would meet the damage only when compacting it,
+    // after other segments had been rewritten on a tally that did not include
+    // it.
     let d = TempDir::new().unwrap();
     let v = store(d.path()).await;
     assert!(!v.may_hold_a_tombstone(0), "fixture: segment 0 holds no tombstone");

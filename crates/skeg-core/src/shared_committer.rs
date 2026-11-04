@@ -387,12 +387,11 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
                     None => {
                         // All senders dropped: flush + exit.
                         //
-                        // Nobody is left to answer, which is why this used to
-                        // be discarded - and why it has to be said out loud
-                        // instead: a shutdown that could not land its last
-                        // batch is otherwise indistinguishable from a clean
-                        // one. This is the last barrier EVERY shard on the
-                        // device gets, not one file's.
+                        // Nobody is left to answer, which is why it has to be
+                        // said out loud: a shutdown that could not land its
+                        // last batch is otherwise indistinguishable from a
+                        // clean one. This is the last barrier EVERY shard on
+                        // the device gets, not one file's.
                         //
                         // A `Barrier`, not a `Batch`: the last flush on the
                         // way down also owes a sync for whatever the batch

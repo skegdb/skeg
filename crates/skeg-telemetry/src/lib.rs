@@ -358,8 +358,9 @@ pub enum Counter {
     /// Run segments scanned instead of walked because the run count is over
     /// the ceiling: the visible symptom of maintenance falling behind.
     RunScanFallback = 39,
-    /// Maintenance jobs that ran and failed. Previously indistinguishable
-    /// from "nothing to do", which hid real failures from every signal.
+    /// Maintenance jobs that ran and failed. Without this they would be
+    /// indistinguishable from "nothing to do", which would hide real failures
+    /// from every signal.
     MaintenanceFailures = 40,
     /// Vacuum attempts declined: not enough garbage, or already done for
     /// this generation of runs. A rising count next to a flat reclaimed

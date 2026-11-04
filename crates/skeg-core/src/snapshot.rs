@@ -82,10 +82,10 @@ pub fn encode(
 
 /// How much of a snapshot is held in memory while it is written.
 ///
-/// The whole file used to be: twenty thousand keys of 128 bytes built a five
-/// megabyte buffer before a single byte reached the disk, and the number grew
-/// with the store. What has to be held is a buffer, and a buffer does not have
-/// to be the file.
+/// Not the whole file: twenty thousand keys of 128 bytes would build a five
+/// megabyte buffer before a single byte reached the disk, and the number would
+/// grow with the store. What has to be held is a buffer, and a buffer does not
+/// have to be the file.
 pub(crate) const STREAM_BUFFER: usize = 256 << 10;
 
 /// Write the snapshot to `out`, holding [`STREAM_BUFFER`] bytes at a time.

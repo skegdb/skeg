@@ -118,8 +118,8 @@ mod tests {
     }
 
     /// A wake-up that arrives after the deadline does not buy another try.
-    /// The old shape - summing the naps it asked for - would have taken 250 of
-    /// them however long each one really lasted.
+    /// Summing the naps it asked for, instead of reading the clock, would take
+    /// 250 of them however long each one really lasted.
     #[tokio::test]
     async fn a_late_wake_up_does_not_buy_another_attempt() {
         let fake = Fake::new();

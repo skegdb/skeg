@@ -420,11 +420,11 @@ fn largest_pow2_factor(n: usize) -> usize {
     p
 }
 
-// Sign-flip, Walsh-Hadamard transform, and the bucket lookup all moved to
+// Sign-flip, Walsh-Hadamard transform, and the bucket lookup all live in the
 // `skeg_simd::flip_signs` / `skeg_simd::fwht_f32` / `skeg_simd::bucketize_x8`
-// dispatched kernels instead of the fixed scalar loops that
-// used to live here, so this module stays architecture-agnostic (same
-// pattern already applied to `flat.rs`'s cosine/hamming/dot dispatch in P3).
+// dispatched kernels, not in fixed scalar loops here, so this module stays
+// architecture-agnostic (same pattern as `flat.rs`'s cosine/hamming/dot
+// dispatch).
 
 // -- SWAR ADC inner accumulators (stable Rust, no `unsafe`) -------------------
 //

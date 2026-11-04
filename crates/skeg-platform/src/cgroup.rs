@@ -155,12 +155,12 @@ pub enum Headroom {
     /// there is a ceiling, and `memory.current` would not read.
     ///
     /// Not a synonym for `Unlimited`, and not a home for "this platform has no
-    /// cgroups". That clause used to be here, and it overlapped `Unlimited`'s
-    /// own definition - no cgroup sets a limit, nothing to be killed for -
-    /// which is exactly what a platform without cgroups is. A fail-closed
-    /// caller reading that state refused every write on macOS, which is not a
-    /// safety property: a governor cannot bound what no ceiling constrains, and
-    /// refusing everything is broken rather than careful.
+    /// cgroups". That case is `Unlimited`'s own definition - no cgroup sets a
+    /// limit, nothing to be killed for - which is exactly what a platform
+    /// without cgroups is. A fail-closed caller reading this state there would
+    /// refuse every write on macOS, which is not a safety property: a governor
+    /// cannot bound what no ceiling constrains, and refusing everything is
+    /// broken rather than careful.
     #[default]
     Unknown,
 }
@@ -549,11 +549,9 @@ mod tests {
     #[test]
     fn a_process_at_the_v2_root_reads_the_root() {
         // `0::/` is what an ordinary container reports - not an exotic case,
-        // THE case. This test used to assert `limit_bytes` alone and passed
-        // while `available` came back `Unknown`, which under the governor's
-        // fail-closed policy means refusing every write. The first execution
-        // inside a real 256 MiB cgroup found it; the unit test had been
-        // agreeing with itself.
+        // THE case. Asserting `limit_bytes` alone would pass while `available`
+        // came back `Unknown`, which under the governor's fail-closed policy
+        // means refusing every write.
         let dir = tempfile::TempDir::new().unwrap();
         write(dir.path(), "proc/self/cgroup", "0::/\n");
         write(dir.path(), "sys/fs/cgroup/memory.max", "268435456\n");

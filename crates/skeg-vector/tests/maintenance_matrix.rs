@@ -499,8 +499,8 @@ fn an_abandoned_flush_result_does_not_block_the_next_flush() {
     serves(&dir, &want, "after an abandoned flush result and a new flush");
 }
 
-/// Two runs-merges of the same runs. The second used to begin too, and its
-/// finish published and panicked. The heavy slot now makes the second begin
+/// Two runs-merges of the same runs. If the second began too, its finish
+/// would publish and panic. The heavy slot makes the second begin
 /// busy: the first completes, and a merge begun after it runs normally.
 #[test]
 fn a_second_merge_of_the_same_runs_is_refused_before_publication() {
@@ -529,8 +529,8 @@ fn a_second_merge_of_the_same_runs_is_refused_before_publication() {
     serves(&dir, &want, "after a refused and a retried merge");
 }
 
-/// A consolidate while a delete patch is in flight. It used to run, and the
-/// patch's finish was then refused for its replaced base. The heavy slot now
+/// A consolidate while a delete patch is in flight. If it ran, the patch's
+/// finish would be refused for its replaced base. The heavy slot
 /// makes the consolidate busy until the patch finishes; both then complete.
 #[test]
 fn a_delete_patch_of_a_replaced_base_is_refused() {

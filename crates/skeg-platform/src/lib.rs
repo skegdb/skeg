@@ -78,11 +78,11 @@ pub fn memory_status() -> MemoryStatus {
             current_bytes: Some(rss_bytes()),
             // No cgroup sets a limit here, which is what `Unlimited` means -
             // "nothing to be killed for" - and it is the truth: there is no
-            // ceiling for a governor to respect. It used to report `Unknown`,
-            // reasoning that an unmeasurable platform should not hand back a
-            // number that looks safe. But `Unknown` means a ceiling APPLIES and
-            // could not be read, and a fail-closed caller refused every write
-            // on this platform as a result.
+            // ceiling for a governor to respect. An unmeasurable platform
+            // should not hand back a number that looks safe, but `Unknown` is not
+            // the answer to that: it means a ceiling APPLIES and could not be
+            // read, and a fail-closed caller would refuse every write on this
+            // platform as a result.
             //
             // No number is handed back either way: `Unlimited` is not a size.
             // An operator who wants a budget where the platform imposes none

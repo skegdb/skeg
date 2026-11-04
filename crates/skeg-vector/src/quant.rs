@@ -482,7 +482,7 @@ pub const TQ1_HYBRID_MIN_DIM: usize = 512;
 /// `VINDEX.CREATE` from `dim`, before any insert, with no reads. Only 1-bit has
 /// a choice; 2/4-bit always report `Asymmetric`. The 1-bit default is BitPlane
 /// (B-bit integer asymmetric ADC): it matches asymmetric recall at ~40% lower
-/// p50 and dominates the old dim-gated popcount/hybrid switch at every dim, so
+/// p50 and dominates a dim-gated popcount/hybrid switch at every dim, so
 /// it is a single mode with no dimensional special-casing.
 #[must_use]
 pub fn tq1_proxy_mode_for(dim: usize, bits: u8) -> Tq1ProxyMode {

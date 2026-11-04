@@ -3,8 +3,9 @@
 
 //! The popcount kernels (Hamming, TQ1 AND-popcount) against an independent
 //! u64 oracle, at the lengths where 16-bit lane accumulators wrap: 65,536
-//! bytes (the old final reduction), 262,144 (one lane, 16 per 64-byte
-//! iteration), with tails that are not a multiple of the 64-byte block.
+//! bytes (the four accumulators summed in one lane, 64 per 64-byte
+//! iteration), 262,144 (one lane, 16 per 64-byte iteration), with tails that
+//! are not a multiple of the 64-byte block.
 
 use skeg_simd::{hamming_binary, hamming_binary_scalar, tq1_bitplane_score, tq1_bitplane_score_scalar};
 #[cfg(target_arch = "aarch64")]

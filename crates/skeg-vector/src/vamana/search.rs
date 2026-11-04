@@ -243,8 +243,8 @@ impl DiskVamanaIndex {
     /// result. Oversamples the frontier and reranks all of it so enough matching
     /// candidates survive the post-filter. `seeds` are external ids drawn from
     /// the matching set; the walk also starts from them (mapped to graph rows)
-    /// so it begins inside the matching region rather than only at the medoid -
-    /// the fix for filters whose matches cluster away from the query.
+    /// so it begins inside the matching region rather than only at the medoid,
+    /// which is what filters whose matches cluster away from the query need.
     ///
     /// # Errors
     ///
@@ -893,7 +893,7 @@ impl DiskVamanaIndex {
     /// Score a routed shortlist of BASE ROWS. The half of the routed plan
     /// that does not depend on how the shortlist was gathered, so the probe
     /// can be replaced without the scoring being replaced with it - and so a
-    /// test can drive the old probe through the same tail and compare
+    /// test can drive the reference probe through the same tail and compare
     /// sequences rather than sets.
     fn score_routed_shortlist(
         &self,

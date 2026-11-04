@@ -339,8 +339,8 @@ pub struct VamanaConfig {
     /// Max out-degree `R`, in `1..=64` to fit the node representation.
     pub r: usize,
     /// Search-list size during the build. 64 is validated recall- and
-    /// latency-neutral vs the old 125 across 100d-3072d and 60k-1.18M (8
-    /// datasets), at ~2.5x faster builds: 125 was over-provisioned. Values
+    /// latency-neutral vs 125 across 100d-3072d and 60k-1.18M (8
+    /// datasets), at ~2.5x faster builds: 125 is over-provisioned. Values
     /// must be in `1..=`[`MAX_L_BUILD`].
     pub l_build: usize,
     /// Search-list size at query time, in `1..=`[`MAX_L_SEARCH`].
@@ -1692,8 +1692,8 @@ fn open_segment(
         }
         // Same structural validation the owned path performs, once at open:
         // a degree past MAX_R or a neighbour past `n` is a corrupt file, and
-        // skipping this pass here (as this path used to) meant the mmap route
-        // accepted graphs the in-RAM route refuses - the walk would then read
+        // skipping this pass here would make the mmap route accept graphs
+        // the in-RAM route refuses - the walk would then read
         // whatever those bytes point at. O(n) over already-mapped pages.
         {
             let bytes: &[u8] = &file;
@@ -3113,8 +3113,8 @@ struct Tq1Runtime {
 /// MAPPED file views the kernel can reclaim under pressure without this
 /// process doing anything. Estimated from the structures this index owns,
 /// not measured RSS or page residency - a mapped byte counted here may or
-/// may not be resident right now, and that is exactly the distinction
-/// `resident_bytes` used to blur by counting both columns as one number.
+/// may not be resident right now, and counting both columns as one number
+/// would blur exactly that distinction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexMemory {
     pub graph_heap: u64,
@@ -3398,10 +3398,10 @@ impl DiskVamanaIndex {
         // reopens as a run. One without the marker predates its own
         // `flush_finish` (or predates markers entirely) - the WAL still
         // covers its rows, so it is deleted and its contents come back
-        // through the replay below. This replaces the old behaviour of
-        // deleting EVERY run and replaying everything-since-the-last-fold
-        // into the delta: measured on the demo, a restart put 218k rows
-        // (900 MB) back into RAM as a flat-scanned delta.
+        // through the replay below. Deleting EVERY run and replaying
+        // everything-since-the-last-fold into the delta would cost far more:
+        // measured on the demo, a restart puts 218k rows (900 MB) back into
+        // RAM as a flat-scanned delta.
         let mut run_seqs = reopen_runs(dir, read_only)?;
         run_seqs.sort_unstable();
         let mut runs: Vec<Segment> = Vec::with_capacity(run_seqs.len());
@@ -3701,10 +3701,10 @@ impl DiskVamanaIndex {
         tier.validate_dim(dim)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // A directory that already holds an index is not free space. Creating
-        // over it used to succeed and write an empty graph, vectors, CURRENT
-        // and WAL on top of whatever was there, so any caller that "creates"
-        // when it cannot tell whether the index exists (an embedder keyed on
-        // its own sidecar, a retry after a partial open) wiped live data.
+        // over it would write an empty graph, vectors, CURRENT and WAL on top
+        // of whatever is there, so any caller that "creates" when it cannot
+        // tell whether the index exists (an embedder keyed on its own sidecar,
+        // a retry after a partial open) would wipe live data.
         // The tier file and the CURRENT pointer are the first and last things
         // a create writes; either one present means an index, or the remains
         // of one, and only the caller can decide what to do with that.
@@ -4165,10 +4165,10 @@ impl DiskVamanaIndex {
     ///
     /// I/O error if a re-rank read from `vectors.bin` fails.
     /// Score base rows the caller already holds, skipping the external-id
-    /// round trip. The IVF route hands back ROWS, which the old path turned
-    /// into ids only for `score_ids_quantized` to hash them back into rows:
-    /// measured at 163ns per row against a ~40ns scoring kernel, that hash
-    /// was the single biggest term in filtered search.
+    /// round trip. The IVF route hands back ROWS; turning them into ids only
+    /// for `score_ids_quantized` to hash them back into rows would cost, as
+    /// measured, 163ns per row against a ~40ns scoring kernel: that hash would
+    /// be the single biggest term in filtered search.
     ///
     /// Only valid in the folded steady state (no tombstones, delta or runs) -
     /// the caller checks, because outside it a base row can be shadowed by a
@@ -4681,12 +4681,11 @@ impl DiskVamanaIndex {
     /// restart opens onto - gets a direct path: the base IS the live set and
     /// its version column is already beside its ids.
     ///
-    /// Measured 2026-09-02, release, 200k rows on a folded base, best of
-    /// three, all of it on the readiness barrier. Three numbers, because two
-    /// of them were quoted elsewhere as if they were one comparison:
+    /// Measured 2026-09-02 in release, 200k rows on a folded base, best of three, all of
+    /// it on the readiness barrier. Three numbers, for three different costs:
     ///
-    /// - `live_ids` alone (what the rebuild used to cost): **0,6 ms**
-    /// - through `version_of` per row (the first version of this): **2,1 ms**
+    /// - `live_ids` alone, without the versions: **0,6 ms**
+    /// - through `version_of` per row, every other state's path: **2,1 ms**
     /// - this direct path: **73 µs**, which is cheaper than the ids alone
     ///   because it also skips the sort and dedup that exist only to merge
     ///   layers that are not there.
@@ -5875,12 +5874,12 @@ mod tests {
     /// A WAL rewrite that fails must leave the previous WAL whole, and the
     /// index still writable.
     ///
-    /// The fold used to rewrite its suffix with `std::fs::write`, which
-    /// truncates in place - so a failure part-way through leaves a file that
-    /// is neither the old content nor the new one, and the process carries on
-    /// appending to it. And it happened right after publishing a new base
-    /// generation, when the old WAL was the only remaining record of what the
-    /// fold had deleted: half a WAL there is worse than either version of it.
+    /// Rewriting the suffix with `std::fs::write`, which truncates in place,
+    /// means a failure part-way through leaves a file that is neither the old
+    /// content nor the new one, and the process carries on appending to it.
+    /// And the rewrite comes right after publishing a new base generation,
+    /// when the old WAL is the only remaining record of what the fold has
+    /// deleted: half a WAL there is worse than either version of it.
     ///
     /// The failpoint is the same one the flush path uses: `replace_wal` writes
     /// through `delta.log.compact`, and a directory at that path cannot be
@@ -5934,13 +5933,13 @@ mod tests {
     /// After the WAL is replaced, appends must reach the file `delta.log`
     /// NAMES - even when the directory fsync that follows the rename fails.
     ///
-    /// `replace_wal` renamed, then fsynced the directory with `?`, and only
-    /// then installed the new handle. So a failing fsync returned an error
-    /// with the rename already done: `delta.log` named the new inode while
+    /// If `replace_wal` renamed, fsynced the directory with `?`, and only then
+    /// installed the new handle, a failing fsync would return an error with
+    /// the rename already done: `delta.log` would name the new inode while
     /// the process kept appending to the old one, now unlinked. Those writes
-    /// are acknowledged and invisible to every reopen. The epoch did not move
-    /// either, so a fold building at that moment would compare offsets against
-    /// a file that had been replaced under it.
+    /// would be acknowledged and invisible to every reopen. The epoch would
+    /// not move either, so a fold building at that moment would compare offsets
+    /// against a file that had been replaced under it.
     ///
     /// The failpoint: a directory with no READ permission still allows rename
     /// (write and execute), but `File::open` on it fails - which is exactly
@@ -5986,12 +5985,11 @@ mod tests {
     // ---- CURRENT: one pointer, one parser ----
     //
     // `CURRENT` decides which generation of base files is live. It is the
-    // pivot the whole crash-safe swap turns on, and it used to be read by
-    // three functions that did not agree: `base_dir` interpolated its
-    // contents into a path without looking at them, `current_slot` parsed and
-    // validated, and `install_base_generation` treated "unparseable" as
-    // "legacy layout" and picked slot 0 - while `base_dir` was already
-    // pointing somewhere else entirely.
+    // pivot the whole crash-safe swap turns on, so it has one parser. Readers
+    // that each interpret it on their own would not agree: one interpolating
+    // its contents into a path without looking at them, one parsing and
+    // validating, one treating "unparseable" as "legacy layout" and picking
+    // slot 0 - while the first already points somewhere else entirely.
 
     #[test]
     fn a_missing_current_is_the_legacy_layout_not_an_error() {
@@ -6142,8 +6140,8 @@ mod tests {
     }
 
     /// The mmap route must refuse exactly what the in-RAM route refuses.
-    /// It used to accept both shapes (it cast the node region without a
-    /// validation pass), so a corrupt file walked straight into the search.
+    /// Casting the node region without a validation pass would accept both
+    /// shapes, and a corrupt file would walk straight into the search.
     #[test]
     fn mmap_open_refuses_the_same_corruption_as_the_owned_path() {
         let (owned, mapped) = open_corrupt_both_ways(None, true);
@@ -6191,9 +6189,8 @@ mod tests {
         // CURRENT still names the live one. `install`'s "remove a torn prior
         // attempt" clause and the untouched pointer must ignore it.
         let live = current_slot(tmp.path()).unwrap().expect("CURRENT written");
-        // The other slot, named by the type rather than recomputed here - the
-        // same hand-rolled "if live == 0 { 1 } else { 0 }" the install path
-        // used to carry.
+        // The other slot, named by the type rather than recomputed here with
+        // a hand-rolled "if live == 0 { 1 } else { 0 }".
         let dead_dir = tmp.path().join(live.other().dir_name());
         std::fs::create_dir_all(&dead_dir).unwrap();
         std::fs::write(dead_dir.join(GRAPH_FILE), b"garbage").unwrap();
@@ -6271,16 +6268,13 @@ mod tests {
     }
 
     /// The write path: insert, delete, versions, overwrite semantics.
-    ///
-    /// Grouped here, unchanged, so the extraction that follows cuts one
-    /// contiguous block of tests instead of hunting them by compiler error.
     mod write {
         use super::*;
 
-        /// A wrong dimension is a client mistake, not a reason to abort. The
-        /// server used to pre-check it purely because these two entry points
-        /// asserted, and a panic here takes down a shard thread that is serving
-        /// every other vindex on it.
+        /// A wrong dimension is a client mistake, not a reason to abort: a
+        /// panic here takes down a shard thread that is serving every other
+        /// vindex on it, so these two entry points return an error rather than
+        /// assert.
         #[test]
         fn wrong_dimension_is_an_error_not_a_panic() {
             let dir = tempfile::TempDir::new().unwrap();

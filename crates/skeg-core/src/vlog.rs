@@ -587,8 +587,8 @@ impl RecordMetaCache {
 
 /// The winners of a full scan, in the table the index will own.
 ///
-/// One table, not two. What the old shape kept beside each key - the timestamp
-/// and the kind - is already in the record the entry points at, so the builder
+/// One table, not two. A key's timestamp and kind are already in the record
+/// the entry points at, so they are not kept beside the key, and the builder
 /// re-reads that record on the only path that needs it: a key it has seen
 /// before, where the two versions have to be compared. Transferring the result
 /// is then a move, not a copy into a second table of the same size.
@@ -1296,9 +1296,8 @@ pub const MAX_TOMBSTONE_LEDGER_BYTES: usize = 16 << 20;
 ///
 /// The pair is `(Vec<u8>, (u64, u16, u64))` - 48 bytes on a 64-bit target -
 /// and the table keeps one control byte per slot beside it. Charging per live
-/// key instead of per allocated slot was the bug this replaces: a table sized
-/// for 300k short keys allocates 458k slots, so a ledger "of 16 MiB" owned
-/// 26 MiB.
+/// key instead of per allocated slot would undercount: a table sized for 300k
+/// short keys allocates 458k slots, so a ledger "of 16 MiB" would own 26 MiB.
 const LEDGER_SLOT_BYTES: usize = std::mem::size_of::<(Vec<u8>, (u64, u16, u64))>() + 1;
 
 /// What one segment id costs in the superseded set, per allocated slot.
@@ -4685,8 +4684,8 @@ impl VLog {
         let cap = self.inner.max_seg_size;
         // Creating the file, preallocating it and fsyncing the directory are
         // three blocking calls - about ten milliseconds together on an APFS
-        // volume - and they used to run on the thread that answers requests.
-        // Every request behind them waited for all three.
+        // volume - so they do not run on the thread that answers requests:
+        // every request behind them would wait for all three.
         //
         // The lock travels INTO the blocking work and comes back out with it.
         // A caller cancelled mid-rotation leaves the preparation running, and
@@ -5553,9 +5552,9 @@ mod tests {
     /// behind the scan's own buffers.
     /// A compaction holds a window, not a segment.
     ///
-    /// The old shape read every record of the source into a list before
-    /// writing any of them, so the memory it needed followed the bytes it was
-    /// about to throw away: sixteen dead values of 256 KiB cost five megabytes
+    /// Reading every record of the source into a list before writing any of
+    /// them would make the memory it needs follow the bytes it is about to
+    /// throw away: sixteen dead values of 256 KiB would cost five megabytes
     /// to discard. What it has to hold is the live data currently in flight.
     #[tokio::test]
     #[ignore = "reads the process-wide compaction budget; run serially"]
@@ -7000,8 +6999,8 @@ mod tests {
     ///
     /// Cancelling an append can also cancel the ROTATION it triggered, after
     /// the new segment's file exists and before anything points at it. The
-    /// next rotation picks the same id, and creating it used to fail with
-    /// EEXIST - a healthy store refusing every further write.
+    /// next rotation picks the same id, and creating it must not fail with
+    /// EEXIST: that would be a healthy store refusing every further write.
     ///
     /// Serial by nature, like every case that moves the process-wide model.
     #[tokio::test]
@@ -7089,9 +7088,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_reservation_releases_its_own_bytes_and_no_one_elses() {
-        // The bug this replaces settled the TOTAL: one caller's error, or its
-        // completion, wiped out room another append was still holding, and the
-        // segment then looked shorter than the record that followed.
+        // Settling the TOTAL would be wrong: one caller's error, or its
+        // completion, would wipe out room another append was still holding, and
+        // the segment would then look shorter than the record that followed.
         let dir = TempDir::new().unwrap();
         let vlog = VLog::open_with_max_segment(dir.path(), 1 << 20)
             .await
@@ -7774,16 +7773,16 @@ mod tests {
             .await
     }
 
-    /// The race this closes: `set_scoped` read
+    /// The race this guards against: if `set_scoped` read
     /// `tenant_disk_bytes`, evaluated the projected total, and only
     /// afterwards - past an `.await` on the actual write - applied it to the
-    /// counter. Two concurrent writers of the SAME tenant (different keys, so
+    /// counter, two concurrent writers of the SAME tenant (different keys, so
     /// neither's `old_disk` masks the other) could each read the total BEFORE
-    /// either had written, each pass their own check, and both proceed: the
-    /// reproduction was 8 concurrent 4 KiB writes against a 1.5-unit budget,
-    /// 8/8 admitted, final total 5.3x the limit.
+    /// either had written, each pass their own check, and both proceed: 8
+    /// concurrent 4 KiB writes against a 1.5-unit budget, 8/8 admitted, final
+    /// total 5.3x the limit.
     ///
-    /// The fix makes the check and the counter update one atomic step (no
+    /// The check and the counter update are one atomic step (no
     /// `.await` between them, under the tenant_disk mutex), so this bound is
     /// exact, not a margin: nothing concurrent can ever push the tenant's
     /// live bytes past its limit, full stop - not "limit plus one in-flight

@@ -445,10 +445,10 @@ fn parse_big_number<const B: bool>(body: &[u8]) -> ParseResult {
 mod tests {
     use super::*;
 
-    /// An aggregate header is eight bytes and the count in it is a CLAIM. The
-    /// parser used to reserve for the claim: `*1048576\r\n` bought a million
-    /// slots, one per nesting level, live at once and rebuilt on every read of
-    /// a connection that never completes the frame - megabytes of heap from a
+    /// An aggregate header is eight bytes and the count in it is a CLAIM.
+    /// Reserving for the claim would let `*1048576\r\n` buy a million slots,
+    /// one per nesting level, live at once and rebuilt on every read of a
+    /// connection that never completes the frame - megabytes of heap from a
     /// few hundred bytes of input, and the connection buffer's own ceiling
     /// never sees them because they are not in the buffer.
     ///
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn max_bulk_len_is_64_mib() {
-        // A silent bump back toward the old 512 MiB default must fail this test.
+        // A silent bump toward a 512 MiB default must fail this test.
         assert_eq!(MAX_BULK_LEN, 64 * 1024 * 1024);
     }
 

@@ -1067,7 +1067,7 @@ fn strategy_comparison() {
     }
 }
 
-/// The probe as it was before the ceiling (`661a821`'s parent): a whole
+/// The reference probe, without the ceiling: a whole
 /// cell is taken, THEN the total is tested against the budget. Returns the
 /// shortlist and the size of the cell that crossed the budget (`None` when
 /// no cell did: `s` fit the budget outright). The cell ORDER is today's
@@ -1098,7 +1098,7 @@ fn old_probe_takes_the_crossing_cell_whole() {
     // Exactly on the budget after a cell: no overshoot, still that cell.
     assert_eq!(old_probe(&order, &by_cell, 18, 5).0.len(), 5);
     assert_eq!(old_probe(&order, &by_cell, 18, 5).1, Some(5));
-    // A budget of one against a first cell of five: five rows, the old defect.
+    // A budget of one against a first cell of five: five rows, far past it.
     assert_eq!(old_probe(&order, &by_cell, 18, 1).0.len(), 5);
     // S within the budget: everything, no crossing cell.
     assert_eq!(old_probe(&order, &by_cell, 18, 18), ((0..18).collect(), None));
@@ -4045,11 +4045,11 @@ fn the_slowest_percent_is_chosen_by_wall_and_rest_never_goes_negative() {
 }
 
 /// The final measurement of the integrated path: the engine's own filtered
-/// search against the probe it replaced, in one binary, one variant per
+/// search against the reference probe, in one binary, one variant per
 /// process (`SKEG_CELL_VARIANT=b|prod|identity`, `SKEG_BENCH_THREADS`).
 ///
-/// `b` calls `search_filtered_hybrid`, which is the production path now.
-/// `prod` calls `search_filtered_routed_reference`, which is the old probe
+/// `b` calls `search_filtered_hybrid`, which is the production path.
+/// `prod` calls `search_filtered_routed_reference`, the reference probe
 /// through the same scoring tail: the comparison is the selection, not the
 /// scorer. `identity` checks that the two answer the same thing on every
 /// exported item and prints the first disagreement - what the replay proved

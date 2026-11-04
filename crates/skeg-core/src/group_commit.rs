@@ -360,9 +360,8 @@ async fn committer_task(
                     None => {
                         // Channel closed: flush remaining entries and exit.
                         //
-                        // Nobody is left to answer, which is exactly why this
-                        // used to be discarded - and exactly why it has to be
-                        // said out loud instead: a shutdown that could not
+                        // Nobody is left to answer, which is exactly why it
+                        // has to be said out loud: a shutdown that could not
                         // land its last batch is otherwise indistinguishable
                         // from a clean one. The waiters of that batch still
                         // get their `Err` from inside `flush_batch`; this is
@@ -459,8 +458,8 @@ async fn flush_batch(
     let fp_key = failpoint::file_key(file);
     if batch.is_empty() {
         // Nothing to write - but a barrier still owes a sync for whatever an
-        // earlier `Relaxed` batch left unsynced. This is the case that used to
-        // answer `Ok(())` over bytes living only in the page cache.
+        // earlier `Relaxed` batch left unsynced. Answering `Ok(())` without it
+        // would cover bytes living only in the page cache.
         if kind == FlushKind::Barrier && *dirty_bytes > 0 {
             return sync_barrier(file, fp_key, dirty_bytes).await;
         }
@@ -1079,11 +1078,10 @@ mod tests {
     }
 
     /// The flush a committer runs on the way down has no caller left to tell,
-    /// which is exactly why it used to be discarded. It is still the last
-    /// barrier the store gets.
+    /// and it is still the last barrier the store gets.
     ///
-    /// SD-2: a shutdown that could not land its final batch must leave a
-    /// trace. Silence is indistinguishable from success.
+    /// A shutdown that could not land its final batch must leave a trace.
+    /// Silence is indistinguishable from success.
     #[tokio::test]
     async fn the_last_flush_on_the_way_down_is_counted_not_discarded() {
         let _model = force_per_file().await;

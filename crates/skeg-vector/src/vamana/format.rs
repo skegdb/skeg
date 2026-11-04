@@ -19,13 +19,13 @@ use super::{VamanaIndex, advise_sequential_file, base_dir, read_u32};
 
 pub(super) const GRAPH_FILE: &str = "graph.vmn";
 
-/// Persisted quantised tier. Opening an index used to stream all of
-/// `vectors.bin` (f32) and rebuild the tier every time: measured at ~16 s per
+/// Persisted quantised tier. Without it, opening an index streams all of
+/// `vectors.bin` (f32) and rebuilds the tier every time: measured at ~16 s per
 /// index for 223k x 1024 vectors, 914 MB read to produce ~26 MB of codes, and
-/// over three minutes projected at 3M. That cost is paid on every restart,
-/// crash recovery and deploy, which is exactly when a service can least afford
-/// it. The codes are deterministic from the parent index (fixed rotation seed),
-/// so they are written once and reloaded.
+/// over three minutes projected at 3M. That cost would be paid on every
+/// restart, crash recovery and deploy, which is exactly when a service can
+/// least afford it. The codes are deterministic from the parent index (fixed
+/// rotation seed), so they are written once and reloaded.
 pub(super) const TIER_CACHE_FILE: &str = "tier.cache.bin";
 
 /// Header: magic, version, n, dim, tier tag, source len, source mtime.
@@ -206,8 +206,8 @@ pub(super) const TIER_FILE: &str = "tier.kind";
 /// An ABSENT sidecar means `Int8`: stores written before this file existed
 /// used it, and that default is what keeps them opening.
 ///
-/// A sidecar that exists but names no known tier is an ERROR. It used to fall
-/// through to `Int8` as well, which reads a tq2 store with the wrong
+/// A sidecar that exists but names no known tier is an ERROR. Falling through
+/// to `Int8` as well would read a tq2 store with the wrong
 /// quantiser - not a crash, just every distance computed against codes it
 /// cannot interpret. "Absent" and "corrupt" are different states and only one
 /// of them has a safe default.

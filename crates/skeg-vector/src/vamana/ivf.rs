@@ -689,7 +689,7 @@ mod tests {
     /// A router's member lists belong to the base whose ids ordered them.
     ///
     /// Within a cell the rows are ordered by EXTERNAL id, because that is the
-    /// order a match set arrives in and the order the old probe gathers in.
+    /// order a match set arrives in and the one the reference probe gathers in.
     /// A base replaced by one with the same rows under different ids changes
     /// that order completely, and lists carried over from before would order
     /// the shortlist by ids no row has any more.

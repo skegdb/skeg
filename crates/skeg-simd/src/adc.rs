@@ -1725,7 +1725,7 @@ mod tests {
             let q_rot = vec![0.5f32; dim];
             // The message matters: without the layout check this input still
             // panics, but later and by accident, on an out-of-bounds index in
-            // the scalar tail. Only the layout rejection proves the fix.
+            // the scalar tail. Only the layout rejection proves the check.
             let payload = std::panic::catch_unwind(|| {
                 let _ = tq4_adc_i8(&code, &centroids, 0.01, &q_rot, dim);
             })

@@ -118,8 +118,8 @@ pub struct SearchStats {
 
 impl SearchStats {
     /// Publish this search to the telemetry counters. Called once per
-    /// search, inside this crate, where the scattered `add_counter` calls
-    /// used to be; a consumer gets the stats already published.
+    /// search, inside this crate, not through scattered `add_counter` calls;
+    /// a consumer gets the stats already published.
     pub(crate) fn record(&self) {
         match self.plan {
             SearchPlan::Walk => {

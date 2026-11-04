@@ -1401,14 +1401,13 @@ mod tests {
     }
 
     /// A delete of an id this index has never held must not allocate vector
-    /// storage. It used to allocate a whole dead ROW - `dim` f32 plus the id,
-    /// version, map entry and liveness bit - which nothing ever reclaims and
-    /// which `SKEG.VDEL idx <random>` in a loop turns into unbounded growth.
+    /// storage. A whole dead ROW - `dim` f32 plus the id, version, map entry
+    /// and liveness bit - is something nothing ever reclaims, and
+    /// `SKEG.VDEL idx <random>` in a loop would turn it into unbounded growth.
     /// Measured at 768 dimensions: 10 000 such deletes cost 30,7 MB with zero
-    /// live rows, and the RAM report showed none of it, since it counted live
-    /// rows only.
+    /// live rows, and a RAM report counting live rows only shows none of it.
     ///
-    /// What is kept instead is the one thing the row was there for - the
+    /// What is kept instead is the one thing such a row is there for - the
     /// version, so a replica written from a copy read before the delete cannot
     /// resurrect the row - at 16 bytes rather than 3 072, and counted.
     #[test]

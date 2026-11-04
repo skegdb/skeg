@@ -1136,8 +1136,8 @@ mod tests {
     }
 
     /// The range path has the same ceiling, and a fully-covered cell is
-    /// where it used to be lost: its members were taken wholesale before
-    /// anything checked how many there were.
+    /// where it would be lost if its members were taken wholesale before
+    /// anything checked how many there are.
     #[test]
     fn probe_range_never_returns_more_than_the_budget() {
         let dim = 4;

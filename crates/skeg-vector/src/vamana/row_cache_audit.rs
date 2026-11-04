@@ -370,7 +370,7 @@ fn arc_vec_moves_the_row_but_evicted_storage_lives_until_last_reader() {
     eprintln!("Arc<Vec<f32>> conversion extra peak={conversion_peak}");
 }
 
-/// The boundary the fix introduces: a budget too small for one row buys no
+/// The boundary: a budget too small for one row buys no
 /// cache at all - not one slot of whatever size, and not a division by the
 /// zero rows that fit.
 #[test]
@@ -388,13 +388,12 @@ fn a_budget_smaller_than_one_row_buys_no_cache() {
     assert_eq!(one.slots.len(), 1);
 }
 
-/// Added with the fix for the review's fourth point: the row a read owns is
-/// not copied to be handed over.
+/// The row a read owns is not copied to be handed over.
 ///
 /// With no cache holding it, the row that comes back from a persisted GET is
-/// the buffer the read produced, not a duplicate of it - which is what the
-/// shared representation cost until `owned` took the row out of its handle
-/// instead of cloning through it.
+/// the buffer the read produced, not a duplicate of it: `owned` takes the row
+/// out of its handle instead of cloning through it, which is what the shared
+/// representation would otherwise cost.
 ///
 /// The read itself allocates TWO rows, and that is not what this is about:
 /// `read_vector` reads bytes into one buffer and collects floats into

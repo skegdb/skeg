@@ -258,15 +258,15 @@ impl DiskVamanaIndex {
     /// `seen` is threaded in rather than created here because the caller has
     /// already claimed the newer layers (delta, and any in-flight flush
     /// staging) into it. That ordering IS the precedence.
-    /// Now by MAX VERSION, with the layer order as the tie-break rather than
+    /// By MAX VERSION, with the layer order as the tie-break rather than
     /// the rule. Layer order is a proxy for age and it is the one that fails:
     /// a row can reach a newer layer carrying an older version - that is what
     /// a relocation is - and picking by position then folds the copy a write
     /// had already replaced into the new base, permanently.
     ///
-    /// Equal versions keep the old behaviour exactly: the strict `>` leaves
-    /// the first sighting in place, and the loops still run newest run first,
-    /// then the base. A store where nothing is versioned folds identically.
+    /// Equal versions follow the layer order: the strict `>` leaves the first
+    /// sighting in place, and the loops run newest run first, then the base.
+    /// A store where nothing is versioned folds by layer order alone.
     fn append_persisted_survivors(
         &self,
         seen: &mut AHashSet<u64>,
@@ -575,8 +575,8 @@ impl DiskVamanaIndex {
         };
         if may_drop_folded_wal(&self.retiring, !self.base_uncertified) {
             // Atomically, through the one path that rewrites this file. A
-            // truncate-in-place here failed straight into the gap this whole
-            // ordering exists to close: the old WAL was the only remaining
+            // truncate-in-place here would fail straight into the gap this
+            // whole ordering exists to close: the old WAL is the only remaining
             // record of what the fold deleted, and half of it is worse than
             // either version of it.
             note(match self.replace_wal(&suffix_ops) {
@@ -1394,9 +1394,9 @@ impl DiskVamanaIndex {
         // marker durable while a data file is not): 1) fsync each data file's
         // contents; 2) fsync the directory so those files' entries are durable;
         // 3) only then write + fsync run.ok; 4) fsync the directory again so
-        // the marker's entry lands last. Reversing 2 and 3 (the old order)
-        // risked a marked-but-unreadable run whose rows the WAL had already
-        // compacted away - real data loss.
+        // the marker's entry lands last. Reversing 2 and 3 would risk a
+        // marked-but-unreadable run whose rows the WAL has already compacted
+        // away - real data loss.
         for entry in std::fs::read_dir(&d)? {
             let path = entry?.path();
             if path.is_file() {
@@ -1769,8 +1769,9 @@ mod tests {
         }
         let job = idx.flush_begin().unwrap().expect("delta is non-empty");
         idx.consolidate().unwrap().expect_clean();
-        // Every id must still be retrievable. Before the fix the fold missed
-        // them, the WAL was truncated, and the reopen dropped the staging map.
+        // Every id must still be retrievable. A fold that missed them would
+        // lose them: the WAL is truncated, and the reopen drops the staging
+        // map.
         for id in 0u64..400 {
             assert!(
                 idx.get(id).unwrap().is_some(),
@@ -2163,8 +2164,8 @@ mod tests {
     /// Both legs merge the same two runs - one reusing the donor's adjacency,
     /// one rebuilding - and both must still answer probes drawn from either
     /// source run. The timing it prints is a by-product; the assertion is the
-    /// point, which is why this runs by default now instead of sitting behind
-    /// `--ignored` at 20k x 256 dims where nobody ever ran it.
+    /// point, which is why this runs by default, at a small size, instead of
+    /// sitting behind `--ignored`.
     #[test]
     fn merge_donor_keeps_every_id_from_both_runs() {
         let dim = 16;
@@ -2448,10 +2449,10 @@ mod tests {
     /// marker can be removed and the directory cannot.
     ///
     /// Honest about its own strength: this one does NOT discriminate against
-    /// the previous code, because `remove_dir_all` walks the directory and may
-    /// unlink `run.ok` before it reaches the entry it cannot remove - taking
-    /// the marker with it by accident. It pins the property; the test below is
-    /// the one that catches the bug.
+    /// a fold that only removes the directory, because `remove_dir_all` walks
+    /// it and may unlink `run.ok` before it reaches the entry it cannot
+    /// remove, taking the marker with it by accident. It pins the property;
+    /// the test below is the one that discriminates.
     #[test]
     fn a_fold_retires_its_runs_even_when_the_directory_will_not_unlink() {
         use std::os::unix::fs::PermissionsExt;

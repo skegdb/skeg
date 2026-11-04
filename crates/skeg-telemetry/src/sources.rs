@@ -40,9 +40,9 @@
 //! # State sets, not a single live series
 //!
 //! A gauge with three mutually exclusive states (`known` / `unlimited` /
-//! `unknown`) used to be emitted only for the state that was true. That has
-//! two failures an operator meets in production: an alert can only be written
-//! with `absent()`, and the series that WAS true keeps its last value for the
+//! `unknown`) emitted only for the state that is true has two failures an
+//! operator meets in production: an alert can only be written with
+//! `absent()`, and the series that WAS true keeps its last value for the
 //! scrape interval after a transition, so a dashboard shows two states at
 //! once. A source that reports such a gauge emits ALL of its states every
 //! time, exactly one of them at 1 - the Prometheus "state set" convention.

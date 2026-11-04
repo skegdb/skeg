@@ -36,9 +36,9 @@ fn deleting_staged_rows_does_not_release_the_outstanding_flush() {
     // its rows.
     drop(first);
 }
-/// A consolidate between a runs-merge's build and its finish. It used to run
-/// and replace the runs the merge read, whose finish then published and
-/// panicked. The heavy slot now refuses the consolidate while the merge is in
+/// A consolidate between a runs-merge's build and its finish. If it ran, it
+/// would replace the runs the merge read, whose finish would then publish and
+/// panic. The heavy slot refuses the consolidate while the merge is in
 /// flight, so that finish is unreachable through the API (it still checks its
 /// sources before publishing); the merge completes, then the consolidate runs.
 #[test]
@@ -203,9 +203,9 @@ fn an_inline_consolidate_leaves_a_held_builds_staging_alone() {
 }
 
 /// An inline consolidate while a background consolidate of the same index is
-/// in flight. It used to run, and the background build could rewrite its
+/// in flight. If it ran, the background build could rewrite its
 /// staging mid-write (a mixed base the index could not reopen). The heavy
-/// slot now refuses the inline consolidate at its start, before it writes
+/// slot refuses the inline consolidate at its start, before it writes
 /// anything; the background job then finishes with every write.
 #[test]
 fn a_background_build_does_not_rewrite_a_held_inline_staging() {

@@ -389,16 +389,16 @@ fn an_unmarked_run_is_discarded_and_its_rows_replayed() {
 /// A merge whose directory removal fails must not leave the old runs as
 /// LAYERS after a restart.
 ///
-/// The fold was fixed to retire `run.ok` before unlinking; the merge was not,
-/// so a directory it could not remove came back as a live run holding rows the
+/// Like the fold, the merge retires `run.ok` before unlinking; otherwise a
+/// directory it could not remove would come back as a live run holding rows the
 /// merged run already contains.
 ///
 /// Honest about its own strength: this pins the property and does NOT
-/// discriminate against the previous code. A merge does not compact the WAL,
-/// so the tombstones survive it and mask the resurrected rows anyway - the
-/// exposure needs a LATER compaction to drop them, and the fold now retires
+/// discriminate against a merge that skips the retire. A merge does not compact
+/// the WAL, so the tombstones survive it and mask the resurrected rows anyway -
+/// the exposure needs a LATER compaction to drop them, and the fold retires
 /// those markers itself on its way past. The retire here is defence in depth
-/// for the window between the two, not a fix for something this test can
+/// for the window between the two, not a guard against something this test can
 /// currently make fail.
 #[test]
 fn a_merge_that_cannot_unlink_does_not_leave_the_old_runs_as_layers() {
@@ -521,10 +521,10 @@ fn the_inline_fold_does_not_tear_the_live_base() {
     }
 }
 
-/// `create_empty` on a directory that already holds an index used to succeed
-/// and write an empty graph, vectors, CURRENT and WAL over it: an embedder
-/// that "creates" on every open (the rigging adapter does, whenever its
-/// sidecar is missing) silently wiped a populated index. A directory with a
+/// `create_empty` on a directory that already holds an index must not write an
+/// empty graph, vectors, CURRENT and WAL over it: an embedder that "creates"
+/// on every open (the rigging adapter does, whenever its sidecar is missing)
+/// would silently wipe a populated index. A directory with a
 /// tier file or a CURRENT pointer is an index, and creating over it is an
 /// error, not a reset.
 #[test]

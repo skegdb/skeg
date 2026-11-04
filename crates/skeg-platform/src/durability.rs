@@ -271,10 +271,9 @@ mod tests {
 
     /// The mirror of the test above, on the platform where the answer is yes.
     ///
-    /// Not red before the fix - it pins the half that already holds - but
-    /// without it a "fix" that refuses `device-global` everywhere would pass
-    /// the two tests above and quietly cost this platform its shared
-    /// committer.
+    /// It pins the other half: without it, a change that refuses
+    /// `device-global` everywhere would pass the two tests above and quietly
+    /// cost this platform its shared committer.
     #[cfg(target_vendor = "apple")]
     #[test]
     fn device_global_stays_reachable_by_env_on_this_platform() {

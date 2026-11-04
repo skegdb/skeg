@@ -62,20 +62,20 @@ mod exclude_tests;
 ///
 /// A vector id can exist in more than one place at once - two shards during a
 /// reshard, a base row and a delta row during a fold, a boundary replica - and
-/// "newest wins" has until now been inferred from WHERE a copy sits: a higher
-/// LSM layer, a lower shard number, the order a map happened to be iterated
-/// in. Position is not identity. A copy that moves keeps its position and
-/// loses its history, and the engine then has no way to tell the value a write
-/// replaced from the value that replaced it.
+/// "newest wins" cannot rest on WHERE a copy sits: a higher LSM layer, a lower
+/// shard number, the order a map happened to be iterated in. Position is not
+/// identity. A copy that moves keeps its position and loses its history, and
+/// the engine would then have no way to tell the value a write replaced from
+/// the value that replaced it.
 ///
-/// This is that missing fact, carried with the row: monotone per `(index, id)`,
+/// This is that fact, carried with the row: monotone per `(index, id)`,
 /// allocated by whoever performs a user write, and CARRIED unchanged by
 /// anything that only relocates a row (a reshard move, a boundary replica, a
-/// fold). Higher wins. Ties fall back to the old positional rule, so a store
-/// where nothing has been versioned behaves exactly as it did.
+/// fold). Higher wins. Ties fall back to the positional rule, so a store
+/// where nothing has been versioned is ordered by position alone.
 ///
-/// [`LEGACY`](VectorVersion::LEGACY) - zero - is what every row written before
-/// this existed carries. It loses against every real version and ties with
+/// [`LEGACY`](VectorVersion::LEGACY) - zero - is what every row written without
+/// a version carries. It loses against every real version and ties with
 /// itself, which is what makes the upgrade a no-op on data at rest.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct VectorVersion(u64);
