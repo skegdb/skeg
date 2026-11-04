@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Exact type selection at the server's public shard API.
 use skeg_server::shard::ShardSet;
 use skeg_vector::QuantKind;

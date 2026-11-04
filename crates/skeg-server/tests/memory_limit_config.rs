@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `memory.limit_bytes`, `memory.reserve_bytes` and `memory.ingress_*` through
 //! the server's one resolver: the canonical name, the 0.8 one, the file. A value
 //! that does not parse or falls outside the schema's range refuses the start, in

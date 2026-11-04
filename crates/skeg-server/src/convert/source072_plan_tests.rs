@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The plan and the streamed replay against [`read_vectors`] and the whole
 //! replays, on every qualified store and on damage made for them: the same
 //! defects, and for each index the same live rows - vectors read back by

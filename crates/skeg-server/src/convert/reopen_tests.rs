@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A store the fixture has just closed, locked again: a lock on its way out
 //! is waited for, a holder that stays is refused once the wait has passed,
 //! a refusal frees the shards already locked, and the public source lock

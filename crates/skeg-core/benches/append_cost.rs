@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What does the naive read-modify-write `append` cost as a value grows?
 //!
 //! Each `append` reads the whole current value and rewrites it, so appending

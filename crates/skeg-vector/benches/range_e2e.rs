@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss, clippy::needless_range_loop)]
 //! End-to-end range-filtered search over the REAL disk index: does
 //! `DiskVamanaIndex::search_range` (self-routing on the zone-map estimate) beat

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Bridge entry: one row of a current index on a store of the case's shards
 //! (on its shard or another; live, cleared or deleted at its version), at
 //! most one blob of it (owner or another, the index's generation or another,

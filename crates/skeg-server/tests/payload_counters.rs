@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The commit windows, counted.
 //!
 //! A staged blob is unreadable until its commit lands, a post-commit failure

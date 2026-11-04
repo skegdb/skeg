@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! An overwrite that moves a row between shards must not lose it when the
 //! write to the new owner fails.
 //!

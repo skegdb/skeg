@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A lock handed to a writable open is judged before the open reads any
 //! data. The error a refused open reports cannot prove it - an open could
 //! read, discard what it found and report the lock anyway - so the proof is

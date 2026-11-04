@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Update a converted store's security declarations: the `auth` and `quotas`
 //! lines of its `CONVERTED` manifest, nothing else.
 //!

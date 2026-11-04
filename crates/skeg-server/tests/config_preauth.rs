@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The pre-auth and password-queue settings through the one resolver the
 //! server, `skeg config check` and `skeg config show` share: defaults derived
 //! only when a key is absent, explicit values that disagree refused, the

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Wire codecs for the vector ops: VINDEX CREATE/DROP, VSET, VGET, VDEL,
 //! VSEARCH.
 //!

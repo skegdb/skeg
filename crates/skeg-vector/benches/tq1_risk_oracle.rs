@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 //! tq1 rescue gate: is there a CHEAP per-query signal, available from the default
 //! tq1 result, that predicts when tq1 under-recalls (so a planner could promote

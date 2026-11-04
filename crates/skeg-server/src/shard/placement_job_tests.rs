@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A placement job's training holds no more than the credit it took: the
 //! samples at their capacity and the most the process allocates while the
 //! k-means runs, against the job's own reservation, at two scales of rows.

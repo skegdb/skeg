@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The sorted-inventory lookup shared by the vLog's segment handles.
 //!
 //! It is generic so production and the bounded Kani harness execute the same

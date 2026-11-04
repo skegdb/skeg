@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Public-API regression checks for IVF sidecar publication and migration.
 use skeg_vector::{DiskVamanaIndex, VamanaConfig, VamanaIndex};
 use std::path::Path;

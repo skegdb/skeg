@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Destination vector rows written as the source is replayed, one row at a
 //! time. Each row's memory is charged before it is allocated and travels
 //! with it to the shard that applies it.

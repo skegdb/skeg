@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Listener requests only: the OS supplies bound endpoints during startup.
 use crate::layers::{Layers, ResolveError, Resolved, resolve, resolve_optional};
 use std::net::SocketAddr;

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Fuzz the binary protocol frame parser.
 //!
 //! Entry point: `skeg_proto::FrameParser::feed`. The parser is a state

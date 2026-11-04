@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What "ephemeral" has to mean on disk, not just in the catalogue.
 //!
 //! A flat index is held in RAM and never recorded in the on-disk registry,

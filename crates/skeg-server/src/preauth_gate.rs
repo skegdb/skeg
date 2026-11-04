@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Places for unauthenticated connections: a cap over all of them and a cap
 //! per source, both at once.
 //!

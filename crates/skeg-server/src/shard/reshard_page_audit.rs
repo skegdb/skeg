@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What one reshard page is allowed to do.
 //!
 //! The page's cost is the ids it LOOKS AT - a row read and an assignment

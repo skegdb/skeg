@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Per-tenant quota accounting.
 //!
 //! Two counters are tracked by default:

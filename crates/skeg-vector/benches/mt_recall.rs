@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 //! Multitenant FILTERED recall@10 + recall@100 on tq1, via the real RESP path
 //! (`search_filtered_hybrid`, IVF-routed). One shared index holds T tenants

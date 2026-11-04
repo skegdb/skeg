@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Optional OpenTelemetry OTLP tracing bridge.
 //!
 //! Gated behind the `tracing-otlp` cargo feature so the default build

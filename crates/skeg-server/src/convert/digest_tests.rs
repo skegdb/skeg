@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 use std::path::Path;
 
 use crate::convert::{SourceEvent, events_of, lock_source};

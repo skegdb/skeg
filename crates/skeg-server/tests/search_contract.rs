@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What a VSEARCH answer means when a shard is unavailable.
 //!
 //! A partial top-k is not a slightly worse answer - it is a wrong answer the

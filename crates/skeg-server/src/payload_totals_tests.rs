@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The payload index's accounting against the walk it must equal, after
 //! every step of seeded traces, and the work it costs: a getter walks
 //! nothing, an update adjusts only what it touches.

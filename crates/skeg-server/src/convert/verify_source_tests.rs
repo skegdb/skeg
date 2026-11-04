@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The source's value logs verified as the conversion holds them: beneath
 //! each shard's directory as locked, nothing waited on, and what the
 //! verification holds charged before it is made - the same whatever the

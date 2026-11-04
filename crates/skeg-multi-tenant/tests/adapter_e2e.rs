@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The vendored RESP adapter against a real `skeg` server: ensure creates the
 //! index, records go in, a tenant opened afresh reads dim and count back
 //! through INFO and finds them by search; a second ensure takes the existing

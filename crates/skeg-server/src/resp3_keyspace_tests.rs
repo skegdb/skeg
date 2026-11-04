@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The key space across tenants and time: a key belongs to the subject that
 //! wrote it, whatever tenants are bound before or after. The anonymous
 //! subject writes the bytes of T's id followed by `k`; T, bound later,

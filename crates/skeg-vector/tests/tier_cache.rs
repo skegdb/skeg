@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The tier cache: opening an index must not re-quantise the whole corpus.
 //!
 //! `open_with_tier_full` streamed all of `vectors.bin` (f32) and rebuilt the

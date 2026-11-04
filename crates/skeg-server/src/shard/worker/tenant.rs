@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The tenant handlers: erasure by tenant and by prefix, the reclaim that
 //! follows, the payload blob count, and the shard's own stats.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Regression contract for the IVF begin/build/finish handoff.
 //! Run serially: descriptor observations are process-local.
 #![cfg(unix)]

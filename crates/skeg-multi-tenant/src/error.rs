@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Errors surfaced by the multi-tenant orchestrator.
 
 use std::path::PathBuf;

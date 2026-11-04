@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 
 //! Exhaustive FILTERED-search study for tq1: recall@10 + p50/mean latency across

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What the KV index costs in memory, isolated from everything else.
 //!
 //! `cargo run --release -p skeg-core --example index_memory -- <n_keys>`

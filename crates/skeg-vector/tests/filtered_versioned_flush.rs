@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Connect the layer precedence contract to versioned writes and WAL replay.
 #![cfg(unix)]
 

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Waiting for a directory lock that is on its way out.
 //!
 //! A rotation's blocking preparation holds the store's directory and outlives

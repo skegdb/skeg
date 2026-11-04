@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A dimension a client chooses must not be able to kill the process.
 //!
 //! `SKEG.VINDEX.CREATE name dim [kind] backend` parses `dim` as a plain u32

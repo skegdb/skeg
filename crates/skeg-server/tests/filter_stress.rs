@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Stress the full filtered-search pipeline (payload index + filter grammar +
 //! planner + filtered walk) on real embeddings with a VARIETY of filters.
 //!

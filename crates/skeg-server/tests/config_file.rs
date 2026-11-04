@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `--config FILE`: the file's settings reach the server's real consumers, a
 //! flag or an environment variable replaces them, and a setting the schema
 //! designs but this build does not apply is refused before anything opens.

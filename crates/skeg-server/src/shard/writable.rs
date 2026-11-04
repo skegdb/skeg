@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Authority for the coordinator's persistent writes outside shard workers.
 
 use std::io;

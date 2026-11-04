@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The same refusal, said the same way, on both wires.
 //!
 //! A refusal taken before the work has exactly one thing a client needs from

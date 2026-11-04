@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![deny(unsafe_code)]
 
 //! `skeg-resp3` - RESP2 + RESP3 protocol parser/encoder for skeg.

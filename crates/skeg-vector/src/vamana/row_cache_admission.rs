@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Allocation-free admission shared by the constructor and external proofs.
 //! Callers validate dimensions before admission. This models resident slots
 //! and exact-sized row buffers, not readers retaining evicted rows or RSS.

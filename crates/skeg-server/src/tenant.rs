@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Public extension points for an external multi-tenant layer.
 //!
 //! `skeg-server` ships single-tenant by default. A separate crate

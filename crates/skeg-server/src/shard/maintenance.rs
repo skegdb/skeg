@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The LSM ladder: one maintenance decision per vindex per tick, cheapest
 //! rung first (flush, delete-patch, runs-merge, consolidate), the fold
 //! budget that admits the off-thread builds, and the begin/build/finish

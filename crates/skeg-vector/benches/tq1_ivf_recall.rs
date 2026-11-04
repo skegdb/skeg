@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss, clippy::doc_lazy_continuation)]
 //! Does the IVF router (proxy-INDEPENDENT candidate generation via f32 centroids)
 //! rescue tq1's recall@100? The graph walk navigates via the weak 1-bit proxy and

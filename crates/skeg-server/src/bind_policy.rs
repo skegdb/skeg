@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Refuse to bind a non-loopback address without authentication.
 //!
 //! Without `--tenant-auth --tenant-strict` the server has no auth layer at

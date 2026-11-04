@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A child process run to its end within one deadline: the run and the
 //! collection of its output both, its whole process group killed, the
 //! child reaped and the group confirmed gone however the caller ends. The same runner as

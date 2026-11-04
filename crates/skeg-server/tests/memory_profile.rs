@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `memory.profile` (`--memory-profile`, `SKEG_MEMORY__PROFILE`, the 0.8
 //! `SKEG_MEMORY_PROFILE`, the file): one resolver, one mapping to a target
 //! placement and a query-cache size, the target shown at startup and in

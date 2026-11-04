@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Persisted per-tenant quota limits: a small text sidecar next to `auth.kdb`.
 //!
 //! One line per tenant: `<tenant-id-u128> <max_vectors|*> <max_disk_bytes|*>`.

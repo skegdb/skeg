@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Binary frame format.
 //!
 //! Header layout (24 bytes, all little-endian):

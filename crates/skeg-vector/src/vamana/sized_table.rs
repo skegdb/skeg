@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A hash table that knows the buckets it holds.
 //!
 //! The standard library's map (hashbrown 0.17.1 in Rust 1.98) reports as its

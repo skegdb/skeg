@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A counter update of one key against every other writer of it, driven by
 //! hand: one request is polled until it waits on IO, the other is issued,
 //! then both run to the end. Each story's replies and final value must be one

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Interleavings of requests on one store, driven by hand: a request is
 //! polled until it waits on IO, another runs to completion meanwhile, then
 //! the first resumes. What each test checks is the state LEFT for the

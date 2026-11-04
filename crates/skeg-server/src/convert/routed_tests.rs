@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A routed index - rows placed by a semantic router, boundary rows copied on
 //! a second shard - is carried to a destination placed by hash: one logical
 //! row per id, after checking every copy of it agrees, vector and payload,

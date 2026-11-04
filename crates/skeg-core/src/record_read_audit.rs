@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Experiments only: no production GET or decoder is changed.
 use super::*;
 use bytes::Bytes;

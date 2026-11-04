@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A delta WAL written before V3 (headerless V1, framed V2) records no
 //! version. An index that opened on one keeps appending in that format until
 //! the first whole rewrite of its WAL (a flush's compaction or a fold), so

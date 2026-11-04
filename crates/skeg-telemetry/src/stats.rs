@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! In-process text dumper for the RESP3 `STATS` command.
 //!
 //! Produces a Prometheus-flavoured text format on demand. The output is

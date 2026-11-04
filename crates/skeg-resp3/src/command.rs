@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Command parsing.
 //!
 //! Redis commands arrive on the wire as `Array<Bulk>`: the first bulk is the

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The verification against the source as it stands, streamed, with no
 //! copy of it in memory: each way a destination can differ from its source
 //! caught, the ones that leave every count equal included; an untampered

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Filtered-search quality on real mxbai embeddings (1024-dim), at scale.
 //!
 //! Heavy local data, not in CI: `#[ignore]`, gated on env vars. Defaults to the

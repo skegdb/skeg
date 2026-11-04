@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A phase's memory, composed of its owners before any of them is made: the
 //! bytes of each owner the phase keeps alive at once, summed without
 //! wrapping, held to what the budget has free. Pure: no allocation, no I/O,

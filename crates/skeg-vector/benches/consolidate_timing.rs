@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Consolidate phase timing on the cached 500k tq2 index: build (graph) vs save
 //! vs reopen(reread+requant). Answers where consolidate's ~220-250s goes.
 //!   SKEG_STUDY_DIR=<cache> SKEG_BENCH_N=500000

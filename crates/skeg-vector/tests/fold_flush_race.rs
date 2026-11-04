@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A flush begun after a background consolidate began, against the rows the
 //! consolidate had already taken. The consolidate's snapshot holds the
 //! delta's rows at its begin; a flush begun later takes the whole delta,

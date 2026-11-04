@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![deny(unsafe_code)]
 
 //! S3-FIFO cache - byte-budgeted RAM cache for hot keys.

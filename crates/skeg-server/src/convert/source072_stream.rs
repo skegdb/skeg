@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The source's segments and logs read as facts, in windows: same checks and
 //! decisions as [`decode_base`], [`with_versions`] and [`decode_wal`],
 //! without holding a file or a vector.

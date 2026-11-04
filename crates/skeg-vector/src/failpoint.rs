@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Typed failpoints for the durability window of a segment build.
 //!
 //! Same shape and the same reasoning as `skeg-server`'s: an enum variant

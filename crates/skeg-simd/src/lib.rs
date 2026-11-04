@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `skeg-simd` - distance kernels, SIMD-accelerated on aarch64 (NEON) and
 //! x86_64 (AVX2/FMA when available).
 //!

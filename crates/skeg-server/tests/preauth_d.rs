@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! D on real RESP3 listeners: one password-queue authority per process, and
 //! the fixed-cardinality counters of the pre-auth places and of the queue.
 //!

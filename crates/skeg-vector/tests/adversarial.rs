@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Adversarial pass: each test states an invariant a user would assume without
 //! being told, and tries to break it.
 //!

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Fuzz the index snapshot decoder.
 //!
 //! Entry point: `skeg_core::snapshot::decode`. The snapshot is read once

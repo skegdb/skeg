@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The IVF router and the attribute column beside it: when a segment wants
 //! one, how it is built, loaded and refreshed, and the zone map it keeps for
 //! range queries.

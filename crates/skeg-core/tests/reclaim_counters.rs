@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What a reclaim costs, as the counters report it.
 //!
 //! Its own test binary on purpose: the counters are process-global, so a

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `TenantId`: 16-byte opaque identifier, fixed-size for header alignment.
 //!
 //! `ZERO` is reserved for the "no tenant" / single-tenant default. Wiring a

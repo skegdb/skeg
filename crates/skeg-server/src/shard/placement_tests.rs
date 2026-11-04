@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A server opened with `--graph-mmap --tier-mmap` keeps a disk index's graph
 //! and TurboQuant codes mapped from its first materialized segment on, through
 //! the server's own transitions: each case checks its state right after its

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Payloads that are read together must answer like payloads read one by one.
 //!
 //! The reads a WITHPAYLOAD search issues are independent, so they overlap;

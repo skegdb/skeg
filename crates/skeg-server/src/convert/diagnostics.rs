@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What leaves a conversion undecided, within a fixed charge: every
 //! occurrence counted by kind, the first [`EXAMPLES`] rendered in reading
 //! order (indexes in plan order, shards by id, keys by key), each at most

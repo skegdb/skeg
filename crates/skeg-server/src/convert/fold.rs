@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! An index's replay as facts per id: what each layer and log record says of
 //! one id, in replay order, folded into the id's outcome (where its live
 //! vector is, version, tombstone, payload reference). No vector is held.

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The vector data path on a shard set: `vset` and `vmset` with their disk
 //! quota, `vget`, `vdel`, `vsearch` with its probe variant, and the graph
 //! sample a benchmark uses to report placement.

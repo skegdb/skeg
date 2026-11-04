@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The registry is the COMMIT RECORD, and this pins what that means.
 //!
 //! A vindex directory that no registry entry names is UNCOMMITTED: the store

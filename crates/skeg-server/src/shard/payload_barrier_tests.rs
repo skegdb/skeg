@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A maintenance job publishes rows durably - a flush's run, a fold's base -
 //! and those rows name payload blobs the shard wrote `Relaxed`, which nothing
 //! else syncs. The job runs the value log's barrier first, and a barrier that

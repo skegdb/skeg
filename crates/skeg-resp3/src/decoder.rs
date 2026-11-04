@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Stateful frame decoder over a streamed byte source.
 //!
 //! `parse_frame` is per-shot: it sees a `&[u8]` and reports complete /

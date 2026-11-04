@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What `NOT` matches in a served, filtered search, written out by hand.
 //!
 //! `NOT p` answers the ids that HAVE at least one field the filters can read

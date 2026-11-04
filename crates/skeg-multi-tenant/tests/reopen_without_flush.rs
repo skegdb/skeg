@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A tenant that inserted but never called `flush` has its vectors in the
 //! engine's WAL; reopening it must find them. The adapter (`skeg-rigging-skeg`)
 //! keys "does this tenant exist" on its metadata sidecar, which only `flush`

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Perf gate for the shared committer.
 //!
 //! Drives 4 variants of {durability model × shard count} through the

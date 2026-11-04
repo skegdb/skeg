@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![deny(unsafe_code)]
 
 //! Async group committer: batches multiple write requests, flushing each batch

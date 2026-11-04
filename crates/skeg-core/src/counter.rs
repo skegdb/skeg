@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A counter's arithmetic, apart from where it is stored: how a stored value
 //! reads as a counter, and the sum it becomes. Pure.
 

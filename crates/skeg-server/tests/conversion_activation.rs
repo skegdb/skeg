@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A converted store declares how its authentication and quotas are
 //! provided, and the server serves it only as declared: a store whose
 //! conversion names an authentication file does not start without that

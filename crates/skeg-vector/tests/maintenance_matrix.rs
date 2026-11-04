@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Cells of the maintenance matrix: one job against a write, a delete, a
 //! failure or another job of the same index, in each order of finish that
 //! leads somewhere different. The oracle is always a reopen: which ids are

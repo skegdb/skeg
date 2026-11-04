@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A hand-written protocol witness, not a trace of production I/O.
 //! Both base slots already exist durably; only the new slot contains row x.
 #[path = "../src/vamana/crash_model.rs"]

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `skeg convert` as an operator runs it: the binary, offline - no listener,
 //! no server - reporting where it stopped and what became of the source.
 

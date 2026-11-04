@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Platform-level model of the durability primitive (`fsync` /
 //! `F_FULLFSYNC`).
 //!

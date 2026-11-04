@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A listener on a runtime of its own, for tests that end the listener whole
 //! while a shard keeps working.
 

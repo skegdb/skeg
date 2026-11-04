@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Compact bitset for tracking visited nodes during the Vamana greedy walk.
 //!
 //! Drop-in replacement for `AHashSet<VecId>` in the access pattern of

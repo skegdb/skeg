@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Quantized vector representations for the flat-scan tier.
 //!
 //! A [`QuantizedVectors`] holds a whole vector set in a compact form that the

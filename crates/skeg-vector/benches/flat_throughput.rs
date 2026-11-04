@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Flat-scan throughput baseline on synthetic data.
 //!
 //! Custom main (`harness = false`): prints CSV rows to stdout, one per

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 //! CLEAN recall@100 (proper k=100 search, not the k=10-vs-top-100 metric the
 //! over-wire harness reported). tq1 vs tq2 at the DEFAULT serving params

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Bounded, offline decoding. YAML aliases are charged before cloning.
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;

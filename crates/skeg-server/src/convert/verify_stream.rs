@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The destination verified against the source as it stands, streamed: no
 //! copy of the source held, whatever its rows and records.
 //!

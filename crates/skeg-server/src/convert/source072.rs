@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Reader of a source store's vector indexes, written against the on-disk
 //! formats, sharing no decoder with the engine: what the conversion checks
 //! its copy against.

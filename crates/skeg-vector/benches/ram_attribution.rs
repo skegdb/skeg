@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Where the memory goes during a fold, attributed rather than guessed.
 //!
 //! The churn gate reports RSS peaking near 800 MB on a 100k x 1024 corpus and

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Static atomic metric storage.
 //!
 //! Per-op counters are sharded along `MAX_SHARDS` so the M-series P-cores

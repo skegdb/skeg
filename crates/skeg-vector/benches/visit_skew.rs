@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Per-node visit-count skew, hot/cold tier gate.
 //!
 //! Not a Criterion bench: a reporting harness (`harness = false`).

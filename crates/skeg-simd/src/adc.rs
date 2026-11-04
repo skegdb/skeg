@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Asymmetric distance computation for TurboQuant codes: tq1 (1-bit,
 //! mask-sum), tq2 (2-bit) and tq4 (4-bit, both a centroid-table lookup).
 //! One module so the four ISA implementations of a kernel sit together.

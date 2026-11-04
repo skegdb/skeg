@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A tenant is not something a client can spell.
 //!
 //! The vindex map key carries the tenant as a `<32 hex>::<name>` prefix, and

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The query caches of every index, shard and segment share one process
 //! budget, on the real binary: `SKEG_RERANK_CACHE_MB` names a total for the
 //! process, not an allowance per segment.

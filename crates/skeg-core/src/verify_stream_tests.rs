@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The streamed verification against [`verify_store`], its oracle: the same
 //! findings, the same snapshot verdict, the same structure, on stores intact
 //! and damaged in every way the oracle tells apart. The boundaries' join is

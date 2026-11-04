@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A tenant as the shard set sees it: the scoped view, its cache and disk
 //! accounting, erasure by tenant or by prefix, and the reclaim that follows.
 //!

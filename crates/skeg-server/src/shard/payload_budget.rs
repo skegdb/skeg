@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What a payload read is admitted on: the process's memory governor for its
 //! bytes, and a read slot for its turn.
 //!

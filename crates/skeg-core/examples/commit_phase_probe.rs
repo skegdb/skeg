@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Where a small batch's milliseconds go INSIDE the committer.
 //!
 //! The caller's side was measured first and came to 36-42 us of poll time out

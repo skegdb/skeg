@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Block-SIMD scoring for 4-bit TurboQuant codes.
 //!
 //! First stage of the block-kernel work: scalar reference and codes-layout

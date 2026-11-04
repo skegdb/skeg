@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `skeg convert`: offline conversion of a store this build refuses to write
 //! into a new store it can. Guarantees:
 //!

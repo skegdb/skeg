@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Scaling ceiling of the background consolidate under SUSTAINED churn.
 //!
 //! For each live-set size, run several full turnovers of retract churn while the

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 
 //! Does pure popcount, given its low per-candidate cost, reach hybrid recall by

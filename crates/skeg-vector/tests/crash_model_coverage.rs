@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Coverage contract for the test-only persistence model.
 //! Import the actual model: no duplicate implementation of its semantics.
 #[path = "../src/vamana/crash_model.rs"]

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Tenant resolution.
 //!
 //! Resolvers map a request to a `TenantId`. Three concrete strategies plus

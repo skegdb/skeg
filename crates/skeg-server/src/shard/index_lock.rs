@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! One resident index's lock, the numbers the shard needs about the index
 //! without taking it, and a way for the shard's runtime to take it without
 //! blocking.

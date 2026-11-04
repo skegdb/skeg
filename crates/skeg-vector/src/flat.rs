@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Flat-scan vector index: the flat vector tier.
 //!
 //! A [`FlatIndex`] keeps every vector at full f32 precision (the source of

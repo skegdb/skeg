@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What the one server binary does when a flag is NOT passed, and what it
 //! refuses, read off the process.
 //!

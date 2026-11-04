@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A hot copy's hold on a VLog's segments.
 //!
 //! [`VLog::begin_backup`](crate::vlog::VLog::begin_backup) takes a cut: the

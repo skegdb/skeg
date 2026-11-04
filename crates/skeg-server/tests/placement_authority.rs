@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! One placement authority per index: a point op's decision and its commit
 //! must not straddle an owner-map publish.
 //!

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Converter-only store operations: write a record the user's KV path
 //! refuses, and read back everything the store holds. Both are refused on a
 //! store not opened by [`ShardSet::open_for_conversion`].

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The streamed readers against the whole-file decoders: the same rows,
 //! versions and records in the same order, or the same defect.
 

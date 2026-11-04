@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The telemetry counters are published from `SearchStats::record`, so a
 //! search advances them by exactly what its stats say. This binary holds
 //! the only searches of its process: the counters are process-wide.

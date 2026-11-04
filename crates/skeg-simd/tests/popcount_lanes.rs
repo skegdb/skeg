@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The popcount kernels (Hamming, TQ1 AND-popcount) against an independent
 //! u64 oracle, at the lengths where 16-bit lane accumulators wrap: 65,536
 //! bytes (the old final reduction), 262,144 (one lane, 16 per 64-byte

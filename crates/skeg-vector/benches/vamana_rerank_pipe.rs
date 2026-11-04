@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Microbench: parallel pread + cosine rerank vs sequential.
 //!
 //! Emulates the DiskVamanaIndex rerank step on a synthetic `vectors.bin`

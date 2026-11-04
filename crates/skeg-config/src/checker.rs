@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Offline file validation. A successful check does not install a server configuration.
 pub use crate::document::Format;
 use crate::{

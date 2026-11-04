@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Truncation hunt: after a churned build, verify every vectors.bin on disk is
 //! exactly `64 + n*dim*4` bytes (n/dim read from its own header). Isolates
 //! whether the short-write happens in the STANDARD flush/inline-consolidate path

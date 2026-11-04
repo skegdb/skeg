@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! INCR/DECR/INCRBY/DECRBY on the real listener and shard set: concurrent
 //! updates of one counter from many connections all count, a refused update
 //! leaves the counter as it was, the tenant's disk limit holds, and a serve

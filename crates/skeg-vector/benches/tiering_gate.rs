@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Tiering gate spike - the load-bearing measurement for tenant RAM overcommit.
 //!
 //! Question: how much *fixed* RAM does an idle, open, disk-backed tenant index

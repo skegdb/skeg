@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Repository hygiene checks (dev-only).
 //!
 //! This crate ships no code; its value is in `tests/hygiene.rs`, which scans

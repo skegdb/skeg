@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A payload reply is owned by its write: its payloads' credit is given back
 //! only after their bytes, however the write ends; its encoding is admitted
 //! for the buffer it allocates before that buffer exists; and a reply the

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Wire op codes. Values are fixed - changing them breaks the protocol.
 
 /// Op codes used in the frame header.

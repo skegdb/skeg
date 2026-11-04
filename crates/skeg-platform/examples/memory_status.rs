@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What this process can see of its own memory limit.
 //!
 //! The cgroup reading has unit tests over tempdirs on every platform, and had

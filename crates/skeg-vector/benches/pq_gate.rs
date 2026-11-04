@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Recall gate for PQ as a navigation tier.
 //!
 //! Not a Criterion bench: a reporting harness (`harness = false`).

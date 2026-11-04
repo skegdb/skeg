@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Destination KV records written from the source's shards one record at a
 //! time. Each record's memory is charged before it is allocated and travels
 //! with it to the shard that writes it.

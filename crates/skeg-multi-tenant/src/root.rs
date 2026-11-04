@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `MultiTenantRoot`: on-disk multi-tenant directory + auth + quota.
 //!
 //! On-disk layout:

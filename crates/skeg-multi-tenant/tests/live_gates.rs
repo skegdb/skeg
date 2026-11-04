@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! F.41 release gates - live-attach open + concurrent throughput.
 //!
 //! Run with:

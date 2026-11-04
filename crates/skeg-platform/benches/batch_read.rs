@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `BlockingBatchReader` against `UringBatchReader` on the read pattern the
 //! engine actually issues.
 //!

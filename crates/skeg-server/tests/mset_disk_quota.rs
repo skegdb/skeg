@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `MSET` never enforced `max_disk_bytes` at all - a deterministic full
 //! bypass, found after `SET`/`APPEND`/the payload blob
 //! path were already closed. `MSET` shares `VLog::set_many` with nothing

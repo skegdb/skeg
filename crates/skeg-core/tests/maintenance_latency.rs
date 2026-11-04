@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Requests and maintenance on the same store, measured open-loop.
 //!
 //! The contract this pins is not "maintenance is free": it is that requests

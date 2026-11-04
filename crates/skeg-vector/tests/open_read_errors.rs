@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A read that fails is not a file that is absent. Reopening an index reads
 //! its delta WAL and discovers its runs; each of these fixtures makes one of
 //! those reads fail while everything else about the directory stays usable,

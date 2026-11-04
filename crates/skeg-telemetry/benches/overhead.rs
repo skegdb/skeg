@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Hot-path overhead gate.
 //!
 //! Each `record_op` call should complete in <50 ns on Apple Silicon.

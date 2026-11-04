@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Is the payload read credit genuinely shared across
 //! shards, or only apparently so because every earlier test used one shard?
 //!

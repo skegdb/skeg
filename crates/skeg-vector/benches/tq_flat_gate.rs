@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 //! TurboQuant Gate 1 - flat scan recall on wiki-100K, dual-distribution.

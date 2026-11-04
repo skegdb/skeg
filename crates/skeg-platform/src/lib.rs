@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `skeg-platform` - HAL: `AsyncFile`, aligned buffers, core affinity.
 //!
 //! unsafe is intentionally allowed here; every unsafe block carries a

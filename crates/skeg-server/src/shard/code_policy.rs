@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Select a representation without silently changing what the caller asked for.
 use skeg_vector::QuantKind;
 

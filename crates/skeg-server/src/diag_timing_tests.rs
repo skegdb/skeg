@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `diag-timing` against what a trace has to support: who waited for what,
 //! which request a stamp belongs to, and how a search ended. The record is
 //! process-wide: these tests run one at a time and start from an empty one,

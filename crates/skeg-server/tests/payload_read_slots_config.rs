@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `search.payload_read_slots` through the server's own resolution, offline:
 //! every layer and every refusal.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Fuzz the vLog record decoder.
 //!
 //! Entry point: `skeg_core::record::decode_record`. Records are written

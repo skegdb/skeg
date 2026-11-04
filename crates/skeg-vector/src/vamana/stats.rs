@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The one instrumentation of a search. Every probe a search takes lands
 //! in a [`SearchStats`]; [`SearchStats::record`] publishes the telemetry
 //! counters from it, and a caller that asks for the stats (the server's

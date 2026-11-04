@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Allocation probes run on one thread; no RSS or timing claims.
 //! Admission arithmetic is also checked by the independent Kani harness.
 

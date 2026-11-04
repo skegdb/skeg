@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `io_uring` batch-read backend behind a portable seam.
 //!
 //! Worth having: on Linux x86 (EPYC, kernel 6.8) a cold batch of 800 reads

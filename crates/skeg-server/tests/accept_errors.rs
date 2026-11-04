@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The accept loop keeps serving through the errors `accept()` returns for
 //! one connection or for a resource that frees itself, backs off while they
 //! repeat, still stops at once on shutdown, and stops on the others.

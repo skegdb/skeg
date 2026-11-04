@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Block kernel throughput bench: measures `tq4_block32_score_u8_neon`
 //! against the existing row-major `tq4_adc_i8_neon` on identical
 //! corpora. Gates against the pre-registered targets (0.5x reference

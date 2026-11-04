@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Without `--tenant-auth
 //! --tenant-strict` the server has no authentication on either wire, so a
 //! non-loopback `--addr` must be refused unless

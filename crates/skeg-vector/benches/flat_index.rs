@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Flat-scan vector search benchmarks.
 //!
 //! Stressful by design: each case scans a large vector set per search, the

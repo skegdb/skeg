@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Replay bridge entry: histories of one current index read from a file of
 //! cases, each written to disk as a store holds it (registry, slot, base,
 //! marked runs, a V3 log) and replayed by the plan and replay. Prints one

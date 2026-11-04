@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `TurboQuant` rotation-path kernels: the Walsh-Hadamard transform, its
 //! sign-diagonal flips, and the Lloyd-Max bucket lookup - the per-insert
 //! *and* per-query cost of `FastRotation::apply` / `encode`.

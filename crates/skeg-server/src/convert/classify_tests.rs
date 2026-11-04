@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What reading the source decides, one branch at a time, on stores built
 //! byte by byte: each undecided case named as the run names it.
 

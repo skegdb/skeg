@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss, clippy::doc_lazy_continuation)]
 //! tq2 tier-mmap: does mmap'ing the TurboQuant codes lower RSS, and what does it
 //! cost in latency (page faults during the walk)? In-process (no server, no serve

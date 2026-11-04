@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! An index served from disk must answer exactly like one held in memory.
 //!
 //! The whole point of moving the id lists out of RAM is that nothing else

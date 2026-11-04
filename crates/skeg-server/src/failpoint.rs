@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Typed write-path failpoints.
 //!
 //! A correctness test for a crash window needs to make ONE step of a

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Offline inspection of a COPY of a store, with the server stopped: per
 //! shard and index the layer counts, the residues on disk, a digest of the
 //! logical content (id, version, vector, payload blob and the fields the

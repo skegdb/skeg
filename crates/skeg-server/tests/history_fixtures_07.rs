@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The 0.7 stores with a known write history - one written by 0.7.2 (framed
 //! delta logs, versioned registries), one by 0.7.0 (headerless logs, the
 //! older registry): their files are the ones the manifest names, their

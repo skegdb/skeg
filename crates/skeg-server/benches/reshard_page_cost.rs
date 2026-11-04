@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What a reshard page actually costs, now that a page bounds what it
 //! EXAMINES rather than only what it emits (E08).
 //!

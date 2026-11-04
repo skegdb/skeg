@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `TenantQuota` enforcement via the multi-tenant root.
 
 use std::sync::Arc;

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Per-connection state and the HELLO handler.
 //!
 //! A `ConnectionState` is owned by the connection task (one per client

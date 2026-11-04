@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The multi-tenant layer must embed the workspace engine, not an older
 //! `skeg-vector` pulled transitively from crates.io through
 //! `skeg-rigging-skeg`. Two checks, both mechanical:

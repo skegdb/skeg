@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The same question with the schedule kept off the store's executor.
 //!
 //! The in-process meter keeps time on the very runtime it is measuring: when

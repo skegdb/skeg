@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Durable user→tenant mapping.
 //!
 //! `AuthStore` keeps an in-memory `HashMap<String, AuthRecord>` and

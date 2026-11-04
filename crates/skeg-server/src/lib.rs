@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![deny(unsafe_code)]
 // Server::bind_* funcs take many tuning knobs (workers, mmap flags,
 // shard count, ...). Wrapping them in a config struct would push the

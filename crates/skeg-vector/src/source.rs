@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Abstract f32 vector storage for the index build.
 //!
 //! The Vamana build reads every vector many times - the greedy walk, robust

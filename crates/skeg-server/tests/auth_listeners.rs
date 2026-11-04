@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Password verification on real RESP3 listeners: the password slots are the
 //! process's, not a listener's, and a login whose caller went away keeps its
 //! slot and its memory until the verification ends, and reaches no other

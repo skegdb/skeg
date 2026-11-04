@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What only a conversion writes: an index of a generation it names, rows
 //! and tombstones at the versions the source held. Refused on any store not
 //! opened for its conversion; on one that is, read back by the shard and,

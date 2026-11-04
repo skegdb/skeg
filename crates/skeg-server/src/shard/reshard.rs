@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Moving rows between shards: the reshard of one vindex, the overlap that
 //! reconciles owners after it, the IVF router that decides where a vector
 //! goes and the training and dropping of its state.

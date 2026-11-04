@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The multi-tenant root's `open()` returns a `RiggingTenant`
 //! (alias of `skeg_rigging_skeg::Tenant`) which implements
 //! `TenantInfo` + `TenantLifecycle`. This file asserts that the

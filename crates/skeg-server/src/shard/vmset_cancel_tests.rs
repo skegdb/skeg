@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A VMSET dropped while one of its items is parked: its other items may be
 //! done or not (VMSET is not atomic across items), but every item, after
 //! the drain and again after a reopen, answers one version across `vget`,

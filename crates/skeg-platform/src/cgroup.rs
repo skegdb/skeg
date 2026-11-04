@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! cgroup CPU quota/cpuset parsing (v1 and v2), for container-aware pool
 //! sizing and thread affinity.
 //!

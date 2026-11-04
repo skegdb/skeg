@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Balanced cosine k-means for semantic shard assignment (SPANN-style):
 //! Lloyd iterations where the assignment cost is `-cos(x, c_j) + lambda *
 //! size_j / target`, so a growing cluster prices itself out and the

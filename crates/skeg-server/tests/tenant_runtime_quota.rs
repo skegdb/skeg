@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A vector quota set while the server runs must count what the tenant
 //! already holds.
 //!

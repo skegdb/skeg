@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The configuration schema's defaults and bounds, held to this build: the
 //! engine is the source of each, the schema a copy checked against it.
 

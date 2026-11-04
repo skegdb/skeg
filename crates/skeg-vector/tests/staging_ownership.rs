@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Who owns a maintenance build's staging directory while the build runs.
 //!
 //! Each test holds one build at a precise step with a stage hook, puts

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 use super::*;
 use crate::convert::budget::Budget;
 use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};

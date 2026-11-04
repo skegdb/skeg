@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The payload index's working sets (the fold's persist, the rebuild from the
 //! log, the load from `payload.idx`) are admitted before they are allocated.
 //! Each case runs alone in a child process under a process watch. A few

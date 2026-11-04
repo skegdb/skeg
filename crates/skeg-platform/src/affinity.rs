@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Thread scheduling hints.
 //!
 //! macOS does not expose explicit CPU pinning. Instead the `QoS` class steers

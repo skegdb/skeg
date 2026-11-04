@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Conversion memory: one budget for the run.
 //!
 //! Charge before the bytes exist (read, alloc, decode); held as long as they

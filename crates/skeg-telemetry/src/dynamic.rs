@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Dynamic metric registry - extensibility without giving up zero overhead.
 //!
 //! The closed enums [`crate::Op`], [`crate::Counter`], [`crate::Gauge`] are

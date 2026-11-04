@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What a conversion takes from the process query cache, attributed: every
 //! reservation and release on the process governor during `convert`, each
 //! credit named (a segment's row-cache table, a cached row, or credit held

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Does fair eviction's per-eviction over-share scan (O(resident tenants)) bottleneck
 //! as the number of resident tenants grows? Fills the cache with N tenants (one
 //! entry each), then times inserts that each force one Main eviction. If the

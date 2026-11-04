@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The engine's floor from what the verdict decided: each destination key
 //! counted on the shard that will hold it, as long as the declaration makes
 //! it; each carried payload on its row's shard; each index's rows. Counted

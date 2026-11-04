@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! An ephemeral index is not a way out of the tenant's limits.
 //!
 //! "Ephemeral" describes what survives a restart, and nothing else. The rows

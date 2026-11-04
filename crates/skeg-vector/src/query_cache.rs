@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! One budget for every query cache in the process.
 //!
 //! A cache reserves its bytes here before it allocates them and holds the

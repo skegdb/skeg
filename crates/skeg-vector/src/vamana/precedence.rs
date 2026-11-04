@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Which copy of an id is current: the one rule every read path shares.
 //!
 //! The layers, newest first: the delta, the rows an in-flight flush holds,

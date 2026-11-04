@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! JSON read under the loader's limits, counted while parsing: no node is
 //! read past the budget, no container past the depth, no key twice.
 //!

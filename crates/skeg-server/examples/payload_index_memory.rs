@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What the payload index actually weighs, isolated from everything else.
 //!
 //! Two modes, and they must run as separate processes: RSS does not fall when

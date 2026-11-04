@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Incremental-insert gate (branch `feat/incremental-insert`).
 //!
 //! Pre-registered gate for the LSM-of-segments design

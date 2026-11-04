@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What the shard set reports about itself: aggregate and per-shard stats,
 //! the health of one vindex, the consistency check, the control-plane
 //! handle, and the broadcast that fans a request to every shard.

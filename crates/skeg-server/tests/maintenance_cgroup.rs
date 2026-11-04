@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Release gate for the composition of ingest and graph maintenance.
 //!
 //! This test is ignored because its assertion is environmental: run it under

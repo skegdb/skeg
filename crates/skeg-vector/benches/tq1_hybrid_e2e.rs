@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 
 //! End-to-end verification of the tq1 hybrid proxy on the REAL DiskVamana path,

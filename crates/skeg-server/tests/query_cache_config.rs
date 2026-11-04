@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `memory.query_cache_bytes` through the server's own resolution, offline:
 //! every layer, the 0.8 name read as a process total, and every refusal.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Gauges that are PULLED at dump time instead of pushed on a hot path.
 //!
 //! The closed [`crate::Gauge`] enum and the dynamic gauge pool both work the

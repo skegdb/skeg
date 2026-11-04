@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! N-A6 diagnosis on a real corpus: one logical state, several physical
 //! ones, every filtered search traced and checked by
 //! [`super::filtered_trace::classify`]. A new diagnosis, not a replay of the

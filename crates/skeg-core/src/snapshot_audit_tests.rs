@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Snapshot contract probes with directory-scoped failpoints:
 //! `cargo test -p skeg-core --lib snapshot:: -- --test-threads=1`.
 use super::*;

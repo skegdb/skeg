@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A result cannot contain more live rows than the index holds. Bound the
 //! request to that fact before it participates in capacity arithmetic.
 

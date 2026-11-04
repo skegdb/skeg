@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The keys the engine keeps payload blobs under - bytes 16..19 of the key
 //! `\0vp` or `\0vq`, whatever the tenant - are not the user's.
 //!

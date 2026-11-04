@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Password verification must not occupy an async worker or escape memory admission.
 use crate::password_queue::{Admit, Caps, Entry, Queue};
 use crate::{TenantBackend, TenantId, memory::MemoryGovernor};

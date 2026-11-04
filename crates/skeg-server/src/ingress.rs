@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What the network is allowed to pin, counted against the same budget as
 //! everything else.
 //!

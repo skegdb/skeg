@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Per-tenant resource limits and the server-side usage counters that enforce
 //! them. Hard `n_vectors` quota with admission rejection.
 //!

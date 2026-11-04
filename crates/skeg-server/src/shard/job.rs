@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A placement job's one decision between being cancelled and publishing.
 //! Pure, apart from the job it decides for: both requests take the same
 //! lock, so exactly one wins and the loser sees the winner.

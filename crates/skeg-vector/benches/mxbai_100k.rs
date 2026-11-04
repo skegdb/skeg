@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 //! 100k mxbai embeddings (1024 dim), end to end: build, recall, QPS and RSS.
 //!

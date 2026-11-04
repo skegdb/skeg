@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `data_dir` resolved on its own, then the one auto file of that directory:
 //! `<data_dir>/skeg.auto.json`, below the environment and the flags, above
 //! the user file. An auto file the server may not take is refused, exit 2,

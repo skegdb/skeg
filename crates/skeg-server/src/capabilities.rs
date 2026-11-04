@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What this server can do, said once, in one map, so a client reads it
 //! instead of keeping a table per version.
 //!

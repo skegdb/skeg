@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The authenticated multi-tenant profile of the RESP3 server.
 //!
 //! Implements [`crate::TenantBackend`] on top of the

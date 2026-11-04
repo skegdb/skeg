@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A measurement probe, not a gate: how many pipelined `SKEG.VSET`s per second
 //! one RESP3 connection sustains.
 //!

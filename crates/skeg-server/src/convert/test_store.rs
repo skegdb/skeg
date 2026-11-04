@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Stores in the 0.7 formats built byte by byte, for the cases no released
 //! binary is made to write on demand: copies that disagree, routers that are
 //! damaged, records where no row is.

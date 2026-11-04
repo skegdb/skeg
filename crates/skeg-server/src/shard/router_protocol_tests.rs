@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The router sidecar on the real path: a routed index keeps its router unless
 //! something outside the store removes it.
 

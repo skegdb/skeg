@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What does erasing a tenant cost, and what does that cost scale with?
 //!
 //! `erase_tenant` sweeps each shard's index with a prefix-filtered

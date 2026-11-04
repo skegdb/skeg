@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Scalar process layers, lowest priority first. Absence has no opinion.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

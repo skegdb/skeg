@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The vindex lifecycle handlers: create, drop, list, check, consolidate,
 //! evict, the registry snapshot, and the small questions the coordinator asks
 //! about an index.

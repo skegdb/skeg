@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Zero-overhead telemetry for skeg.
 //!
 //! All public API entry points are `#[inline(always)]`. When neither the

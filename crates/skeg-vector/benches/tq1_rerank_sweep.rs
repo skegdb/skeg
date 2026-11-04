@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 
 //! Rerank-budget sweep on the REAL DiskVamana tq1 path, all embeddings.

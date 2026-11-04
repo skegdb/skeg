@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! One source shard's value log, opened only to read values by key while
 //! the vectors are written, one payload at a time.
 //!

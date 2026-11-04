@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Per-tenant byte accounting must not regress the single-tenant cache path.
 //! Reference = the unmodified cache (run this same bench against the parent
 //! commit's `cache.rs` to get the baseline).

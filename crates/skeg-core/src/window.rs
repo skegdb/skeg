@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The arithmetic of a resumable walk read in windows: whether a window
 //! takes one more record, and where the next window starts. Pure, so the
 //! cursor's contract can be checked on these bodies alone.

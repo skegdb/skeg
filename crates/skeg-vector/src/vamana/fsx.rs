@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The file system operations of the base and router publication protocols
 //! and of the WAL's replacement,
 //! routed through one place so a test can record exactly what they did.

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The KV writer against the credit its records carry: nothing of a record
 //! outlives its credit on the writer's side, however the write ends.
 

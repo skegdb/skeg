@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! KV records into the owner-prefixed key space. The old layout stored an
 //! anonymous key raw and a tenant's as `T ‖ k`: a key of sixteen bytes or
 //! more whose first sixteen are not zero is either, and only the operator's

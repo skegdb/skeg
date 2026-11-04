@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `skeg config check` and `skeg config show`: the server's own resolution,
 //! run offline and read-only: no store opened, no socket, nothing written.
 

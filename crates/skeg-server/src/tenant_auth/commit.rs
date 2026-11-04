@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Replacing a credentials file: the one commit `auth.kdb` and its `.quotas`
 //! both go through. A temporary beside the file, owner-only, written and
 //! synced; renamed over the file, which is the commit; the directory synced,

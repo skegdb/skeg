@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Advisory whole-directory lock, so two processes cannot open the same store
 //! at once. Concurrent opens would let both append to the same value log and
 //! diverge their in-memory key indexes, corrupting the segment files.

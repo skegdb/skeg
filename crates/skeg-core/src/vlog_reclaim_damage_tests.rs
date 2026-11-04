@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A reclaim that meets a segment it cannot read to a determinate end stops:
 //! an explicit error, the segment untouched and not marked as known, nothing
 //! else deleted on what the partial reading gathered, and a reopen that does

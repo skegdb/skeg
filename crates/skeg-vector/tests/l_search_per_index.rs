@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `L`, the search list length, is a property of one index: set at create,
 //! written in the base graph's header, read back at open, and kept by every
 //! rewrite of the base. Measured: `create_empty_with_tier` took it

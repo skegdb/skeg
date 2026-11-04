@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The KV data path on a shard set: get, set, mset, del, append, mget and the
 //! bounded reads the admission preflight uses to size a reply before it
 //! fetches it.

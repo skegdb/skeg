@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 //! Where a search spends itself: the same 100k mxbai corpus, with the
 //! engine's own counters beside the clock.

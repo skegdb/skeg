@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 //! COMPLETE real recall@100 (k=100) across ALL datasets, tq1 vs tq2, at the
 //! default serving params (l=300, rr=800) and a wide walk (l=2000). Dims are

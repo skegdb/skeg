@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A hot copy's pins against a compaction's retirement: a segment a lease
 //! holds stays on disk as the file the lease named, one a compaction has
 //! decided to retire is in no later cut, and the cut is the segments alone.

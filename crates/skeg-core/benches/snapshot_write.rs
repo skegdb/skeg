@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What writing a snapshot costs, at two key shapes.
 //!
 //! A snapshot is written on a timer, on every shard, for the life of the

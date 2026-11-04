@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Independent boundary checks for the filesystem recorder.
 #[path = "../src/vamana/crash_model.rs"]
 mod crash_model;

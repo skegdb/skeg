@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Platform-optimised file I/O.
 //!
 //! On macOS: `F_NOCACHE` disables the OS page cache; `F_FULLFSYNC` ensures data

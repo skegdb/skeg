@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What a compaction is allowed to hold in memory while it moves records.
 //!
 //! A compaction reads records out of one segment and writes them into

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The row caches against one budget, on a real index: a refused credit
 //! changes nothing a query returns, a row keeps its credit while a reader
 //! holds it, and every byte comes back when the segments go.

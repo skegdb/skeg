@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Routed bridge entry: row 1 of a routed legacy index copied on some of
 //! three shards (each copy's vector the row's or one ulp apart; payload
 //! absent, empty or bytes), with records keyed like its payload on shards

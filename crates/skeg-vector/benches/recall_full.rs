@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 //! COMPLETE recall eval: recall@10 AND recall@100 (real k-searches, not the
 //! k=10-vs-top-100 metric), tq1 vs tq2, at the default serving params (l=300)

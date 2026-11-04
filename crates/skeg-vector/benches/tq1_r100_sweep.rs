@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 //! tq1 recall@100 lever: is it limited by the WALK (l_search - true top-100 not
 //! surfaced by the graph) or by the RERANK budget (surfaced but not enough

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Degree histogram of the built Vamana graph.
 //!
 //! Not a Criterion bench: a reporting harness (`harness = false`).

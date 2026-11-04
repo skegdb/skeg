@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 //! What the visited set costs a query: reporting how many nodes the walk
 //! reached, and setting the bits it reaches.

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! External sort on the run's budget: records sorted by key in a buffer
 //! within its charge, spilled to scratch runs when full, merged back in key
 //! order. Equal keys keep push order.

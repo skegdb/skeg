@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Typed payload fields, the per-vindex payload index, and the filter AST that
 //! turns a `SKEG.VSEARCH ... FILTER` clause into the set of matching vector ids.
 //!

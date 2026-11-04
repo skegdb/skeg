@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A shard that never answers must not hold a VSEARCH - and the pool permit
 //! it took - forever.
 //!

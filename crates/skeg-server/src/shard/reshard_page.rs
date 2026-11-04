@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Pure paging rules shared by reshard and boundary collection.
 
 pub(crate) const EXAMINE_PER_EMITTED: usize = 8;

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Vindex lifecycle on a shard set: create, drop, list, consolidate, and the
 //! snapshot that writes every shard's payload index.
 //!

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A backup nobody has restored is not a backup.
 //!
 //! The procedure this pins is the file-level one an operator actually has:

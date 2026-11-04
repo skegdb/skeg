@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The conversion: a 0.7 source's live rows, payloads and KV records, read
 //! without the engine, written through the store's own write path, verified
 //! after a reopen against the read.

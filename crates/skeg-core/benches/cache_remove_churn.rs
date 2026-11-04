@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What does invalidating a cached key cost, and does that cost grow with how
 //! much has been invalidated before it?
 //!

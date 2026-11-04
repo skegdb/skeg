@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The RESP parser's limits at their exact boundaries, through the public
 //! entry the server decodes with: each guard admits its limit and refuses
 //! one past it, refuses before it allocates, and reserves for the bytes that

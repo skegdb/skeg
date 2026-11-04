@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Schema-1 preparation registry. This is not the server's installed capability list.
 use serde_json::{Map, Value, json};
 

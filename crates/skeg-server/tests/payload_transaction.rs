@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A vector and its payload blob are one write, or they are a split brain.
 //!
 //! `VSET name id vector payload` today lands in three places, in this order:

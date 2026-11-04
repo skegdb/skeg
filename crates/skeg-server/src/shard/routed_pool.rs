@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The tasks routed writes run on: one pool per memory governor, made once
 //! on the governor's owner runtime with its whole capacity charged first, its
 //! works admitted by a bounded semaphore, each work's buffers on a credit

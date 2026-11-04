@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Payload blobs of a namespace the shard certified - tenant, index name,
 //! generation, recorded durably before the index took a write, and only if no
 //! key of that namespace existed yet - are collected once nothing live names

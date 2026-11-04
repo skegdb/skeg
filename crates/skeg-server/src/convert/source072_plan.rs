@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The plan: the source's vector indexes as [`read_vectors`] finds them
 //! (registries, directories, slots, runs, catalogue) without reading a
 //! segment or a log. Each index is then replayed through the external sort

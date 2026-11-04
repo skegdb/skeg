@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Unauthenticated connections to a strict backend, on real RESP3 listeners:
 //! a cap over all of them and one per peer address, a place taken at accept
 //! before the connection's task runs, given back once at the first

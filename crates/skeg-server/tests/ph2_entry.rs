@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The framing corpus of the release laboratory, fed to the
 //! server's own decoders - RESP's `FrameDecoder`, the native `FrameParser` -
 //! chunk by chunk as each case schedules it. One observation per case is

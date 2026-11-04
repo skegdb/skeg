@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Replay-to-classifier bridge entry: the replay bridge's histories of one
 //! current index, each written to disk as a store holds it and decided by
 //! `decide` (every index replayed, each row's fact handed to the classifier)

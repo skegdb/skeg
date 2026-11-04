@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A converted index's rows on credits of their own: held until each row is
 //! answered, and while its shard still holds it once its writer is gone.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! TurboQuant 4-bit quantizer (prototype, gate-driven).
 //!
 //! Pipeline:

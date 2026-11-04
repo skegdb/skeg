@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Thread-per-core sharding.
 //!
 //! Each shard owns a `VLog` and runs on a dedicated thread pinned to a

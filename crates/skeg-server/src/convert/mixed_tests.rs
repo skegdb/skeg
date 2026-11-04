@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Mixed stores (`store-0.8pre-mixed`): written by 0.7.2, then by a 0.8
 //! build from before the conversion gate. M-c and M-d carry writes that 0.8
 //! made into a legacy index - blobs of generation zero with a version, and

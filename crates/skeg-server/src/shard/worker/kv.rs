@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The KV request handlers: get, set, mset, mget, append, delete, sizes and
 //! the per-tenant counts. They touch `vlog` only.
 

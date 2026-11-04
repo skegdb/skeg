@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss, clippy::type_complexity)]
 //! Scale test at N = 1.18M (glove, dim 100). Builds a tq2 DiskVamana once
 //! (cached) via RW insert, then measures the filtered planner's two tiers -

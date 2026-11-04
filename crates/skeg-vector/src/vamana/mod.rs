@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Vamana graph index (DiskANN-style ANN).
 //!
 //! Vamana builds a single directed graph over `N` points where every node has

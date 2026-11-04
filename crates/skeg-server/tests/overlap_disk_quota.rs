@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `max_disk_bytes` is documented as a HARD tenant quota, and every client
 //! write now goes through it - but one internal path did not: the boundary
 //! replica `SKEG.VINDEX.OVERLAP` writes.

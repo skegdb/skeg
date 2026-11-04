@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `skeg convert --from <source> --to <destination>`. Phases, each needing
 //! the ones before:
 //!

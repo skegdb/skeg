@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The store-wide operator commands on both listeners: global SKEG.STATS,
 //! SKEG.SHARDS and SKEG.RECLAIM over RESP, Stats and Shards on the native
 //! wire. With a tenant backend only its verified admin runs them, whatever

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! GET, durable SET and `set_many`, at the sizes a checkpoint compares.
 //!
 //! Medians and spread, not minima: the minimum is the luckiest round, and a

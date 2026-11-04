@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss, clippy::type_complexity)]
 //! Hybrid filtered search end-to-end on the DISK path (proxy + rerank): the
 //! IVF-routed shortlist (search_filtered_hybrid) vs the plain quantized scan

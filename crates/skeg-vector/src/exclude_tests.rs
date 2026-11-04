@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A row ruled out by [`Exclude`](crate::Exclude) behaves as a tombstone on
 //! every path a row can answer from: it takes no top-k slot, no re-rank read
 //! and no place in a shortlist that a live row would have had.

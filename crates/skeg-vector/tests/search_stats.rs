@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `SearchStats` is the one instrumentation of a search: what `EXPLAIN`
 //! prints and what the telemetry counters publish come from the same
 //! struct, so the two surfaces cannot disagree.

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What do requests cost while maintenance runs?
 //!
 //! Maintenance is not free just because it happens elsewhere: it competes for

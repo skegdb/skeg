@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! RESP3 connection handler.
 //!
 //! Per-connection task that reads bytes from a TCP socket into a `FrameDecoder`,

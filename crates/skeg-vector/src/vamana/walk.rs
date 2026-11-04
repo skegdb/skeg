@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A walk over layers laid end to end, read in windows: which part of one
 //! layer a window covers. Pure, so the walk's contract can be checked on
 //! this body alone.

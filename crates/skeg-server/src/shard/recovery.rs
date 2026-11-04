@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Opening the disk-backed indexes a shard's registry names: all of them at
 //! start (`recover_vindexes`) and one, lazily, when a request reaches a name
 //! that is registered but not resident (`get_or_reopen`).

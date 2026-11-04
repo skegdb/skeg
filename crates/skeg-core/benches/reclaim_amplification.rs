@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What does reclaiming dead bytes cost, and what does the cost depend on?
 //!
 //! `SKEG.RECLAIM` answers with the bytes it gave back. The work is reading

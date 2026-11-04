@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What maintenance may forget: the WAL operations a fold folded, and the
 //! tombstones no layer needs any more.
 //!

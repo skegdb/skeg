@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The process-wide watch, each case alone in a child process: there the
 //! allocator's count is the case's own, every thread included.
 

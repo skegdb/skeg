@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Recovery (cold reopen) time vs key count - the regression guard for the
 //! batch-aware recovery scan. Every reopened record now passes through the
 //! `BatchGate`; this measures whether that one extra branch per record costs

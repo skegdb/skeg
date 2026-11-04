@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Settling after ingest: a delta left under the flush threshold once writes
 //! stop must still be taken in, within a declared number of maintenance
 //! sweeps, and a store with nothing pending must be left alone.

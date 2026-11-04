@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What a KV READ is allowed to allocate (CWE-400).
 //!
 //! `SKEG.VSET`/`SKEG.VMSET`/`SKEG.VSEARCH` reserve a bound taken from the

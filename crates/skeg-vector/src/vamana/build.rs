@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Building the graph: the greedy walk, the robust prune, the concurrent
 //! insert and the connectivity repair that follows a fold.
 //!

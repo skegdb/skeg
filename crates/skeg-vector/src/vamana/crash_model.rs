@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A crash model of the file system, for checking what a recorded sequence
 //! of operations can leave behind when the machine stops at any point.
 //!

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! F.41 - live attach mode: bridge routes ops to a running
 //! skeg-server-tenant via RESP3 instead of opening on-disk tenants.
 //!

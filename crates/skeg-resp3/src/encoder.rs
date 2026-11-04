@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! RESP2 + RESP3 wire encoder.
 //!
 //! `encode_frame(frame, version, out)` appends the wire encoding of `frame`

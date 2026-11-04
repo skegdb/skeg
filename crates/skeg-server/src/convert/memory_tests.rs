@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The conversion's integral memory gates. Ignored in the ordinary suite;
 //! each runs alone with `--include-ignored`.
 //!

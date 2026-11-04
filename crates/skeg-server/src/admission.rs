@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! One classification for every refusal taken BEFORE the work.
 //!
 //! An admission refusal is not an error about what happened; it is a

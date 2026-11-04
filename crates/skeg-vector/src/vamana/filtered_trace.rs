@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Test-only trace of one filtered search, stage by stage, and the pure
 //! classifier that checks the trace against a contract and attributes every
 //! lost true neighbour to the stage that lost it.

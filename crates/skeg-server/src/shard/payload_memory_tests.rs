@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Cross-path admission probes: successful accounting is insufficient if the
 //! allocation precedes admission, or a supposedly shrinking mutation grows.
 use super::*;

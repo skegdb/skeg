@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! An unfinished catalogue operation is judged twice: by the preflight, which
 //! skips the files of a name it expects the open to remove, and by the
 //! writable open, which decides and removes. A finite table at two shards -

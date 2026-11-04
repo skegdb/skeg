@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The payload cache (`payload.idx`) against what happened after its stamp.
 //!
 //! A cache is written with the value log's snapshot; rows are then deleted,

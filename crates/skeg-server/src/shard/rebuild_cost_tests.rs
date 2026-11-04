@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What the payload index's rebuild costs in accounting work, through the
 //! real `ensure_payload_loaded`: from the log alone, and from a cached
 //! `payload.idx` plus the rows written after its stamp. The measurement is

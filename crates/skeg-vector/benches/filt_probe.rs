@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss, clippy::type_complexity)]
 //! Is skeg's sparse-filtered recall a fundamental loss or a budget artifact?
 //! Opens the cached tq2 500k index and sweeps l_search at 1% selectivity. If

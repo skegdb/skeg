@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `VDEL` of an id the index never held must not allocate persistent memory.
 //!
 //! `ShardSet::vdel` used to allocate a version for EVERY delete, including one

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The stored key space: whose a stored key is.
 //!
 //! Every user key is stored as `owner(16) ‖ key`: the owner is the tenant's

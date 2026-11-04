@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Which kernel exists for which instruction set, and which one the
 //! dispatcher actually picks, as an assertion rather than folklore.
 //!

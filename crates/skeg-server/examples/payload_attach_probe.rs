@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What a WITHPAYLOAD search waits for in its payload phase, at a few values
 //! of `k`.
 //!

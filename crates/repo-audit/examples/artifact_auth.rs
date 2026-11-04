@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Generate disposable smoke credentials; never use these known passwords in deployment.
 use skeg_tenant::auth::hash_password;
 use skeg_tenant::{AuthStore, TenantId};

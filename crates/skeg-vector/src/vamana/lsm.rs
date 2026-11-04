@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The LSM machinery around a segment: flush the delta into a run, merge
 //! runs, fold everything into a fresh base, patch deletes in place, and the
 //! begin/finish pairs that let each of those run off-thread.

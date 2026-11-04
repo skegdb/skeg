@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What a crash can leave of a VINDEX CREATE, and what the next open makes of
 //! it. A finite abstraction, not every crash state of the file system.
 //!

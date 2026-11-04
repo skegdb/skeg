@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss, clippy::needless_range_loop)]
 //! Branch A validation: does IVF coarse-routing ∩ filter recover the filtered
 //! top-k CHEAPLY (touching << |S|) at low selectivity? Isolated micro-bench:

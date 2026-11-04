@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Argon2id password hashing.
 //!
 //! Cost parameters are tunable. The default (`PasswordHash::default_cost`)

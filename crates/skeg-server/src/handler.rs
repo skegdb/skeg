@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 use bytes::Bytes;
 use bytes::BytesMut;
 use skeg_proto::{

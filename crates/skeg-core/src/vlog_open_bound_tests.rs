@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! [`open_bound`] against what an open then holds: never fewer keys or key
 //! bytes than the index, from the snapshot and its tail or from a full scan,
 //! whatever the preallocation.

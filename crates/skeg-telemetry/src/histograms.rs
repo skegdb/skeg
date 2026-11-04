@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Fixed-bucket exponential histograms.
 //!
 //! Bucket edges are powers of two from 1 µs to ~16.8 s, plus a final

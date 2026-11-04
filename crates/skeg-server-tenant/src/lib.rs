@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Compatibility shim.
 //!
 //! The authenticated multi-tenant profile moved into `skeg-server` itself,

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Compatibility entry: benchmark uses private budget injection.
 fn main() {
     eprintln!("Compatibility entry only: no benchmark measurements performed.");

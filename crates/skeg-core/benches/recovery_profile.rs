@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Where a cold reopen spends its time: raw scan against the whole open.
 //!
 //! The scan reads every record off the segment; the open does that plus

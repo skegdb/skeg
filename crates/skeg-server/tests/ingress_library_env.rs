@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A library caller's server takes no ingress value from the environment: the
 //! values come resolved, from the binary. One test, alone in its process, because
 //! it sets the variables.

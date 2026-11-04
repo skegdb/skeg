@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A named ingress budget against the headroom the platform reports, which only
 //! a source can stage on any host: refused by the bind, on both constructors,
 //! rather than reduced in silence. A real cgroup is a Linux evidence cell.

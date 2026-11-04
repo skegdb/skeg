@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The reference model of a test: the accepted operations only, by the write
 //! contract (a version at least the id's known one is accepted, ties
 //! included), kept apart from the engine. And the one seeded history the

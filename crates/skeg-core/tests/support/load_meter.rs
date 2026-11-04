@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! An open-loop meter for "what do requests cost while maintenance runs".
 //!
 //! A closed loop - send, wait, send the next - cannot answer that question: if

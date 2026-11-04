@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Self-reported process resource usage, for the telemetry surface: the
 //! engine says what it costs instead of every operator re-deriving it from
 //! ps. RSS is the platform's current resident set; CPU is cumulative

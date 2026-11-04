@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Build knobs feed fixed-width nodes and candidate-list allocations. Invalid
 //! values must be configuration errors before graph construction starts.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Every file a segment owns: the graph, the vectors, the tier and its cache,
 //! the versions, the attributes - with the magics and headers that identify
 //! them.

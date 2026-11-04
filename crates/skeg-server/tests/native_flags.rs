@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Native frame flags against the real listener: every operation and bit refused
 //! before dispatch unless the operation implements it, NO_REPLY honoured where it is.
 use bytes::Bytes;

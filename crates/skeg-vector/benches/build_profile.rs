@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Build-optimization gate - where does `VamanaIndex::build` spend time, and
 //! how well does it already parallelize?
 //!

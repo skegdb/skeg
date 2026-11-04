@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Contract probes for the periodic log/payload coordinator, without timers.
 use super::*;
 use crate::payload::Value;

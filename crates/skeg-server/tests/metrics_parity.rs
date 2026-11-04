@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `/metrics` and `SKEG.STATS` report the same gauges.
 //!
 //! They did not. `SKEG.STATS` assembled the memory and ingress gauges by hand

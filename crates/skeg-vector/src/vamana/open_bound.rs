@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What opening an index may hold on the heap, read from its files before
 //! it opens, so a caller can admit the open instead of accounting for it
 //! once it is loaded.

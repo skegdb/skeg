@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Streaming-friendly RESP parser.
 //!
 //! `parse_frame` returns `Ok(Some((frame, n)))` when a full frame has been

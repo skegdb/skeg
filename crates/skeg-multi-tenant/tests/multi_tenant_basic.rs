@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Sanity tests for the multi-tenant root: open / list / auth / read-only.
 
 use std::sync::Arc;

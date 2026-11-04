@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! skeg-bench: one unified benchmark tool so we stop rewriting ad-hoc benches
 //! (and repeating the same measurement mistakes). Correct-by-construction:
 //!   - recall@10 AND recall@100, both from REAL k-searches vs brute truth

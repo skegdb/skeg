@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Bench + regression guard for the tiering cold-start bulkhead (`get_or_reopen`).
 //!
 //! The claim: when one vindex is evicted and a query lazily reopens it, that

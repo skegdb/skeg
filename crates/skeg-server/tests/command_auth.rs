@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! HELLO AUTH on the listener: refused without a backend, and a refused authentication leaves the session as it was.
 use skeg_server::{AnonymousPolicy, Server, TenantBackend, TenantId};
 use std::io::{BufRead, BufReader, Read, Write};

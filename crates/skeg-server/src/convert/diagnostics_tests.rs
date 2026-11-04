@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The diagnostics against their contract: every occurrence counted by its
 //! kind, the first examples kept in order and bounded, the rest only counted
 //! - never formatted - and their memory inside the charge they take first.

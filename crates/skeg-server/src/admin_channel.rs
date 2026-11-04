@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Who may run the store-wide operator commands (global STATS and SHARDS,
 //! RECLAIM): decided from facts the server resolved itself - the backend's
 //! verified identity, or the address of the socket it accepted - never from

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Repository hygiene gate: scans the workspace `crates/` sources and fails if
 //! any public file carries an internal project code, non-English (Italian)
 //! text, or an em-dash. Runs under `cargo test` (and the pre-push gate / CI),

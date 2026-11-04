@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Tenant erasure against real embeddings, in a real multi-tenant shape.
 //!
 //! The synthetic sweep (`erase_tenant_scaling`) answers "what does the walk

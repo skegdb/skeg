@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Heap-allocated buffers with explicit alignment.
 //!
 //! Required for `O_DIRECT` on Linux; useful for Apple Silicon DMA alignment.

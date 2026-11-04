@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `TenantHandle`: a quota-scoped tenant managed by the multi-tenant root.
 //!
 //! The handle pairs an on-disk [`skeg_rigging_skeg::Tenant`] with a

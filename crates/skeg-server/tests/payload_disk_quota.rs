@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `max_disk_bytes` is documented as a hard tenant quota, and a KV `SET`
 //! enforces it - but `stage_payload_blob` wrote a vector's payload straight to
 //! the vLog with no limit attached. An authenticated tenant could fill the

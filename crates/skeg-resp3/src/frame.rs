@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `Frame` is the in-memory representation of one RESP message.
 //!
 //! Variants cover both RESP2 and RESP3. The parser/encoder use `ProtoVersion`

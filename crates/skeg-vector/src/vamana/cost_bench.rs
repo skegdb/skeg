@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Cost of the filtered search on the four physical states of one logical
 //! state, at an equal offered rate. Built only with `bench-jemalloc` (the
 //! server's allocator) and without the diagnosis probe, whose hooks sit on

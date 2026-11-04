@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A search's payloads on the governor's credit: a read is charged before
 //! its buffer exists, the answer holds the credit of every blob it carries,
 //! and a search the credit cannot cover is refused whole.

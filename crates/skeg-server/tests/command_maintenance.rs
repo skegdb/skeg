@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A placement job (router training, reshard, overlap) holds the store's one
 //! permit and its memory until its task ends, not until its caller gives up;
 //! a cancel and a publication race for one decision; the index it publishes

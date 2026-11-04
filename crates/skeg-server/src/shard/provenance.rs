@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Which payload-blob namespaces the engine can prove are its own.
 //!
 //! A key's shape does not say who wrote it: before user KV writes to the

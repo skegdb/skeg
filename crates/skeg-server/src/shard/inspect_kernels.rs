@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The offline inspection's two pure kernels: the order of an index's rows
 //! across shards, and the bytes one row adds to the digest. No I/O and no
 //! type of this crate, so a proof can compile this file as it stands.

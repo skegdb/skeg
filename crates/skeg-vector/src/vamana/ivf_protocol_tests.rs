@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The IVF sidecar's decoder and its publish and remove protocol, on each path
 //! that replaces a base. A body the checksum vouches for is still input from disk: every way
 //! it can be malformed gets its own refusal. The operations are recorded by

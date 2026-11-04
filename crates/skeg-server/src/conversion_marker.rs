@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The markers an offline conversion leaves at the root of the store it
 //! writes, and the gate every open passes through before anything else.
 //!

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! An insert commits at its WAL append. The inline flush that may follow is
 //! an optimisation: when it fails, the insert still returns `Ok`, the index
 //! holds the flush's error, and the inline flush stays suspended until an

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The password waiting room: who runs the next password check.
 //!
 //! A fixed number of slots run password checks. A login that finds them all

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The read path: the graph walk, its filtered and adaptive variants, the
 //! range query and the traces that explain a search after the fact.
 //!

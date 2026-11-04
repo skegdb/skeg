@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A fault in the destination's enumeration ends the verification without
 //! a verdict: before a shard's first record, in the middle, and after its
 //! last record but before the answer that ends it. An I/O error and an

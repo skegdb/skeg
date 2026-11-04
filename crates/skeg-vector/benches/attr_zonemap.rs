@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss, clippy::needless_range_loop)]
 //! Zone-map range filter vs materialise-the-id-set: does a per-cell `[min,max]`
 //! on an opaque u64 attribute beat the current filtered path, which requires the

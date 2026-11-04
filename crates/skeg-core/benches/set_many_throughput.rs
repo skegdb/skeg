@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Does `set_many` earn its keep over writing keys one at a time?
 //!
 //! Writing a multi-key MSET as N separate `set` calls pays one group-commit

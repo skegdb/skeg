@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Payload blobs as the shard stores them: the reserved key and its one
 //! parser, the live-row set an open shard computes, the reclaim of blobs no
 //! live row names, the exact-name sweep and the prefix sweep.

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Pareto comparison: skeg-flat-pq128 vs skeg-flat-tq4-row vs
 //! skeg-flat-tq4-block on the same synthetic corpus. Reports QPS,
 //! recall@10 vs f32 ground truth, and an RSS estimate per tier.

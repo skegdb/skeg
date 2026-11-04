@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A writable open handed a lock opens only under the exclusive lock of the
 //! directory it opens: that lock is what keeps two writers off one value
 //! log, and a lock of another directory, or a shared one, or one whose lock

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Per-vindex semantic router sidecar: the balanced-k-means centroids that
 //! give every shard a semantic identity (one centroid per shard), plus the
 //! epoch that says which reshard produced them. Lives at the shard-set

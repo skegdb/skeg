@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #![allow(clippy::cast_precision_loss)]
 //! Final tq1-salvage test: at 500k, k=10, can more rerank (and a slightly wider
 //! walk) recover tq1's recall@10 to ~tq2-default WITHOUT paying the full wide

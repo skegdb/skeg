@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Distance kernels: cosine and dot over f32, dot over i8, and Hamming over
 //! packed binary codes. Every kernel keeps its scalar reference next to its
 //! NEON, AVX2 and AVX-512 counterparts, because a technique fix lands on all

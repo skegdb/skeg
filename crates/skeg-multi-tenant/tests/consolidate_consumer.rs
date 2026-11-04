@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `consolidate` as its consumers call it, through the rigging adapter and the
 //! multi-tenant handle: what they promise before and after a fold and a restart.
 //! Written to pass on the code before and after the fold moved to the finish path.

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The base generation protocol as it runs: every file system operation of a
 //! maintenance that writes, installs and publishes a base, recorded by
 //! [`super::fsx`] on the real path, never written by hand.

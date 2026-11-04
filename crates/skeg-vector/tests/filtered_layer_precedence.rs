@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A filtered search resolves every matching id to its newest copy, with the
 //! same precedence a point lookup uses: tombstone, then delta, then the rows
 //! an in-flight flush holds, then the runs newest first, then the base. The

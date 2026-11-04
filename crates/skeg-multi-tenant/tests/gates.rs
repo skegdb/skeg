@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Performance gates for the multi-tenant orchestration layer.
 //!
 //! Run with:

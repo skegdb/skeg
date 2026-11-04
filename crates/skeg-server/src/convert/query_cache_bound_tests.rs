@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The floor's process query-cache term against what a conversion's row
 //! caches can hold: each segment's table and rows, at most
 //! `row_cache_bound(rows, dim)`, summed over the indexes the verdict counts,

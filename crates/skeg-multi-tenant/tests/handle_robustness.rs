@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Robustness coverage for `TenantHandle`:
 //!
 //! - trait-object dispatch via every forwarded rigging trait

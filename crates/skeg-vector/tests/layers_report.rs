@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Offline: for a copy of a store, per vindex directory, how many run rows
 //! repeat the base's `(id, version)` (a copy nothing needs) against how many
 //! are newer versions or ids the base lacks (data). Read-only on a copy.

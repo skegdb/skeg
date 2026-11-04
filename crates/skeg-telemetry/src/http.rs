@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Tiny HTTP exporter for `/metrics`.
 //!
 //! Runs on a dedicated thread that owns one `tiny_http::Server`. The

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! RW-under-churn recall diagnostic. Real embeddings, live index continuously
 //! updated (insert + delete), recall measured against the brute-force truth of
 //! the CURRENT LIVE SET at the churned state.

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Conversion phases, measured at their edges only. With
 //! `SKEG_CONVERT_TRACE` set, each phase writes one stderr line as it ends:
 //!

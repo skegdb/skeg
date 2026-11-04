@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! B2: an `MSET` that spans shards must be refused BEFORE the
 //! first write, not committed shard by shard.
 //!

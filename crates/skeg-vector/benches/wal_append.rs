@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! WAL append baseline. Run `cargo bench -p skeg-vector --bench wal_append`.
 
 use criterion::{Criterion, criterion_group, criterion_main};

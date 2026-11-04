@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Admin commands need a verified login and an admin tenant together: a
 //! lenient backend that would call the anonymous tenant an admin must still
 //! not let a connection that never signed in run them.

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What the network is allowed to pin, over real sockets.
 //!
 //! The budget object has its own unit tests in `src/ingress.rs`. These are the

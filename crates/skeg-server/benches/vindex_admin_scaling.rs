@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What do the admin paths on a vindex cost, and what do those costs scale
 //! with? DROP, and the LIST that an operator's TUI polls.
 //!

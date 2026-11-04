@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Dense dimensions are persisted and also drive open-path allocations.
 //! Both the API input and the on-disk header therefore need the same ceiling.
 

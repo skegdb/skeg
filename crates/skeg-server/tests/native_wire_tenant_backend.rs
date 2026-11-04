@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A tenant backend mounted on the native wire must be refused, not ignored.
 //!
 //! `docs/deployment.md` states that the native listener is an unauthenticated

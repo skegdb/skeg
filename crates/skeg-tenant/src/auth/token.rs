@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! HMAC-SHA256 bearer tokens with TTL and rotation.
 //!
 //! Token wire form (43 bytes raw, 64 bytes base64url):

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Where a conversion writes: a new directory that a server never takes for
 //! a store.
 //!

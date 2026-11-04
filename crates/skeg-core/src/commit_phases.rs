@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Where a batch's time goes inside the committer. Diagnostic only: the
 //! module exists when the `commit-phases` feature is on, and nothing on the
 //! commit path mentions it otherwise. Currently only the shared committer

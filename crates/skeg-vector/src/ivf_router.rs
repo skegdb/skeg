@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Coarse IVF router: the "cells" branch of the hybrid filtered search. A cheap
 //! k-means partition (a few thousand centroids, no per-vector graph) that turns a
 //! sparse filtered search from "score every match" (O(|S|)) into "score only the

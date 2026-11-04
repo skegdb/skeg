@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The final verifier's bridge to the lab's F5 bank: each concrete case
 //! names what the destination should hold (`expected`) and what it holds
 //! (`actual`), as records with explicit shards. The expected side is written

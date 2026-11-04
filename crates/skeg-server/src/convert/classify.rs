@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Streamed verdict on the source's keys against the rows its indexes keep.
 //! Keys come from each shard's index: no key list, no value except a routed
 //! row's payload (read for its digest). A payload-shaped key is joined with

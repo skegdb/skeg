@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Where a search's time goes, per request and per shard: coordinator send
 //! and collection, shard task, the walk's wait for the index lock, the walk,
 //! the merge.

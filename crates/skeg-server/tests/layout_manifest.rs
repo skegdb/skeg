@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The on-disk layout must be DECLARED, not inferred.
 //!
 //! Discovery-by-directory-scan is a guess that happens to be right. It was

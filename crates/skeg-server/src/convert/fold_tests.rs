@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The folds against the replays they stand for, on generated histories:
 //! base, runs and log with versions in and out of order, ties, deletes,
 //! reinserts and every payload reference. A vector names where it came from,

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! How does `VLog::keys()` scale with the number of live keys? It walks the
 //! in-RAM index and allocates one `Vec<u8>` per key plus the outer `Vec`. Times
 //! `keys()` at increasing key counts to size the materialisation cost and judge

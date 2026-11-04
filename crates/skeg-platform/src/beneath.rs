@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Opening files beneath a directory without following any link.
 //!
 //! `O_NOFOLLOW` protects only the last component of a path: every directory

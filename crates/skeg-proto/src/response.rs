@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Response payload encoding (server → client) and decoding (client-side).
 
 use bytes::{BufMut, Bytes, BytesMut};

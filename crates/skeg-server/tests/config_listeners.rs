@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The listeners the configuration asks for, and the ones the server binds:
 //! the address grammar, the provenance `config show` gives them, both file
 //! formats, precedence, real sockets, failures and a restart.

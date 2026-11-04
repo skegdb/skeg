@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The store's layout, declared on disk instead of deduced from it.
 //!
 //! Discovery by directory scan answers "how many shards are there?" with a

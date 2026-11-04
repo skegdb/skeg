@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The streamed conversion against the whole read, on every store the
 //! conversion is qualified on; the writer's refusals; the files and memory it
 //! holds.

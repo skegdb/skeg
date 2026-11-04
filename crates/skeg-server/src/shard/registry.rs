@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The on-disk vindex registry: the file, its magics and bounds, the record
 //! layout, and the read, write and persist routines that publish a shard's
 //! catalogue atomically.

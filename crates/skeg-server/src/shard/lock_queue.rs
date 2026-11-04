@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! First come, first served in front of an index's `RwLock`, for every way
 //! of taking it: blocking or asynchronous, read or write.
 //!

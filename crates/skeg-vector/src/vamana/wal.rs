@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The delta WAL: the record framing, the two on-disk formats and the
 //! payload reference they carry.
 //!

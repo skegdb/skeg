@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The vector data path handlers: vset, vdel, vsearch, vget, the version
 //! probe, the samples the coordinator takes to train a router, live ids,
 //! and the two collections a reshard reads. Index guards are released before

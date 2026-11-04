@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Tenants: the same index name, ids and KV keys under several tenants, with
 //! different contents. Each tenant's index is carried as its own scoped
 //! index, each row with its own vector and payload, each tenant's records

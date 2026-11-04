@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Caller work versus time pending on set_many. Diagnostic, not an I/O profiler.
 use skeg_core::{group_commit::Durability, vlog::VLog};
 use std::future::{Future, poll_fn};

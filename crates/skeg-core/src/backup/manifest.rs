@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Proposed canonical manifest for a single VLog cut.
 //!
 //! This module validates a producer's attestations against an independently held

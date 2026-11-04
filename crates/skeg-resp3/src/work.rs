@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The decoder's work, counted per thread: bytes a line scan examined,
 //! frames visited, bytes a buffer growth copied. A unit of work is one of
 //! those; a decoder whose work grows faster than its input re-reads it.

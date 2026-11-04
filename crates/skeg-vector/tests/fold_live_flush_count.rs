@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The live count must include a flush not covered by a background fold.
 #![cfg(unix)]
 

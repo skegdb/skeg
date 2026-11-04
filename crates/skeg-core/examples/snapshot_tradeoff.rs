@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Diagnostic only: historical whole-file encoder versus production streaming.
 //! `cargo run --release --locked -p skeg-core --example snapshot_tradeoff`
 //! Capture is excluded. Every sample is printed; no timing is a test verdict.

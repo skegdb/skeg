@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The commit of a credentials or quotas write: the temporary written and
 //! synced, renamed over the file, the directory synced. Nothing is in force
 //! before the rename; an error after it never reads as "nothing changed".

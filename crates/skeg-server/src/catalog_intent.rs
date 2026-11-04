@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Names whose catalogue fan-out is in flight.
 //!
 //! `VINDEX CREATE` and `VINDEX DROP` reach every shard, and each shard commits

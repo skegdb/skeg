@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A payload fold refused on a pass says why on exactly one counter, once;
 //! the refusals of one incarnation are counted until it folds, and the
 //! eighth in a row is warned about once while the fold is still tried. Each

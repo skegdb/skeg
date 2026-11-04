@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 /// The product rule, pinned where it can be broken: one server executable,
 /// both wires behind `--protocol`, and nothing that tells an operator to
 /// start another one.

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! `diag-timing` for maintenance jobs: every phase of a job from the call to
 //! its outcome, the publication's wait for the lock told apart from the time
 //! spent under it, and every way a job ends - refused, failed, cancelled -

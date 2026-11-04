@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The routed filtered path (more matches than the exact-scan ceiling, an
 //! IVF router in place) resolves a matching id to its newest copy too. Its own
 //! binary: the scan ceiling and the shortlist are read from the environment

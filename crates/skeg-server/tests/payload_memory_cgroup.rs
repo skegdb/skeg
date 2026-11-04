@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Release gate for bounded payload memory: fold, warm and rebuild
 //! under a real Linux cgroup, in each of the three states a restart can find
 //! `payload.idx` in.

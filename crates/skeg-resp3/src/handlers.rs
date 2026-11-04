@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Stateless command handlers.
 //!
 //! Pure functions: `Command::Variant(args) -> Frame`. No state mutation, no

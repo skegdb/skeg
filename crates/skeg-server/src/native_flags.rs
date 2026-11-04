@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Which flags of a native frame an operation implements, checked before the
 //! operation decodes its payload or reaches a shard. Pure: the predicate over
 //! the masks, and the table of what each operation implements, apart.

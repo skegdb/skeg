@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Delete-churn gate: steady-state update workloads (delete + insert pairs).
 //!
 //! A workload that continuously replaces vectors (streaming updates, TTL'd

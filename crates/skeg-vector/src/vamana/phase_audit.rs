@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Where a filtered search loses the neighbours it should have returned.
 //!
 //! A single recall number says how much was lost, never where, and the two

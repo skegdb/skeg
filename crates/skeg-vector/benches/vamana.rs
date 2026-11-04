@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Memory + performance of in-memory vs on-disk Vamana, measured at
 //! 10K, 100K and 1M. Not a Criterion bench: a reporting harness
 //! (`harness = false`).

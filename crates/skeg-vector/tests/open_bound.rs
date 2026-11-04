@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! What an index's files say its open may hold covers what the open holds:
 //! measured before the open, compared with the heap the index keeps after it.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Digest of a source: every entry of its tree (root, directories including
 //! empty ones, files, links, anything else) with its metadata, files by the
 //! SHA-256 of their bytes, in one canonical stream. Taken at the start and
