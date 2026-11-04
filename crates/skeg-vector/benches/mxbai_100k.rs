@@ -19,7 +19,6 @@ use std::time::Instant;
 use skeg_simd::cosine_f32;
 use skeg_vector::{DiskVamanaIndex, QuantKind};
 
-const CORPUS: &str = "/Users/lupodevelop/Git/GitHub/skegdb/hf_data/mxbai-demo_corpus.npy";
 const N: usize = 100_000;
 const QUERIES: usize = 1_000;
 /// Recall is checked against brute force, and brute force over a thousand
@@ -73,8 +72,9 @@ fn rss_kib() -> u64 {
 }
 
 fn main() {
-    let Some((data, rows, cols)) = load_npy(CORPUS) else {
-        eprintln!("corpus not readable at {CORPUS}");
+    let corpus = std::env::var("SKEG_CORPUS").expect("SKEG_CORPUS: path to the corpus .npy");
+    let Some((data, rows, cols)) = load_npy(&corpus) else {
+        eprintln!("corpus not readable at {corpus}");
         return;
     };
     assert_eq!(cols, DIM, "the bench is written for mxbai at {DIM} dim");

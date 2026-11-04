@@ -30,7 +30,6 @@ use std::time::Instant;
 use crate::{DiskVamanaIndex, QuantKind};
 use skeg_telemetry::Counter;
 
-const CORPUS: &str = "/Users/lupodevelop/Git/GitHub/skegdb/hf_data/mxbai-demo_corpus.npy";
 const N: usize = 100_000;
 const DIM: usize = 1024;
 /// Queries per measured pass, whatever shape they take.
@@ -268,7 +267,8 @@ fn rerank_cache_matrix() {
     println!(
         "allocator=system profile=release; use exact ignored benchmark only, not allocation tests"
     );
-    let (data, rows, cols) = load_npy(CORPUS).expect("benchmark corpus must be readable");
+    let corpus = std::env::var("SKEG_CORPUS").expect("SKEG_CORPUS: path to the corpus .npy");
+    let (data, rows, cols) = load_npy(&corpus).expect("benchmark corpus must be readable");
     assert_eq!(cols, DIM);
 
     let dir: PathBuf = std::env::var("MXBAI_BENCH_DIR")

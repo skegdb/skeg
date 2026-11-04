@@ -24,7 +24,7 @@ memmap2 = { workspace = true }
 # binding to the io_uring syscalls (submission/completion ring setup and
 # SQE/CQE handling), not a runtime replacement - skeg still drives it from
 # `tokio::task::spawn_blocking`. Kept off by default; there is no x86
-# hardware available to this team to run/validate it (see the P4 handoff).
+# hardware available to this team to run/validate it.
 io-uring = { version = "0.7", optional = true }
 
 [dev-dependencies]

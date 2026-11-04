@@ -1511,7 +1511,7 @@ async fn pipelined_vsearch_withpayload_reads_are_reserved_not_left_uncharged() {
         "a class sized for only a handful of a {BURST}-request pipelined \
          burst of k={K} WITHPAYLOAD reads must refuse some of them - {ok} \
          completed and 0 were refused, which is the unreserved-pipeline \
-         shape audit 19 A1 reproduced"
+         shape"
     );
 
     until(
@@ -1720,7 +1720,7 @@ async fn pipelined_vgraph_count_2048_reads_are_reserved_not_left_uncharged() {
         "a class sized for only a handful of a {BURST}-request pipelined \
          burst of count={COUNT} VGRAPH reads must refuse some of them - \
          {ok} completed and 0 were refused, which is the unreserved-pipeline \
-         shape audit 19 A2 named"
+         shape"
     );
 
     until(

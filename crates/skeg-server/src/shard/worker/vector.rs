@@ -387,7 +387,7 @@ pub(in crate::shard) async fn on_vset(
                     tracing::warn!(
                         index = %name,
                         error = %e,
-                        "payload memory promise could not be trued up after W3: \
+                        "payload memory promise could not be trued up after a write: \
                          it stays at its wider estimate until the next write recomputes it"
                     );
                 }

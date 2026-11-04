@@ -24,7 +24,6 @@ use std::time::Instant;
 
 use skeg_vector::{DiskVamanaIndex, QuantKind};
 
-const CORPUS: &str = "/Users/lupodevelop/Git/GitHub/skegdb/hf_data/mxbai-demo_corpus.npy";
 const N: usize = 100_000;
 const QUERIES: usize = 1_000;
 const DIM: usize = 1024;
@@ -142,8 +141,9 @@ fn load_npy(path: &str) -> Option<(Vec<f32>, usize, usize)> {
 }
 
 fn main() {
-    let Some((data, rows, cols)) = load_npy(CORPUS) else {
-        eprintln!("corpus not readable at {CORPUS}");
+    let corpus = std::env::var("SKEG_CORPUS").expect("SKEG_CORPUS: path to the corpus .npy");
+    let Some((data, rows, cols)) = load_npy(&corpus) else {
+        eprintln!("corpus not readable at {corpus}");
         return;
     };
     assert_eq!(cols, DIM);

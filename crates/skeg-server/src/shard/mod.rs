@@ -8965,11 +8965,11 @@ mod tests {
             })
             .await;
         assert!(!loaded, "the stale rebuild marked the partial index loaded");
-        assert_eq!(hits, vec![99], "the committed W3 delta was overwritten");
+        assert_eq!(hits, vec![99], "the committed delta was overwritten");
         assert_eq!(
             reserved,
             Vindex::chunked_memory(delta),
-            "the live W3 delta lost its reservation when the rebuild was refused"
+            "the live delta lost its reservation when the rebuild was refused"
         );
     }
 

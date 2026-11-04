@@ -85,6 +85,16 @@ fn no_internal_codes_or_non_english() {
         ("slice-letter", Regex::new(r"\bslice [A-D]\b").unwrap(), false),
         ("milestone-code", Regex::new(r"\bM[2-9]\b").unwrap(), true),
         ("q-code", Regex::new(r"\bQ[0-9]+\b").unwrap(), true),
+        ("tool-note", Regex::new(r"(?i)\bponytail\b|\bcaveman\b").unwrap(), false),
+        ("private-path", Regex::new(r"/Users/[a-z]").unwrap(), false),
+        (
+            "process-code",
+            Regex::new(
+                r"\baudit (?:[0-9]|20[0-9][0-9])|\bcross-audit\b|\bworkstream\b|\bA[0-9][a-z]\b|\bA[0-9][a-z]?\.[0-9R]|\bP[0-9]\.[0-9]\b|\bafter phase [0-9]",
+            )
+            .unwrap(),
+            false,
+        ),
     ];
 
     let mut violations = Vec::new();
