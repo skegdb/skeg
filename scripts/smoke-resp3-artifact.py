@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Stateful release contract on an extracted executable or immutable OCI image.
 
 Fixtures contain PUBLIC test passwords. Only disposable directories are used.

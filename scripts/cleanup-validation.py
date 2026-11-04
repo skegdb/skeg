@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Delete only validation objects belonging exclusively to the candidate SHA.
 
 404 is absence. Authentication, permission and transport failures are failures.

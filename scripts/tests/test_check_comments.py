@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """The comment checker must catch what a comment should not say, and must
 not trip on code that merely looks like it."""
 import importlib.util

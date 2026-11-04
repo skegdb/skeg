@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Gate the image's HEALTHCHECK through the contract operators actually use:
 `depends_on: condition: service_healthy`.
 

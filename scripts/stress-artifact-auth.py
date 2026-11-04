@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Login load composed with established tenant traffic and disk consolidation.
 
 Always creates its own data and credentials. Host OS is recorded: a Docker

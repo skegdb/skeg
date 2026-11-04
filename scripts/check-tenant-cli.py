@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Fail on the first bad run; retain phases, process samples and leak evidence."""
 import argparse
 import json

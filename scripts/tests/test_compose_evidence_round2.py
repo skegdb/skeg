@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Evidence must survive Docker errors and reject contradictory observations."""
 import contextlib
 import importlib.util

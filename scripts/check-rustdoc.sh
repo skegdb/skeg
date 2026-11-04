@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 # Rustdoc at -D warnings for every workspace member, default features and
 # --all-features, one crate at a time.
 #

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Comments document the code, not the process that produced it.
 
 Run by hand, before a commit that touched comments. Deliberately NOT a CI

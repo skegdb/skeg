@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """The shipped binary, built as `cargo build` builds it: default features, in a
 target of its own, never one a test build shares.
 

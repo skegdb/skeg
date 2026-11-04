@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Linux-host maintenance qualification with retained kernel-counter evidence.
 
 Two cases, each under both limits and each with its own evidence: the

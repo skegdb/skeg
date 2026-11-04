@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Process-level precedence probes. Set SKEG_AUDIT_BIN to the candidate binary."""
 import os
 from pathlib import Path

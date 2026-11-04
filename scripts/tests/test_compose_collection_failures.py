@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """The evidence envelope covers collection too, before Compose starts."""
 import contextlib
 import importlib.util

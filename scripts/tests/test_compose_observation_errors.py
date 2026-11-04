@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Collection errors must not become successful negative observations."""
 import importlib.util
 from pathlib import Path

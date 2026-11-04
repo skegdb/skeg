@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Regression tests for the local qualification harness (no Cargo/CI needed)."""
 import importlib.util
 import os

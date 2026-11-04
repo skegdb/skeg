@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Every crate whose source changed since the previous release tag must carry a
 version that is not yet on crates.io. Run before anything is published: a
 changed crate with an already-published version would make `cargo publish`

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Validate the native-protocol conformance cases against a live skeg server.
 
 Same role as validate.py, for the binary protocol: it builds frames byte by

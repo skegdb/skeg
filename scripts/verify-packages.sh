@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 # Test every publishable crate AS IT WILL BE PUBLISHED: packaged, extracted
 # outside the workspace, resolved against the registry plus the sibling
 # packages produced earlier in publish order - never against the workspace

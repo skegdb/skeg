@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Evidence must fail when fixture teardown fails after successful assertions."""
 from contextlib import contextmanager
 import importlib.util

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Refuse promotion without all five native artifact proofs on this exact SHA."""
 import argparse
 import json

@@ -1,4 +1,6 @@
 #!/usr/bin/env ruby
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 # Asserts the build/promote shape of release.yml: no job that publishes
 # anything public may run before every build job has succeeded, and no
 # build job may publish. actionlint checks syntax; this checks the graph.

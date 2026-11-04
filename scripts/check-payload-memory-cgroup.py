@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Release gate for A6a.3b: payload fold, warm and rebuild under a real Linux
 cgroup, in each of the three states a restart can find `payload.idx` in
 (valid, absent, corrupted), with at least two snapshot/fold cycles during

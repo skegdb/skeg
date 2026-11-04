@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Unix process probe. Set SKEG_AUDIT_BIN to the candidate release executable."""
 import os
 from pathlib import Path

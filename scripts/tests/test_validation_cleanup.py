@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Destructive cleanup is tested with an in-memory API, never GitHub writes."""
 import contextlib
 import importlib.util

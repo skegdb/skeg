@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Verify the vendored candidate graph without network or sibling checkouts."""
 import hashlib
 import json

@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """End-to-end RESP3 compatibility test against a real Redis client SDK.
 
 Spins skeg (RESP3 wire) on an ephemeral port, drives every typed command from

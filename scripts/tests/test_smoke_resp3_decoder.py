@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """The smoke's RESP3 decoder against the HELLO 3 AUTH reply a strict 0.8
 server really sends: since the capabilities map rides in HELLO, the reply
 carries booleans (`auth.supported`, `auth.required`) and nested maps and

@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Evidence certifies a commit: the runner must know which one, and must refuse
 to produce evidence from a checkout that is not that commit."""
 import importlib.util

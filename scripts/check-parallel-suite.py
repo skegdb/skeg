@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Qualify the workspace suite at a declared fixture budget.
 
 The pre-push hook runs the suite serially because parallel fixture setup hit

@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Keep the local fixture concurrency consistent with the bounded CI gate."""
 from pathlib import Path
 import shlex

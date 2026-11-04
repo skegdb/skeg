@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Process probes: SKEG_AUDIT_BIN=/absolute/path/to/skeg python3 this_file.py.
 
 Uses only temporary stores and bounded local sockets. No Docker daemon needed:

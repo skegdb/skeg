@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Parse kernel counters, not only Docker configuration or shell exit status."""
 import re
 

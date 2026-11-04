@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
 """Validate the conformance cases against a live skeg server (RESP3 wire).
 
 This is the maintenance tool for the case files, not a client runner: it
