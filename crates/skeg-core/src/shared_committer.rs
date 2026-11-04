@@ -1713,6 +1713,9 @@ mod tests {
     /// A detach that finds its file in the pending batch removes it all the
     /// same, and the write in the batch lands and is answered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // The failpoint gate is a std guard held across awaits on purpose: the test
+    // parks a background task on it. One test at a time, no other holder.
+    #[allow(clippy::await_holding_lock)]
     async fn a_detach_during_a_batch_removes_its_file_after_the_batch() {
         let dir = TempDir::new().unwrap();
         let (tx, sc, file, first, _task) = unparked_committer(&dir).await;
@@ -1732,6 +1735,9 @@ mod tests {
     /// An attach abandoned once its message is queued leaves nothing behind:
     /// nothing else would ever detach that file.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // The failpoint gate is a std guard held across awaits on purpose: the test
+    // parks a background task on it. One test at a time, no other holder.
+    #[allow(clippy::await_holding_lock)]
     async fn an_abandoned_attach_leaves_no_state_behind() {
         let dir = TempDir::new().unwrap();
         let (tx, sc, file, first, _task) = unparked_committer(&dir).await;
@@ -1790,6 +1796,9 @@ mod tests {
     /// A detach that flushes its file's batch keeps what each write asked for:
     /// a write at `Power` is synced before it is answered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // The failpoint gate is a std guard held across awaits on purpose: the test
+    // parks a background task on it. One test at a time, no other holder.
+    #[allow(clippy::await_holding_lock)]
     async fn a_detach_during_a_batch_keeps_its_writes_durability() {
         let dir = TempDir::new().unwrap();
         let (tx, sc, file, first, _task) = unparked_committer(&dir).await;

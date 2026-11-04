@@ -624,6 +624,9 @@ async fn a_failed_preparation_leaves_the_list_s_growth_paid() {
 /// preparation its credit: held while the preparation runs, given back once
 /// it is done.
 #[tokio::test]
+// The failpoint gate is a std guard held across awaits on purpose: the test
+// parks a background task on it. One test at a time, no other holder.
+#[allow(clippy::await_holding_lock)]
 async fn an_abandoned_preparation_keeps_its_credit_while_it_runs() {
     use crate::failpoint::rotation_gate;
     let d = tempfile::TempDir::new().unwrap();
@@ -896,6 +899,9 @@ async fn tenants_leaving_give_nothing_of_the_table_back() {
 /// A write that grew the table and then failed, or was abandoned, takes its
 /// tenant's entry with it and leaves the capacity, which stays paid.
 #[tokio::test]
+// The failpoint gate is a std guard held across awaits on purpose: the test
+// parks a background task on it. One test at a time, no other holder.
+#[allow(clippy::await_holding_lock)]
 async fn a_failed_or_abandoned_write_leaves_its_table_growth_paid() {
     use crate::failpoint::{ReclaimFailpoint, arm_reclaim_at, disarm_reclaim_at, rotation_gate};
     let d = tempfile::TempDir::new().unwrap();
