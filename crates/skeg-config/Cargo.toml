@@ -1,10 +1,16 @@
 [package]
 name = "skeg-config"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Configuration file checking and setting resolution for the skeg server"
+readme = "README.md"
+keywords = ["skeg", "configuration", "server"]
+categories = ["config", "database"]
 
 [dependencies]
 serde_json = "1"

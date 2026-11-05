@@ -22,7 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 # The configuration file (`--config`), read and validated before any default.
-skeg-config = { path = "../skeg-config" }
+skeg-config = { path = "../skeg-config", version = "0.1" }
 serde_json = "1"
 # The authenticated multi-tenant profile of the `skeg` binary. Optional so an
 # embedder that only wants the engine does not pull argon2 and friends; on
