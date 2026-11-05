@@ -186,13 +186,11 @@ pub(super) fn publish_ivf_sidecar(bdir: &Path, bytes: &[u8]) -> SidecarPublish {
             _ => e,
         });
     }
-    let synced = (|| {
-        crate::fp!(
-            crate::failpoint::WriteFailpoint::IvfSidecarDirSync,
-            Err(io::Error::other("failpoint: ivf sidecar directory sync refused"))
-        );
-        super::fsx::sync_dir(bdir)
-    })();
+    let synced = super::sync_dir_behind(
+        crate::failpoint::WriteFailpoint::IvfSidecarDirSync,
+        bdir,
+        "failpoint: ivf sidecar directory sync refused",
+    );
     match synced {
         Ok(()) => SidecarPublish::Durable,
         Err(e) => SidecarPublish::PublishedNotDurable(e),

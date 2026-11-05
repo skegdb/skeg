@@ -1376,6 +1376,12 @@ fn set_current_slot(dir: &Path, slot: Slot) -> io::Result<()> {
     }
 }
 
+/// `fsx::sync_dir(dir)`, refused with `refused` when `fp` is armed.
+pub(super) fn sync_dir_behind(fp: crate::failpoint::WriteFailpoint, dir: &Path, refused: &'static str) -> io::Result<()> {
+    crate::fp!(fp, Err(io::Error::other(refused)));
+    fsx::sync_dir(dir)
+}
+
 /// [`set_current_slot`] with its commit point made explicit. `Err` means
 /// `CURRENT` still names the old slot; `Ok(Some(e))` means the rename landed
 /// (the new slot IS the live base for any reader and any reopen) and a
@@ -1385,13 +1391,11 @@ fn publish_current(dir: &Path, slot: Slot) -> io::Result<Option<io::Error>> {
     fsx::write(&tmp, slot.as_str().as_bytes())?;
     fsx::sync_file(&tmp)?;
     fsx::rename(&tmp, &dir.join(CURRENT_FILE))?;
-    let synced = (|| {
-        crate::fp!(
-            crate::failpoint::WriteFailpoint::BaseCurrentDirSync,
-            Err(io::Error::other("failpoint: directory sync after CURRENT refused"))
-        );
-        fsx::sync_dir(dir)
-    })();
+    let synced = sync_dir_behind(
+        crate::failpoint::WriteFailpoint::BaseCurrentDirSync,
+        dir,
+        "failpoint: directory sync after CURRENT refused",
+    );
     Ok(synced.err())
 }
 
