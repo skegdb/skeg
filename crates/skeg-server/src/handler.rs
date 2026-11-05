@@ -16,7 +16,7 @@ use skeg_proto::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 use skeg_core::Durability;
 
@@ -747,11 +747,12 @@ async fn dispatch(
                 vector_dim = query.len(),
                 hits = tracing::field::Empty,
             );
-            let _guard = span.enter();
             // The native wire is payload-less: drop the (always-None) blob and
-            // encode (id, score) pairs.
+            // encode (id, score) pairs. The span is entered on each poll only:
+            // a guard held across the await would stay entered on this thread.
             match shards
                 .vsearch(name, query, k as usize, l_search, 0, false, None)
+                .instrument(span.clone())
                 .await
             {
                 Ok(hits) => {
@@ -1109,6 +1110,28 @@ mod tests {
             !rows.iter().any(|r| r.name == squat),
             "the refused name must not exist: {rows:?}"
         );
+    }
+
+    /// A native search waiting on its shard is not inside its span: between
+    /// two polls the thread's current span is not `vsearch`, so another task
+    /// polled on this thread is not attributed to the search.
+    #[tokio::test]
+    async fn a_waiting_native_search_leaves_its_span() {
+        use std::future::Future;
+        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        let created = native_roundtrip(&shards, skeg_proto::encode_vindex_create_v2(7, "eph", 8, 0, 0, 0)).await;
+        assert_eq!(created.header.op, skeg_proto::Op::Ok, "{}", err_message(&created));
+        let query = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut search = std::pin::pin!(native_roundtrip(&shards, skeg_proto::encode_vsearch(8, "eph", 1, &query)));
+        let first = search.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(first.is_pending(), "the search must wait on its shard for this test to say anything");
+        let current = tracing::Span::current().metadata().map(|m| m.name());
+        assert_ne!(current, Some("vsearch"), "the vsearch span stays entered while its future waits");
+        let frame = search.await;
+        assert_eq!(frame.header.op, skeg_proto::Op::Ok, "the search answers once polled again");
+        shards.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -1534,7 +1534,9 @@ macro_rules! fp_admission {
 macro_rules! fp_admission {
     ($fp:expr, $key:expr) => {{
         let _: $crate::failpoint::AdmissionFailpoint = $fp;
-        let _ = &$key;
+        if false {
+            let _ = &$key;
+        }
         false
     }};
 }
@@ -1559,7 +1561,9 @@ macro_rules! fp_ingress {
 macro_rules! fp_ingress {
     ($fp:expr, $key:expr) => {{
         let _: $crate::failpoint::IngressFailpoint = $fp;
-        let _ = &$key;
+        if false {
+            let _ = &$key;
+        }
         false
     }};
 }
