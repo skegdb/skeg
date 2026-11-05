@@ -8,10 +8,8 @@
 //! `AtomicU64` per bucket. Total static: 26 × 7 × 8 = 1456 bytes ≈ 23
 //! cache lines.
 //!
-//! The range was extended from 22 to 26 buckets in v0.2.0 so downstream
-//! consumers with longer-tail operations (`skeg-kv-cache` blob
-//! restore, future tenant-quota checks) can still observe outliers up
-//! to ~16 s without clipping to `+Inf`.
+//! 26 buckets, so consumers with longer-tail operations can still observe
+//! outliers up to ~16 s without clipping to `+Inf`.
 //!
 //! Bucket index for a duration of `us` microseconds:
 //!
@@ -138,8 +136,8 @@ mod tests {
         assert_eq!(bucket_idx(2), 2);
         assert_eq!(bucket_idx(3), 2);
         assert_eq!(bucket_idx(4), 3);
-        // 10 s sits below 2^24 (16.78 s) so it now falls in a real bucket
-        // rather than the +Inf sentinel that v0.1.x clipped it to.
+        // 10 s sits below 2^24 (16.78 s), so it falls in a real bucket rather
+        // than the +Inf sentinel.
         assert!(bucket_idx(10_000_000) < BUCKETS - 1);
         assert_eq!(bucket_idx(16_777_216), BUCKETS - 1);
         assert_eq!(bucket_idx(u64::MAX), BUCKETS - 1);

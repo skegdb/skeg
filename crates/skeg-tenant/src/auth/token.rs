@@ -10,8 +10,7 @@
 //! ```
 //!
 //! The signing key is held in process memory only. Restarting the server
-//! invalidates every outstanding token; we accept this for the v0.2 model
-//! because token lifetime is configurable (default 1h) and it eliminates
+//! invalidates every outstanding token; this is accepted because token lifetime is configurable (default 1h) and it eliminates
 //! a whole class of "stale token still valid after key rotation" bugs.
 //!
 //! Verification compares the HMAC tag in constant time via `subtle`.

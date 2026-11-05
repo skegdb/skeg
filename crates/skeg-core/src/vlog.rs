@@ -21,6 +21,12 @@
 //! wins per key. Timestamp order (not segment-scan order) is authoritative
 //! because compaction relocates old records into newer segments while
 //! preserving their original timestamp.
+//!
+//! ## In this file
+//!
+//! The tenant disk, batch gate, recovery and key-cursor types come first, then
+//! `impl VLog` (open, reads and writes, rotation, reclaim, backup), the tenant
+//! view, and the tests, whose larger groups live in `vlog_*_tests.rs`.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};

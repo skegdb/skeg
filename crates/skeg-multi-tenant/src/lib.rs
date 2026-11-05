@@ -33,7 +33,7 @@
 //! [`skeg_rigging::Quota`] / [`skeg_rigging::Usage`] types lives in
 //! the `handle` module.
 //!
-//! ## Scope in v0.1
+//! ## Scope
 //!
 //! - On-disk root with one subdir per tenant.
 //! - Open / create / read-only open.

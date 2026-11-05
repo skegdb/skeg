@@ -43,7 +43,7 @@ pub mod stats;
 pub mod http;
 
 // ───────────────────────────────────────────────────────────────────────────
-// Re-exports for the dynamic registry (v0.2.0). Downstream crates that need
+// Re-exports for the dynamic registry. Downstream crates that need
 // their own metrics should reach for these instead of patching the closed
 // enums below; see [`dynamic`] for the design rationale and pool sizing.
 // ───────────────────────────────────────────────────────────────────────────
@@ -834,7 +834,7 @@ impl Counter {
 
 /// Gauges (current value, not monotonic).
 ///
-/// Wiring status (as of v0.2.1):
+/// Wiring status:
 /// - `VlogLiveBytes`          wired in `skeg-server` `STATS` handler
 /// - `VlogSegmentsLive`       wired in `skeg-server` `STATS` handler
 /// - `VlogTotalBytes`         wired in `skeg-server` `STATS` handler

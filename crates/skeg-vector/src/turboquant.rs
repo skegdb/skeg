@@ -54,7 +54,7 @@ const LM_BOUNDARIES_N01: [f32; TQ_LEVELS - 1] = [
 
 /// N(0, 1) Lloyd-Max centroids by bit width. `bits` in {1, 2, 4} returns a
 /// slice of `2^bits` ascending values. Other widths panic - the supported
-/// set is fixed for the v0.2 production tier.
+/// set is fixed for the production tier.
 pub(crate) fn lm_centroids_n01(bits: u8) -> &'static [f32] {
     match bits {
         1 => &LM1_CENTROIDS_N01,

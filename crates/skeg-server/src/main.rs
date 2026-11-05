@@ -8,10 +8,8 @@
 //! metrics on either; serves the single-tenant profile with no tenant flags
 //! and the authenticated multi-tenant profile with `--tenant-auth`.
 //!
-//! Until 0.8.0 there were two binaries with disjoint capabilities: the RESP3
-//! one could authenticate but had no metrics exporter, the native one had
-//! metrics and no authentication, and the two disagreed on defaults in
-//! silence (the tier, measured). One main, one config, one set of defaults.
+//! One main, one config, one set of defaults, whichever wire and profile are
+//! chosen.
 
 use skeg_server::Server;
 use skeg_vector::QuantKind;

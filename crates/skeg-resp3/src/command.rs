@@ -1360,7 +1360,7 @@ mod tests {
         }
 
         /// Equivalence: every wrong-arity input emits the byte-identical
-        /// string the server has been emitting since v0.1, regardless of
+        /// string the server has always emitted, regardless of
         /// the arity offset.
         #[test]
         fn prop_wrong_arity_strings_stable(

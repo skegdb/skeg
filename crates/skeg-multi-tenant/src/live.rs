@@ -33,16 +33,14 @@
 //! still works for orchestrator-side direct calls; `open_with_token`
 //! resolves the tenant from the token's claim.
 //!
-//! ## What's NOT in v0.1 of live attach
+//! ## Limits of live attach
 //!
-//! - Quota tracker integration. v0.1 leans on the remote
-//!   skeg-server's own quota enforcement; the bridge does not
-//!   double-count locally. Adding a tracker shim is a follow-up.
-//! - Writes through the bridge. v0.1 is read-only (peers fan out
-//!   queries). Owners populate skeg-server through whatever client
-//!   they already use, matching the on-disk story.
-//! - Multi-endpoint sharding. One `LiveAttachRoot` targets one
-//!   endpoint; cluster-aware routing is a v0.2 concern.
+//! - No quota tracker: it leans on the remote server's own quota enforcement,
+//!   and the bridge does not double-count locally.
+//! - Read-only: peers fan out queries. Owners populate the server through
+//!   whatever client they already use, matching the on-disk story.
+//! - One endpoint: one `LiveAttachRoot` targets one endpoint, with no
+//!   cluster-aware routing.
 
 use std::sync::Arc;
 

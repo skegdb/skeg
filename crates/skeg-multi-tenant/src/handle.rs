@@ -280,9 +280,8 @@ impl TenantEvents for TenantHandle {
 //     into a `Box<dyn TenantLifecycle>` for destroy, then drop the
 //     handle so the tracker entry can be reclaimed by the caller.
 //
-// Discriminating between "quota is meaningful past destroy" and "it
-// isn't" is a v0.2 decision; for now we keep the handle Lifecycle-
-// agnostic and document the workaround.
+// The handle stays Lifecycle-agnostic: it does not tell "quota is meaningful
+// past destroy" from "it isn't".
 
 impl AsRef<Tenant> for TenantHandle {
     fn as_ref(&self) -> &Tenant {

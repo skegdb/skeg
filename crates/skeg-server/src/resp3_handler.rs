@@ -10,14 +10,15 @@
 //! Mirrors the binary-protocol `handler.rs` but speaks Redis wire (RESP2/RESP3).
 //! New connections default to RESP2 until `HELLO 3` upgrades them.
 //!
-//! Wire commands supported in this iteration (the KV subset):
+//! The protocol and KV commands:
 //! - `HELLO [version [AUTH user pass] [SETNAME name]]` - protocol negotiation.
 //! - `PING [msg]` / `ECHO msg` - protocol-only.
 //! - `GET key` / `SET key value` / `DEL key [key ...]` / `EXISTS key [key ...]`.
 //! - `SELECT 0` accepted as no-op (driver compat), `SELECT N>0` rejected.
 //!
-//! Out of scope here (later v0.1 / v0.2): SET options (EX/PX/NX/XX), EXPIRE/TTL,
-//! INFO/STATS/DBSIZE/COMMAND, SHUTDOWN, vector ops, async maintenance, AUTH model.
+//! In this file, in order: tenant scoping and sign-in, reply bounds and read
+//! credits, dispatch, the `SKEG.*` vector and admin commands, the KV commands,
+//! then the tests.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;

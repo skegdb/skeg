@@ -225,7 +225,7 @@ async fn shared_sync_failure_then_snapshot(batch: bool) {
 // model to DeviceGlobal and arms a failpoint on one file, and that committer
 // syncs ONE file on behalf of every file in its batch - so any other test
 // writing at the same moment gets this test's injected failure. Run through
-//   cargo test -p skeg-core --lib --locked crash_audit -- --ignored --test-threads=1
+//   cargo test -p skeg-core --lib --locked crash_tests -- --ignored --test-threads=1
 #[ignore = "forces the process-wide durability model; run serially"]
 #[tokio::test]
 async fn shared_sync_error_preserves_acknowledged_set_across_snapshot() {
@@ -237,7 +237,7 @@ async fn shared_sync_error_preserves_acknowledged_set_across_snapshot() {
 // model to DeviceGlobal and arms a failpoint on one file, and that committer
 // syncs ONE file on behalf of every file in its batch - so any other test
 // writing at the same moment gets this test's injected failure. Run through
-//   cargo test -p skeg-core --lib --locked crash_audit -- --ignored --test-threads=1
+//   cargo test -p skeg-core --lib --locked crash_tests -- --ignored --test-threads=1
 #[ignore = "forces the process-wide durability model; run serially"]
 #[tokio::test]
 async fn shared_sync_error_preserves_acknowledged_batch_across_snapshot() {
