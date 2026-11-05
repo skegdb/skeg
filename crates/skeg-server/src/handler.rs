@@ -243,7 +243,8 @@ fn response_for_version(response: Bytes, version: u8) -> Bytes {
     if version == VERSION_V1 {
         return response;
     }
-    let mut response = BytesMut::from(response.as_ref());
+    // Reuses the buffer only when this is its sole holder, and copies otherwise.
+    let mut response = BytesMut::from(response);
     response[2] = version;
     response.freeze()
 }
@@ -864,6 +865,58 @@ mod tests {
 
     use super::*;
     use skeg_proto::{VERSION_V1, VERSION_V2};
+
+    /// A response nobody else holds takes its version byte in place, whichever
+    /// way its buffer was built.
+    #[test]
+    fn a_response_held_alone_keeps_its_buffer() {
+        let frame = skeg_proto::encode_ping(7);
+        for response in [Bytes::copy_from_slice(&frame), Bytes::from(frame.to_vec()), frame] {
+            let at = response.as_ptr();
+            let expected = {
+                let mut bytes = response.to_vec();
+                bytes[2] = VERSION_V2;
+                bytes
+            };
+            let patched = response_for_version(response, VERSION_V2);
+            assert_eq!(patched.as_ptr(), at);
+            assert_eq!(patched[..], expected[..]);
+        }
+    }
+
+    /// Another holder of the same bytes still reads the version it had, whether
+    /// it holds the whole buffer, a view of it, or a static.
+    #[test]
+    fn a_shared_response_is_copied_not_written_through() {
+        let frame = skeg_proto::encode_ping(7).to_vec();
+        let mut expected = frame.clone();
+        expected[2] = VERSION_V2;
+
+        let whole = Bytes::from(frame.clone());
+        let patched = response_for_version(whole.clone(), VERSION_V2);
+        assert_eq!(whole[..], frame[..]);
+        assert_eq!(patched[..], expected[..]);
+
+        let mut longer = frame.clone();
+        longer.extend_from_slice(b"beside");
+        let buffer = Bytes::from(longer.clone());
+        let patched = response_for_version(buffer.slice(..frame.len()), VERSION_V2);
+        assert_eq!(buffer[..], longer[..]);
+        assert_eq!(patched[..], expected[..]);
+
+        let stored: &'static [u8] = Box::leak(frame.clone().into_boxed_slice());
+        let patched = response_for_version(Bytes::from_static(stored), VERSION_V2);
+        assert_eq!(stored, &frame[..]);
+        assert_eq!(patched[..], expected[..]);
+    }
+
+    /// A v1 response is the encoder's, untouched.
+    #[test]
+    fn a_v1_response_is_passed_through() {
+        let response = skeg_proto::encode_ping(7);
+        let at = response.as_ptr();
+        assert_eq!(response_for_version(response, VERSION_V1).as_ptr(), at);
+    }
 
     #[test]
     fn v1_pq_discriminator_is_rejected_instead_of_becoming_tq1() {

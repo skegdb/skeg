@@ -1415,8 +1415,8 @@ pub use search_gate_state::{
 /// PARK at `$fp` for `$key` while the gate is armed.
 ///
 /// Expands to an `.await`, so the site must be in an async fn. In a build
-/// without the failpoints it expands to a type annotation and the placement
-/// path carries no branch and no await at all.
+/// without the failpoints the placement path carries no run-time branch and
+/// no await at all.
 #[macro_export]
 #[cfg(any(test, feature = "failpoints"))]
 macro_rules! gate_at {
@@ -1426,19 +1426,22 @@ macro_rules! gate_at {
 }
 
 /// The disabled expansion: still names the variant, so a renamed point fails
-/// to compile instead of quietly never parking.
+/// to compile instead of quietly never parking. The key is type-checked and
+/// never evaluated: a site on a request path may build it with `format!`.
 #[macro_export]
 #[cfg(not(any(test, feature = "failpoints")))]
 macro_rules! gate_at {
     ($fp:expr, $key:expr) => {{
         let _: $crate::failpoint::PlacementFailpoint = $fp;
-        let _ = &$key;
+        if false {
+            let _ = &$key;
+        }
     }};
 }
 
 /// Park the calling THREAD at the gate `$fp` for `$key` if it is armed: for
-/// a site that is not async. The production expansion carries no branch and
-/// no call.
+/// a site that is not async. The production expansion carries no run-time
+/// branch and no call.
 #[macro_export]
 #[cfg(any(test, feature = "failpoints"))]
 macro_rules! gate_blocking_at {
@@ -1448,18 +1451,21 @@ macro_rules! gate_blocking_at {
 }
 
 /// The disabled expansion: still names the variant, so a renamed point fails
-/// to compile instead of quietly never parking.
+/// to compile instead of quietly never parking. The key is type-checked and
+/// never evaluated: a site on a request path may build it with `format!`.
 #[macro_export]
 #[cfg(not(any(test, feature = "failpoints")))]
 macro_rules! gate_blocking_at {
     ($fp:expr, $key:expr) => {{
         let _: $crate::failpoint::PlacementFailpoint = $fp;
-        let _ = &$key;
+        if false {
+            let _ = &$key;
+        }
     }};
 }
 
 /// Park at the search gate `$fp` for `$key` if it is armed. The production
-/// expansion below carries no branch and no await, like [`gate_at!`].
+/// expansion below carries no run-time branch and no await, like [`gate_at!`].
 #[macro_export]
 #[cfg(any(test, feature = "failpoints"))]
 macro_rules! search_gate_at {
@@ -1469,19 +1475,22 @@ macro_rules! search_gate_at {
 }
 
 /// The disabled expansion: still names the variant, so a renamed point fails
-/// to compile instead of quietly never parking.
+/// to compile instead of quietly never parking. The key is type-checked and
+/// never evaluated: a site on a request path may build it with `format!`.
 #[macro_export]
 #[cfg(not(any(test, feature = "failpoints")))]
 macro_rules! search_gate_at {
     ($fp:expr, $key:expr) => {{
         let _: $crate::failpoint::SearchFailpoint = $fp;
-        let _ = &$key;
+        if false {
+            let _ = &$key;
+        }
     }};
 }
 
 /// Park the calling THREAD at the search gate `$fp` for `$key` if it is
 /// armed: for a site that is not async (the walk on the pool thread). The
-/// production expansion carries no branch and no call.
+/// production expansion carries no run-time branch and no call.
 #[macro_export]
 #[cfg(any(test, feature = "failpoints"))]
 macro_rules! search_gate_blocking_at {
@@ -1491,13 +1500,16 @@ macro_rules! search_gate_blocking_at {
 }
 
 /// The disabled expansion: still names the variant, so a renamed point fails
-/// to compile instead of quietly never parking.
+/// to compile instead of quietly never parking. The key is type-checked and
+/// never evaluated: a site on a request path may build it with `format!`.
 #[macro_export]
 #[cfg(not(any(test, feature = "failpoints")))]
 macro_rules! search_gate_blocking_at {
     ($fp:expr, $key:expr) => {{
         let _: $crate::failpoint::SearchFailpoint = $fp;
-        let _ = &$key;
+        if false {
+            let _ = &$key;
+        }
     }};
 }
 
