@@ -4974,8 +4974,8 @@ impl Drop for InFlightCompaction {
 mod open_bound_tests;
 
 #[cfg(test)]
-#[path = "vlog_crash_audit_tests.rs"]
-mod crash_audit_tests;
+#[path = "vlog_crash_tests.rs"]
+mod crash_tests;
 #[cfg(test)]
 #[path = "vlog_lock_handoff_tests.rs"]
 mod lock_handoff_tests;

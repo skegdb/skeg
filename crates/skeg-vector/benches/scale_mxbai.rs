@@ -2,12 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![allow(clippy::cast_precision_loss, clippy::type_complexity)]
-//! Scale test at N = 1.18M (glove, dim 100). Builds a tq2 `DiskVamana` once
+//! Scale test on the mxbai corpus (dim 1024). Builds a tq2 `DiskVamana` once
 //! (cached) via RW insert, then measures the filtered planner's two tiers -
 //! quantized scan vs walk - at FIXED absolute matching-set sizes. Confirms the
-//! qscan crossover (~30k matches) is N-independent: same |s|, same qscan cost,
-//! at 1.18M as at 500k. glove is low-dim so absolute recall is modest; the point
-//! is the scaling + tier mechanism, not glove recall.
+//! qscan crossover (~30k matches) is N-independent: same |s|, same qscan cost.
 
 use ahash::AHashSet;
 use rayon::prelude::*;

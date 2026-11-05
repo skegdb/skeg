@@ -963,8 +963,8 @@ impl FlatIndex {
 }
 
 #[cfg(test)]
-#[path = "flat_topk_audit.rs"]
-mod topk_audit;
+#[path = "flat_topk_tests.rs"]
+mod topk_tests;
 
 #[cfg(test)]
 mod tests {

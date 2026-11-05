@@ -7777,10 +7777,10 @@ mod router_protocol_tests;
 #[path = "placement_job_tests.rs"]
 mod placement_job_tests;
 #[cfg(test)]
-mod reshard_page_audit;
+mod reshard_page_tests;
 
 #[cfg(test)]
-mod snapshot_tick_audit;
+mod snapshot_tick_tests;
 
 #[cfg(test)]
 mod payload_memory_tests;

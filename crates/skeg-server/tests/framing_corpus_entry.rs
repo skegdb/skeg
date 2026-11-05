@@ -9,8 +9,8 @@
 //! laboratory, so the entry cannot grade itself.
 //!
 //! Run by the laboratory, not by the suite:
-//! `SKEG_PH2_CORPUS=<corpus.json> SKEG_PH2_OUT=<observed.json> cargo test
-//! --test ph2_entry -- --ignored`.
+//! `SKEG_FRAMING_CORPUS=<corpus.json> SKEG_FRAMING_OUT=<observed.json> cargo test
+//! --test framing_corpus_entry -- --ignored`.
 
 use bytes::BytesMut;
 use serde_json::{Value, json};
@@ -92,8 +92,8 @@ fn observe(case: &Value) -> Value {
 #[test]
 #[ignore = "run by the release laboratory with its corpus"]
 fn ph2_corpus_through_the_server_decoders() {
-    let corpus = std::env::var("SKEG_PH2_CORPUS").expect("SKEG_PH2_CORPUS");
-    let out = std::env::var("SKEG_PH2_OUT").expect("SKEG_PH2_OUT");
+    let corpus = std::env::var("SKEG_FRAMING_CORPUS").expect("SKEG_FRAMING_CORPUS");
+    let out = std::env::var("SKEG_FRAMING_OUT").expect("SKEG_FRAMING_OUT");
     let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(corpus).unwrap()).unwrap();
     assert!(!cases.is_empty(), "an empty corpus proves nothing");
     let observed: Vec<Value> = cases.iter().map(observe).collect();

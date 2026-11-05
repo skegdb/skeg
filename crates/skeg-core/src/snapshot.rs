@@ -689,8 +689,8 @@ pub fn remove(dir: &Path) -> std::io::Result<()> {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[path = "snapshot_audit_tests.rs"]
-mod audit_tests;
+#[path = "snapshot_format_tests.rs"]
+mod format_tests;
 
 #[cfg(test)]
 mod tests {

@@ -4,7 +4,7 @@
 //! Is the payload read credit genuinely shared across
 //! shards, or only apparently so because every earlier test used one shard?
 //!
-//! `payload_overlap.rs` and `payload_overlap_audit.rs` both open a
+//! `payload_overlap.rs` and `payload_overlap_lifetime.rs` both open a
 //! single-shard store, so nothing else proves the credit sums bytes ACROSS
 //! shards rather than being duplicated - or, worse, silently scoped - per
 //! shard. On a multi-shard store one VSEARCH fans out to every shard holding

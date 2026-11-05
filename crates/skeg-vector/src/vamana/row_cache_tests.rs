@@ -65,7 +65,7 @@ fn the_process_budget_reaches_each_opened_segment() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "vamana::row_cache_audit::the_process_budget_reaches_each_opened_segment",
+                "vamana::row_cache_tests::the_process_budget_reaches_each_opened_segment",
                 "--nocapture",
                 "--test-threads=1",
             ])

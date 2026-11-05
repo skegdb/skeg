@@ -2009,9 +2009,9 @@ impl RowSlotCache {
 #[cfg(test)]
 mod cache_bench;
 #[cfg(test)]
-mod row_cache_audit;
+mod row_cache_tests;
 #[cfg(test)]
-mod query_cache_audit;
+mod query_cache_tests;
 
 #[cfg(test)]
 mod phase_audit;
