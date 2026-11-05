@@ -86,10 +86,9 @@ const NODE_ENTRIES: usize = 11;
 /// node; its name; its rows per shard. Per shard, the destination keys and
 /// the source's payload keys.
 /// `None` when it overflows: refused before anything is held.
-fn counts_bytes<'a>(names: impl Iterator<Item = &'a str>, n: usize) -> Option<u64> {
+fn counts_bytes<'a>(mut names: impl Iterator<Item = &'a str>, n: usize) -> Option<u64> {
     let entry = std::mem::size_of::<(String, Expected)>() as u64;
-    let (indexes, name_bytes) = names.fold(Some((0u64, 0u64)), |acc, name| {
-        let (i, b) = acc?;
+    let (indexes, name_bytes) = names.try_fold((0u64, 0u64), |(i, b), name| {
         Some((i.checked_add(1)?, b.checked_add(name.len() as u64)?))
     })?;
     let n = n as u64;
@@ -558,7 +557,7 @@ fn records(
             let value = held.bytes();
             keys_on[shard_for(&to, n)] += 1;
             let back = handle.block_on(s.get_answered(&to, read_credit(budget, to.len() + value.len())?)).map_err(|e| storage("reading a KV record back", e, cap))?;
-            if back.value.as_deref() != Some(&value[..]) {
+            if back.value.as_deref() != Some(value) {
                 differs(wrong, |w| w.write_str("a KV record reads back different"))?;
             }
             drop(back);
@@ -592,6 +591,7 @@ async fn enumerate(s: &ShardSet, expected: &mut BTreeMap<String, Expected>, n: u
     let records = super::window_records();
     let largest = expected.values().map(|e| e.dim as usize * 4).max().unwrap_or(0);
     let mut bytes = super::WINDOW_BYTES.max(largest.saturating_mul(2));
+    #[allow(clippy::needless_range_loop)] // `at` is the shard asked, not only an index
     for at in 0..n {
         let mut keys = 0u64;
         let mut cursor = crate::shard::Cursor::start();

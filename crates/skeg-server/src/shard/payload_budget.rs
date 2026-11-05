@@ -75,7 +75,7 @@ impl Admitted {
 }
 
 /// Admit a read of a `bytes`-long record: its credits on `governor` at once
-/// - the record, its decode, its job - or the refusal, then a slot, waited
+/// (the record, its decode, its job) or the refusal, then a slot, waited
 /// for. Nothing is read and nothing is allocated for it before this
 /// returns.
 pub(crate) async fn admit(governor: &Arc<MemoryGovernor>, bytes: u64) -> Result<Admitted, MemoryRejected> {

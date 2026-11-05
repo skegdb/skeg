@@ -974,7 +974,7 @@ mod tests {
         done.unwrap().expect_clean();
         let ops = trace.ops().unwrap_or_else(|e| panic!("the replacement is not fully observed: {e}"));
         let temp = DELTA_LOG_FILE.to_string() + ".compact";
-        let at = |want: &dyn Fn(&Op) -> bool| ops.iter().position(|o| want(o));
+        let at = |want: &dyn Fn(&Op) -> bool| ops.iter().position(want);
         let created = at(&|o| matches!(o, Op::Create { dir: 0, name, .. } if *name == temp))
             .unwrap_or_else(|| panic!("the temporary WAL was not created through the recorder: {ops:?}"));
         let Op::Create { ino, .. } = ops[created] else { unreachable!() };
@@ -992,7 +992,7 @@ mod tests {
             .unwrap_or_else(|| panic!("the rename that commits the WAL was not recorded: {ops:?}"));
         assert!(last_write < syncs[0] && syncs[0] < renamed, "the sync is not between the last write and the rename: {ops:?}");
         assert!(
-            ops[renamed..].iter().any(|o| *o == Op::SyncDir { ino: 0 }),
+            ops[renamed..].contains(&Op::SyncDir { ino: 0 }),
             "the directory is not synced after the rename: {ops:?}"
         );
         assert_eq!(

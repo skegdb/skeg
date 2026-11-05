@@ -262,7 +262,7 @@ async fn what_the_verification_holds_does_not_grow_with_the_history() {
         let v = VLog::open(d.path()).await.unwrap();
         for r in 0..rounds {
             for i in 0..200u32 {
-                v.set(format!("key-{i:03}").as_bytes(), &vec![r as u8; 64], Durability::Kernel).await.unwrap();
+                v.set(format!("key-{i:03}").as_bytes(), &[r as u8; 64], Durability::Kernel).await.unwrap();
             }
         }
         v.write_snapshot().await.unwrap();

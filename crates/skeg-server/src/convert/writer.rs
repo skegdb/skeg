@@ -137,9 +137,8 @@ pub(crate) struct WriterStats {
     pub producer_wait_us: AtomicU64,
     pub consumer_wait_us: AtomicU64,
     pub source_shards: AtomicU64,
-    /// For each source shard's index, the most rows its pipeline held at once
-    /// - in the channel and in writes in flight - read at the producer's
-    /// sends; the least of these over the indexes written. 0 before any.
+    /// For each source shard's index, the most rows its pipeline held at once,
+    /// in the channel and in writes in flight, read at the producer's sends; the least of these over the indexes written. 0 before any.
     pub pipeline_full_min: AtomicU64,
     /// A test's view of the pipeline: sends begun and returned by the
     /// producer, rows the consumer took from the channel.

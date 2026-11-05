@@ -3022,6 +3022,9 @@ fn load_routers(
     Ok(out)
 }
 
+// Not boxed: an answer moves once, through a oneshot, and boxing would add an
+// allocation per answer.
+#[allow(clippy::large_enum_variant)]
 enum ShardResp {
     Value(Option<Bytes>),
     #[cfg(test)]
@@ -5577,7 +5580,7 @@ pub(crate) struct Credited<T> {
 /// let mut hits = skeg_server::shard::PayloadAnswer::default().into_iter();
 /// drop(hits._overhead.take());
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PayloadAnswer {
     pub(crate) hits: Vec<(u64, f32, Option<Bytes>)>,
     pub(crate) overhead: Option<crate::memory::MemoryReservation>,
@@ -5588,12 +5591,6 @@ impl std::ops::Deref for PayloadAnswer {
 
     fn deref(&self) -> &Self::Target {
         &self.hits
-    }
-}
-
-impl Default for PayloadAnswer {
-    fn default() -> Self {
-        Self { hits: Vec::new(), overhead: None }
     }
 }
 
@@ -6151,6 +6148,7 @@ pub(crate) mod spawn_fault {
 /// first, so each worker leaves its loop, then every worker joined.
 fn stop_started(senders: Vec<tokio::sync::mpsc::Sender<ShardMsg>>, handles: Vec<std::thread::JoinHandle<Result<(), String>>>) {
     drop(senders);
+    #[allow(clippy::unused_enumerate_index)] // the index is the test build's
     for (_shard, h) in handles.into_iter().enumerate() {
         #[cfg(test)]
         spawn_fault::joining(_shard);

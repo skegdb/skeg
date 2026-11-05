@@ -78,13 +78,6 @@ fn public_vindex_name(tenant: TenantId, scoped: &str) -> String {
     }
 }
 
-/// Reject the tenant-scope separator in a client-supplied index name, then
-/// scope it. `::` is reserved for tenant scoping and is the only way a tenant
-/// prefix enters a name; without this guard an anonymous (`ZERO`) connection
-/// could pass `"<victim-tenant-hex>::idx"` and have `scoped_vindex_name` return
-/// it verbatim, reaching another tenant's index (read/write/drop). Every vector
-/// op scopes through this helper so none can forget the check.
-
 /// Delay applied before returning a failed-auth error, to throttle online
 /// password guessing on the HELLO/AUTH path (which bypasses the `QoS` gate).
 const AUTH_FAIL_PENALTY: Duration = Duration::from_secs(1);
@@ -154,6 +147,12 @@ fn auth_clear(ip: IpAddr) {
 /// connections cannot each pin more than this).
 pub(crate) const MAX_CONN_BUFFER: usize = MAX_VMSET_BYTES + skeg_resp3::MAX_BULK_LEN + (1 << 20);
 
+/// Reject the tenant-scope separator in a client-supplied index name, then
+/// scope it. `::` is reserved for tenant scoping and is the only way a tenant
+/// prefix enters a name; without this guard an anonymous (`ZERO`) connection
+/// could pass `"<victim-tenant-hex>::idx"` and have `scoped_vindex_name` return
+/// it verbatim, reaching another tenant's index (read/write/drop). Every vector
+/// op scopes through this helper so none can forget the check.
 fn scope_vindex_or_reject(tenant: TenantId, raw_name: &str) -> Result<String, Frame> {
     if raw_name.contains("::") {
         return Err(Frame::Error(

@@ -382,7 +382,7 @@ async fn serve_control_mutations_leave_the_store_unchanged() {
     let before = inventory(dir.path());
     let ro = ShardSet::open_mode_with_workers(dir.path(), SHARDS, true, TIER, 1).unwrap();
     let results = [
-        ro.vindex_consolidate("sv").await.map(|()| ()),
+        ro.vindex_consolidate("sv").await,
         ro.erase_tenant(1, skeg_core::Durability::Kernel)
             .await
             .map(|_| ()),

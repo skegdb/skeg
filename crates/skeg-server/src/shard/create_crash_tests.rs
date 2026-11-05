@@ -237,7 +237,7 @@ fn composites(n: usize, times: &Times, slice: Option<St>) -> Vec<(Coord, Vec<St>
     for c in COORDS {
         let mut ss = vec![St::S0; n];
         loop {
-            if slice.map_or(true, |x| ss[0] == x) && admitted(times, c, &ss) {
+            if slice.is_none_or(|x| ss[0] == x) && admitted(times, c, &ss) {
                 out.push((c, ss.clone()));
             }
             // next tuple

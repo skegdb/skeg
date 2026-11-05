@@ -171,6 +171,7 @@ fn a_silent_child_that_never_ends_fails_within_the_limit() {
 #[test]
 fn a_child_whose_descendant_keeps_its_output_fails_within_the_limit() {
     if std::env::var_os(super::ALONE).is_some() {
+        #[allow(clippy::zombie_processes)] // the descendant outlives this process on purpose
         std::process::Command::new("sleep").arg("3600").spawn().unwrap();
         return;
     }

@@ -341,7 +341,9 @@ async fn blind_writes_of_one_key_do_not_wait_on_each_other() {
     park(batch.as_mut()).await;
     assert_eq!(waits(&v), before, "a blind write waited on another's stripe");
     let (a, b, c) = tokio::join!(first, second, batch);
-    (a.unwrap(), b.unwrap(), c.unwrap());
+    a.unwrap();
+    b.unwrap();
+    c.unwrap();
     assert!(matches!(value(&v, b"c").await.as_deref(), Some("1" | "2" | "3")));
 }
 

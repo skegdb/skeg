@@ -180,7 +180,7 @@ fn converted_logged(src: &Path, out: &Path, rt: &tokio::runtime::Runtime) -> See
 /// into a cache: the precondition every comparison below rests on.
 fn every_cache_full(shape: Shape, s: &Seen) {
     for &(name, _, rows) in shape {
-        let mut on = vec![0u64; N];
+        let mut on = [0u64; N];
         for id in 0..rows {
             on[shard_for(&id.to_le_bytes(), N)] += 1;
         }

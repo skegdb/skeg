@@ -83,7 +83,7 @@ async fn row(s: &ShardSet, name: &str, id: u64) -> (Vec<f32>, Option<Bytes>) {
             _ => None,
         })
         .expect("the row is listed on its shard");
-    (vector, payload.map(Bytes::from))
+    (vector, payload)
 }
 
 /// Shard `at`'s declaration of `name` remade under generation `g`, its

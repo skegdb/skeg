@@ -416,10 +416,8 @@ impl ShardSet {
                 // centroids and an owner map for data nobody has.
                 let n = self.inner.n;
                 let whole = super::shards_listing(writable.path(), n, &name).map_or(true, |listed| listed == n);
-                if !whole {
-                    if let Err(sidecar) = self.drop_router_state(&name).await {
-                        error!("router state of partly dropped '{name}' not removed: {sidecar}");
-                    }
+                if !whole && let Err(sidecar) = self.drop_router_state(&name).await {
+                    error!("router state of partly dropped '{name}' not removed: {sidecar}");
                 }
                 return Err(ShardError::Storage(format!(
                     "{e}; the drop is recorded and the remaining shards are cleared at the next open"

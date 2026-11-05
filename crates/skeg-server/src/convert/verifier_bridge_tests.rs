@@ -80,6 +80,7 @@ async fn write_source(root: &std::path::Path, expected: &[Value], copies: &[Vec<
     }
     let generations: BTreeMap<String, u128> = of(expected, "index").map(|ix| (field(ix, "name").as_str().unwrap().to_owned(), generation(ix).unwrap_or(0))).collect();
     let mut puts: Vec<Vec<(Vec<u8>, Vec<u8>)>> = vec![Vec::new(); N];
+    #[allow(clippy::needless_range_loop)] // `s` is the shard, named in paths and checks
     for s in 0..N {
         let dir = root.join(format!("shard-{s}"));
         std::fs::create_dir_all(&dir).unwrap();

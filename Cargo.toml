@@ -50,6 +50,8 @@ unknown_lints = "allow"
 # them as warn-only would make CI green on one and red on the other.
 uninlined_format_args = "allow"   # 1.88 deny vs 1.93 noise; cosmetic
 manual_is_multiple_of = "allow"   # 1.93 asks for `.is_multiple_of()` which is unstable < 1.87
+type_complexity = "allow"          # tuples in tests and per-signature task sizes read fine
+manual_async_fn = "allow"          # `Work::run` and its kin promise `Send` in the signature
 chunks_exact_to_as_chunks = "allow" # 1.98 style-only churn; both forms have identical bounds
 
 # A parking_lot guard held across an `.await` is a hang, not a warning: the

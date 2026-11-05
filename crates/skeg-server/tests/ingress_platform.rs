@@ -61,7 +61,7 @@ async fn a_serving_bind_refuses_a_budget_the_platform_cannot_give() {
 /// Too little headroom for the reserve: the governor refuses, naming both.
 #[test]
 fn headroom_under_the_reserve_refuses_the_governor() {
-    let refused = governor(Headroom::Known(32 * MIB)).err().expect("32 MiB does not hold the reserve");
+    let refused = governor(Headroom::Known(32 * MIB)).expect_err("32 MiB does not hold the reserve");
     assert!(refused.contains("memory reserve"), "{refused}");
 }
 

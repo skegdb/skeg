@@ -667,6 +667,7 @@ mod tests {
     /// A waker whose destructor reads the queue's counts: dropped under the
     /// queue's lock, it would wait on that lock forever.
     struct Reenter(std::sync::Arc<Queue<char>>);
+    #[allow(clippy::manual_noop_waker)] // the point of this waker is its `Drop`
     impl std::task::Wake for Reenter {
         fn wake(self: std::sync::Arc<Self>) {}
     }

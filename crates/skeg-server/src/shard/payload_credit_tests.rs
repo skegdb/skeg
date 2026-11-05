@@ -218,7 +218,7 @@ async fn a_multi_shard_answer_holds_exactly_the_payloads_it_returns() {
     assert_eq!(answer.hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![near], "fixture: the nearer row");
     let payload = f.payload_credit(base, &answer);
     assert!(payload != 0, "the answer holds no credit for its payloads");
-    assert!(payload >= 40 << 10 && payload <= (40 << 10) + FRAMING, "the merge kept the credit of a blob it dropped: {payload}");
+    assert!((40 << 10..=(40 << 10) + FRAMING).contains(&payload), "the merge kept the credit of a blob it dropped: {payload}");
 }
 
 /// The answer's containers are on a credit of their own: some, for every

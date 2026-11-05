@@ -4652,56 +4652,59 @@ impl VLog {
             let segs = self.inner.read_segments.borrow();
             if segs.len() < segs.capacity() { 0 } else { (segs.capacity() * 2).max(4) - segs.capacity() }
         };
-        let mut growth = self.inner.growth.borrow_mut();
-        let (list, segment, committer_credit, room) = match growth.as_mut() {
-            Some(hold) => {
-                let list = if slots == 0 { None } else {
-                    let base = self.inner.list_growth.borrow().0;
-                    let grown = self.inner.read_segments.borrow().capacity() + slots - base;
-                    Some(hold((grown * std::mem::size_of::<ReadSegment>()) as u64, Keeper::Store)?)
-                };
-                let segment = hold(SEGMENT_STORE, Keeper::Store)?;
-                let committer = hold(SEGMENT_COMMITTER, Keeper::Store)?;
-                let room = match GroupCommitter::table_room() {
-                    0 => None,
-                    room => Some(hold(room, Keeper::Store)?),
-                };
-                (list, Some(segment), Some(committer), room)
+        // In a block: the guard ends before the first await.
+        let (list, committer_credit, room, job) = {
+            let mut growth = self.inner.growth.borrow_mut();
+            let (list, segment, committer_credit, room) = match growth.as_mut() {
+                Some(hold) => {
+                    let list = if slots == 0 { None } else {
+                        let base = self.inner.list_growth.borrow().0;
+                        let grown = self.inner.read_segments.borrow().capacity() + slots - base;
+                        Some(hold((grown * std::mem::size_of::<ReadSegment>()) as u64, Keeper::Store)?)
+                    };
+                    let segment = hold(SEGMENT_STORE, Keeper::Store)?;
+                    let committer = hold(SEGMENT_COMMITTER, Keeper::Store)?;
+                    let room = match GroupCommitter::table_room() {
+                        0 => None,
+                        room => Some(hold(room, Keeper::Store)?),
+                    };
+                    (list, Some(segment), Some(committer), room)
+                }
+                None => (None, None, None, None),
+            };
+            let path = segment_path(&self.inner.dir, new_id);
+            let dir = self.inner.dir.clone();
+            let cap = self.inner.max_seg_size;
+            // Creating the file, preallocating it and fsyncing the directory are
+            // three blocking calls - about ten milliseconds together on an APFS
+            // volume - so they do not run on the thread that answers requests:
+            // every request behind them would wait for all three.
+            //
+            // The lock travels INTO the blocking work and comes back out with it.
+            // A caller cancelled mid-rotation leaves the preparation running, and
+            // that preparation still holds the lock until it is done: without
+            // that, the next rotation would choose the same id and adopt a file
+            // another thread was still preallocating.
+            // The directory's own lock goes with it. The rotation mutex only
+            // serialises rotations of THIS store; a store that is dropped while a
+            // preparation runs would otherwise let another process open the
+            // directory and rotate into the same id.
+            // The segment's credit travels with them, and comes back after the
+            // path and before the result: the preparation runs on it whatever
+            // becomes of the caller, and only a published segment keeps it.
+            let store_lock = Arc::clone(&self.inner._lock);
+            let job = move || {
+                let prepared = prepare_segment(&path, &dir, cap);
+                drop((path, dir));
+                (prepared.map(|file| (file, rotating, store_lock)), segment)
+            };
+            // The cells of the preparation's task and the committer's, which
+            // the runtime keeps: last, so a refusal leaves nothing made.
+            if let Some(hold) = growth.as_mut() {
+                hold(task_cell(&job) + GroupCommitter::task_cell(), Keeper::Runtime)?;
             }
-            None => (None, None, None, None),
+            (list, committer_credit, room, job)
         };
-        let path = segment_path(&self.inner.dir, new_id);
-        let dir = self.inner.dir.clone();
-        let cap = self.inner.max_seg_size;
-        // Creating the file, preallocating it and fsyncing the directory are
-        // three blocking calls - about ten milliseconds together on an APFS
-        // volume - so they do not run on the thread that answers requests:
-        // every request behind them would wait for all three.
-        //
-        // The lock travels INTO the blocking work and comes back out with it.
-        // A caller cancelled mid-rotation leaves the preparation running, and
-        // that preparation still holds the lock until it is done: without
-        // that, the next rotation would choose the same id and adopt a file
-        // another thread was still preallocating.
-        // The directory's own lock goes with it. The rotation mutex only
-        // serialises rotations of THIS store; a store that is dropped while a
-        // preparation runs would otherwise let another process open the
-        // directory and rotate into the same id.
-        // The segment's credit travels with them, and comes back after the
-        // path and before the result: the preparation runs on it whatever
-        // becomes of the caller, and only a published segment keeps it.
-        let store_lock = Arc::clone(&self.inner._lock);
-        let job = move || {
-            let prepared = prepare_segment(&path, &dir, cap);
-            drop((path, dir));
-            (prepared.map(|file| (file, rotating, store_lock)), segment)
-        };
-        // The cells of the preparation's task and the committer's, which
-        // the runtime keeps: last, so a refusal leaves nothing made.
-        if let Some(hold) = growth.as_mut() {
-            hold(task_cell(&job) + GroupCommitter::task_cell(), Keeper::Runtime)?;
-        }
-        drop(growth);
         if slots > 0 {
             self.inner.read_segments.borrow_mut().reserve_exact(slots);
             // The old credit goes once the new one covers the grown list.

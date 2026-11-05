@@ -746,7 +746,7 @@ pub(crate) fn process_threads() -> Option<usize> {
 
 /// The names of this process's threads, by count: what a census attributes.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, deprecated)] // `libc` points at the `mach2` crate: not worth a dependency here
 fn thread_names() -> std::collections::BTreeMap<String, usize> {
     let mut out = std::collections::BTreeMap::new();
     let mut list: libc::thread_act_array_t = std::ptr::null_mut();

@@ -1687,6 +1687,25 @@ pub fn training_thread(key: &str) -> Option<std::thread::ThreadId> {
 #[cfg(test)]
 pub(crate) static CONVERTED_KV_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// How many times a removal has found admitted work still running, by the
+/// backend it removes from (its address while it lives): what a test reads,
+/// against a count taken before, to know the removal reached its wait.
+#[cfg(any(test, feature = "failpoints"))]
+static REMOVAL_WAITS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) fn note_removal_waiting(backend: usize) {
+    *REMOVAL_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(backend).or_default() += 1;
+}
+
+/// The count [`note_removal_waiting`] keeps for `backend`.
+#[cfg(any(test, feature = "failpoints"))]
+#[must_use]
+pub fn removal_waits(backend: usize) -> u64 {
+    REMOVAL_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&backend).copied().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{WriteFailpoint, arm, armed, disarm, disarm_all};
@@ -1889,23 +1908,4 @@ mod tests {
         disarm_ingress_at(IngressFailpoint::GrowRefusedMidFrame, key);
         assert!(fired_ingress_at(IngressFailpoint::GrowRefusedMidFrame, key));
     }
-}
-
-/// How many times a removal has found admitted work still running, by the
-/// backend it removes from (its address while it lives): what a test reads,
-/// against a count taken before, to know the removal reached its wait.
-#[cfg(any(test, feature = "failpoints"))]
-static REMOVAL_WAITS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-#[cfg(any(test, feature = "failpoints"))]
-pub(crate) fn note_removal_waiting(backend: usize) {
-    *REMOVAL_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(backend).or_default() += 1;
-}
-
-/// The count [`note_removal_waiting`] keeps for `backend`.
-#[cfg(any(test, feature = "failpoints"))]
-#[must_use]
-pub fn removal_waits(backend: usize) -> u64 {
-    REMOVAL_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&backend).copied().unwrap_or(0)
 }
