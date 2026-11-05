@@ -104,20 +104,30 @@ async fn returns_the_stored_value(path: ReadPath) {
 
 /// Each flip on its own key: a read that succeeds caches its value, and the
 /// next read of that key would not reach the damage. Flipping the bit back
-/// shows the bit was the reason for the refusal.
+/// shows the bit was the reason for the refusal. Every flip is judged before
+/// the test fails, so one damage let through does not hide another.
 async fn refuses_a_damaged_record(path: ReadPath) {
     let dir = TempDir::new().unwrap();
     let records: Vec<(Vec<u8>, Vec<u8>)> = (0..FLIPS.len())
         .map(|i| (format!("key{i}").into_bytes(), vec![0x5A; VALUE_LEN]))
         .collect();
     let v = reopened(dir.path(), &records).await;
+    let mut let_through = Vec::new();
     for ((what, damage, by_checksum), (key, value)) in FLIPS.into_iter().zip(&records) {
         flip_bit(dir.path(), &v, key, damage);
-        let err = read(&v, key, path).await.err().unwrap_or_else(|| panic!("{what}: read"));
-        assert!(!by_checksum || matches!(err, Error::CrcMismatch { .. }), "{what}: {err:?}");
+        let refused = match read(&v, key, path).await {
+            Err(Error::CrcMismatch { .. }) => true,
+            Err(_) => !by_checksum,
+            Ok(_) => false,
+        };
+        if !refused {
+            let_through.push(what);
+            continue;
+        }
         flip_bit(dir.path(), &v, key, damage);
-        assert_eq!(&read(&v, key, path).await.unwrap().unwrap()[..], &value[..], "{what}");
+        assert_eq!(&read(&v, key, path).await.unwrap().unwrap()[..], &value[..], "{what}: bit restored");
     }
+    assert!(let_through.is_empty(), "read past its checks: {let_through:?}");
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@
 //! single profile, `--tenant-auth --tenant-strict` is the authenticated
 //! multi-tenant one, and only the second counts as authenticated for the
 //! non-loopback guard.
+#![cfg(feature = "tenant-auth")]
 
 use std::process::{Command, Stdio};
 

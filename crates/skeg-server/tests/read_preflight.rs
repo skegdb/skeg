@@ -187,6 +187,20 @@ fn resp_array(args: &[&[u8]]) -> Vec<u8> {
 /// Read one complete top-level RESP3 reply, whatever its shape, by counting
 /// what the leading byte promises. Bulk-aware, so a multi-megabyte `MGET`
 /// answer is read to its end instead of being cut at the first `\r\n`.
+/// The reply is the connection allowance's own refusal, not any other error.
+fn assert_over_the_allowance(reply: &[u8], ingress: &IngressBudget) {
+    let text = String::from_utf8_lossy(reply);
+    let refusal = format!(
+        "ingress budget: this connection may hold at most {} bytes",
+        ingress.per_connection_max()
+    );
+    assert!(
+        text.starts_with('-') && text.contains(&refusal),
+        "refused by the connection's allowance: {:?}",
+        &text[..text.len().min(200)]
+    );
+}
+
 async fn read_reply(s: &mut TcpStream, within: Duration) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut scratch = vec![0u8; 64 * 1024];
@@ -832,10 +846,9 @@ async fn an_mget_past_the_key_cap_is_refused_before_anything_is_allocated() {
     fx.stop().await;
 }
 
-/// The preflight's own allocation - one
-/// `ScopedKey`, one `Bytes`, one bucket entry and one `u32` per key, then the
-/// bounded batch's triples - is proportional to the key count and was taken
-/// before `grow_to` had granted anything. A wide `MGET` of keys that do not
+/// The preflight's own allocation - one scoped key, one bucket entry and one
+/// `u32` per key, then the bounded batch's triples - is proportional to the
+/// key count and is charged before it is taken. A wide `MGET` of keys that do not
 /// exist reserves almost nothing for its reply (a null is thirty-two bytes of
 /// framing) while costing hundreds of bytes per key in the structures that
 /// answer it: the exact request an unbudgeted per-key cost makes free.
@@ -852,14 +865,36 @@ async fn a_wide_mget_of_absent_keys_is_charged_for_its_own_preflight() {
     let mut s = TcpStream::connect(addr).await.expect("connect");
     s.write_all(&mget_command(&keys)).await.expect("mget");
     let reply = read_reply(&mut s, Duration::from_secs(30)).await;
-    let text = String::from_utf8_lossy(&reply).into_owned();
-    assert!(
-        text.starts_with('-'),
-        "a wide MGET whose preflight cannot be granted must be refused, not \
-         served for free: {:?}",
-        &text[..text.len().min(200)]
-    );
+    assert_over_the_allowance(&reply, &ingress);
 
+    fx.stop().await;
+}
+
+/// The same request at the shard's door: its preflight is refused before the
+/// keys are scoped and measured, so the shard never holds a list it was not
+/// granted. The gate parks the first measurement of the first key, which only
+/// that order leaves unreached: a shard parked there fails the test by name, and
+/// `Gate` lets it go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wide_mget_is_refused_before_the_shard_measures_it() {
+    use skeg_server::failpoint::{SearchFailpoint::ShardHoldsTheSizes, arm_search_gate_at, fired_search_gate_at, wait_search_reached};
+    const MEASURED: &str = "the shard measured a request whose preflight was not granted";
+    let ingress = budget(4 * 1024 * 1024);
+    let (addr, fx) = resp3_server(&ingress, 8).await;
+    let keys: Vec<Vec<u8>> = (0..4000).map(|i| format!("wide-{}-{i}", addr.port()).into_bytes()).collect();
+    let gate = Gate(ShardHoldsTheSizes, String::from_utf8(keys[0].clone()).unwrap());
+    arm_search_gate_at(gate.0, &gate.1);
+
+    let mut s = TcpStream::connect(addr).await.expect("connect");
+    s.write_all(&mget_command(&keys)).await.expect("mget");
+    let reply = tokio::select! {
+        reply = read_reply(&mut s, Duration::from_secs(30)) => reply,
+        () = wait_search_reached(gate.0, &gate.1) => panic!("{MEASURED}"),
+    };
+
+    assert!(!fired_search_gate_at(gate.0, &gate.1), "{MEASURED}");
+    assert_over_the_allowance(&reply, &ingress);
+    drop(gate);
     fx.stop().await;
 }
 

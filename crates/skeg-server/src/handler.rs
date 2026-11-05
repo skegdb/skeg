@@ -866,56 +866,74 @@ mod tests {
     use super::*;
     use skeg_proto::{VERSION_V1, VERSION_V2};
 
-    /// A response nobody else holds takes its version byte in place, whichever
-    /// way its buffer was built.
-    #[test]
-    fn a_response_held_alone_keeps_its_buffer() {
-        let frame = skeg_proto::encode_ping(7);
-        for response in [Bytes::copy_from_slice(&frame), Bytes::from(frame.to_vec()), frame] {
-            let at = response.as_ptr();
-            let expected = {
-                let mut bytes = response.to_vec();
-                bytes[2] = VERSION_V2;
-                bytes
-            };
-            let patched = response_for_version(response, VERSION_V2);
-            assert_eq!(patched.as_ptr(), at);
-            assert_eq!(patched[..], expected[..]);
-        }
+    /// A response nobody else holds takes its version byte in place.
+    fn keeps_its_buffer(response: Bytes) {
+        let at = response.as_ptr();
+        let mut expected = response.to_vec();
+        expected[2] = VERSION_V2;
+        let patched = response_for_version(response, VERSION_V2);
+        assert_eq!(patched.as_ptr(), at, "the sole holder's buffer is reused");
+        assert_eq!(patched[..], expected[..], "the version byte is set");
     }
 
-    /// Another holder of the same bytes still reads the version it had, whether
-    /// it holds the whole buffer, a view of it, or a static.
     #[test]
-    fn a_shared_response_is_copied_not_written_through() {
-        let frame = skeg_proto::encode_ping(7).to_vec();
-        let mut expected = frame.clone();
-        expected[2] = VERSION_V2;
+    fn a_copied_response_held_alone_keeps_its_buffer() {
+        keeps_its_buffer(Bytes::copy_from_slice(&skeg_proto::encode_ping(7)));
+    }
 
+    #[test]
+    fn a_response_from_a_vec_held_alone_keeps_its_buffer() {
+        keeps_its_buffer(Bytes::from(skeg_proto::encode_ping(7).to_vec()));
+    }
+
+    #[test]
+    fn an_encoded_response_held_alone_keeps_its_buffer() {
+        keeps_its_buffer(skeg_proto::encode_ping(7));
+    }
+
+    fn a_frame_and_its_v2() -> (Vec<u8>, Vec<u8>) {
+        let frame = skeg_proto::encode_ping(7).to_vec();
+        let mut v2 = frame.clone();
+        v2[2] = VERSION_V2;
+        (frame, v2)
+    }
+
+    #[test]
+    fn a_response_with_another_holder_is_copied() {
+        let (frame, v2) = a_frame_and_its_v2();
         let whole = Bytes::from(frame.clone());
         let patched = response_for_version(whole.clone(), VERSION_V2);
-        assert_eq!(whole[..], frame[..]);
-        assert_eq!(patched[..], expected[..]);
+        assert_eq!(whole[..], frame[..], "the other holder still reads its version");
+        assert_eq!(patched[..], v2[..], "the version byte is set");
+    }
 
+    #[test]
+    fn a_response_viewing_a_longer_buffer_is_copied() {
+        let (frame, v2) = a_frame_and_its_v2();
         let mut longer = frame.clone();
         longer.extend_from_slice(b"beside");
         let buffer = Bytes::from(longer.clone());
         let patched = response_for_version(buffer.slice(..frame.len()), VERSION_V2);
-        assert_eq!(buffer[..], longer[..]);
-        assert_eq!(patched[..], expected[..]);
-
-        let stored: &'static [u8] = Box::leak(frame.clone().into_boxed_slice());
-        let patched = response_for_version(Bytes::from_static(stored), VERSION_V2);
-        assert_eq!(stored, &frame[..]);
-        assert_eq!(patched[..], expected[..]);
+        assert_eq!(buffer[..], longer[..], "the other holder still reads its version");
+        assert_eq!(patched[..], v2[..], "the version byte is set");
     }
 
-    /// A v1 response is the encoder's, untouched.
+    #[test]
+    fn a_static_response_is_copied() {
+        let (frame, v2) = a_frame_and_its_v2();
+        let stored: &'static [u8] = Box::leak(frame.clone().into_boxed_slice());
+        let patched = response_for_version(Bytes::from_static(stored), VERSION_V2);
+        assert_eq!(stored, &frame[..], "the other holder still reads its version");
+        assert_eq!(patched[..], v2[..], "the version byte is set");
+    }
+
+    /// A v1 response is the encoder's, untouched, even with another holder.
     #[test]
     fn a_v1_response_is_passed_through() {
         let response = skeg_proto::encode_ping(7);
-        let at = response.as_ptr();
-        assert_eq!(response_for_version(response, VERSION_V1).as_ptr(), at);
+        let held = response.clone();
+        let passed = response_for_version(response, VERSION_V1);
+        assert_eq!(passed.as_ptr(), held.as_ptr(), "a v1 response keeps the encoder's buffer");
     }
 
     #[test]

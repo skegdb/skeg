@@ -299,19 +299,19 @@ pub(crate) fn probe(to: &Path, stage: Stage, f: impl FnOnce() -> io::Result<()> 
     PROBES.lock().push((to.to_path_buf(), stage, Box::new(f)));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tenant-auth"))]
 type FileProbe = (PathBuf, Box<dyn FnOnce() + Send>);
-#[cfg(test)]
+#[cfg(all(test, feature = "tenant-auth"))]
 static FILE_PROBES: parking_lot::Mutex<Vec<FileProbe>> = parking_lot::Mutex::new(Vec::new());
 
 /// Arm a probe run once the declared file `path` has been opened and before
 /// it is read.
-#[cfg(test)]
+#[cfg(all(test, feature = "tenant-auth"))]
 pub(crate) fn probe_file(path: &Path, f: impl FnOnce() + Send + 'static) {
     FILE_PROBES.lock().push((path.to_path_buf(), Box::new(f)));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tenant-auth"))]
 fn file_opened(path: &Path) {
     let p = {
         let mut probes = FILE_PROBES.lock();

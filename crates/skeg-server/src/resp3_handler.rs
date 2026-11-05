@@ -4082,10 +4082,9 @@ fn read_refusal_frame(refusal: &ReadRefusal) -> Frame {
 pub(crate) const MAX_MGET_KEYS: usize = 4096;
 
 /// What one key of a KV read costs the server BEFORE a byte of any value is
-/// read: a `ScopedKey` (a `Bytes` handle plus a tenant id), the `Bytes` clone
-/// handed to the shard set, the per-shard bucket entry, the `u32` size that
-/// comes back, and the `(index, key, bound)` triple of the bounded batch -
-/// each with its own vector's growth slack.
+/// read: the scoped key's `Bytes` handle handed to the shard set, the per-shard
+/// bucket entry, the `u32` size that comes back, and the `(index, key, bound)`
+/// triple of the bounded batch - each with its own vector's growth slack.
 ///
 /// Deliberately generous and deliberately a constant: it bounds a
 /// RESERVATION, not an allocation, and under-charging here is exactly the
@@ -4219,8 +4218,7 @@ pub(crate) async fn fetch_within_budget(
     // cancelled read frees them before its hold on their credit.
     let work = admission.as_ref().and_then(|a| a.work.clone());
 
-    let scoped: Vec<ScopedKey> = keys.iter().map(|k| scope_key(tenant, k)).collect();
-    let bytes: Vec<Bytes> = scoped.iter().map(|k| k.as_bytes().clone()).collect();
+    let bytes: Vec<Bytes> = keys.iter().map(|k| scope_key(tenant, k).bytes).collect();
     let owner = tenant_u128(tenant);
 
     let (mut bytes, sizes) = sizes_holding(work.clone(), shards, owner, bytes).await;
@@ -7227,6 +7225,60 @@ mod tests {
             }
             other => panic!("expected Bulk, got {other:?}"),
         }
+    }
+
+    /// One slot per named key, across shards: in the order asked, a key named
+    /// twice answered twice, each read under the asking tenant's own keys.
+    #[tokio::test]
+    async fn mget_keeps_order_and_duplicates_within_the_tenant() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 4).unwrap();
+        let alice = tid_from_name("alice");
+        let bob = tid_from_name("bob");
+        for i in 0..16 {
+            let key = format!("k{i}");
+            let _ = kv_set(&args(&[&key, &format!("alice-{i}")]), &shards, alice, None).await;
+            if i % 2 == 0 {
+                let _ = kv_set(&args(&[&key, &format!("bob-{i}")]), &shards, bob, None).await;
+            }
+        }
+        // Descending, the absent key in the middle, every key named twice.
+        let mut ask: Vec<String> = (0..16).rev().map(|i| format!("k{i}")).collect();
+        ask.insert(8, "absent".to_owned());
+        ask.extend(ask.clone());
+        let asked: Vec<&str> = ask.iter().map(String::as_str).collect();
+
+        let expect = |owner: &str, holds: &dyn Fn(usize) -> bool| -> Vec<Option<String>> {
+            ask.iter()
+                .map(|key| {
+                    let i: usize = key.strip_prefix('k')?.parse().ok()?;
+                    holds(i).then(|| format!("{owner}-{i}"))
+                })
+                .collect()
+        };
+        let slots = |frame: Frame| -> Vec<Option<String>> {
+            let Frame::Array(items) = frame else { panic!("expected Array, got {frame:?}") };
+            items
+                .into_iter()
+                .map(|item| match item {
+                    Frame::Bulk(b) => Some(String::from_utf8(b.to_vec()).unwrap()),
+                    Frame::Null => None,
+                    other => panic!("expected Bulk or Null, got {other:?}"),
+                })
+                .collect()
+        };
+        let check = |who: &str, got: Vec<Option<String>>, want: Vec<Option<String>>| {
+            assert_eq!(got.len(), want.len(), "{who}: one slot per named key");
+            let sorted = |mut slots: Vec<Option<String>>| {
+                slots.sort();
+                slots
+            };
+            assert_eq!(sorted(got.clone()), sorted(want.clone()), "{who}: values under this tenant's keys");
+            assert_eq!(got, want, "{who}: in the order asked");
+        };
+        check("alice", slots(kv_mget(&args(&asked), &shards, alice, None).await), expect("alice", &|_| true));
+        check("bob", slots(kv_mget(&args(&asked), &shards, bob, None).await), expect("bob", &|i| i % 2 == 0));
+        check("anonymous", slots(kv_mget(&args(&asked), &shards, TenantId::ZERO, None).await), vec![None; ask.len()]);
     }
 
     #[tokio::test]

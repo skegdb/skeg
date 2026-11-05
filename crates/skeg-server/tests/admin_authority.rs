@@ -192,7 +192,8 @@ async fn only_a_verified_admin_runs_admin_commands() {
                 let _ = rx.await;
                 Ok(())
             },
-            Duration::from_millis(0),
+            // This test asserts a clean stop, and its last session may still be closing.
+            Duration::from_secs(5),
         ));
         let anonymous_refusal = match policy {
             AnonymousPolicy::Lenient => "admin privileges required",

@@ -155,29 +155,35 @@ fn a_cli_flag_wins_over_a_bad_env_value_for_every_field() {
         log.contains("serve mode"),
         "--workers 1 must win over SKEG_WORKERS=bogus:\n{log}"
     );
-    let log = serve_log_env(&["--metrics-port", "0"], &[("SKEG_METRICS_PORT", "bogus")]);
-    assert!(
-        log.contains("serve mode"),
-        "--metrics-port 0 must win over SKEG_METRICS_PORT=bogus:\n{log}"
-    );
+    #[cfg(feature = "metrics-http")]
+    {
+        let log = serve_log_env(&["--metrics-port", "0"], &[("SKEG_METRICS_PORT", "bogus")]);
+        assert!(
+            log.contains("serve mode"),
+            "--metrics-port 0 must win over SKEG_METRICS_PORT=bogus:\n{log}"
+        );
+    }
     let log = serve_log_env(&["--speed"], &[("SKEG_SPEED", "bogus")]);
     assert!(
         log.contains("serve mode"),
         "--speed must win over SKEG_SPEED=bogus:\n{log}"
     );
-    let auth = tempfile::NamedTempFile::new().expect("a path that exists");
-    let log = serve_log_env(
-        &[
-            "--tenant-auth",
-            auth.path().to_str().unwrap(),
-            "--tenant-strict",
-        ],
-        &[("SKEG_TENANT_STRICT", "bogus")],
-    );
-    assert!(
-        log.contains("serve mode"),
-        "--tenant-strict must win over SKEG_TENANT_STRICT=bogus:\n{log}"
-    );
+    #[cfg(feature = "tenant-auth")]
+    {
+        let auth = tempfile::NamedTempFile::new().expect("a path that exists");
+        let log = serve_log_env(
+            &[
+                "--tenant-auth",
+                auth.path().to_str().unwrap(),
+                "--tenant-strict",
+            ],
+            &[("SKEG_TENANT_STRICT", "bogus")],
+        );
+        assert!(
+            log.contains("serve mode"),
+            "--tenant-strict must win over SKEG_TENANT_STRICT=bogus:\n{log}"
+        );
+    }
     // And the environment still counts when the flag is absent.
     refused(
         &[],
@@ -275,6 +281,7 @@ fn the_default_address_follows_the_protocol() {
 
 /// Start the server on an ephemeral port with a metrics exporter and return
 /// the exporter's port, read from the log line that announces it.
+#[cfg(feature = "metrics-http")]
 fn start_with_metrics(protocol: &str) -> (Guard, u16) {
     let dir = tempfile::tempdir().expect("tempdir");
     let child = Command::new(BIN)
@@ -321,6 +328,7 @@ fn start_with_metrics(protocol: &str) -> (Guard, u16) {
     (guard, port)
 }
 
+#[cfg(feature = "metrics-http")]
 fn get_metrics(port: u16) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to the exporter");
     stream
@@ -461,6 +469,7 @@ fn any_tenant_flag_on_the_native_wire_is_a_configuration_error() {
     );
 }
 
+#[cfg(feature = "metrics-http")]
 #[test]
 fn metrics_are_exported_under_resp3() {
     // Before the merge the RESP3 binary had no exporter at all, and it was
@@ -473,6 +482,7 @@ fn metrics_are_exported_under_resp3() {
     );
 }
 
+#[cfg(feature = "metrics-http")]
 #[test]
 fn metrics_are_exported_under_native() {
     let (_guard, port) = start_with_metrics("native");

@@ -253,6 +253,7 @@ fn a_value_flag_given_twice_is_refused() {
 
 /// `observability.metrics_port: 0` is a request for a port, not absence:
 /// the exporter binds one the OS assigns and says which.
+#[cfg(feature = "metrics-http")]
 #[test]
 fn an_explicit_zero_metrics_port_binds_a_port_the_os_assigns() {
     use std::io::BufRead;

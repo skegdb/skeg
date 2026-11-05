@@ -305,6 +305,7 @@ fn an_explicit_address_survives_a_protocol_from_another_layer() {
 
 struct Started {
     guard: Guard,
+    #[cfg_attr(not(feature = "metrics-http"), allow(dead_code))]
     lines: std::sync::mpsc::Receiver<String>,
     listen: PathBuf,
 }
@@ -340,6 +341,7 @@ impl Started {
     fn api(&self) -> std::net::SocketAddr {
         std::fs::read_to_string(&self.listen).unwrap().trim_end().replacen(' ', ":", 1).parse().unwrap()
     }
+    #[cfg(feature = "metrics-http")]
     fn metrics(&self) -> std::net::SocketAddr {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -379,6 +381,7 @@ fn native_ok(header: &[u8; skeg_proto::HEADER_LEN], payload: &[u8], req_id: u64)
     Ok(())
 }
 
+#[cfg(feature = "metrics-http")]
 fn native_ping(addr: std::net::SocketAddr) {
     use skeg_proto::*;
     let mut s = std::net::TcpStream::connect(addr).unwrap();
@@ -433,6 +436,7 @@ fn http_get(addr: std::net::SocketAddr) -> std::io::Result<String> {
     }
 }
 
+#[cfg(feature = "metrics-http")]
 fn get_metrics(addr: std::net::SocketAddr) {
     let reply = http_get(addr).unwrap();
     assert!(reply.starts_with("HTTP/1.") && reply.contains(" 200 "), "{}", &reply[..reply.len().min(80)]);
@@ -511,6 +515,7 @@ fn a_failing_test_reaps_its_server() {
 
 /// Metrics asked for and nobody reading stdout: the server still starts and
 /// serves.
+#[cfg(feature = "metrics-http")]
 #[test]
 fn a_closed_stdout_does_not_stop_a_server_with_metrics() {
     let d = tempfile::TempDir::new().unwrap();
@@ -530,6 +535,7 @@ fn a_closed_stdout_does_not_stop_a_server_with_metrics() {
     assert!(guard.child().try_wait().unwrap().is_none());
 }
 
+#[cfg(feature = "metrics-http")]
 #[test]
 fn port_zero_is_bound_by_the_os_and_reported_without_rust_log() {
     let d = tempfile::TempDir::new().unwrap();

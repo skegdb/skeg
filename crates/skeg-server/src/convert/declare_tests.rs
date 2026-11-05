@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::*;
+#[cfg(feature = "tenant-auth")]
 use crate::conversion_marker::gate;
 
 /// A converted store: shards with their lock files and a registry, and a
@@ -31,6 +32,7 @@ fn converted() -> tempfile::TempDir {
 }
 
 /// An authentication file and its quotas beside it, both valid and empty.
+#[cfg(feature = "tenant-auth")]
 fn auth_files(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
     let auth = dir.join(name);
     skeg_tenant::AuthStore::open(&auth).unwrap().save().unwrap();
@@ -77,6 +79,7 @@ fn refused(dir: &Path, wanted: &Security, what: &str) -> io::Error {
     e.error
 }
 
+#[cfg(feature = "tenant-auth")]
 #[test]
 fn an_update_replaces_the_declarations_and_nothing_else() {
     let (d, files) = (converted(), tempfile::TempDir::new().unwrap());
@@ -109,6 +112,7 @@ fn an_update_replaces_the_declarations_and_nothing_else() {
     assert_eq!(paths, vec![auth.as_path(), quotas.as_path()]);
 }
 
+#[cfg(feature = "tenant-auth")]
 #[test]
 fn none_is_declared_as_a_choice_and_undeclared_is_not_one() {
     if crate::convert::alone_in_a_child("convert::declare::tests::none_is_declared_as_a_choice_and_undeclared_is_not_one") {
@@ -128,6 +132,7 @@ fn none_is_declared_as_a_choice_and_undeclared_is_not_one() {
     }
 }
 
+#[cfg(feature = "tenant-auth")]
 #[test]
 fn a_pair_no_server_could_satisfy_is_refused() {
     let (d, files) = (converted(), tempfile::TempDir::new().unwrap());
@@ -139,6 +144,7 @@ fn a_pair_no_server_could_satisfy_is_refused() {
     assert!(e.to_string().contains(".quotas"), "{e}");
 }
 
+#[cfg(feature = "tenant-auth")]
 #[test]
 fn a_declared_file_that_is_not_a_plain_readable_valid_file_is_refused() {
     let (d, files) = (converted(), tempfile::TempDir::new().unwrap());
@@ -339,6 +345,7 @@ fn a_second_identical_update_changes_nothing_and_succeeds() {
 /// path replaced between that check and the parse - by a FIFO, a link, or
 /// another file - is never opened, never waited on, never read: the update
 /// is refused because the path no longer names the file checked.
+#[cfg(feature = "tenant-auth")]
 #[test]
 fn a_declared_file_replaced_while_it_is_checked_is_refused_without_reading_the_replacement() {
     for replacement in ["fifo", "link", "garbage"] {
@@ -384,6 +391,7 @@ fn a_temporary_this_update_did_not_create_is_not_removed() {
 
 /// One bound for writing and reading a manifest: an update that would write
 /// one the reader refuses fails before the store changes.
+#[cfg(feature = "tenant-auth")]
 #[test]
 fn an_update_that_would_outgrow_the_manifest_bound_changes_nothing() {
     use crate::conversion_marker::MANIFEST_MAX_BYTES;
@@ -401,6 +409,7 @@ fn an_update_that_would_outgrow_the_manifest_bound_changes_nothing() {
 
 /// A leftover temporary keeps the store from opening; an update refused
 /// for its size must not remove it on the way to the refusal.
+#[cfg(feature = "tenant-auth")]
 #[test]
 fn an_update_refused_for_its_size_leaves_a_leftover_temporary_in_place() {
     use crate::conversion_marker::MANIFEST_MAX_BYTES;
