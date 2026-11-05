@@ -1841,19 +1841,19 @@ fn resolve_persistence(
                 .into(),
         )),
         (0, Some(Persistence::Ephemeral)) => Ok(Persistence::Ephemeral),
-        // The durable flat index is designed but not built; saying so is
-        // the honest answer, and distinct from "not offered".
+        // A flat index is never durable: refused, so that a client asking
+        // for one learns it before writing rows it expects to keep.
         (0, Some(Persistence::Durable)) => Err(Frame::Error(
-            "ERR BACKEND flat PERSISTENCE durable is not implemented yet; \
-             use BACKEND flat PERSISTENCE ephemeral or BACKEND disk"
+            "ERR BACKEND flat PERSISTENCE durable is not offered: a flat index is \
+             ephemeral. Use BACKEND flat PERSISTENCE ephemeral, or BACKEND disk"
                 .into(),
         )),
         // The whole point: a flat index never gets its persistence by
         // default, because the default a client would assume is the one
         // that loses data.
         (0, None) => Err(Frame::Error(
-            "ERR BACKEND flat requires PERSISTENCE ephemeral|durable: a flat index \
-             does not survive a restart unless it says so"
+            "ERR BACKEND flat requires PERSISTENCE ephemeral: a flat index \
+             does not survive a restart, and says so when it is created"
                 .into(),
         )),
         _ => Err(Frame::Error("ERR unknown backend".into())),
@@ -7432,9 +7432,9 @@ mod tests {
                 "keyword form",
             ),
             (
-                "durable flat, designed but not built",
+                "durable flat, not offered",
                 vec!["r3", "4", "BACKEND", "flat", "PERSISTENCE", "durable"],
-                "not implemented yet",
+                "a flat index is ephemeral",
             ),
             (
                 "ephemeral disk, not offered",

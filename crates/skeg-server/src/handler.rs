@@ -252,8 +252,8 @@ fn response_for_version(response: Bytes, version: u8) -> Bytes {
 /// The same backend/persistence contract RESP3 states, on the native wire.
 ///
 /// Both properties come off the payload as bytes, and the refusals are the
-/// same ones for the same reasons: a durable flat index is designed and not
-/// built, an ephemeral disk index is not offered, and an unknown byte is
+/// same ones for the same reasons: a flat index is never durable, an
+/// ephemeral disk index is not offered, and an unknown byte is
 /// refused rather than read as the nearest known value. The one default this
 /// path allows is v1's own historical meaning; every other pairing has to be
 /// spelled by a version that can carry it.
@@ -285,7 +285,7 @@ fn native_persistence(
             Err("an ephemeral disk index is not offered: a disk index is its files")
         }
         (0, Persistence::Ephemeral) => Ok(Persistence::Ephemeral),
-        (0, Persistence::Durable) => Err("a durable flat index is not implemented yet"),
+        (0, Persistence::Durable) => Err("a durable flat index is not offered: a flat index is ephemeral"),
         _ => Err("vindex backend must be 0 (flat) or 1 (disk)"),
     }
 }
@@ -1217,7 +1217,7 @@ mod tests {
         );
 
         for (case, name, backend, persistence, expect) in [
-            ("durable flat", "r1", 0u8, 1u8, "not implemented yet"),
+            ("durable flat", "r1", 0u8, 1u8, "a flat index is ephemeral"),
             ("ephemeral disk", "r2", 1, 0, "not offered"),
             ("unknown persistence", "r3", 0, 9, "persistence must be"),
         ] {
