@@ -43,7 +43,7 @@ use crate::cache::S3Fifo;
 use crate::compaction_budget::COMPACTION_WINDOW_BYTES;
 use crate::group_commit::{Durability, GroupCommitter};
 use crate::index::{Index, IndexEntry, fingerprint};
-use crate::record::{Record, RecordKind, decode_record, encode_record, padded_record_size};
+use crate::record::{Record, RecordKind, decode_record_ref, encode_record, padded_record_size};
 use futures_util::stream::{self, StreamExt};
 
 use crate::segment::{MAX_SEGMENT_SIZE, list_segments, scan_file, scan_file_to_end, segment_path};
@@ -2347,8 +2347,8 @@ impl VLog {
             }
             at += n;
         }
-        let rec = decode_record(&buf)?;
-        Ok(BoundedGet::Found(Bytes::from(rec.value)))
+        let value = Bytes::copy_from_slice(decode_record_ref(&buf)?.value);
+        Ok(BoundedGet::Found(value))
     }
 
     /// The value if the hot-key cache already holds it, and nothing if it
@@ -2406,14 +2406,13 @@ impl VLog {
         let buf = file
             .pread_holding(u64::from(entry.offset), entry.size as usize, hold)
             .await?;
-        let rec = decode_record(&buf)?;
-        let value = Bytes::from(rec.value);
+        let value = Bytes::copy_from_slice(decode_record_ref(&buf)?.value);
         self.cache_if_current(key, &entry, &value, tenant);
         Ok(BoundedGet::Found(value))
     }
 
     /// The size `key`'s record is stored at: what a read of it is handed back,
-    /// before its key and value are copied out. `None` when the key is absent.
+    /// before its value is copied out. `None` when the key is absent.
     #[must_use]
     pub fn record_bytes(&self, key: &[u8]) -> Option<u64> {
         self.inner.index.borrow().get(key).map(|e| u64::from(e.size))
@@ -2474,8 +2473,7 @@ impl VLog {
         let buf = file
             .pread_holding(u64::from(entry.offset), entry.size as usize, hold)
             .await?;
-        let rec = decode_record(&buf)?;
-        let value = Bytes::from(rec.value);
+        let value = Bytes::copy_from_slice(decode_record_ref(&buf)?.value);
         if populate_cache {
             self.cache_if_current(key, &entry, &value, tenant);
         }
@@ -4978,6 +4976,10 @@ impl Drop for InFlightCompaction {
 #[cfg(test)]
 #[path = "vlog_open_bound_tests.rs"]
 mod open_bound_tests;
+
+#[cfg(test)]
+#[path = "vlog_read_tests.rs"]
+mod read_tests;
 
 #[cfg(test)]
 #[path = "vlog_crash_tests.rs"]
