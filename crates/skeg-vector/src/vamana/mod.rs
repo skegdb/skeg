@@ -1377,6 +1377,7 @@ fn set_current_slot(dir: &Path, slot: Slot) -> io::Result<()> {
 }
 
 /// `fsx::sync_dir(dir)`, refused with `refused` when `fp` is armed.
+#[cfg_attr(not(any(test, feature = "failpoints")), allow(unused_variables))]
 pub(super) fn sync_dir_behind(fp: crate::failpoint::WriteFailpoint, dir: &Path, refused: &'static str) -> io::Result<()> {
     crate::fp!(fp, Err(io::Error::other(refused)));
     fsx::sync_dir(dir)
