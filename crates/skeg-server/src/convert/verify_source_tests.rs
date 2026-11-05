@@ -273,7 +273,7 @@ fn the_classification_holds_within_its_credit_whatever_the_history() {
             rt.block_on(async {
                 let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
                 let r = classified_held(&locks, scratch.path(), &budget).await;
-                let r = r.map(|intact| (true, intact)).unwrap_or((false, false));
+                let r = r.map_or((false, false), |intact| (true, intact));
                 (r, watch.finish())
             })
         });
@@ -504,7 +504,7 @@ fn the_join_holds_within_its_credit_whatever_its_groups() {
                 let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
                 crate::counting_allocator::process_reset_peak();
                 let r = classified_kept(&locks, &kept, scratch.path(), &budget).await;
-                let r = r.map(|decided| (true, decided)).unwrap_or((false, true));
+                let r = r.map_or((false, true), |decided| (true, decided));
                 let heap = crate::counting_allocator::process_peak_bytes();
                 let seen = watch.finish();
                 (r, (seen, heap - seen.unwatched))

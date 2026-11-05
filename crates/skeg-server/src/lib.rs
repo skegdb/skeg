@@ -87,7 +87,7 @@ pub use tenant::{
     TenantBackend, TenantId,
 };
 
-/// Default quantiser tier for the read-write path and the CLI. TurboQuant 2-bit:
+/// Default quantiser tier for the read-write path and the CLI. `TurboQuant` 2-bit:
 /// the product's tier of record (data-oblivious, 4x smaller than int8), cheap to
 /// rebuild since the tier build parallelises across cores. Requires `dim % 4 == 0`.
 pub const DEFAULT_RW_TIER: QuantKind = QuantKind::TurboQuant { bits: 2 };
@@ -380,7 +380,7 @@ impl Server {
     }
 
     /// Full-knob serve mode: like [`Server::bind_serve`] plus the opt-in
-    /// `mmap_tier` flag that swaps the TurboQuant codes for a
+    /// `mmap_tier` flag that swaps the `TurboQuant` codes for a
     /// memory-mapped view of `tier.cache.bin` at open.
     ///
     /// # Errors

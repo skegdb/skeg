@@ -63,7 +63,7 @@ struct Running {
 }
 
 impl Running {
-    async fn start(ingress: &Arc<IngressBudget>, faults: &[i32]) -> Running {
+    async fn start(ingress: &Arc<IngressBudget>, faults: &[i32]) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let server = Server::bind("127.0.0.1:0", dir.path())
             .await
@@ -84,7 +84,7 @@ impl Running {
                 )
                 .await
         });
-        Running { addr, stop: Some(stop), task, _dir: dir }
+        Self { addr, stop: Some(stop), task, _dir: dir }
     }
 
     fn key(&self) -> String {

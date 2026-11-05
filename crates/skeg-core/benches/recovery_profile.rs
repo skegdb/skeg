@@ -36,8 +36,8 @@ fn main() {
         v.flush().await.unwrap();
         std::fs::read_dir(dir.path())
             .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.metadata().map_or(0, |m| m.len()))
             .sum::<u64>()
     });
 

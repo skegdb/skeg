@@ -6,7 +6,7 @@
 //! Two modes, and they must run as separate processes: RSS does not fall when
 //! memory is freed, so building the second index after dropping the first
 //! reuses pages already counted and reads as costing nothing. Run it once to
-//! build the file, then again with DISK_ONLY=1.
+//! build the file, then again with `DISK_ONLY=1`.
 //!
 //! Point it at a directory holding ONE vindex. Two vindexes share an id space,
 //! so loading both into one index silently overwrites and the per-vector

@@ -42,7 +42,7 @@ impl Store {
         // with a base of 64 rows folded in.
         let mut idx = DiskVamanaIndex::create_empty_with_tier(dir, DIM, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
         idx.set_auto_flush(false);
-        let mut s = Store { idx, want: Want::new(), next: 1 };
+        let mut s = Self { idx, want: Want::new(), next: 1 };
         for id in 0..64 {
             s.put(id);
         }

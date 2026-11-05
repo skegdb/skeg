@@ -190,7 +190,7 @@ impl Filter {
                 b
             })
             .collect();
-        Filter { name, sets, bitmaps, anchors, pick }
+        Self { name, sets, bitmaps, anchors, pick }
     }
 
     /// Which of `sets` a query is filtered by.
@@ -273,12 +273,9 @@ fn fixture_with(dir_env: &str, tier: QuantKind) -> Fixture {
         .min(nq);
     println!("corpus={n} dim={dim} queries={q_used}");
 
-    let (dir, tmp) = match std::env::var(dir_env) {
-        Ok(d) => (std::path::PathBuf::from(d), None),
-        Err(_) => {
-            let t = tempfile::TempDir::new().unwrap();
-            (t.path().to_path_buf(), Some(t))
-        }
+    let (dir, tmp) = if let Ok(d) = std::env::var(dir_env) { (std::path::PathBuf::from(d), None) } else {
+        let t = tempfile::TempDir::new().unwrap();
+        (t.path().to_path_buf(), Some(t))
     };
     let fresh = std::fs::read_dir(&dir).map_or(true, |mut d| d.next().is_none());
     // A reused index must be THIS corpus's: the row count alone would accept
@@ -785,11 +782,11 @@ enum Arm {
 impl std::fmt::Display for Arm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Arm::Ivf => write!(f, "ivf"),
-            Arm::Walk { l } => write!(f, "walk:{l}"),
-            Arm::Seeded { seeds, l } => write!(f, "seeded:{seeds}/{l}"),
-            Arm::Gated { l } => write!(f, "gated:{l}"),
-            Arm::GatedSeeded { seeds, l } => write!(f, "gseeded:{seeds}/{l}"),
+            Self::Ivf => write!(f, "ivf"),
+            Self::Walk { l } => write!(f, "walk:{l}"),
+            Self::Seeded { seeds, l } => write!(f, "seeded:{seeds}/{l}"),
+            Self::Gated { l } => write!(f, "gated:{l}"),
+            Self::GatedSeeded { seeds, l } => write!(f, "gseeded:{seeds}/{l}"),
         }
     }
 }
@@ -2021,7 +2018,7 @@ impl CellMembers {
         for c in 0..n_cells {
             rows[offsets[c]..offsets[c + 1]].sort_unstable_by_key(|&r| ids[r as usize]);
         }
-        CellMembers { offsets, rows }
+        Self { offsets, rows }
     }
 
     fn cell(&self, c: u32) -> &[u32] {
@@ -3397,7 +3394,7 @@ struct Bounded {
 
 impl Bounded {
     fn new(cap: usize) -> Self {
-        Bounded {
+        Self {
             q: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(cap)),
             ready: std::sync::Condvar::new(),
             cap,

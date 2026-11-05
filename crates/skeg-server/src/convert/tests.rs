@@ -122,12 +122,9 @@ fn within<T: Send + 'static>(root: &Path, f: impl FnOnce() -> T + Send + 'static
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(v) => v,
-        Err(_) => {
-            release_fifos(root);
-            panic!("the source was read: an open of one of its files blocked");
-        }
+    if let Ok(v) = rx.recv_timeout(std::time::Duration::from_secs(5)) { v } else {
+        release_fifos(root);
+        panic!("the source was read: an open of one of its files blocked");
     }
 }
 

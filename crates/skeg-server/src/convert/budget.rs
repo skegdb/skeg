@@ -212,7 +212,7 @@ impl Charge {
     ///
     /// # Panics
     /// `other` is another budget's.
-    pub fn absorb(&mut self, other: Charge) {
+    pub fn absorb(&mut self, other: Self) {
         assert!(self.reservation.merge(other.reservation).is_ok(), "a charge of another budget");
     }
 
@@ -227,9 +227,9 @@ impl Charge {
     /// cover; `None` if this charge holds less.
     #[must_use]
     #[cfg(test)]
-    pub fn transfer(&mut self, what: &'static str, bytes: u64) -> Option<Charge> {
+    pub fn transfer(&mut self, what: &'static str, bytes: u64) -> Option<Self> {
         let reservation = self.reservation.split(bytes)?;
-        Some(Charge {
+        Some(Self {
             what,
             reservation,
             cap: self.cap,

@@ -296,7 +296,7 @@ async fn writes_arriving_during_the_flush_are_kept_and_taken_in_after() {
             tokio::task::spawn_blocking(move || {
                 reached_rx
                     .recv_timeout(std::time::Duration::from_secs(30))
-                    .expect("the quiet flush never started")
+                    .expect("the quiet flush never started");
             })
                 .await
                 .unwrap();

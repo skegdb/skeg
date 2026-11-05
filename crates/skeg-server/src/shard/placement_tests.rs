@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A server opened with `--graph-mmap --tier-mmap` keeps a disk index's graph
-//! and TurboQuant codes mapped from its first materialized segment on, through
+//! and `TurboQuant` codes mapped from its first materialized segment on, through
 //! the server's own transitions: each case checks its state right after its
 //! transition, since a later reopen would map again and hide a loss.
 
@@ -20,7 +20,7 @@ fn open(dir: &std::path::Path, read_only: bool) -> ShardSet {
 }
 
 fn vector(id: u64) -> Vec<f32> {
-    (0..DIM as u64).map(|j| ((id * 7 + j * 3) % 31) as f32 / 31.0 + 0.01).collect()
+    (0..u64::from(DIM)).map(|j| ((id * 7 + j * 3) % 31) as f32 / 31.0 + 0.01).collect()
 }
 
 async fn created(s: &ShardSet) {

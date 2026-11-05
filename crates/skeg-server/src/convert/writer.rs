@@ -623,13 +623,10 @@ fn emit_routed<'s>(
         let mut charge = Tracked::new(budget.charge_size("a converted row in flight", row_bytes)?, stats);
         let vector: Vec<f32> = first[..width].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         stats.vector_bytes.fetch_add(width as u64, Ordering::Relaxed);
-        let payload = match first[width] {
-            0 => Payload::None,
-            _ => {
-                let value = &first[width + 1..];
-                charge.absorb(budget.charge("a routed payload in flight", value.len() as u64)?);
-                Payload::Held(value.to_vec())
-            }
+        let payload = if first[width] == 0 { Payload::None } else {
+            let value = &first[width + 1..];
+            charge.absorb(budget.charge("a routed payload in flight", value.len() as u64)?);
+            Payload::Held(value.to_vec())
         };
         tx.blocking_send(Item::Row { id, version: None, vector, charge, payload })
             .map_err(|_| WriteError::Io(io::Error::other("the writer stopped taking rows")))

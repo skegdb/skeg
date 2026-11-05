@@ -9,9 +9,9 @@
 //! phases and prints, at each one, what the engine says it holds against what
 //! the process actually has.
 //!
-//!   cargo bench -p skeg-vector --bench ram_attribution
+//!   cargo bench -p skeg-vector --bench `ram_attribution`
 //!
-//! Env: RAM_N (rows, default 12500 - one shard of the 100k gate), RAM_DIM.
+//! Env: `RAM_N` (rows, default 12500 - one shard of the 100k gate), `RAM_DIM`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -100,7 +100,7 @@ fn main() {
 
     let flush_estimate = idx.maintenance_working_set_bytes(MaintenanceKind::Flush);
     let before = skeg_platform::rss_bytes();
-    let (_, peak) = peak_while(|| {
+    let ((), peak) = peak_while(|| {
         let job = idx.flush_begin().unwrap().unwrap();
         let built = job.build(&dir).unwrap();
         idx.flush_finish(built).unwrap().expect_clean();
@@ -114,7 +114,7 @@ fn main() {
 
     let fold_estimate = idx.maintenance_working_set_bytes(MaintenanceKind::Consolidate);
     let before = skeg_platform::rss_bytes();
-    let (_, peak) = peak_while(|| {
+    let ((), peak) = peak_while(|| {
         let job = idx.consolidate_begin().unwrap().unwrap();
         let built = job.build(&dir).unwrap();
         idx.consolidate_finish(built).unwrap().expect_clean();

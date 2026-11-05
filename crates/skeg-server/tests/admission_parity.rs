@@ -240,7 +240,7 @@ async fn read_native_frame(stream: &mut TcpStream) -> Option<Frame> {
             return Some(frame);
         }
         match tokio::time::timeout_at(deadline, stream.read_buf(&mut buf)).await {
-            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => return None,
+            Ok(Ok(0) | Err(_)) | Err(_) => return None,
             Ok(Ok(_)) => {}
         }
     }
@@ -361,37 +361,37 @@ enum Condition {
 }
 
 impl Condition {
-    const ALL: [Condition; 10] = [
-        Condition::ClassFullAtAccept,
-        Condition::ClassFullMidFrame,
-        Condition::OverConnectionAllowance,
-        Condition::MemoryRefusedAtVset,
-        Condition::QuotaRefusedAtVset,
-        Condition::RequestTooLarge,
-        Condition::DimMismatch,
-        Condition::VsearchQueueFull,
-        Condition::BackendRateLimited,
-        Condition::BackendUnclassified,
+    const ALL: [Self; 10] = [
+        Self::ClassFullAtAccept,
+        Self::ClassFullMidFrame,
+        Self::OverConnectionAllowance,
+        Self::MemoryRefusedAtVset,
+        Self::QuotaRefusedAtVset,
+        Self::RequestTooLarge,
+        Self::DimMismatch,
+        Self::VsearchQueueFull,
+        Self::BackendRateLimited,
+        Self::BackendUnclassified,
     ];
 
     /// What both wires must say. Exhaustive: a new condition does not compile
     /// until it is classified here.
     fn expected(self) -> (Retryability, ErrCode) {
         match self {
-            Condition::ClassFullAtAccept
-            | Condition::ClassFullMidFrame
-            | Condition::MemoryRefusedAtVset
-            | Condition::VsearchQueueFull
-            | Condition::BackendRateLimited => (Retryability::Retryable, ErrCode::Backpressure),
-            Condition::OverConnectionAllowance
-            | Condition::QuotaRefusedAtVset
-            | Condition::RequestTooLarge
-            | Condition::DimMismatch => (Retryability::Permanent, ErrCode::InvalidRequest),
+            Self::ClassFullAtAccept
+            | Self::ClassFullMidFrame
+            | Self::MemoryRefusedAtVset
+            | Self::VsearchQueueFull
+            | Self::BackendRateLimited => (Retryability::Retryable, ErrCode::Backpressure),
+            Self::OverConnectionAllowance
+            | Self::QuotaRefusedAtVset
+            | Self::RequestTooLarge
+            | Self::DimMismatch => (Retryability::Permanent, ErrCode::InvalidRequest),
             // What failed is the server's reading of the backend's answer,
             // not the caller's request. Declared here for the day a native
             // listener carries a tenant; today the native row of this
             // condition is absent by construction.
-            Condition::BackendUnclassified => (Retryability::Permanent, ErrCode::Internal),
+            Self::BackendUnclassified => (Retryability::Permanent, ErrCode::Internal),
         }
     }
 
@@ -406,34 +406,34 @@ impl Condition {
     /// byte if that wire ever carries a backend.
     fn resp3_word(self) -> &'static str {
         match self {
-            Condition::ClassFullAtAccept
-            | Condition::ClassFullMidFrame
-            | Condition::MemoryRefusedAtVset
-            | Condition::VsearchQueueFull => "BACKPRESSURE",
-            Condition::OverConnectionAllowance
-            | Condition::QuotaRefusedAtVset
-            | Condition::RequestTooLarge
-            | Condition::DimMismatch => "ERR",
-            Condition::BackendRateLimited => "RATELIMITED",
-            Condition::BackendUnclassified => "TENANTBLOCKED",
+            Self::ClassFullAtAccept
+            | Self::ClassFullMidFrame
+            | Self::MemoryRefusedAtVset
+            | Self::VsearchQueueFull => "BACKPRESSURE",
+            Self::OverConnectionAllowance
+            | Self::QuotaRefusedAtVset
+            | Self::RequestTooLarge
+            | Self::DimMismatch => "ERR",
+            Self::BackendRateLimited => "RATELIMITED",
+            Self::BackendUnclassified => "TENANTBLOCKED",
         }
     }
 
     /// The counter this condition must move, if any.
     fn counter(self) -> Option<skeg_telemetry::Counter> {
         match self {
-            Condition::ClassFullAtAccept => Some(skeg_telemetry::Counter::IngressRefusedAccept),
-            Condition::ClassFullMidFrame => Some(skeg_telemetry::Counter::IngressRefusedGrowth),
-            Condition::MemoryRefusedAtVset => Some(skeg_telemetry::Counter::MemoryRefused),
-            Condition::QuotaRefusedAtVset => Some(skeg_telemetry::Counter::QuotaRefused),
-            Condition::BackendUnclassified => {
+            Self::ClassFullAtAccept => Some(skeg_telemetry::Counter::IngressRefusedAccept),
+            Self::ClassFullMidFrame => Some(skeg_telemetry::Counter::IngressRefusedGrowth),
+            Self::MemoryRefusedAtVset => Some(skeg_telemetry::Counter::MemoryRefused),
+            Self::QuotaRefusedAtVset => Some(skeg_telemetry::Counter::QuotaRefused),
+            Self::BackendUnclassified => {
                 Some(skeg_telemetry::Counter::BackendRefusalUnclassified)
             }
-            Condition::OverConnectionAllowance
-            | Condition::RequestTooLarge
-            | Condition::DimMismatch
-            | Condition::VsearchQueueFull
-            | Condition::BackendRateLimited => None,
+            Self::OverConnectionAllowance
+            | Self::RequestTooLarge
+            | Self::DimMismatch
+            | Self::VsearchQueueFull
+            | Self::BackendRateLimited => None,
         }
     }
 }

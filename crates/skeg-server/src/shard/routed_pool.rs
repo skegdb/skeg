@@ -203,7 +203,7 @@ impl<W: Work> Drop for Sentinel<W> {
             drop(job);
             leave(&shared.answers, &shared.free, slot);
         }
-        for slot in shared.answers.iter() {
+        for slot in &shared.answers {
             slot.end();
         }
         shared.ready.notify_waiters();

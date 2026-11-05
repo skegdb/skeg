@@ -5,7 +5,7 @@
 //!
 //! Custom main (`harness = false`): prints CSV rows to stdout, one per
 //! (tier, dim, N, threading) cell. Comparison target: the reference implementation's
-//! verified numbers in benchmarks/results/speed_d{1536,3072}_4bit_arm_*.json
+//! verified numbers in `benchmarks/results/speed_d{1536,3072`}_`4bit_arm`_*.json
 //! (1.99 ms/q st, 0.185 ms/q mt on M3 Max at d=1536 N=100k 4-bit).
 //!
 //! Why synthetic: the Rust bench harness does not need the embedding
@@ -14,13 +14,13 @@
 //! bench-compare harness.
 //!
 //! Tunable via env:
-//!   SKEG_FLAT_N            corpus size       (default 100000)
-//!   SKEG_FLAT_DIMS         comma list of dim (default 384,768,1024,1536)
-//!   SKEG_FLAT_QUERIES      query count       (default 1000)
-//!   SKEG_FLAT_K            top-K             (default 10)
-//!   SKEG_FLAT_THREADS      comma list (default 1,4,8) (8 ~= M1 Pro perf)
-//!   SKEG_FLAT_TIERS        comma list (default int8,pq128,tq2,tq4,f32)
-//!   SKEG_FLAT_WARMUP       warmup queries    (default 32)
+//!   `SKEG_FLAT_N`            corpus size       (default 100000)
+//!   `SKEG_FLAT_DIMS`         comma list of dim (default 384,768,1024,1536)
+//!   `SKEG_FLAT_QUERIES`      query count       (default 1000)
+//!   `SKEG_FLAT_K`            top-K             (default 10)
+//!   `SKEG_FLAT_THREADS`      comma list (default 1,4,8) (8 ~= M1 Pro perf)
+//!   `SKEG_FLAT_TIERS`        comma list (default int8,pq128,tq2,tq4,f32)
+//!   `SKEG_FLAT_WARMUP`       warmup queries    (default 32)
 
 #![deny(unsafe_code)]
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -145,8 +145,7 @@ fn main() {
         std::env::consts::OS,
         std::env::consts::ARCH,
         std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(0)
+            .map_or(0, std::num::NonZero::get)
     );
     println!("tier,dim,n,threads,qps,p_avg_us,build_s,corpus_s");
 

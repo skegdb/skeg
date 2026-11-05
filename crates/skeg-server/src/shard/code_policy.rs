@@ -5,7 +5,7 @@
 use skeg_vector::QuantKind;
 
 /// The incremental disk builder supports Int8 and the three data-independent
-/// TurboQuant layouts. Flat indexes preserve any wire-representable kind.
+/// `TurboQuant` layouts. Flat indexes preserve any wire-representable kind.
 /// PQ has no registry encoding or qualified durable model in this server.
 pub(crate) fn select_create_kind(kind: QuantKind, disk: bool) -> Option<QuantKind> {
     match kind {

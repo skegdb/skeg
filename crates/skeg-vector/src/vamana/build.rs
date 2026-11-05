@@ -38,8 +38,8 @@ pub(super) struct SearchList {
 }
 
 impl SearchList {
-    fn new(capacity: usize) -> SearchList {
-        SearchList {
+    fn new(capacity: usize) -> Self {
+        Self {
             items: SmallVec::with_capacity(capacity + 1),
             capacity,
             next_unvisited: 0,
@@ -94,10 +94,10 @@ impl SearchList {
 /// If `trace` is `Some`, each node id is pushed to it in expansion order -
 /// the graph access sequence, used by the cache-locality analysis.
 ///
-/// Primitive gate passed 6.20x vs AHashSet: `visited`/`seen` are
+/// Primitive gate passed 6.20x vs `AHashSet`: `visited`/`seen` are
 /// [`VisitedBitset`] - bit-packed `N/64` bytes. The walk's access pattern
-/// (~6400 test_and_set per query) is ~6x faster than AHashSet with mirrored
-/// semantics (insert -> test_and_set; `true` means "already present").
+/// (~6400 `test_and_set` per query) is ~6x faster than `AHashSet` with mirrored
+/// semantics (insert -> `test_and_set`; `true` means "already present").
 #[allow(clippy::too_many_arguments)] // 8 args is the price of generic closures + scratch buffers
 pub(super) fn greedy_search<D, N>(
     seeds: &[VecId],
@@ -207,7 +207,7 @@ fn robust_prune(
     result
 }
 
-/// Pick the graph builder for a disk rebuild: QuIVer popcount-metric build when
+/// Pick the graph builder for a disk rebuild: `QuIVer` popcount-metric build when
 /// enabled and the tier is 1-bit tq1, else the exact-f32 build.
 pub(super) fn build_disk_graph(
     tier: QuantKind,
@@ -484,8 +484,8 @@ pub(super) struct BuildScratch {
 }
 
 impl BuildScratch {
-    fn with_capacity(n: usize) -> BuildScratch {
-        BuildScratch {
+    fn with_capacity(n: usize) -> Self {
+        Self {
             visited: VisitedBitset::new(n),
             seen: VisitedBitset::new(n),
             candidates: Vec::new(),
@@ -756,7 +756,7 @@ fn swap_off_tree(nodes: &mut [Node], source: &dyn VectorSource, parent: &[VecId]
     true
 }
 
-/// FreshDiskANN lazy-delete patch: drop the `dead` rows and re-wire only the
+/// `FreshDiskANN` lazy-delete patch: drop the `dead` rows and re-wire only the
 /// survivors that pointed at one. A node whose out-list held no dead neighbour
 /// keeps its edges verbatim (just row-remapped); a node that lost a neighbour
 /// gets a fresh candidate set - its live neighbours plus the live neighbours of

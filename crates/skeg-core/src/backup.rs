@@ -1,13 +1,13 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A hot copy's hold on a VLog's segments.
+//! A hot copy's hold on a `VLog`'s segments.
 //!
 //! [`VLog::begin_backup`](crate::vlog::VLog::begin_backup) takes a cut: the
 //! segments in the store's inventory, each named by its physical identity,
 //! pinned for as long as the lease lives. A compaction does not unlink a
 //! pinned segment; one a compaction has decided to retire is never pinned.
-//! Both decisions are taken on the VLog's own executor with no await between
+//! Both decisions are taken on the `VLog`'s own executor with no await between
 //! the registry's check and its change, so a Begin and a retirement are always
 //! one before the other.
 //!
@@ -54,7 +54,7 @@ use parking_lot::Mutex;
 
 pub mod manifest;
 
-/// Openings of a VLog in this process, numbered.
+/// Openings of a `VLog` in this process, numbered.
 static OPENINGS: AtomicU64 = AtomicU64::new(1);
 
 /// The files a copy is made of: every `NNNNNNNNNN.seg` of the cut, nothing
@@ -434,7 +434,7 @@ pub fn page_bytes(entries: &[InventoryEntry]) -> u64 {
     entries.iter().map(|e| (std::mem::size_of::<InventoryEntry>() + e.path.as_os_str().len()) as u64).sum()
 }
 
-/// A cut of a VLog and the pins that keep its segments on disk while it is
+/// A cut of a `VLog` and the pins that keep its segments on disk while it is
 /// live. Dropping it is a Close.
 pub struct BackupLease {
     session: u64,

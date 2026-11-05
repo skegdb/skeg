@@ -74,7 +74,7 @@ fn config_dispatches_before_the_servers_help() {
     assert_eq!(code, 2, "{err}");
 }
 
-/// A valid configuration: exit 0, the resolved data_dir and its source
+/// A valid configuration: exit 0, the resolved `data_dir` and its source
 /// reported, a data dir that does not exist yet left absent.
 #[test]
 fn check_accepts_a_valid_configuration_without_making_the_store() {
@@ -111,7 +111,7 @@ fn check_refuses_what_the_server_would() {
     assert!(err.contains("needs the RESP3 wire"), "{err}");
 }
 
-/// --no-config ignores SKEG_CONFIG; with it, the named file is checked.
+/// --no-config ignores `SKEG_CONFIG`; with it, the named file is checked.
 #[test]
 fn no_config_leaves_skeg_config_unread() {
     let d = tempfile::TempDir::new().unwrap();

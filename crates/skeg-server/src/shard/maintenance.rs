@@ -97,7 +97,7 @@ pub(super) enum Rung {
 impl LsmState {
     /// The state of `backend`, read at once.
     pub(super) fn of(backend: &super::VectorBackend, flush_streak: u64, quiet: bool) -> Self {
-        LsmState {
+        Self {
             delta: backend.delta_len(),
             wal_records: backend.wal_records(),
             runs: backend.run_count(),
@@ -305,9 +305,9 @@ async fn maintenance_tick_admitted(
                     "runs-merge",
                     shard_id,
                     wait,
-                    |b| b.merge_runs_begin(),
+                    super::VectorBackend::merge_runs_begin,
                     move |job| job.build(&d),
-                    |b, built| b.merge_runs_finish(built),
+                    super::VectorBackend::merge_runs_finish,
                 )
                 .await;
                 // ONLY a merge that actually ran consumes the tick.
@@ -335,9 +335,9 @@ async fn maintenance_tick_admitted(
                     "flush",
                     shard_id,
                     wait,
-                    |b| b.flush_begin(),
+                    super::VectorBackend::flush_begin,
                     move |job| job.build(&d),
-                    |b, built| b.flush_finish(built),
+                    super::VectorBackend::flush_finish,
                 )
                 .await;
                 if merge_due {
@@ -354,9 +354,9 @@ async fn maintenance_tick_admitted(
                     "delete-patch",
                     shard_id,
                     wait,
-                    |b| b.delete_patch_begin(),
+                    super::VectorBackend::delete_patch_begin,
                     move |job| job.build(&d),
-                    |b, built| b.delete_patch_finish(built),
+                    super::VectorBackend::delete_patch_finish,
                 )
                 .await;
                 return (outcome == MaintenanceOutcome::Ran).then_some(Rung::DeletePatch);
@@ -376,9 +376,9 @@ async fn maintenance_tick_admitted(
                     "consolidate",
                     shard_id,
                     wait,
-                    |b| b.consolidate_begin(),
+                    super::VectorBackend::consolidate_begin,
                     move |job| job.build_with_threads(&d, pace),
-                    |b, built| b.consolidate_finish(built),
+                    super::VectorBackend::consolidate_finish,
                 )
                 .await;
                 if ran == MaintenanceOutcome::Ran
@@ -393,8 +393,8 @@ async fn maintenance_tick_admitted(
                         shard_id,
                         wait,
                         |b| b.ivf_begin(),
-                        |job| job.build(),
-                        |b, built| b.ivf_finish(built),
+                        skeg_vector::IvfJob::build,
+                        super::VectorBackend::ivf_finish,
                     )
                     .await;
                 }
@@ -411,8 +411,8 @@ async fn maintenance_tick_admitted(
                     shard_id,
                     wait,
                     |b| b.ivf_begin(),
-                    |job| job.build(),
-                    |b, built| b.ivf_finish(built),
+                    skeg_vector::IvfJob::build,
+                    super::VectorBackend::ivf_finish,
                 )
                 .await;
                 return (ran == MaintenanceOutcome::Ran).then_some(Rung::Ivf);
@@ -685,15 +685,12 @@ where
                 .await
                 .expect("per-vindex heavy semaphore is never closed"),
         ),
-        Some(s) => match s.try_acquire_owned() {
-            Ok(p) => Some(p),
-            Err(_) => {
-                // Another heavy job owns this vindex. Same contract as a busy
-                // global budget: do not consume the tick, let the flush run.
-                skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
-                trace.end("refused: index busy");
-                return Ok(MaintenanceOutcome::BudgetBusy);
-            }
+        Some(s) => if let Ok(p) = s.try_acquire_owned() { Some(p) } else {
+            // Another heavy job owns this vindex. Same contract as a busy
+            // global budget: do not consume the tick, let the flush run.
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+            trace.end("refused: index busy");
+            return Ok(MaintenanceOutcome::BudgetBusy);
         },
         None => None,
     };
@@ -711,13 +708,10 @@ where
             skeg_telemetry::decr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
             Some(p.expect("fold budget semaphore is never closed"))
         } else {
-            match fold_budget.try_acquire() {
-                Ok(p) => Some(p),
-                Err(_) => {
-                    skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
-                    trace.end("refused: fold budget");
-                    return Ok(MaintenanceOutcome::BudgetBusy);
-                }
+            if let Ok(p) = fold_budget.try_acquire() { Some(p) } else {
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+                trace.end("refused: fold budget");
+                return Ok(MaintenanceOutcome::BudgetBusy);
             }
         }
     } else {

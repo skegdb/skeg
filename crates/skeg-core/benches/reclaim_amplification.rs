@@ -49,16 +49,16 @@ enum Layout {
 impl Layout {
     fn name(self) -> &'static str {
         match self {
-            Layout::Together => "together",
-            Layout::Spread => "spread",
+            Self::Together => "together",
+            Self::Spread => "spread",
         }
     }
 
     /// Is key `i` one of the `percent` to delete?
     fn doomed(self, i: u32, percent: u32) -> bool {
         match self {
-            Layout::Together => i < KEYS * percent / 100,
-            Layout::Spread => percent > 0 && i % (100 / percent.max(1)) == 0,
+            Self::Together => i < KEYS * percent / 100,
+            Self::Spread => percent > 0 && i % (100 / percent.max(1)) == 0,
         }
     }
 }
@@ -77,8 +77,8 @@ enum Start {
 impl Start {
     fn name(self) -> &'static str {
         match self {
-            Start::Live => "live",
-            Start::Reopened => "reopened",
+            Self::Live => "live",
+            Self::Reopened => "reopened",
         }
     }
 }

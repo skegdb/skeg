@@ -479,8 +479,8 @@ pub(super) fn run_shard(
                             loop {
                                 #[cfg(test)]
                                 tokio::select! {
-                                    _ = tokio::time::sleep(COMPACTION_INTERVAL) => {}
-                                    _ = compaction_tick.tick.notified() => {}
+                                    () = tokio::time::sleep(COMPACTION_INTERVAL) => {}
+                                    () = compaction_tick.tick.notified() => {}
                                     changed = stop.changed() => {
                                         let _ = changed;
                                         break;
@@ -488,7 +488,7 @@ pub(super) fn run_shard(
                                 }
                                 #[cfg(not(test))]
                                 tokio::select! {
-                                    _ = tokio::time::sleep(COMPACTION_INTERVAL) => {}
+                                    () = tokio::time::sleep(COMPACTION_INTERVAL) => {}
                                     changed = stop.changed() => {
                                         let _ = changed;
                                         break;
@@ -532,8 +532,8 @@ pub(super) fn run_shard(
                             loop {
                                 #[cfg(test)]
                                 let tick = tokio::select! {
-                                    _ = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
-                                    _ = snapshot_tick.tick.notified() => true,
+                                    () = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
+                                    () = snapshot_tick.tick.notified() => true,
                                     changed = stop.changed() => {
                                         let _ = changed;
                                         false
@@ -541,7 +541,7 @@ pub(super) fn run_shard(
                                 };
                                 #[cfg(not(test))]
                                 let tick = tokio::select! {
-                                    _ = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
+                                    () = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
                                     changed = stop.changed() => {
                                         let _ = changed;
                                         false
@@ -585,7 +585,7 @@ pub(super) fn run_shard(
                         // permit would serialise them exactly; the stagger is the
                         // cheap version with no cross-shard plumbing.
                         tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(shard_id as u64 * 2)) => {}
+                            () = tokio::time::sleep(Duration::from_secs(shard_id as u64 * 2)) => {}
                             changed = stop.changed() => {
                                 let _ = changed;
                                 return;
@@ -594,7 +594,7 @@ pub(super) fn run_shard(
                         let mut prev: HashMap<String, u64> = HashMap::new();
                         loop {
                             tokio::select! {
-                                _ = tokio::time::sleep(idle_maint_interval()) => {}
+                                () = tokio::time::sleep(idle_maint_interval()) => {}
                                 changed = stop.changed() => {
                                     let _ = changed;
                                     break;

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A reply held in the shard while its connection closes never reaches the
-//! connection that comes after it - on the native wire with the same req_id,
+//! connection that comes after it - on the native wire with the same `req_id`,
 //! on RESP for another tenant - and the next connection's own replies are
 //! its own. The shard holds the first read at `SearchFailpoint::ShardHoldsTheRead`
 //! (keyed by the key as its owner wrote it).

@@ -83,7 +83,7 @@ pub struct VectorVersion(u64);
 impl VectorVersion {
     /// The version of a row written before versions existed. Loses against
     /// every allocated version; ties with itself.
-    pub const LEGACY: VectorVersion = VectorVersion(0);
+    pub const LEGACY: Self = Self(0);
 
     /// A version from its raw counter value.
     #[must_use]

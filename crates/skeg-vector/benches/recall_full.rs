@@ -6,7 +6,7 @@
 //! k=10-vs-top-100 metric), tq1 vs tq2, at the default serving params (l=300)
 //! and a wide walk (l=2000). One dataset via env; run it at every scale you
 //! evaluate. Dims zero-padded to a multiple of 8.
-//!   SKEG_BENCH_N=100000  SKEG_NQ=200  SKEG_CORPUS=<npy>  SKEG_QUERY=<npy>
+//!   `SKEG_BENCH_N=100000`  `SKEG_NQ=200`  `SKEG_CORPUS`=<npy>  `SKEG_QUERY`=<npy>
 
 use ahash::AHashSet;
 use rayon::prelude::*;
@@ -72,8 +72,7 @@ fn rss_mb() -> f64 {
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .map(|kb| kb / 1024.0)
-        .unwrap_or(0.0)
+        .map_or(0.0, |kb| kb / 1024.0)
 }
 
 fn main() {

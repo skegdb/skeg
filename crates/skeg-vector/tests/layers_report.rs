@@ -5,7 +5,7 @@
 //! repeat the base's `(id, version)` (a copy nothing needs) against how many
 //! are newer versions or ids the base lacks (data). Read-only on a copy.
 //!
-//!   SKEG_LAYERS_DIR=<copy of a data dir> cargo test -p skeg-vector --test layers_report -- --ignored --nocapture
+//!   `SKEG_LAYERS_DIR`=<copy of a data dir> cargo test -p skeg-vector --test `layers_report` -- --ignored --nocapture
 #![cfg(unix)]
 
 use std::collections::HashMap;

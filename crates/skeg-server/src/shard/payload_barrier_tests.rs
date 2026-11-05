@@ -40,9 +40,9 @@ async fn flush(arc: &VectorEntry, dir: &TempDir) -> Result<MaintenanceOutcome, S
         arc,
         "flush",
         true,
-        |b| b.flush_begin(),
+        super::VectorBackend::flush_begin,
         move |job| job.build(&d),
-        |b, built| b.flush_finish(built),
+        super::VectorBackend::flush_finish,
         |_| {},
         &BUDGET,
     )

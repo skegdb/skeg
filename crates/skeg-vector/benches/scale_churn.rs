@@ -13,8 +13,8 @@
 //! the average fold build time, and the fraction of wall time a fold was in
 //! flight (~1.0 means the fold is the bottleneck, running back to back).
 //!
-//! Env: SKEG_SIZES (csv), SKEG_TURNS, SKEG_DIM, SKEG_MAXRUNS, SKEG_BITS.
-//! Run: cargo bench -p skeg-vector --bench scale_churn
+//! Env: `SKEG_SIZES` (csv), `SKEG_TURNS`, `SKEG_DIM`, `SKEG_MAXRUNS`, `SKEG_BITS`.
+//! Run: cargo bench -p skeg-vector --bench `scale_churn`
 
 #![allow(clippy::explicit_counter_loop)] // `next` is an id generator, not an index
 
@@ -86,11 +86,11 @@ fn xs(s: &mut u64) -> u64 {
 }
 fn uvec(dim: usize, s: &mut u64) -> Vec<f32> {
     let mut v = vec![0f32; dim];
-    for x in v.iter_mut() {
+    for x in &mut v {
         *x = (xs(s) >> 11) as f32 / (1u64 << 53) as f32 - 0.5;
     }
     let n = v.iter().map(|a| a * a).sum::<f32>().sqrt().max(1e-9);
-    for x in v.iter_mut() {
+    for x in &mut v {
         *x /= n;
     }
     v
@@ -310,9 +310,7 @@ fn run_l2(n: usize, turns: usize, dim: usize, max_runs: usize, tier: QuantKind) 
 
 fn main() {
     let sizes: Vec<usize> = std::env::var("SKEG_SIZES")
-        .ok()
-        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-        .unwrap_or_else(|| vec![25_000usize, 50_000, 100_000]);
+        .ok().map_or_else(|| vec![25_000usize, 50_000, 100_000], |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
     let turns: usize = env("SKEG_TURNS", 3);
     let dim: usize = env("SKEG_DIM", 768);
     let max_runs: usize = env("SKEG_MAXRUNS", 4);

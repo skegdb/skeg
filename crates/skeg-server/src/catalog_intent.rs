@@ -76,15 +76,15 @@ pub enum Op {
 impl Op {
     fn as_str(self) -> &'static str {
         match self {
-            Op::Create => "create",
-            Op::Drop => "drop",
+            Self::Create => "create",
+            Self::Drop => "drop",
         }
     }
 
     fn parse(s: &str) -> Option<Self> {
         match s {
-            "create" => Some(Op::Create),
-            "drop" => Some(Op::Drop),
+            "create" => Some(Self::Create),
+            "drop" => Some(Self::Drop),
             _ => None,
         }
     }

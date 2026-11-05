@@ -325,7 +325,7 @@ pub fn validate_process(value: &Value) -> Result<Map<String, Value>, String> {
             return Ok(());
         }
         if path == "hybrid" {
-            if v.as_object().is_some_and(|m| m.is_empty()) {
+            if v.as_object().is_some_and(serde_json::Map::is_empty) {
                 return Ok(());
             }
             return Err("hybrid: reserved; no settings available".into());
@@ -479,7 +479,7 @@ fn component(path: &str, kind: &str, input: &Value, lower: &Value) -> Result<Val
         let rule = match (kind, param.as_str()) {
             ("graph", "degree") => Uint(64, 64),
             ("graph", "l_build") | ("search", "l") => Uint(1, 8192),
-            ("rerank", "mult" | "floor") => Uint(1, u32::MAX as u64),
+            ("rerank", "mult" | "floor") => Uint(1, u64::from(u32::MAX)),
             ("cache", "size_mib") => Uint(0, u64::MAX / (1024 * 1024)),
             _ => return Err(format!("{path}.{param}: unknown parameter for {name}")),
         };

@@ -208,7 +208,7 @@ fn refuse_a_missing_registry(
 
 /// Reopen the disk-backed VINDEXes recorded in the registry, with the given
 /// tier-1 quantisation (`Int8` for the read-write path, configurable in serve
-/// mode). `mmap_tier` swaps the TurboQuant codes for a memory-mapped view
+/// mode). `mmap_tier` swaps the `TurboQuant` codes for a memory-mapped view
 /// (`--tier-mmap`); `mmap_graph` swaps the graph Node array for a mmap'd
 /// view of `graph.vmn` (`--graph-mmap`). Other tiers are unaffected.
 pub(super) fn recover_vindexes(
@@ -379,7 +379,7 @@ pub(super) fn recover_vindexes(
 /// bulkhead around the cold-start cost: only the triggering request pays the
 /// reopen latency (~the index's resident size in reads), not the whole shard.
 ///
-/// No lock is held across the `.await` (a parking_lot guard is `!Send` and must
+/// No lock is held across the `.await` (a `parking_lot` guard is `!Send` and must
 /// not anyway). The triggering request still waits for the reopen - unavoidable,
 /// it needs the data. The tiering policy is responsible for not thrashing
 /// (hysteresis); this is just the mechanism.
@@ -487,7 +487,7 @@ pub(super) async fn get_or_reopen(
     Ok(Some(entry))
 }
 
-/// Say so when segments of an index asked to keep its TurboQuant codes
+/// Say so when segments of an index asked to keep its `TurboQuant` codes
 /// mapped hold them on the heap: a tier cache that was missing or damaged and
 /// could not be written back (a serving open writes nothing), or whose write
 /// failed, at an open or in a maintenance job. Each segment is reported once.

@@ -48,10 +48,7 @@ async fn alone<F: Future>(v: &VLog, f: Pin<&mut F>) -> Option<F::Output> {
 /// the key, then whatever is left of both.
 async fn overlap<A: Future, B: Future>(v: &VLog, mut first: Pin<&mut A>, mut second: Pin<&mut B>) -> (A::Output, B::Output) {
     park(first.as_mut()).await;
-    match alone(v, second.as_mut()).await {
-        Some(b) => (first.await, b),
-        None => tokio::join!(first, second),
-    }
+    if let Some(b) = alone(v, second.as_mut()).await { (first.await, b) } else { tokio::join!(first, second) }
 }
 
 /// A store holding `pairs` on disk and none of them in the cache, so a read

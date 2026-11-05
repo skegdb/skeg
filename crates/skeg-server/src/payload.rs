@@ -30,17 +30,17 @@ impl std::fmt::Display for Value {
     /// decimal. What `SKEG.VINDEX.INFO` unions across shards.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Value::Keyword(s) => f.write_str(s),
-            Value::Int(n) => write!(f, "{n}"),
+            Self::Keyword(s) => f.write_str(s),
+            Self::Int(n) => write!(f, "{n}"),
         }
     }
 }
 
 impl Value {
-    fn parse(tok: &str) -> Value {
+    fn parse(tok: &str) -> Self {
         match tok.parse::<i64>() {
-            Ok(n) => Value::Int(n),
-            Err(_) => Value::Keyword(tok.to_owned()),
+            Ok(n) => Self::Int(n),
+            Err(_) => Self::Keyword(tok.to_owned()),
         }
     }
 }
@@ -881,9 +881,9 @@ pub enum Filter {
     },
     /// `field EXISTS`: the id has any value for `field`.
     Exists(String),
-    And(Vec<Filter>),
-    Or(Vec<Filter>),
-    Not(Box<Filter>),
+    And(Vec<Self>),
+    Or(Vec<Self>),
+    Not(Box<Self>),
 }
 
 impl Filter {
@@ -896,26 +896,26 @@ impl Filter {
     pub fn evaluate(&self, idx: &PayloadIndex) -> Vec<u64> {
         match self {
             // A posting is already sorted (BTreeSet iteration order).
-            Filter::Eq(f, v) => idx.postings(f, v),
-            Filter::In(f, vs) => {
+            Self::Eq(f, v) => idx.postings(f, v),
+            Self::In(f, vs) => {
                 let mut out = Vec::new();
                 for v in vs {
                     out.extend(idx.postings(f, v));
                 }
                 sort_dedup(out)
             }
-            Filter::Range { field, lo, hi } => idx.range_ids(field, lo, hi),
-            Filter::Exists(field) => idx.field_ids(field),
-            Filter::And(parts) => {
+            Self::Range { field, lo, hi } => idx.range_ids(field, lo, hi),
+            Self::Exists(field) => idx.field_ids(field),
+            Self::And(parts) => {
                 // Split direct `NOT x` children from the rest: intersect the
                 // positives, then SUBTRACT each negated set (`acc \ B`). This
                 // turns `A AND NOT B` into a difference, never materialising a
                 // full universe-complement just to intersect it away.
-                let mut positives: Vec<&Filter> = Vec::new();
-                let mut negated: Vec<&Filter> = Vec::new();
+                let mut positives: Vec<&Self> = Vec::new();
+                let mut negated: Vec<&Self> = Vec::new();
                 for p in parts {
                     match p {
-                        Filter::Not(inner) => negated.push(inner),
+                        Self::Not(inner) => negated.push(inner),
                         other => positives.push(other),
                     }
                 }
@@ -946,8 +946,8 @@ impl Filter {
                 }
                 acc
             }
-            Filter::Or(parts) => sort_dedup(parts.iter().flat_map(|p| p.evaluate(idx)).collect()),
-            Filter::Not(inner) => {
+            Self::Or(parts) => sort_dedup(parts.iter().flat_map(|p| p.evaluate(idx)).collect()),
+            Self::Not(inner) => {
                 // A standalone `NOT` (top level, or inside `OR`) genuinely
                 // returns the universe minus the excluded set. `A AND NOT B`
                 // does NOT take this path: `And` subtracts instead (see above).

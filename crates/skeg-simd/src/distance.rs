@@ -466,7 +466,7 @@ pub fn dot_int8_neon(a: &[i8], b: &[i8]) -> i32 {
     sum
 }
 
-/// Dot product of i8 slices via the `sdot` instruction (FEAT_DotProd): one
+/// Dot product of i8 slices via the `sdot` instruction (`FEAT_DotProd)`: one
 /// instruction performs sixteen i8 multiply-accumulates into i32 lanes, where
 /// the baseline-NEON path needs three (`vmull`, two `vpadalq`). 64 i8 per
 /// iteration over 4 independent accumulators.
@@ -1048,7 +1048,7 @@ pub fn hamming_binary(a: &[u8], b: &[u8]) -> u32 {
 
 /// Dot product of two i8 slices, accumulated in i32.
 ///
-/// Dispatches to AVX2 on supporting x86 CPUs. AArch64 keeps the scalar path:
+/// Dispatches to AVX2 on supporting x86 CPUs. `AArch64` keeps the scalar path:
 /// LLVM auto-vectorizes its widening multiply-accumulate better than baseline
 /// NEON can without the `dotprod` extension.
 ///

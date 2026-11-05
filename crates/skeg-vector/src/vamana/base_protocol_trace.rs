@@ -100,7 +100,7 @@ pub(super) fn replay_matches_disk(dir: &Path, trace: &super::fsx::Trace, what: &
     let keep = |p: &&String| !outside_protocol(p);
     let want_files: BTreeMap<&String, &Vec<u8>> = files.iter().filter(|(p, _)| keep(p)).collect();
     let got_files: BTreeMap<&String, &Vec<u8>> = replayed.files.iter().filter(|(p, _)| keep(p)).collect();
-    let names = |m: &BTreeMap<&String, &Vec<u8>>| m.keys().map(|s| s.to_string()).collect::<Vec<_>>();
+    let names = |m: &BTreeMap<&String, &Vec<u8>>| m.keys().map(std::string::ToString::to_string).collect::<Vec<_>>();
     assert_eq!(names(&got_files), names(&want_files), "{what}: replayed files differ from the disk");
     for (p, bytes) in &want_files {
         assert!(got_files[p] == *bytes, "{what}: {p} replayed with other bytes");

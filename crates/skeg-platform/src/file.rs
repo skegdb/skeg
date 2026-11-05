@@ -545,14 +545,14 @@ impl MappedFile {
     /// # Errors
     ///
     /// Returns an IO error if the file cannot be opened or mapped.
-    pub fn open(path: &Path) -> io::Result<MappedFile> {
+    pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         // SAFETY: `Mmap::map` is unsafe because a concurrent writer or
         // truncation of the file would change the mapped bytes under us. skeg
         // maps a stable, already-written input dataset that is not modified
         // while a build runs, so the mapping stays valid for its lifetime.
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
-        Ok(MappedFile { mmap })
+        Ok(Self { mmap })
     }
 
     /// Memory-map `path` read-only, prefaulting page tables up front
@@ -566,13 +566,13 @@ impl MappedFile {
     /// # Errors
     ///
     /// Returns an IO error if the file cannot be opened or mapped.
-    pub fn open_populated(path: &Path) -> io::Result<MappedFile> {
+    pub fn open_populated(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         // SAFETY: same envelope as `open` - a stable, already-written input
         // dataset not modified while mapped. `populate()` only changes when
         // the kernel prefaults pages, not the safety contract of the mapping.
         let mmap = unsafe { memmap2::MmapOptions::new().populate().map(&file)? };
-        Ok(MappedFile { mmap })
+        Ok(Self { mmap })
     }
 
     /// The mapped bytes.

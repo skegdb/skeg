@@ -1,7 +1,7 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Canonical vindex memory projection shared by INFO, IndexStat and gauges.
+//! Canonical vindex memory projection shared by INFO, `IndexStat` and gauges.
 //!
 //! This module deliberately contains only arithmetic over already measured
 //! components.  It is the seam used by the scoped formal proof: reporting

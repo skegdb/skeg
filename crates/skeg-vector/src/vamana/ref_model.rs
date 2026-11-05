@@ -25,7 +25,7 @@ pub(super) struct Model {
 impl Model {
     pub fn new(base: impl IntoIterator<Item = (u64, Vec<f32>)>) -> Self {
         let live: HashMap<u64, (u64, Vec<f32>)> = base.into_iter().map(|(id, v)| (id, (0, v))).collect();
-        Model {
+        Self {
             known: live.keys().map(|&id| (id, 0)).collect(),
             live,
             overwritten: HashSet::new(),

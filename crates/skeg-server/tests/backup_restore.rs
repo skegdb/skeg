@@ -194,7 +194,7 @@ async fn a_hot_copy_is_never_corrupt_even_if_it_is_behind() {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         copy_dir(src.path(), &hot)
     };
-    let (_, copied) = tokio::join!(writer, copier);
+    let ((), copied) = tokio::join!(writer, copier);
     copied.expect("copy while writing");
 
     let restored = ShardSet::open_mode_with_workers(&hot, SHARDS, false, TIER, 1).unwrap();

@@ -196,20 +196,20 @@ enum Entry {
 impl Entry {
     fn names(&self) -> Vec<&str> {
         match self {
-            Entry::Link { name, .. } | Entry::Unlink { name } => vec![name],
-            Entry::Rename { from, to } => vec![from, to],
+            Self::Link { name, .. } | Self::Unlink { name } => vec![name],
+            Self::Rename { from, to } => vec![from, to],
         }
     }
 
     fn apply(&self, map: &mut BTreeMap<String, Ino>) {
         match self {
-            Entry::Link { name, ino } => {
+            Self::Link { name, ino } => {
                 map.insert(name.clone(), *ino);
             }
-            Entry::Unlink { name } => {
+            Self::Unlink { name } => {
                 map.remove(name);
             }
-            Entry::Rename { from, to } => {
+            Self::Rename { from, to } => {
                 if let Some(ino) = map.remove(from) {
                     map.insert(to.clone(), ino);
                 }
@@ -419,10 +419,10 @@ impl<'a> Enumeration<'a> {
 }
 
 impl Fs {
-    fn durable(init: &Initial) -> Fs {
-        let mut fs = Fs::default();
+    fn durable(init: &Initial) -> Self {
+        let mut fs = Self::default();
         fs.dirs.insert(0, DirSt::default());
-        let link = |fs: &mut Fs, path: &str, ino: Ino| {
+        let link = |fs: &mut Self, path: &str, ino: Ino| {
             let (parent, name) = match path.rsplit_once('/') {
                 Some((p, n)) => (fs.resolve(p), n),
                 None => (0, path),
@@ -489,7 +489,7 @@ impl Fs {
                 },
             ),
             Op::Unlink { dir, name } | Op::Rmdir { dir, name } => {
-                self.pend_entry(*dir, Entry::Unlink { name: name.clone() })
+                self.pend_entry(*dir, Entry::Unlink { name: name.clone() });
             }
             Op::SyncFile { ino } => {
                 let f = self.file(*ino);
@@ -574,7 +574,7 @@ mod tests {
         move |point, tree| {
             let f = tree.files.get("f").map(Vec::as_slice);
             match f {
-                Some(b"old") | Some(b"new") => {}
+                Some(b"old" | b"new") => {}
                 other => return Err(format!("f is {other:?}")),
             }
             if point == len && f != Some(b"new") {

@@ -677,7 +677,7 @@ impl MemoryReservation {
     /// Take `other`'s promise into this one, without a release/reacquire
     /// window: the total promised does not change. `Err` hands `other` back
     /// when it is another governor's.
-    pub fn merge(&mut self, mut other: MemoryReservation) -> Result<(), MemoryReservation> {
+    pub fn merge(&mut self, mut other: Self) -> Result<(), Self> {
         if !Arc::ptr_eq(&self.governor, &other.governor) {
             return Err(other);
         }
@@ -688,10 +688,10 @@ impl MemoryReservation {
     /// Hand `bytes` of this promise to a new owner, or `None` if this one
     /// holds less. The total promised does not change.
     #[must_use]
-    pub fn split(&mut self, bytes: u64) -> Option<MemoryReservation> {
+    pub fn split(&mut self, bytes: u64) -> Option<Self> {
         let left = self.bytes.checked_sub(bytes)?;
         self.bytes = left;
-        Some(MemoryReservation {
+        Some(Self {
             governor: Arc::clone(&self.governor),
             bytes,
         })

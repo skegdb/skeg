@@ -96,10 +96,10 @@ enum Msg {
         /// written, and whatever it reserved for them must outlive it.
         hold: Option<Box<dyn Send>>,
     },
-    /// Flush the entire pending batch. file_id is dropped on the
+    /// Flush the entire pending batch. `file_id` is dropped on the
     /// floor: a flush is a synchronisation point for *all* shards on
     /// this device, not just the caller's file, which matches what a
-    /// user expects when they ask for durability on a DeviceGlobal
+    /// user expects when they ask for durability on a `DeviceGlobal`
     /// platform.
     Flush {
         reply: oneshot::Sender<io::Result<()>>,
@@ -121,7 +121,7 @@ impl SharedCommitter {
     /// Get (or lazily create) the process-wide singleton. The
     /// background task is spawned on the calling tokio runtime, so the
     /// first call must happen from inside a runtime context.
-    pub fn global() -> SharedCommitter {
+    pub fn global() -> Self {
         static SHARED: OnceLock<SharedCommitter> = OnceLock::new();
         SHARED.get_or_init(Self::new).clone()
     }
@@ -282,7 +282,7 @@ impl SharedCommitterEntry {
     }
 
     /// Submit a write at the requested durability. Returns the
-    /// (offset, padded_size) assigned by the committer once the
+    /// (offset, `padded_size`) assigned by the committer once the
     /// containing batch has been flushed.
     ///
     /// # Errors
@@ -896,7 +896,7 @@ mod tests {
         }
         impl Drop for Probe {
             fn drop(&mut self) {
-                let len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let len = std::fs::metadata(&self.path).map_or(0, |m| m.len());
                 self.len_at_drop
                     .store(len, std::sync::atomic::Ordering::Release);
                 self.acked_at_drop.store(
@@ -1391,7 +1391,7 @@ mod tests {
     }
 
     /// Correctness gate: 4 shards drive Power appends concurrently
-    /// through one SharedCommitter. After the dust settles every byte
+    /// through one `SharedCommitter`. After the dust settles every byte
     /// must land at the expected per-file offset. Pins the contract
     /// the perf bench is measuring against (no point recovering
     /// throughput if data placement breaks under contention).

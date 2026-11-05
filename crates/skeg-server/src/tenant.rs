@@ -117,7 +117,7 @@ pub struct Admission {
     pub tenant: TenantId,
     /// What kind of command it is, for RBAC and per-operation metering.
     pub op: CommandKind,
-    /// Coarse compute weight in QoS credits (see the engine cost model).
+    /// Coarse compute weight in `QoS` credits (see the engine cost model).
     pub cost: u32,
 }
 
@@ -200,25 +200,25 @@ pub trait TenantBackend: Send + Sync {
         Err(QuotaAdminError::Unsupported)
     }
 
-    /// Whether this backend stores QoS limits, so `SKEG.QOS.GET`/`SET` have
+    /// Whether this backend stores `QoS` limits, so `SKEG.QOS.GET`/`SET` have
     /// something to read and write. Default `false`: the commands answer
     /// unsupported. Says the store exists, not that any admission enforces it.
     fn supports_qos(&self) -> bool {
         false
     }
 
-    /// Read a tenant's QoS limits. Default: all-unlimited, so existing backends
+    /// Read a tenant's `QoS` limits. Default: all-unlimited, so existing backends
     /// and single-tenant deployments are unaffected.
     fn qos(&self, id: TenantId) -> crate::quota::TenantQos {
         let _ = id;
         crate::quota::TenantQos::default()
     }
 
-    /// Set a tenant's QoS limits. Default: unsupported (no writable store).
+    /// Set a tenant's `QoS` limits. Default: unsupported (no writable store).
     ///
     /// # Errors
     ///
-    /// Returns [`QuotaAdminError`] if the backend cannot store QoS limits.
+    /// Returns [`QuotaAdminError`] if the backend cannot store `QoS` limits.
     fn set_qos(&self, id: TenantId, qos: crate::quota::TenantQos) -> Result<(), QuotaAdminError> {
         let _ = (id, qos);
         Err(QuotaAdminError::Unsupported)
@@ -253,7 +253,7 @@ pub trait TenantBackend: Send + Sync {
     /// release it via the guard's `Drop`. `Err` refuses the command.
     ///
     /// [`Admission`] carries the tenant, the [`CommandKind`], and the coarse
-    /// compute `cost` (QoS credits; see the engine cost model). A backend can
+    /// compute `cost` (`QoS` credits; see the engine cost model). A backend can
     /// charge `cost` against the tenant's budget AND apply command-level RBAC off
     /// `op` (e.g. refuse [`VindexDrop`](CommandKind::VindexDrop) for some
     /// tenants) - one choke point for both rate limiting and authorization.

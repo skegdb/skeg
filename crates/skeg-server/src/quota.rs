@@ -23,7 +23,7 @@ pub struct TenantLimits {
     pub max_disk_bytes: Option<u64>,
 }
 
-/// A tenant's QoS limits as plain numbers. `None` on a field means unlimited.
+/// A tenant's `QoS` limits as plain numbers. `None` on a field means unlimited.
 /// The engine only carries these between the admin command and the backend; the
 /// meaning (token-bucket rate / concurrency cap) lives in the backend.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -93,13 +93,13 @@ impl QuotaEffect {
     #[must_use]
     pub fn charges(self, absent_here: bool) -> bool {
         match self {
-            QuotaEffect::Insert => absent_here,
+            Self::Insert => absent_here,
             // The tenant already has this row: an overwrite of it, a move of
             // it, or a second copy of it changes no cardinality.
-            QuotaEffect::Overwrite | QuotaEffect::Move | QuotaEffect::Replica => false,
+            Self::Overwrite | Self::Move | Self::Replica => false,
             // Not reachable on a write. Charging for it would be the worse
             // guess of the two.
-            QuotaEffect::Delete => false,
+            Self::Delete => false,
         }
     }
 
@@ -107,13 +107,13 @@ impl QuotaEffect {
     #[must_use]
     pub fn credits(self) -> bool {
         match self {
-            QuotaEffect::Delete => true,
+            Self::Delete => true,
             // The far side of a move, or a replica whose primary was already
             // credited. Crediting here drops the counter for a row that still
             // exists.
-            QuotaEffect::Move | QuotaEffect::Replica => false,
+            Self::Move | Self::Replica => false,
             // Not reachable on a delete, and nothing was taken to give back.
-            QuotaEffect::Insert | QuotaEffect::Overwrite => false,
+            Self::Insert | Self::Overwrite => false,
         }
     }
 }

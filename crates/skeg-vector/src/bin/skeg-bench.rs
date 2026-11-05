@@ -274,8 +274,7 @@ fn rss_mib() -> f64 {
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .map(|kb| kb / 1024.0)
-        .unwrap_or(0.0)
+        .map_or(0.0, |kb| kb / 1024.0)
 }
 
 /// Subprocess entry: open the pre-built index (NO corpus) and report RSS + p50 +
@@ -302,7 +301,7 @@ fn measure_mode(args: &[String]) {
         idx.search_with_params(q, 10, ls, rr).unwrap();
         lat.push(s.elapsed().as_secs_f64() * 1e6);
     }
-    lat.sort_by(|a, b| a.total_cmp(b));
+    lat.sort_by(f64::total_cmp);
     let p50 = lat[lat.len() / 2];
     let p99 = lat[(lat.len() as f64 * 0.99) as usize];
     let qps = 1e6 / (lat.iter().sum::<f64>() / lat.len() as f64);

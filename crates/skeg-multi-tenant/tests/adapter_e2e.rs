@@ -7,8 +7,8 @@
 //! index, one of another dimension is refused. The server is the binary named
 //! by `SKEG_E2E_BIN`, started on a free port over a fresh directory.
 //!
-//!   SKEG_E2E_BIN=target/debug/skeg cargo test -p skeg-multi-tenant \
-//!       --features live-attach --test adapter_e2e -- --ignored
+//!   `SKEG_E2E_BIN=target/debug/skeg` cargo test -p skeg-multi-tenant \
+//!       --features live-attach --test `adapter_e2e` -- --ignored
 #![cfg(feature = "live-attach")]
 
 use skeg_rigging::{QueryFiltered, RecordId, RecordMeta, TenantId};

@@ -151,7 +151,7 @@ fn an_absent_auto_file_is_an_empty_layer() {
     started(command);
 }
 
-/// A relative data_dir is made absolute against the working directory, once,
+/// A relative `data_dir` is made absolute against the working directory, once,
 /// and logged so.
 #[test]
 fn a_relative_data_dir_is_logged_absolute() {

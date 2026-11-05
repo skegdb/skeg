@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use skeg_platform::MappedFile;
 use skeg_simd::{dot_int8, hamming_binary, quantise_centroids_i8, tq2_adc_i8, tq4_adc_i8};
 
-/// Storage backing for a TurboQuant code buffer. The default is `Owned` (a
+/// Storage backing for a `TurboQuant` code buffer. The default is `Owned` (a
 /// heap `Vec<u8>`, matching the path the rest of the tier uses today).
 /// `Mapped` holds the same byte sequence as a memory-mapped file - the OS
 /// page cache decides which pages stay resident, so under memory pressure
@@ -34,15 +34,15 @@ pub(crate) enum CodeBacking {
 impl CodeBacking {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
-            CodeBacking::Owned(v) => v.as_slice(),
-            CodeBacking::Mapped { file, offset, len } => &file.as_bytes()[*offset..*offset + *len],
+            Self::Owned(v) => v.as_slice(),
+            Self::Mapped { file, offset, len } => &file.as_bytes()[*offset..*offset + *len],
         }
     }
 
     pub(crate) fn len(&self) -> usize {
         match self {
-            CodeBacking::Owned(v) => v.len(),
-            CodeBacking::Mapped { len, .. } => *len,
+            Self::Owned(v) => v.len(),
+            Self::Mapped { len, .. } => *len,
         }
     }
 
@@ -50,8 +50,8 @@ impl CodeBacking {
     fn heap_mapped_bytes(&self) -> (u64, u64) {
         let bytes = self.len() as u64;
         match self {
-            CodeBacking::Owned(_) => (bytes, 0),
-            CodeBacking::Mapped { .. } => (0, bytes),
+            Self::Owned(_) => (bytes, 0),
+            Self::Mapped { .. } => (0, bytes),
         }
     }
 }
@@ -73,11 +73,11 @@ const PQ_TRAIN_SAMPLE: usize = 50_000;
 /// contract. Unit-vector squared-L2 is in `[0, 4]`; `1e7` keeps the ordering
 /// with ~1e-7 resolution and stays well inside `i32`.
 const PQ_PROXY_SCALE: f32 = 1e7;
-/// Maps a TurboQuant asymmetric inner product (in roughly `[-1, 1]` for unit
+/// Maps a `TurboQuant` asymmetric inner product (in roughly `[-1, 1]` for unit
 /// vectors) to the i32 "greater is closer" proxy contract. Resolution
 /// ~1e-7, well inside `i32` even with adversarial scales.
 const TQ_PROXY_SCALE: f32 = 1e7;
-/// Default rotation seed for production TurboQuant tier. Fixed: a future
+/// Default rotation seed for production `TurboQuant` tier. Fixed: a future
 /// algorithm change would require a version bump; for v0.2 the rotation is
 /// deterministic from `(dim, bits, TQ_ROTATION_SEED)`.
 const TQ_ROTATION_SEED: u64 = 0xC0DE_BEEF;
@@ -91,7 +91,7 @@ const TQ_ROTATION_SEED: u64 = 0xC0DE_BEEF;
 const TQ1_EXPAND_BELOW: usize = 256;
 const TQ1_EXPAND_TO: usize = 512;
 
-/// Working (rotation/code) dimension for a TurboQuant tier: native `dim`, except
+/// Working (rotation/code) dimension for a `TurboQuant` tier: native `dim`, except
 /// low-dim 1-bit which expands to [`TQ1_EXPAND_TO`] for more code bits.
 #[must_use]
 fn tq_code_dim(dim: usize, bits: u8) -> usize {
@@ -115,12 +115,12 @@ pub enum QuantKind {
     /// k-means centroids. `m` bytes per vector. Scan with an asymmetric
     /// distance (ADC) proxy over a per-query lookup table.
     Pq { m: usize, k: usize },
-    /// TurboQuant (Zandieh et al. 2025): random orthogonal rotation +
+    /// `TurboQuant` (Zandieh et al. 2025): random orthogonal rotation +
     /// Lloyd-Max scalar quantizer + per-vector scale correction. Data-
     /// oblivious (no training pass, deterministic from seed). `bits` in
     /// {1, 2, 4} chooses the precision/byte tradeoff:
     /// - 1-bit: `dim/8` bytes/vec, walk recall ~0.97 (tight on dim-deads
-    ///   anisotropic models like MiniLM)
+    ///   anisotropic models like `MiniLM`)
     /// - 2-bit: `dim/4` bytes/vec, walk recall ~0.98
     /// - 4-bit: `dim/2` bytes/vec, walk recall ~0.99
     TurboQuant { bits: u8 },
@@ -128,7 +128,7 @@ pub enum QuantKind {
 
 impl QuantKind {
     /// The number a dimension must be a multiple of for this kind: `8 / bits`
-    /// for a supported TurboQuant (1, 2 or 4 bits, packing that many codes
+    /// for a supported `TurboQuant` (1, 2 or 4 bits, packing that many codes
     /// per byte), `1` for every other wire kind, and `None` for a
     /// `TurboQuant { bits }` this crate does not implement: the shape is
     /// public, so 0, 3 or 255 can be written, and the rule says no instead of
@@ -143,10 +143,10 @@ impl QuantKind {
     #[must_use]
     pub fn required_dim_multiple(self) -> Option<std::num::NonZeroUsize> {
         let multiple = match self {
-            QuantKind::TurboQuant { bits: 1 } => 8,
-            QuantKind::TurboQuant { bits: 2 } => 4,
-            QuantKind::TurboQuant { bits: 4 } => 2,
-            QuantKind::TurboQuant { .. } => return None,
+            Self::TurboQuant { bits: 1 } => 8,
+            Self::TurboQuant { bits: 2 } => 4,
+            Self::TurboQuant { bits: 4 } => 2,
+            Self::TurboQuant { .. } => return None,
             _ => 1,
         };
         std::num::NonZeroUsize::new(multiple)
@@ -154,7 +154,7 @@ impl QuantKind {
 
     /// Check that this kind can quantize vectors of `dim`, so the create path
     /// can reject a bad combination cleanly instead of panicking deep in the
-    /// builder. TurboQuant bit-packs `8 / bits` codes per byte (and its block
+    /// builder. `TurboQuant` bit-packs `8 / bits` codes per byte (and its block
     /// rotation needs an even `dim`, which divisibility by `8 / bits` already
     /// guarantees); PQ splits `dim` into `m` subvectors. Other kinds take any
     /// positive `dim`.
@@ -176,7 +176,7 @@ impl QuantKind {
             ));
         }
         match self {
-            QuantKind::TurboQuant { bits } => {
+            Self::TurboQuant { bits } => {
                 let Some(codes_per_byte) = self.required_dim_multiple() else {
                     return Err(format!("TurboQuant supports 1, 2 or 4 bits, not {bits}"));
                 };
@@ -187,7 +187,7 @@ impl QuantKind {
                 }
                 Ok(())
             }
-            QuantKind::Pq { m, .. } => {
+            Self::Pq { m, .. } => {
                 if m == 0 || dim % m != 0 {
                     return Err(format!(
                         "PQ requires the dimension ({dim}) to be divisible by m ({m})"
@@ -195,7 +195,7 @@ impl QuantKind {
                 }
                 Ok(())
             }
-            QuantKind::F32 | QuantKind::Int8 | QuantKind::Binary => Ok(()),
+            Self::F32 | Self::Int8 | Self::Binary => Ok(()),
         }
     }
 
@@ -234,7 +234,7 @@ impl QuantKind {
     /// enumerate the encoding (a parser accepting names, a help string) walk
     /// this instead of hardcoding a range, so adding a kind stays one edit.
     #[must_use]
-    pub const fn wire_kinds() -> &'static [(u8, QuantKind)] {
+    pub const fn wire_kinds() -> &'static [(u8, Self)] {
         &WIRE_KINDS
     }
 
@@ -343,7 +343,7 @@ pub enum QueryCode {
     /// PQ asymmetric-distance lookup table, `m * k` f32: `lut[s * k + c]` is
     /// the squared L2 of query subvector `s` to centroid `c`.
     Pq(Vec<f32>),
-    /// TurboQuant rotated unit query. `q_rot` is the rotation applied to
+    /// `TurboQuant` rotated unit query. `q_rot` is the rotation applied to
     /// the unit-normalised query (`dim` f32); `q_sum = sum(q_rot)` is the
     /// query-level scalar needed by the 1-bit algebraic ADC reduction
     /// `c * (2 * masked_sum - q_sum)`, precomputed here so the walk does
@@ -365,12 +365,12 @@ pub enum QueryCode {
         /// mxbai embeddings: recall@10 0.9968 -> 0.9970.
         q_i8: Option<(Vec<i8>, f32)>,
     },
-    /// TurboQuant 1-bit symmetric query: the rotated unit query reduced to its
+    /// `TurboQuant` 1-bit symmetric query: the rotated unit query reduced to its
     /// sign bits (`dim.div_ceil(8)` bytes, same LSB-first packing as the stored
     /// codes). Scored by Hamming popcount against a stored code. Produced only
     /// when the index's tq1 proxy mode is [`Tq1ProxyMode::Popcount`].
     TurboQuant1Popcount { q_bits: Vec<u8> },
-    /// TurboQuant 1-bit hybrid query: carries BOTH the sign bits (for the cheap
+    /// `TurboQuant` 1-bit hybrid query: carries BOTH the sign bits (for the cheap
     /// popcount walk) and the rotated f32 query + `q_sum` (for the asymmetric
     /// re-score of the walk's survivors). The walk uses [`proxy`](QuantizedVectors::proxy)
     /// (popcount, fast navigation); the candidate list is then reordered by
@@ -386,7 +386,7 @@ pub enum QueryCode {
         /// (3,57x over the f32 mask path); `None` under `SKEG_TQ_QI8=0`.
         q_i8: Option<(Vec<i8>, f32)>,
     },
-    /// TurboQuant 1-bit bit-plane query: the rotated query scalar-quantized to
+    /// `TurboQuant` 1-bit bit-plane query: the rotated query scalar-quantized to
     /// `b` bits and transposed into `b` bit-planes (`planes[p]` is one
     /// `dim.div_ceil(8)`-byte mask). Scored against a stored sign code by
     /// `b + 1` integer popcounts. `m` (min), `sq` (quant step), `sum_q`
@@ -410,12 +410,12 @@ impl QueryCode {
     /// variant or paying it for other modes.
     #[must_use]
     pub fn is_tq1_hybrid(&self) -> bool {
-        matches!(self, QueryCode::TurboQuant1Hybrid { .. })
+        matches!(self, Self::TurboQuant1Hybrid { .. })
     }
 
 }
 
-/// Which proxy the 1-bit TurboQuant tier uses during the graph walk. Both modes
+/// Which proxy the 1-bit `TurboQuant` tier uses during the graph walk. Both modes
 /// read the *same* stored codes (rotated sign bits); only the query encoding and
 /// kernel differ, so this is a pure query-time choice with no storage cost.
 ///
@@ -440,7 +440,7 @@ pub enum Tq1ProxyMode {
     /// Asymmetric-but-integer: the query is scalar-quantized to `B` bits and
     /// transposed into `B` bit-planes; the inner product against a stored sign
     /// code is `B+1` integer popcounts (no f32 per candidate). Recovers most of
-    /// the asymmetric recall at a fraction of the f32-ADC latency (TurboQuant
+    /// the asymmetric recall at a fraction of the f32-ADC latency (`TurboQuant`
     /// "multi-bit query x 1-bit code"). `B` from `SKEG_TQ1_BITPLANE_B` (default 4).
     BitPlane,
 }
@@ -467,7 +467,7 @@ pub const TQ1_HYBRID_MIN_DIM: usize = 512;
 
 /// Pick the tq1 proxy mode from the static index parameters alone - decided at
 /// `VINDEX.CREATE` from `dim`, before any insert, with no reads. Only 1-bit has
-/// a choice; 2/4-bit always report `Asymmetric`. The 1-bit default is BitPlane
+/// a choice; 2/4-bit always report `Asymmetric`. The 1-bit default is `BitPlane`
 /// (B-bit integer asymmetric ADC): it matches asymmetric recall at ~40% lower
 /// p50 and dominates a dim-gated popcount/hybrid switch at every dim, so
 /// it is a single mode with no dimensional special-casing.
@@ -514,7 +514,7 @@ enum QuantRepr {
         k: usize,
         sub_dim: usize,
     },
-    /// TurboQuant codes (`n * code_bytes` bytes, bit-packed Lloyd-Max
+    /// `TurboQuant` codes (`n * code_bytes` bytes, bit-packed Lloyd-Max
     /// indices) plus per-vector scale correction. The rotation is a fast
     /// block Walsh-Hadamard with random sign masks: `O(d log block)` per
     /// apply, ~30-100x faster than the dense Gram-Schmidt at dim 1024,
@@ -598,13 +598,13 @@ fn normalize_into(v: &[f32], out: &mut [f32]) {
     }
 }
 
-/// QuIVer: rotated-sign metric vectors for graph construction. Each row is the
+/// `QuIVer`: rotated-sign metric vectors for graph construction. Each row is the
 /// tq1 sign pattern (`+/-1`) of `FastRotation(unit(v))` - the *same* signs the
 /// 1-bit code stores. Squared-L2 on `{+/-1}` vectors is `4*Hamming`, so f32
 /// cosine/L2 distance on these ranks monotone in the popcount distance the
 /// 1-bit walk navigates with. Building the Vamana graph on this metric (instead
 /// of exact f32) co-designs the topology with the quantizer, so the cheap
-/// popcount walk can actually follow its edges (QuIVer, arXiv 2605.02171).
+/// popcount walk can actually follow its edges (`QuIVer`, arXiv 2605.02171).
 /// Data-oblivious rotation (seed [`TQ_ROTATION_SEED`]) - no dependence on the
 /// quant tier, computed straight from the f32 rows at build time.
 #[must_use]
@@ -767,7 +767,7 @@ fn turboquant_levels(dim: usize, bits: u8) -> (Vec<f32>, Vec<f32>) {
     (centroids, boundaries)
 }
 
-/// Anisotropy compensation for 1-bit TurboQuant: per-coordinate `(shift,
+/// Anisotropy compensation for 1-bit `TurboQuant`: per-coordinate `(shift,
 /// inv_scale)` learned from a bounded sample of rotated coords. Empty vecs =
 /// identity (the legacy path).
 ///
@@ -791,7 +791,7 @@ pub struct Tq1Aniso {
     /// Pre-rotation mean (unit-vector space). Non-empty => subtract from the
     /// unit vector BEFORE rotation on both encode and query (Pleshkov-style
     /// centering on the RAW distribution, where the mean is meaningful - unlike
-    /// the post-rotation shift). Decoupled from shift/inv_scale.
+    /// the post-rotation shift). Decoupled from `shift/inv_scale`.
     center: Vec<f32>,
 }
 
@@ -916,7 +916,7 @@ fn tq1_center_enabled() -> bool {
     })
 }
 
-/// Read the SKEG_TQ1_ANISO opt-in once. Off by default.
+/// Read the `SKEG_TQ1_ANISO` opt-in once. Off by default.
 fn tq1_aniso_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -960,7 +960,7 @@ fn turboquant_pack(code: &mut [u8], i: usize, bucket: usize, bits: u8) {
     code[byte] |= (bucket as u8) << shift;
 }
 
-/// Encode one f32 vector into a TurboQuant `(code, scale)` pair.
+/// Encode one f32 vector into a `TurboQuant` `(code, scale)` pair.
 fn turboquant_encode_vec(
     v: &[f32],
     dim: usize,
@@ -1180,7 +1180,7 @@ impl QuantizedVectors {
     /// Panics if `dim == 0`, if `f32_data.len()` is not a multiple of `dim`,
     /// or if `kind` is [`QuantKind::F32`] (which needs no quantized form).
     #[must_use]
-    pub fn build(f32_data: &[f32], dim: usize, kind: QuantKind) -> QuantizedVectors {
+    pub fn build(f32_data: &[f32], dim: usize, kind: QuantKind) -> Self {
         assert!(dim > 0, "dim must be positive");
         assert_eq!(f32_data.len() % dim, 0, "f32_data is not a multiple of dim");
         let n = f32_data.len() / dim;
@@ -1202,7 +1202,7 @@ impl QuantizedVectors {
             QuantKind::TurboQuant { bits } => build_turboquant(f32_data, dim, bits),
             QuantKind::F32 => panic!("QuantizedVectors::build does not accept QuantKind::F32"),
         };
-        QuantizedVectors { dim, n, repr }
+        Self { dim, n, repr }
     }
 
     /// Build an int8 set from a streamed f32 source, without ever holding the
@@ -1226,7 +1226,7 @@ impl QuantizedVectors {
         n: usize,
         dim: usize,
         mut for_each_row: impl FnMut(&mut dyn FnMut(&[f32])) -> std::io::Result<()>,
-    ) -> std::io::Result<QuantizedVectors> {
+    ) -> std::io::Result<Self> {
         assert!(dim > 0, "dim must be positive");
         // Pass 1: calibrate the symmetric scale from the running max magnitude.
         let mut max_abs = 0.0f32;
@@ -1242,7 +1242,7 @@ impl QuantizedVectors {
             data.extend(row.iter().map(|&x| quantize_i8(x, scale)));
         })?;
         debug_assert_eq!(data.len(), n * dim, "streamed row count disagrees with n");
-        Ok(QuantizedVectors {
+        Ok(Self {
             dim,
             n,
             repr: QuantRepr::Int8 { data, scale },
@@ -1270,12 +1270,12 @@ impl QuantizedVectors {
         m: usize,
         k: usize,
         mut for_each_row: impl FnMut(&mut dyn FnMut(&[f32])) -> std::io::Result<()>,
-    ) -> std::io::Result<QuantizedVectors> {
+    ) -> std::io::Result<Self> {
         assert!(dim > 0 && m > 0 && (1..=256).contains(&k), "bad PQ params");
         assert_eq!(dim % m, 0, "dim must be divisible by m");
         let sub_dim = dim / m;
         if n == 0 {
-            return Ok(QuantizedVectors {
+            return Ok(Self {
                 dim,
                 n: 0,
                 repr: QuantRepr::Pq {
@@ -1338,7 +1338,7 @@ impl QuantizedVectors {
             written += rows;
         }
         debug_assert_eq!(written, n, "streamed row count disagrees with n");
-        Ok(QuantizedVectors {
+        Ok(Self {
             dim,
             n,
             repr: QuantRepr::Pq {
@@ -1351,12 +1351,12 @@ impl QuantizedVectors {
         })
     }
 
-    /// Build a TurboQuant set from a streamed f32 source. Same streaming
+    /// Build a `TurboQuant` set from a streamed f32 source. Same streaming
     /// contract as [`build_pq_streaming`](Self::build_pq_streaming): the
     /// callback is invoked once per row, the whole f32 set never lives in
     /// RAM at once. `bits` in `{1, 2, 4}` selects the precision.
     ///
-    /// Unlike PQ, TurboQuant is *data-oblivious*: there is no training pass.
+    /// Unlike PQ, `TurboQuant` is *data-oblivious*: there is no training pass.
     /// The rotation matrix and Lloyd-Max levels are computed once from
     /// `(dim, bits, seed)` (single pass over rows for encoding).
     ///
@@ -1373,7 +1373,7 @@ impl QuantizedVectors {
         dim: usize,
         bits: u8,
         mut for_each_row: impl FnMut(&mut dyn FnMut(&[f32])) -> std::io::Result<()>,
-    ) -> std::io::Result<QuantizedVectors> {
+    ) -> std::io::Result<Self> {
         assert!(dim > 0, "dim must be positive");
         assert!(
             matches!(bits, 1 | 2 | 4),
@@ -1394,7 +1394,7 @@ impl QuantizedVectors {
         let (centroids, boundaries) = turboquant_levels(rot_dim, bits);
         let (centroids_i8, i8_scale) = quantise_tq_centroids(&centroids, bits);
         if n == 0 {
-            return Ok(QuantizedVectors {
+            return Ok(Self {
                 dim,
                 n: 0,
                 repr: QuantRepr::TurboQuant {
@@ -1518,7 +1518,7 @@ impl QuantizedVectors {
             identity
         };
         debug_assert_eq!(scales.len(), n, "streamed row count disagrees with n");
-        Ok(QuantizedVectors {
+        Ok(Self {
             dim,
             n,
             repr: QuantRepr::TurboQuant {
@@ -1536,7 +1536,7 @@ impl QuantizedVectors {
         })
     }
 
-    /// Serialise the data-dependent part of a TurboQuant tier.
+    /// Serialise the data-dependent part of a `TurboQuant` tier.
     ///
     /// Only `codes`, `scales` and `aniso` come from the vectors. Everything else
     /// (rotation, centroids, boundaries) is derived from `(dim, bits)` with a
@@ -1545,7 +1545,7 @@ impl QuantizedVectors {
     /// Exists so opening an index does not re-quantise the corpus: that cost is
     /// ~16 s per 223k x 1024 index, paid on every restart and crash recovery.
     ///
-    /// Returns `None` for reprs other than TurboQuant: the other tiers are not
+    /// Returns `None` for reprs other than `TurboQuant`: the other tiers are not
     /// cached (they are cheaper to rebuild, and int8/pq carry different state).
     #[must_use]
     pub fn tier_payload(&self) -> Option<Vec<u8>> {
@@ -1561,7 +1561,7 @@ impl QuantizedVectors {
         };
         let c = codes.as_slice();
         let mut out = Vec::with_capacity(32 + c.len() + scales.len() * 4 + 64);
-        out.extend_from_slice(&(*bits as u32).to_le_bytes());
+        out.extend_from_slice(&u32::from(*bits).to_le_bytes());
         out.extend_from_slice(&(self.n as u64).to_le_bytes());
         out.extend_from_slice(&(self.dim as u64).to_le_bytes());
         let put_f32s = |v: &[f32], out: &mut Vec<u8>| {
@@ -1579,7 +1579,7 @@ impl QuantizedVectors {
         Some(out)
     }
 
-    /// Layout of the TurboQuant code window inside [`tier_payload`](Self::tier_payload).
+    /// Layout of the `TurboQuant` code window inside [`tier_payload`](Self::tier_payload).
     ///
     /// Returns `(payload_len, codes_offset)`. Keeping this arithmetic beside
     /// the serializer lets the disk layer mmap only the code bytes without
@@ -1611,7 +1611,7 @@ impl QuantizedVectors {
         Some((payload_len, codes_offset))
     }
 
-    /// Rebuild a TurboQuant tier from [`tier_payload`](Self::tier_payload).
+    /// Rebuild a `TurboQuant` tier from [`tier_payload`](Self::tier_payload).
     ///
     /// Every length is validated against the buffer before it is used: the file
     /// is untrusted input, and a truncated or crafted one must return `None`,
@@ -1673,7 +1673,7 @@ impl QuantizedVectors {
         let rotation = Box::new(FastRotation::new(rot_dim, TQ_ROTATION_SEED));
         let (centroids, boundaries) = turboquant_levels(rot_dim, bits);
         let (centroids_i8, i8_scale) = quantise_tq_centroids(&centroids, bits);
-        Some(QuantizedVectors {
+        Some(Self {
             dim,
             n,
             repr: QuantRepr::TurboQuant {
@@ -1785,7 +1785,7 @@ impl QuantizedVectors {
         }
     }
 
-    /// Swap TurboQuant codes for a mapped view of a validated cache payload.
+    /// Swap `TurboQuant` codes for a mapped view of a validated cache payload.
     ///
     /// `payload_offset` skips the cache header. Persistence belongs to the
     /// index format layer: it can validate the cache fingerprint and, crucially,
@@ -1793,7 +1793,7 @@ impl QuantizedVectors {
     /// cache as a side effect of a read-only open.
     ///
     /// No-op (returns `Ok(())`) for non-TurboQuant tiers and for an empty
-    /// TurboQuant set.
+    /// `TurboQuant` set.
     ///
     /// # Errors
     ///
@@ -1852,7 +1852,7 @@ impl QuantizedVectors {
         matches!(self.repr, QuantRepr::TurboQuant { bits: 4, .. })
     }
 
-    /// f32 Lloyd-Max centroids for the TurboQuant 4-bit codebook, if
+    /// f32 Lloyd-Max centroids for the `TurboQuant` 4-bit codebook, if
     /// the representation matches. Used by the block kernel's LUT
     /// pre-compute step.
     #[must_use]
@@ -1865,7 +1865,7 @@ impl QuantizedVectors {
         }
     }
 
-    /// Per-vector scales for the TurboQuant codebook. Used by the
+    /// Per-vector scales for the `TurboQuant` codebook. Used by the
     /// block kernel after the inner-product proxy is reconstructed.
     #[must_use]
     pub fn tq4_scales(&self) -> Option<&[f32]> {
@@ -1877,7 +1877,7 @@ impl QuantizedVectors {
         }
     }
 
-    /// 1-bit reconstruction quality g = inner/v = 1/scale for a row (RaBitQ
+    /// 1-bit reconstruction quality g = inner/v = 1/scale for a row (`RaBitQ`
     /// per-vector confidence; high g = code aligns well, tight error bound).
     #[must_use]
     pub fn tq1_recon_g(&self, row: usize) -> Option<f32> {
@@ -1902,7 +1902,7 @@ impl QuantizedVectors {
         }
     }
 
-    /// Apply the TurboQuant rotation to a unit-normalised query and
+    /// Apply the `TurboQuant` rotation to a unit-normalised query and
     /// return the rotated f32 vector. Required by the block kernel
     /// to build the per-query LUT.
     #[must_use]
@@ -2304,7 +2304,7 @@ impl QuantizedVectors {
         }
     }
 
-    /// `Some(bits)` when this tier is TurboQuant 2- or 4-bit: the tiers whose
+    /// `Some(bits)` when this tier is `TurboQuant` 2- or 4-bit: the tiers whose
     /// proxy is a cosine estimate times `TQ_PROXY_SCALE`, which is what makes
     /// an adaptive re-rank bound comparable to exact cosines.
     #[must_use]
@@ -2316,7 +2316,7 @@ impl QuantizedVectors {
     }
 
     /// The tq1 proxy mode this set will use, or `None` if it is not a 1-bit
-    /// TurboQuant set. Derived from `(dim, bits)`; observability for the
+    /// `TurboQuant` set. Derived from `(dim, bits)`; observability for the
     /// auto-selection (e.g. logging which proxy a vindex picked at create).
     #[must_use]
     pub fn tq1_proxy_mode(&self) -> Option<Tq1ProxyMode> {
@@ -2539,12 +2539,12 @@ mod tests {
             assert_eq!(
                 QuantKind::TurboQuant { bits }
                     .required_dim_multiple()
-                    .map(|m| m.get()),
+                    .map(std::num::NonZero::get),
                 Some(multiple)
             );
         }
         for kind in [QuantKind::F32, QuantKind::Int8, QuantKind::Binary] {
-            assert_eq!(kind.required_dim_multiple().map(|m| m.get()), Some(1));
+            assert_eq!(kind.required_dim_multiple().map(std::num::NonZero::get), Some(1));
         }
     }
 

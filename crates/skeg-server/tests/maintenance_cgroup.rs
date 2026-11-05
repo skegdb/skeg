@@ -212,7 +212,7 @@ struct Watched {
 impl Watched {
     /// Take in what another watch observed - the sampler's, which runs on its
     /// own task - so one receipt describes the whole phase.
-    fn absorb(&mut self, other: &Watched) {
+    fn absorb(&mut self, other: &Self) {
         self.attempts += other.attempts;
         self.valid += other.valid;
         self.valid_during += other.valid_during;
@@ -1228,9 +1228,7 @@ async fn recovery_fallback_stays_within_the_cgroup_budget() {
     // The cgroup's peak, not the recovery's own cost: it is charged for
     // everything this case did, file cache included. It shows the case
     // completed inside the limit and nothing more.
-    let peak = std::fs::read_to_string("/sys/fs/cgroup/memory.peak")
-        .map(|text| text.trim().to_owned())
-        .unwrap_or_else(|_| "unavailable".to_owned());
+    let peak = std::fs::read_to_string("/sys/fs/cgroup/memory.peak").map_or_else(|_| "unavailable".to_owned(), |text| text.trim().to_owned());
     let cost = reopened.recovery_cost();
     // The temporary structures a full scan is allowed, named one by one:
     //  - the rehash that builds the winners' table: while it grows, the old
@@ -1743,7 +1741,7 @@ mod the_measurement {
             .build()
             .expect("a runtime")
             .block_on(async {
-                let (_, verdict) = super::watching(
+                let ((), verdict) = super::watching(
                     "scripted",
                     256,
                     &mut |line| emitted.push(line.to_owned()),

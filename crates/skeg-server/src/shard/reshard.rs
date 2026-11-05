@@ -102,7 +102,7 @@ impl ShardSet {
     /// and does not end it.
     async fn run_placement<T, F, Fut>(&self, name: &str, body: F) -> Result<T, ShardError>
     where
-        F: FnOnce(ShardSet, Arc<PlacementJob>) -> Fut + Send + 'static,
+        F: FnOnce(Self, Arc<PlacementJob>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, ShardError>> + Send + 'static,
         T: Send + 'static,
     {

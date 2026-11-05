@@ -27,7 +27,7 @@ fn inventory(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        entries.sort_by_key(|e| e.path());
+        entries.sort_by_key(std::fs::DirEntry::path);
         for entry in entries {
             let path = entry.path();
             assert!(
@@ -72,8 +72,8 @@ enum Reply {
     Error(String),
     Bulk(Vec<u8>),
     Integer(i64),
-    Array(Vec<Reply>),
-    Map(Vec<Reply>),
+    Array(Vec<Self>),
+    Map(Vec<Self>),
     Null,
     Boolean(bool),
 }

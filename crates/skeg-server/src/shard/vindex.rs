@@ -677,7 +677,7 @@ impl ShardSet {
 
     /// List every VINDEX. `(name, dim, kind_byte, backend_byte, n_vectors)`
     /// per index, with `n_vectors` summed across shards (VINDEX is
-    /// replicated per shard, but VSET routes by vec_id so each shard
+    /// replicated per shard, but VSET routes by `vec_id` so each shard
     /// only stores its own fragment).
     ///
     /// # Errors

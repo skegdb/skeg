@@ -5,12 +5,12 @@
 //!
 //! Drop-in replacement for `AHashSet<VecId>` in the access pattern of
 //! [`crate::vamana::greedy_search`]: ~100 expansions x ~64 neighbours per
-//! query = ~6400 insert/lookup operations. AHashSet hashes (xxh3/wyhash
-//! depending on the backend) and probes; VisitedBitset does one `idx/64`
+//! query = ~6400 insert/lookup operations. `AHashSet` hashes (xxh3/wyhash
+//! depending on the backend) and probes; `VisitedBitset` does one `idx/64`
 //! index plus a bit shift. Memory: `N/8` bytes vs ~16 bytes per entry for
-//! AHashSet (at 1M nodes: 128 KiB vs ~16 MiB).
+//! `AHashSet` (at 1M nodes: 128 KiB vs ~16 MiB).
 //!
-//! The primitive gate (6.20x faster than AHashSet on the walk access
+//! The primitive gate (6.20x faster than `AHashSet` on the walk access
 //! pattern) and the integration gate (+6-8% QPS, -7-9% latency, recall
 //! identical on mxbai/MiniLM) are both green.
 
@@ -26,7 +26,7 @@ pub struct VisitedBitset {
     bits: Vec<u64>,
     capacity: u32,
     /// Word indexes that became non-zero since the last clear. A walk touches
-    /// a few hundred nodes out of up to 1M slots; clear() and iter() over the
+    /// a few hundred nodes out of up to 1M slots; `clear()` and `iter()` over the
     /// dirty words alone turn two full-bitset sweeps per insert (~250 KiB of
     /// scratch traffic each) into O(visited).
     dirty: Vec<u32>,

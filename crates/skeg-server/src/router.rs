@@ -118,7 +118,7 @@ impl Router {
     ///
     /// `InvalidData` for a torn, truncated, foreign or mismatched file; other
     /// I/O errors from the filesystem.
-    pub fn load(path: &Path, expect: Expected) -> io::Result<Router> {
+    pub fn load(path: &Path, expect: Expected) -> io::Result<Self> {
         use std::io::Read;
         let mut file = std::fs::File::open(path)?;
         let why = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
@@ -235,7 +235,7 @@ impl Router {
         if !skeg_vector::centroids_admitted(&centroids, dim) {
             return Err(bad());
         }
-        Ok(Router {
+        Ok(Self {
             k,
             dim,
             epoch,

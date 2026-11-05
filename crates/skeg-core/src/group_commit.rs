@@ -665,9 +665,9 @@ mod tests {
     /// `PerFile` committer; under `DeviceGlobal` the shared committer
     /// would issue one fsync on whichever file in the batch happened
     /// to be the first successful write, leaving sibling files with a
-    /// 0 sync_count even though they are durable (device-wide
+    /// 0 `sync_count` even though they are durable (device-wide
     /// barrier). Force `PerFile` for the assertions in this module
-    /// to make sense; the DeviceGlobal semantics are covered by
+    /// to make sense; the `DeviceGlobal` semantics are covered by
     /// `shared_committer::tests` instead.
     ///
     /// Idempotent across tests: every `#[tokio::test]` here calls
@@ -754,7 +754,7 @@ mod tests {
         }
         impl Drop for Probe {
             fn drop(&mut self) {
-                let len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let len = std::fs::metadata(&self.path).map_or(0, |m| m.len());
                 self.len_at_drop
                     .store(len, std::sync::atomic::Ordering::Release);
                 self.acked_at_drop.store(

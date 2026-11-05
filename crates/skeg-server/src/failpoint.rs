@@ -131,7 +131,7 @@ pub enum WriteFailpoint {
     /// A tenant's erase, refused before any shard is swept. Keyed by
     /// `ShardSet::erase_key`.
     TenantErase,
-    /// The shard's VLog barrier a maintenance job runs before it publishes.
+    /// The shard's `VLog` barrier a maintenance job runs before it publishes.
     /// Keyed by the scoped index name.
     PayloadBarrier,
 }
@@ -142,40 +142,40 @@ impl WriteFailpoint {
     #[cfg(any(test, feature = "failpoints"))]
     const fn bit(self) -> u64 {
         match self {
-            WriteFailpoint::ReshardDestinationWrite => 1 << 0,
-            WriteFailpoint::ReshardSourceDelete => 1 << 1,
-            WriteFailpoint::OverlapReplicaWrite => 1 << 2,
-            WriteFailpoint::OverwriteOldCopyDelete => 1 << 3,
-            WriteFailpoint::PayloadPrepare => 1 << 4,
-            WriteFailpoint::VectorCommit => 1 << 5,
-            WriteFailpoint::PayloadApply => 1 << 6,
-            WriteFailpoint::PayloadPostCommitCleanup => 1 << 7,
-            WriteFailpoint::VdelBlobDelete => 1 << 8,
-            WriteFailpoint::DropBlobSweep => 1 << 9,
-            WriteFailpoint::DropDirRemove => 1 << 10,
-            WriteFailpoint::RegistryDirSync => 1 << 11,
-            WriteFailpoint::RegistryDirSyncPersistent => 1 << 12,
-            WriteFailpoint::ProvenancePublish => 1 << 13,
-            WriteFailpoint::ProvenanceDirSync => 1 << 14,
-            WriteFailpoint::ConvertedRecordWrite => 1 << 15,
-            WriteFailpoint::RoutedLargestUnderstated => 1 << 16,
-            WriteFailpoint::VerifyEnumerationError => 1 << 17,
-            WriteFailpoint::VerifyEnumerationRefused => 1 << 18,
-            WriteFailpoint::VerifyEnumerationInterrupted => 1 << 19,
-            WriteFailpoint::SourceReadError => 1 << 20,
-            WriteFailpoint::PlacementJobError => 1 << 21,
-            WriteFailpoint::PlacementTrainingPanic => 1 << 22,
-            WriteFailpoint::RouterSave => 1 << 23,
-            WriteFailpoint::CredentialWrite => 1 << 24,
-            WriteFailpoint::CredentialFileSync => 1 << 25,
-            WriteFailpoint::CredentialRename => 1 << 26,
-            WriteFailpoint::CredentialDirSync => 1 << 27,
-            WriteFailpoint::TenantErase => 1 << 28,
-            WriteFailpoint::PayloadBarrier => 1 << 29,
-            WriteFailpoint::RouterWrite => 1 << 30,
-            WriteFailpoint::RouterFileSync => 1 << 31,
-            WriteFailpoint::RouterRename => 1 << 32,
-            WriteFailpoint::RouterDirSync => 1 << 33,
+            Self::ReshardDestinationWrite => 1 << 0,
+            Self::ReshardSourceDelete => 1 << 1,
+            Self::OverlapReplicaWrite => 1 << 2,
+            Self::OverwriteOldCopyDelete => 1 << 3,
+            Self::PayloadPrepare => 1 << 4,
+            Self::VectorCommit => 1 << 5,
+            Self::PayloadApply => 1 << 6,
+            Self::PayloadPostCommitCleanup => 1 << 7,
+            Self::VdelBlobDelete => 1 << 8,
+            Self::DropBlobSweep => 1 << 9,
+            Self::DropDirRemove => 1 << 10,
+            Self::RegistryDirSync => 1 << 11,
+            Self::RegistryDirSyncPersistent => 1 << 12,
+            Self::ProvenancePublish => 1 << 13,
+            Self::ProvenanceDirSync => 1 << 14,
+            Self::ConvertedRecordWrite => 1 << 15,
+            Self::RoutedLargestUnderstated => 1 << 16,
+            Self::VerifyEnumerationError => 1 << 17,
+            Self::VerifyEnumerationRefused => 1 << 18,
+            Self::VerifyEnumerationInterrupted => 1 << 19,
+            Self::SourceReadError => 1 << 20,
+            Self::PlacementJobError => 1 << 21,
+            Self::PlacementTrainingPanic => 1 << 22,
+            Self::RouterSave => 1 << 23,
+            Self::CredentialWrite => 1 << 24,
+            Self::CredentialFileSync => 1 << 25,
+            Self::CredentialRename => 1 << 26,
+            Self::CredentialDirSync => 1 << 27,
+            Self::TenantErase => 1 << 28,
+            Self::PayloadBarrier => 1 << 29,
+            Self::RouterWrite => 1 << 30,
+            Self::RouterFileSync => 1 << 31,
+            Self::RouterRename => 1 << 32,
+            Self::RouterDirSync => 1 << 33,
         }
     }
 }
@@ -483,10 +483,10 @@ impl IngressFailpoint {
     #[cfg(any(test, feature = "failpoints"))]
     const fn bit(self) -> u64 {
         match self {
-            IngressFailpoint::GrowRefusedMidFrame => 1 << 0,
-            IngressFailpoint::ReleaseDeferredOnClose => 1 << 1,
-            IngressFailpoint::HoldPipelineDrain => 1 << 2,
-            IngressFailpoint::StaleReadMeasurement => 1 << 3,
+            Self::GrowRefusedMidFrame => 1 << 0,
+            Self::ReleaseDeferredOnClose => 1 << 1,
+            Self::HoldPipelineDrain => 1 << 2,
+            Self::StaleReadMeasurement => 1 << 3,
         }
     }
 }
@@ -564,9 +564,9 @@ impl AdmissionFailpoint {
     #[cfg(any(test, feature = "failpoints"))]
     const fn bit(self) -> u64 {
         match self {
-            AdmissionFailpoint::MemoryRefusedAtVset => 1 << 0,
-            AdmissionFailpoint::QuotaRefusedAtVset => 1 << 1,
-            AdmissionFailpoint::VsearchQueueFullAtSearch => 1 << 2,
+            Self::MemoryRefusedAtVset => 1 << 0,
+            Self::QuotaRefusedAtVset => 1 << 1,
+            Self::VsearchQueueFullAtSearch => 1 << 2,
         }
     }
 }
@@ -781,23 +781,23 @@ impl SearchFailpoint {
     #[cfg(any(test, feature = "failpoints"))]
     const fn bit(self) -> u64 {
         match self {
-            SearchFailpoint::ShardHoldsTheReply => 1 << 0,
-            SearchFailpoint::CoordinatorHoldsBeforeProbe => 1 << 1,
-            SearchFailpoint::WalkHoldsTheIndexLock => 1 << 2,
-            SearchFailpoint::SweepHoldsTheEntry => 1 << 3,
-            SearchFailpoint::SweepBeforeTheTick => 1 << 4,
-            SearchFailpoint::PublishHoldsHalfTheMirror => 1 << 5,
-            SearchFailpoint::CheckHoldsTheIndexLock => 1 << 6,
-            SearchFailpoint::ReaderHoldsHalfTheMirror => 1 << 7,
-            SearchFailpoint::InfoHoldsTheIndexLock => 1 << 8,
-            SearchFailpoint::PayloadReadHolds => 1 << 9,
-            SearchFailpoint::PayloadFoldBeforeSwap => 1 << 10,
-            SearchFailpoint::PayloadRebuildBeforePublish => 1 << 11,
-            SearchFailpoint::ShutdownBeforeBackgroundDrain => 1 << 12,
-            SearchFailpoint::ShardHoldsTheRead => 1 << 13,
-            SearchFailpoint::ShardHoldsTheSizes => 1 << 14,
-            SearchFailpoint::ShardAnswered => 1 << 15,
-            SearchFailpoint::WalkReleasedTheIndex => 1 << 16,
+            Self::ShardHoldsTheReply => 1 << 0,
+            Self::CoordinatorHoldsBeforeProbe => 1 << 1,
+            Self::WalkHoldsTheIndexLock => 1 << 2,
+            Self::SweepHoldsTheEntry => 1 << 3,
+            Self::SweepBeforeTheTick => 1 << 4,
+            Self::PublishHoldsHalfTheMirror => 1 << 5,
+            Self::CheckHoldsTheIndexLock => 1 << 6,
+            Self::ReaderHoldsHalfTheMirror => 1 << 7,
+            Self::InfoHoldsTheIndexLock => 1 << 8,
+            Self::PayloadReadHolds => 1 << 9,
+            Self::PayloadFoldBeforeSwap => 1 << 10,
+            Self::PayloadRebuildBeforePublish => 1 << 11,
+            Self::ShutdownBeforeBackgroundDrain => 1 << 12,
+            Self::ShardHoldsTheRead => 1 << 13,
+            Self::ShardHoldsTheSizes => 1 << 14,
+            Self::ShardAnswered => 1 << 15,
+            Self::WalkReleasedTheIndex => 1 << 16,
         }
     }
 }
@@ -808,26 +808,26 @@ impl PlacementFailpoint {
     #[cfg(any(test, feature = "failpoints"))]
     const fn bit(self) -> u64 {
         match self {
-            PlacementFailpoint::OwnerMapPublish => 1 << 0,
-            PlacementFailpoint::ConvertedWriteHeld => 1 << 1,
-            PlacementFailpoint::ConvertedRecordAcked => 1 << 2,
-            PlacementFailpoint::RoutedMergeStopped => 1 << 3,
-            PlacementFailpoint::ConvertedWriteApplied => 1 << 4,
-            PlacementFailpoint::ConvertedWriteAnswered => 1 << 5,
-            PlacementFailpoint::RefusalAnswering => 1 << 6,
-            PlacementFailpoint::IngressClassCharged => 1 << 7,
-            PlacementFailpoint::WindowBuilt => 1 << 8,
-            PlacementFailpoint::ReadAnswered => 1 << 9,
-            PlacementFailpoint::PlacementTraining => 1 << 10,
-            PlacementFailpoint::PlacementBeforeArbitration => 1 << 11,
-            PlacementFailpoint::PlacementPublishWon => 1 << 12,
-            PlacementFailpoint::KvSetHeld => 1 << 13,
-            PlacementFailpoint::VsetHeld => 1 << 14,
-            PlacementFailpoint::ReshardMovesPending => 1 << 15,
-            PlacementFailpoint::ConnectionStarting => 1 << 16,
-            PlacementFailpoint::AfterPayloadBarrier => 1 << 17,
-            PlacementFailpoint::RoutedVsetBeforePublish => 1 << 18,
-            PlacementFailpoint::VsetDone => 1 << 19,
+            Self::OwnerMapPublish => 1 << 0,
+            Self::ConvertedWriteHeld => 1 << 1,
+            Self::ConvertedRecordAcked => 1 << 2,
+            Self::RoutedMergeStopped => 1 << 3,
+            Self::ConvertedWriteApplied => 1 << 4,
+            Self::ConvertedWriteAnswered => 1 << 5,
+            Self::RefusalAnswering => 1 << 6,
+            Self::IngressClassCharged => 1 << 7,
+            Self::WindowBuilt => 1 << 8,
+            Self::ReadAnswered => 1 << 9,
+            Self::PlacementTraining => 1 << 10,
+            Self::PlacementBeforeArbitration => 1 << 11,
+            Self::PlacementPublishWon => 1 << 12,
+            Self::KvSetHeld => 1 << 13,
+            Self::VsetHeld => 1 << 14,
+            Self::ReshardMovesPending => 1 << 15,
+            Self::ConnectionStarting => 1 << 16,
+            Self::AfterPayloadBarrier => 1 << 17,
+            Self::RoutedVsetBeforePublish => 1 << 18,
+            Self::VsetDone => 1 << 19,
         }
     }
 }

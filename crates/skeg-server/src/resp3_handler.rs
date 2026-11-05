@@ -58,7 +58,7 @@ fn scoped_vindex_name(tenant: TenantId, name: &str) -> String {
 /// for a scoped name the shard reported. A name that does not carry this
 /// tenant's prefix is not this tenant's to see and comes back redacted
 /// (an authenticated client read
-/// `<tenant-hex>::docs` in NotFound and DimMismatch;: the
+/// `<tenant-hex>::docs` in `NotFound` and DimMismatch;: the
 /// mismatch fell open).
 fn public_vindex_name(tenant: TenantId, scoped: &str) -> String {
     if tenant.is_zero() {
@@ -86,12 +86,12 @@ fn public_vindex_name(tenant: TenantId, scoped: &str) -> String {
 /// op scopes through this helper so none can forget the check.
 
 /// Delay applied before returning a failed-auth error, to throttle online
-/// password guessing on the HELLO/AUTH path (which bypasses the QoS gate).
+/// password guessing on the HELLO/AUTH path (which bypasses the `QoS` gate).
 const AUTH_FAIL_PENALTY: Duration = Duration::from_secs(1);
 
 /// Rolling window over which failed auth attempts from one source IP are
 /// counted, and the count that trips the block for the rest of the window.
-/// HELLO/AUTH bypass the QoS admission gate, so this shared per-IP counter is
+/// HELLO/AUTH bypass the `QoS` admission gate, so this shared per-IP counter is
 /// the throttle that survives reconnects (the per-connection tarpit alone does
 /// not): a flood that opens a fresh connection per guess still lands here.
 const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(30);
@@ -112,7 +112,7 @@ fn auth_failures() -> &'static Mutex<HashMap<IpAddr, AuthFail>> {
 /// True if `ip` has hit `AUTH_FAIL_MAX` failures inside the current window.
 fn auth_is_blocked(ip: IpAddr) -> bool {
     let now = Instant::now();
-    let map = auth_failures().lock().unwrap_or_else(|e| e.into_inner());
+    let map = auth_failures().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     map.get(&ip).is_some_and(|r| {
         now.duration_since(r.window_start) < AUTH_FAIL_WINDOW && r.count >= AUTH_FAIL_MAX
     })
@@ -123,7 +123,7 @@ fn auth_is_blocked(ip: IpAddr) -> bool {
 /// cannot grow without bound.
 fn auth_record_failure(ip: IpAddr) {
     let now = Instant::now();
-    let mut map = auth_failures().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = auth_failures().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     map.retain(|_, r| now.duration_since(r.window_start) < AUTH_FAIL_WINDOW);
     let entry = map.entry(ip).or_insert(AuthFail {
         count: 0,
@@ -140,7 +140,7 @@ fn auth_record_failure(ip: IpAddr) {
 fn auth_clear(ip: IpAddr) {
     auth_failures()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&ip);
 }
 
@@ -923,7 +923,7 @@ pub async fn handle_connection_resp3(
     debug!(?peer, "RESP3 connection closed");
 }
 
-/// Coarse compute cost of a command, in QoS credits. A vector search's work is
+/// Coarse compute cost of a command, in `QoS` credits. A vector search's work is
 /// dominated by `l_search` (the graph walk) plus `k` (the rerank), both read
 /// straight from the command args with no index lookup; every other command is
 /// a flat 1. Deliberately coarse: vector dimension and tenant data size are
@@ -1024,8 +1024,8 @@ enum Refusal {
 impl Refusal {
     fn into_frame(self) -> Frame {
         match self {
-            Refusal::Parse(e) => Frame::Error(format!("ERR {e}")),
-            Refusal::NoAuth => Frame::Error(NOAUTH_STRICT.into()),
+            Self::Parse(e) => Frame::Error(format!("ERR {e}")),
+            Self::NoAuth => Frame::Error(NOAUTH_STRICT.into()),
         }
     }
 }
@@ -1895,12 +1895,11 @@ struct VindexCreateSpec {
 fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
     let keyword_at = |i: usize| {
         args.get(i)
-            .map(|a| {
+            .is_some_and(|a| {
                 skeg_resp3::VINDEX_CREATE_KEYWORDS
                     .iter()
                     .any(|k| a.eq_ignore_ascii_case(k.as_bytes()))
             })
-            .unwrap_or(false)
     };
     let keyword_form = args.len() > 4 || keyword_at(2);
     if args.len() < 3 {
@@ -2971,7 +2970,7 @@ fn skeg_quota_get(args: &[Bytes], caller: Caller, ctx: Option<&Arc<dyn TenantBac
 }
 
 /// `SKEG.QOS.SET tenant qps burst max_concurrent`. Admin only: sets a target
-/// tenant's QoS limits. Each field is a `u32` or `*` (unlimited).
+/// tenant's `QoS` limits. Each field is a `u32` or `*` (unlimited).
 fn skeg_qos_set(args: &[Bytes], caller: Caller, ctx: Option<&Arc<dyn TenantBackend>>) -> Frame {
     let (backend, target) = match admin_target(&args[0], caller, ctx) {
         Ok(t) => t,
@@ -3024,12 +3023,12 @@ fn skeg_qos_get(args: &[Bytes], caller: Caller, ctx: Option<&Arc<dyn TenantBacke
     ])
 }
 
-/// The answer to a QoS command on a backend that stores none.
+/// The answer to a `QoS` command on a backend that stores none.
 fn qos_unsupported() -> Frame {
     Frame::Error("ERR qos is not supported by this server's tenant backend".into())
 }
 
-/// Parse a QoS limit field: `*` = unlimited (`None`), else a `u32`.
+/// Parse a `QoS` limit field: `*` = unlimited (`None`), else a `u32`.
 fn parse_qos_limit(b: &Bytes) -> Result<Option<u32>, Frame> {
     if b.as_ref() == b"*" {
         return Ok(None);
@@ -3551,7 +3550,7 @@ fn render_explain(
 /// sixty-four rows is two values, not two scaled to the index.
 /// `base_written_at` is the filesystem write time of the live base graph:
 /// a consolidate moves it, a flush does not, and so does an offline build
-/// or a restore, which is why it is not called last_consolidate.
+/// or a restore, which is why it is not called `last_consolidate`.
 async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> Frame {
     let Ok(raw_name) = std::str::from_utf8(name) else {
         return Frame::Error("ERR SKEG.VINDEX.INFO name must be UTF-8".into());
@@ -3661,17 +3660,14 @@ async fn skeg_vindex_list(shards: &ShardSet, tenant: TenantId) -> Frame {
             for row in rows {
                 let (name, dim, kind, backend, n_vectors) =
                     (row.name, row.dim, row.kind, row.backend, row.n_vectors);
-                let visible_name: &str = match prefix.as_deref() {
-                    Some(p) => match name.strip_prefix(p) {
-                        Some(rest) => rest,
-                        None => continue, // belongs to another tenant
-                    },
-                    None => {
-                        if name.contains("::") {
-                            continue; // tenant-scoped name, hidden from ZERO
-                        }
-                        &name
+                let visible_name: &str = if let Some(p) = prefix.as_deref() { match name.strip_prefix(p) {
+                    Some(rest) => rest,
+                    None => continue, // belongs to another tenant
+                } } else {
+                    if name.contains("::") {
+                        continue; // tenant-scoped name, hidden from ZERO
                     }
+                    &name
                 };
                 let kind_label = match QuantKind::from_wire(kind).and_then(|k| k.wire_name()) {
                     Some(name) => name,
@@ -5161,7 +5157,7 @@ mod tests {
     }
 
     /// Local deterministic tenant id from a string. Mirrors what the
-    /// real tenant backend does (xxh3_128 of the name) for tests that
+    /// real tenant backend does (`xxh3_128` of the name) for tests that
     /// need stable ids without pulling in a full backend impl.
     fn tid_from_name(name: &str) -> TenantId {
         let h = xxhash_rust::xxh3::xxh3_128(name.as_bytes());
@@ -6448,8 +6444,7 @@ mod tests {
         let registered = walkdir(root).into_iter().any(|p| {
             p.file_name().is_some_and(|f| f == "vindexes.registry")
                 && std::fs::read(&p)
-                    .map(|b| b.windows(4).any(|w| w == b"docs"))
-                    .unwrap_or(false)
+                    .is_ok_and(|b| b.windows(4).any(|w| w == b"docs"))
         });
         (dirs, registered)
     }
@@ -8523,7 +8518,7 @@ mod tests {
                 "wire",
             ]
             .iter()
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
             .iter()
             .collect::<Vec<_>>(),
@@ -10084,7 +10079,7 @@ mod command_qos_tests {
         );
     }
 
-    /// A backend that stores QoS: the commands reach it, and what was set is
+    /// A backend that stores `QoS`: the commands reach it, and what was set is
     /// what is read back.
     struct Available {
         stored: std::sync::Mutex<Option<crate::TenantQos>>,

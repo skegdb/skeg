@@ -279,7 +279,7 @@ fn skipped_fold_preserves_the_live_payload_reservation() {
 }
 
 /// Long field names are owned both by the field map and the canonical blob.
-/// Comparing the estimate only to memory_bytes would miss their shared omission.
+/// Comparing the estimate only to `memory_bytes` would miss their shared omission.
 #[test]
 fn payload_heap_estimate_covers_owned_long_field_names() {
     let mut payload = PayloadIndex::default();

@@ -819,7 +819,7 @@ pub fn visit_vectors<A>(
     if let Some(bytes) = read_file(locks, intents)? {
         match decode_intents(intents, &bytes) {
             Ok(pending) => pending.iter().for_each(|op| {
-                found(defect(intents, None, DefectKind::CatalogueIntent, format!("an unfinished catalogue operation: {op}")))
+                found(defect(intents, None, DefectKind::CatalogueIntent, format!("an unfinished catalogue operation: {op}")));
             }),
             Err(d) => found(d),
         }
@@ -846,12 +846,9 @@ fn read_segment(locks: &SourceLocks, dir: &Path, defects: &mut Vec<Defect>) -> i
     let (gp, vp, sp) = (dir.join(GRAPH), dir.join(VECTORS), dir.join(VERSIONS));
     let mut files = Vec::with_capacity(2);
     for p in [&gp, &vp] {
-        match read_file(locks, p)? {
-            Some(b) => files.push(b),
-            None => {
-                defects.push(defect(p, None, DefectKind::MissingFile, "a segment always has it"));
-                return Ok(None);
-            }
+        if let Some(b) = read_file(locks, p)? { files.push(b) } else {
+            defects.push(defect(p, None, DefectKind::MissingFile, "a segment always has it"));
+            return Ok(None);
         }
     }
     let (graph, vectors) = (&files[0], &files[1]);
@@ -896,12 +893,9 @@ fn read_index(
     // The live base: a current index's slot, or the directory itself.
     let base_dir = match &current {
         None => dir.to_path_buf(),
-        Some(b) => match std::str::from_utf8(b).map(str::trim) {
-            Ok(slot @ ("0" | "1")) => dir.join(format!("g{slot}")),
-            _ => {
-                defects.push(defect(&dir.join(CURRENT), Some(0), DefectKind::CurrentLayout, "names no slot"));
-                return Ok(None);
-            }
+        Some(b) => if let Ok(slot @ ("0" | "1")) = std::str::from_utf8(b).map(str::trim) { dir.join(format!("g{slot}")) } else {
+            defects.push(defect(&dir.join(CURRENT), Some(0), DefectKind::CurrentLayout, "names no slot"));
+            return Ok(None);
         },
     };
     if entry.generation != 0 && !v3 {

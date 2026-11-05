@@ -846,14 +846,11 @@ impl ShardSet {
         // cold one builds it first, on this search's permit and deadline.
         let routed = self.router(name).is_some();
         if routed {
-            match tokio::time::timeout_at(deadline, self.ensure_owner_map(name)).await {
-                Ok(built) => built?,
-                Err(_) => {
-                    skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchDeadlineExpired);
-                    return Err(ShardError::Storage(format!(
-                        "the owner map of {name} was not built within {allowed:?}"
-                    )));
-                }
+            if let Ok(built) = tokio::time::timeout_at(deadline, self.ensure_owner_map(name)).await { built? } else {
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchDeadlineExpired);
+                return Err(ShardError::Storage(format!(
+                    "the owner map of {name} was not built within {allowed:?}"
+                )));
             }
         }
         let mut pending = Vec::with_capacity(targets.len());
@@ -1102,7 +1099,7 @@ impl super::routed_pool::Work for RoutedWrite {
     const CELL_FUTURE: usize = 4096;
     fn run(self) -> impl std::future::Future<Output = Self::Out> + Send {
         async move {
-            let RoutedWrite { set, senders, index, router, id, vector, tenant, limit, disk_limit, payload } = self;
+            let Self { set, senders, index, router, id, vector, tenant, limit, disk_limit, payload } = self;
             set.routed_vset(&senders, &router, &index, id, vector, tenant, limit, disk_limit, payload).await
         }
     }

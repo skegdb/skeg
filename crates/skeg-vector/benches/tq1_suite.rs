@@ -5,22 +5,22 @@
 
 //! tq1 benchmark suite - publication-grade, reproducible.
 //!
-//! For each real embedding set, on the real DiskVamana path, reports the full
+//! For each real embedding set, on the real `DiskVamana` path, reports the full
 //! picture for one configuration: recall@10, recall@100, p50/p99 query latency,
 //! single-thread QPS, tq1 RAM/vector, and build time. Configuration is explicit
 //! and reproducible:
-//!   SKEG_TQ1_MODE = pop | hybrid | asym   (proxy; unset = auto by dim)
-//!   SKEG_SUITE_RR = rerank budget (disk reads; default 80 = new k*8)
-//!   SKEG_LSEARCH  = walk list size (default 300)
-//!   SKEG_BENCH_N  = corpus cap (default 50000)   SKEG_NQ = queries (default 200)
-//!   SKEG_PASSES   = latency passes for stable percentiles (default 5)
+//!   `SKEG_TQ1_MODE` = pop | hybrid | asym   (proxy; unset = auto by dim)
+//!   `SKEG_SUITE_RR` = rerank budget (disk reads; default 80 = new k*8)
+//!   `SKEG_LSEARCH`  = walk list size (default 300)
+//!   `SKEG_BENCH_N`  = corpus cap (default 50000)   `SKEG_NQ` = queries (default 200)
+//!   `SKEG_PASSES`   = latency passes for stable percentiles (default 5)
 //!
 //! Recall is deterministic (index + queries fixed, seed fixed). Latency is the
 //! pooled per-query distribution over PASSES, single-thread sequential. Indexes
-//! are built once and cached (SKEG_STUDY_DIR) so baseline vs shipped runs reuse
+//! are built once and cached (`SKEG_STUDY_DIR`) so baseline vs shipped runs reuse
 //! them. Drive both configs:
-//!   SKEG_TQ1_MODE=asym   SKEG_SUITE_RR=40 cargo bench ... tq1_suite   # main baseline
-//!   SKEG_TQ1_MODE=hybrid SKEG_SUITE_RR=80 cargo bench ... tq1_suite   # shipped
+//!   `SKEG_TQ1_MODE=asym`   `SKEG_SUITE_RR=40` cargo bench ... `tq1_suite`   # main baseline
+//!   `SKEG_TQ1_MODE=hybrid` `SKEG_SUITE_RR=80` cargo bench ... `tq1_suite`   # shipped
 
 use ahash::AHashSet;
 use skeg_simd::cosine_f32;
@@ -123,9 +123,7 @@ fn brute(corpus: &[Vec<f32>], q: &[f32], k: usize) -> Vec<u64> {
 }
 
 fn study_dir() -> PathBuf {
-    std::env::var("SKEG_STUDY_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("skeg_tq1_study"))
+    std::env::var("SKEG_STUDY_DIR").map_or_else(|_| std::env::temp_dir().join("skeg_tq1_study"), PathBuf::from)
 }
 
 fn open_or_build(dir: &Path, corpus: &[Vec<f32>], pad: usize, n: usize) -> (DiskVamanaIndex, f64) {

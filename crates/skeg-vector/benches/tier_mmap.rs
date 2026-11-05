@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![allow(clippy::cast_precision_loss, clippy::doc_lazy_continuation)]
-//! tq2 tier-mmap: does mmap'ing the TurboQuant codes lower RSS, and what does it
+//! tq2 tier-mmap: does mmap'ing the `TurboQuant` codes lower RSS, and what does it
 //! cost in latency (page faults during the walk)? In-process (no server, no serve
 //! mode): build once, drop the corpus, then open the SAME index twice - codes
 //! owned (RAM) vs mmap - measuring RSS (ps on self), recall@10/@100, p50/p99.
-//!   SKEG_BENCH_N=500000  SKEG_NQ=200  SKEG_CORPUS=<npy>  SKEG_QUERY=<npy>
+//!   `SKEG_BENCH_N=500000`  `SKEG_NQ=200`  `SKEG_CORPUS`=<npy>  `SKEG_QUERY`=<npy>
 
 use ahash::AHashSet;
 use rayon::prelude::*;
@@ -51,12 +51,11 @@ fn rss_mib() -> f64 {
         .ok();
     out.and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .map(|kb| kb / 1024.0)
-        .unwrap_or(0.0)
+        .map_or(0.0, |kb| kb / 1024.0)
 }
 
 fn pctl(mut v: Vec<f64>) -> (f64, f64) {
-    v.sort_by(|a, b| a.total_cmp(b));
+    v.sort_by(f64::total_cmp);
     (v[v.len() / 2], v[(v.len() as f64 * 0.99) as usize])
 }
 

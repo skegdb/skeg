@@ -1337,7 +1337,7 @@ mod tests {
         for k in &keys {
             shards.set(&skeg_core::keyspace::stored(0, k), &value, Durability::Relaxed).await.unwrap();
         }
-        let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        let refs: Vec<&[u8]> = keys.iter().map(std::vec::Vec::as_slice).collect();
         let (frame, held) = native_roundtrip_held(&shards, skeg_proto::encode_mget(9, &refs)).await;
         let msg = err_message(&frame);
         assert!(

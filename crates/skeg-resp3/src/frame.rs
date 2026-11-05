@@ -24,7 +24,7 @@ pub enum Frame {
     /// `$-1\r\n` / `*-1\r\n` (RESP2) or `_\r\n` (RESP3).
     Null,
     /// `*<n>\r\n<n frames>`.
-    Array(Vec<Frame>),
+    Array(Vec<Self>),
 
     // ── RESP3 only on the wire ───────────────────────────────────────────
     /// `!<len>\r\n<code> <message>\r\n`. Structured error.
@@ -34,11 +34,11 @@ pub enum Frame {
     /// `,<f64>\r\n`. Also accepts `,inf`, `,-inf`, `,nan`.
     Double(f64),
     /// `%<n>\r\n<2n frames>`. Order-preserving for serialization.
-    Map(Vec<(Frame, Frame)>),
+    Map(Vec<(Self, Self)>),
     /// `~<n>\r\n<n frames>`. Unordered set semantics.
-    Set(Vec<Frame>),
+    Set(Vec<Self>),
     /// `><n>\r\n<n frames>`. Server-initiated push (job completion, pub/sub).
-    Push(Vec<Frame>),
+    Push(Vec<Self>),
     /// `=<len>\r\n<3 chars>:<bytes>\r\n`. `fmt` is the 3-char format (e.g.
     /// `txt`, `mkd`); `data` is the payload without the colon.
     Verbatim { fmt: [u8; 3], data: Bytes },

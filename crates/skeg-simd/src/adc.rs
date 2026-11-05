@@ -1,7 +1,7 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Asymmetric distance computation for TurboQuant codes: tq1 (1-bit,
+//! Asymmetric distance computation for `TurboQuant` codes: tq1 (1-bit,
 //! mask-sum), tq2 (2-bit) and tq4 (4-bit, both a centroid-table lookup).
 //! One module so the four ISA implementations of a kernel sit together.
 
@@ -708,7 +708,7 @@ pub unsafe fn tq4_adc_i8_avx512(
     unsafe { adc_i8_avx512::<4>(code, centroids_i8, i8_scale, q_rot, dim) }
 }
 
-/// TurboQuant 2-bit asymmetric inner product (ADC) kernel with i8-quantised
+/// `TurboQuant` 2-bit asymmetric inner product (ADC) kernel with i8-quantised
 /// centroids. Same shape as [`tq4_adc_i8`] but processes 32 coords per
 /// 8-byte chunk (4 codes per byte at 2 bits each) via two `vqtbl1q_s8`
 /// lookups against a 16-byte LUT where only the first 4 entries are real
@@ -977,7 +977,7 @@ pub fn tq1_masked_sum_scalar(code: &[u8], q_rot: &[f32], dim: usize) -> f32 {
     for (byte_idx, &byte) in code.iter().take(dim / 8).enumerate() {
         let base = byte_idx * 8;
         for b in 0..8 {
-            let bit = ((byte >> b) & 1) as f32;
+            let bit = f32::from((byte >> b) & 1);
             acc += q_rot[base + b] * bit;
         }
     }
@@ -1174,7 +1174,7 @@ pub fn tq1_masked_sum_neon(code: &[u8], q_rot: &[f32], dim: usize) -> f32 {
     for (b, &byte) in code.iter().enumerate().skip(quads * 4) {
         let base = b * 8;
         for bit_pos in 0..8 {
-            let bit = ((byte >> bit_pos) & 1) as f32;
+            let bit = f32::from((byte >> bit_pos) & 1);
             tail += q_rot[base + bit_pos] * bit;
         }
     }

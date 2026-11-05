@@ -126,9 +126,9 @@ enum DestStep {
 impl DestStep {
     fn event(self) -> DestEvent {
         match self {
-            DestStep::Marker => DestEvent::MarkerSynced,
-            DestStep::Temp => DestEvent::TempSynced,
-            DestStep::Parent => DestEvent::ParentSynced,
+            Self::Marker => DestEvent::MarkerSynced,
+            Self::Temp => DestEvent::TempSynced,
+            Self::Parent => DestEvent::ParentSynced,
         }
     }
 }

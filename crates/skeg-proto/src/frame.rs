@@ -16,7 +16,7 @@ use crate::{Flags, Op, ParseError};
 pub const MAGIC: u16 = 0x564B; // "KV" in little-endian
 /// Native protocol version emitted by the compatibility encoder.
 pub const VERSION_V1: u8 = 1;
-/// Native protocol version with explicit TurboQuant kind discriminants.
+/// Native protocol version with explicit `TurboQuant` kind discriminants.
 pub const VERSION_V2: u8 = 2;
 /// Backwards-compatible spelling for the v1 encoder version.
 pub const VERSION: u8 = VERSION_V1;

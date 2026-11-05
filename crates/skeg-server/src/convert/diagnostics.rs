@@ -79,7 +79,7 @@ pub(crate) enum Undecided {
 }
 
 impl Undecided {
-    pub(crate) const ALL: [Undecided; 30] = [
+    pub(crate) const ALL: [Self; 30] = [
         Self::IndexDamage,
         Self::RouterDamage,
         Self::IndexNameNotHeld,

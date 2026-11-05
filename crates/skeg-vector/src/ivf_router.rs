@@ -58,7 +58,7 @@ impl CellMembers {
     /// Counting sort into cells, then each cell by external id. O(n) plus
     /// the per-cell sorts; one pass over the base, not one per query.
     #[allow(clippy::cast_possible_truncation)] // rows are u32 by construction
-    fn build(cell_of: &[u32], n_cells: usize, ids: &[u64]) -> CellMembers {
+    fn build(cell_of: &[u32], n_cells: usize, ids: &[u64]) -> Self {
         let mut offsets = vec![0u32; n_cells + 1];
         for &c in cell_of {
             offsets[c as usize + 1] += 1;
@@ -76,7 +76,7 @@ impl CellMembers {
             rows[offsets[c] as usize..offsets[c + 1] as usize]
                 .sort_unstable_by_key(|&r| ids[r as usize]);
         }
-        CellMembers { offsets, rows }
+        Self { offsets, rows }
     }
 
     fn cell(&self, c: usize) -> &[u32] {
@@ -185,7 +185,7 @@ impl IvfRouter {
     /// # Panics
     /// Panics if `n == 0` or `dim == 0`.
     #[must_use]
-    pub fn build(data: &[f32], n: u32, dim: usize, n_cells: usize, iters: usize) -> IvfRouter {
+    pub fn build(data: &[f32], n: u32, dim: usize, n_cells: usize, iters: usize) -> Self {
         assert!(n > 0 && dim > 0, "ivf build needs vectors");
         assert_eq!(data.len(), n as usize * dim, "data/n/dim mismatch");
         let n_cells = n_cells.min(n as usize).max(1);
@@ -248,7 +248,7 @@ impl IvfRouter {
             .into_par_iter()
             .map(|r| nearest(&cent, n_cells, dim, vec_at(r)) as u32)
             .collect();
-        IvfRouter {
+        Self {
             centroids: cent,
             dim,
             n_cells,
@@ -456,7 +456,7 @@ impl IvfRouter {
     }
 
     /// Estimate how many rows fall in `[lo, hi]` WITHOUT scanning the attribute
-    /// column: O(n_cells) over the zone-map. A fully-covered cell contributes all
+    /// column: `O(n_cells)` over the zone-map. A fully-covered cell contributes all
     /// its members; a straddling cell contributes a proportional share (uniform
     /// assumption within the cell); a missed cell contributes zero. The router's
     /// planner uses this to choose the range path vs materialising the id-set,
@@ -477,7 +477,7 @@ impl IvfRouter {
                 // Straddle: assume uniform spread over [cmin,cmax].
                 let span = (cmax - cmin).saturating_add(1);
                 let ov = hi.min(cmax).saturating_sub(lo.max(cmin)).saturating_add(1);
-                est += (z.members[c].len() as u128 * ov as u128 / span as u128) as usize;
+                est += (z.members[c].len() as u128 * u128::from(ov) / u128::from(span)) as usize;
             }
         }
         est
@@ -581,7 +581,7 @@ impl IvfRouter {
     /// Inverse of [`to_bytes`](Self::to_bytes). Returns `None` on a malformed or
     /// truncated buffer.
     #[must_use]
-    pub fn from_bytes(b: &[u8]) -> Option<IvfRouter> {
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
         if b.len() < 12 {
             return None;
         }
@@ -622,7 +622,7 @@ impl IvfRouter {
         if !centroids_admitted(&centroids, dim) {
             return None;
         }
-        Some(IvfRouter {
+        Some(Self {
             centroids,
             dim,
             n_cells,
@@ -852,7 +852,7 @@ mod tests {
         let row = |r: u32| spread(r, dim);
         let data: Vec<f32> = (0..n).flat_map(|r| spread(r, dim)).collect();
         let ivf = IvfRouter::build(&data, n, dim, IvfRouter::cells_for(n as usize), 6);
-        let s: Vec<u64> = (0..n as u64).filter(|id| id % 4 == 0).collect(); // 25%
+        let s: Vec<u64> = (0..u64::from(n)).filter(|id| id % 4 == 0).collect(); // 25%
         let query = spread(123_456, dim);
         let shortlist = ivf.probe(&query, &s, 120);
         assert!(shortlist.iter().all(|id| id % 4 == 0), "shortlist ⊂ s");
@@ -892,7 +892,7 @@ mod tests {
             IvfRouter::cells_for(n as usize),
             4,
         );
-        let attr: Vec<u64> = (0..n as u64).collect();
+        let attr: Vec<u64> = (0..u64::from(n)).collect();
         ivf.set_zonemap(&attr);
         let (lo, hi) = (400u64, 899u64); // exactly 500 rows
         let query = spread(42, dim);

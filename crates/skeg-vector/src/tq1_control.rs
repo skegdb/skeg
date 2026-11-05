@@ -1,7 +1,7 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Online self-tuning controller for the 1-bit TurboQuant proxy.
+//! Online self-tuning controller for the 1-bit `TurboQuant` proxy.
 //!
 //! The two tq1 proxies (symmetric popcount, asymmetric masked-sum) read the
 //! *same* stored codes, so switching between them is free at query time. This

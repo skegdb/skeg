@@ -53,17 +53,14 @@ fn streamed(root: &Path) -> Result<(Vec<u64>, Vec<u64>), Defect> {
         Ok(())
     })
     .unwrap();
-    match shape {
-        Some(s) => {
-            assert!(defects.is_empty());
-            assert_eq!(s.rows, rows.len() as u64);
-            Ok(rows.into_iter().unzip())
-        }
-        None => {
-            assert_eq!(defects.len(), 1, "{defects:?}");
-            assert!(rows.is_empty(), "rows emitted before a defect: {rows:?}");
-            Err(defects.pop().unwrap())
-        }
+    if let Some(s) = shape {
+        assert!(defects.is_empty());
+        assert_eq!(s.rows, rows.len() as u64);
+        Ok(rows.into_iter().unzip())
+    } else {
+        assert_eq!(defects.len(), 1, "{defects:?}");
+        assert!(rows.is_empty(), "rows emitted before a defect: {rows:?}");
+        Err(defects.pop().unwrap())
     }
 }
 
@@ -368,7 +365,7 @@ fn a_callback_that_fails_after_a_prefix_stops_the_log_and_keeps_no_credit() {
 #[test]
 fn a_segment_charges_its_windows_and_releases_them() {
     let d = store(300);
-    let v: Vec<u8> = (0..300u64).flat_map(|i| i.to_le_bytes()).collect();
+    let v: Vec<u8> = (0..300u64).flat_map(u64::to_le_bytes).collect();
     std::fs::write(file(d.path(), VERSIONS), v).unwrap();
     let locks = crate::convert::lock_source(d.path()).unwrap();
     // Two windows needed, one available.

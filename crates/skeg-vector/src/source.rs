@@ -49,10 +49,10 @@ impl InMemoryVectorSource {
     ///
     /// Panics if `dim == 0` or `data.len()` is not a multiple of `dim`.
     #[must_use]
-    pub fn new(data: Vec<f32>, dim: usize) -> InMemoryVectorSource {
+    pub fn new(data: Vec<f32>, dim: usize) -> Self {
         assert!(dim > 0, "dim must be positive");
         assert_eq!(data.len() % dim, 0, "data length is not a multiple of dim");
-        InMemoryVectorSource { data, dim }
+        Self { data, dim }
     }
 }
 
@@ -100,7 +100,7 @@ impl MmapVectorSource {
         byte_offset: usize,
         n: usize,
         dim: usize,
-    ) -> io::Result<MmapVectorSource> {
+    ) -> io::Result<Self> {
         assert!(dim > 0, "dim must be positive");
         let overflow =
             || io::Error::new(io::ErrorKind::InvalidInput, "vector payload size overflow");
@@ -126,7 +126,7 @@ impl MmapVectorSource {
                 "vector payload is not 4-byte aligned for f32 access",
             ));
         }
-        Ok(MmapVectorSource {
+        Ok(Self {
             mapped,
             byte_offset,
             n,

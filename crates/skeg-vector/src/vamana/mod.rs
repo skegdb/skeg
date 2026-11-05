@@ -192,8 +192,8 @@ impl std::fmt::Debug for Node {
 }
 
 impl Node {
-    fn new() -> Node {
-        Node {
+    fn new() -> Self {
+        Self {
             degree: 0,
             neighbors: [0; MAX_R],
         }
@@ -312,7 +312,7 @@ fn speed_enabled() -> bool {
     *SPEED_FLAG.get_or_init(|| {
         matches!(
             std::env::var("SKEG_SPEED").as_deref(),
-            Ok("1") | Ok("true") | Ok("on")
+            Ok("1" | "true" | "on")
         )
     })
 }
@@ -356,8 +356,8 @@ pub struct VamanaConfig {
 }
 
 impl Default for VamanaConfig {
-    fn default() -> VamanaConfig {
-        VamanaConfig {
+    fn default() -> Self {
+        Self {
             r: 64,
             l_build: 64,
             l_search: 100,
@@ -405,9 +405,9 @@ fn check_build_config(config: &VamanaConfig) -> io::Result<()> {
     Ok(())
 }
 
-/// Build config for DiskVamana's internal rebuilds (flush, consolidate). The
+/// Build config for `DiskVamana`'s internal rebuilds (flush, consolidate). The
 /// Disk-path build width. Default 48 (down from the in-RAM default 64): the
-/// l_build sweep (benches/l_build_sweep.rs, mxbai 100k tq2) showed 48 holds
+/// `l_build` sweep (`benches/l_build_sweep.rs`, mxbai 100k tq2) showed 48 holds
 /// recall@10 (0.994 vs 0.9955 at 64) while cutting the graph build ~24% - and
 /// the build dominates consolidate/ingest (~90%, measured). `SKEG_L_BUILD`
 /// overrides it (32 -> 0.991 recall, ~40% faster; for build-critical loads).
@@ -421,7 +421,7 @@ fn check_build_config(config: &VamanaConfig) -> io::Result<()> {
 /// RAM), not this. Kept flag-gated (`SKEG_TQ1_NAV_F32`) purely as a measurement.
 /// Opt-in adaptive rerank (efficiency knob, off by default). In best-by-proxy
 /// order, skip a candidate's disk read when its proxy-estimated cosine plus a
-/// per-vector RaBitQ bound `C*sqrt(1-g^2)` (g = code reconstruction quality, 1/scale)
+/// per-vector `RaBitQ` bound `C*sqrt(1-g^2)` (g = code reconstruction quality, 1/scale)
 /// can't beat the current k-th exact cosine. Measured +20-100% QPS at ~0 recall
 /// loss on the median; it does NOT cut the 1M p99 tail (hard queries have nothing
 /// to prune), so it stays opt-in, not a serving default. Env
@@ -442,7 +442,7 @@ fn adaptive_rr() -> Option<f32> {
     })
 }
 
-/// Adaptive re-rank for the 2-/4-bit TurboQuant tiers, whose proxy is a
+/// Adaptive re-rank for the 2-/4-bit `TurboQuant` tiers, whose proxy is a
 /// cosine estimate: a candidate whose estimate plus this flat margin cannot
 /// reach the current k-th exact cosine stops the disk reads (best-first
 /// order, so neither can the rest). Unlike tq1 there is no per-vector
@@ -491,14 +491,14 @@ fn nav_f32_enabled() -> bool {
     })
 }
 
-/// QuIVer opt-in: build the 1-bit tq1 graph on the popcount metric. Off by
+/// `QuIVer` opt-in: build the 1-bit tq1 graph on the popcount metric. Off by
 /// default (exact-f32 build). Env `SKEG_TQ1_QUIVER=on|1`. Read once.
 ///
 /// MEASURED NULL RESULT (2026-07-04, mxbai-100k / qwen3-20k, hybrid default):
 /// recall@100 moved 0.8934->0.8915 and 0.9383->0.9388 - within noise, no gain.
 /// skeg's f32 graph is already popcount-navigable; the recall@100 limiter is
 /// the popcount metric mis-RANKING candidates in the beam (fixed by asymmetric
-/// navigation), not the topology (which QuIVer co-designs). Kept flag-gated for
+/// navigation), not the topology (which `QuIVer` co-designs). Kept flag-gated for
 /// reproducibility; do not enable expecting a win.
 fn quiver_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -543,7 +543,7 @@ struct Int8WalkProxy {
 }
 
 impl Int8WalkProxy {
-    fn build(source: &dyn VectorSource, n: u32, dim: usize) -> Int8WalkProxy {
+    fn build(source: &dyn VectorSource, n: u32, dim: usize) -> Self {
         let mut data = vec![0i8; n as usize * dim];
         let mut factor = vec![0f32; n as usize];
         data.par_chunks_mut(dim)
@@ -562,7 +562,7 @@ impl Int8WalkProxy {
                 }
                 *f = scale / norm;
             });
-        Int8WalkProxy { data, factor, dim }
+        Self { data, factor, dim }
     }
 
     #[inline]
@@ -615,8 +615,8 @@ impl VamanaIndex {
         ids: Vec<u64>,
         dim: usize,
         config: &VamanaConfig,
-    ) -> VamanaIndex {
-        VamanaIndex::try_build(vectors, ids, dim, config).unwrap_or_else(|e| panic!("{e}"))
+    ) -> Self {
+        Self::try_build(vectors, ids, dim, config).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// [`build`](Self::build) that returns the configuration error instead
@@ -638,13 +638,13 @@ impl VamanaIndex {
         ids: Vec<u64>,
         dim: usize,
         config: &VamanaConfig,
-    ) -> io::Result<VamanaIndex> {
+    ) -> io::Result<Self> {
         check_build_config(config)?;
         let source = InMemoryVectorSource::new(vectors, dim);
-        VamanaIndex::try_build_from_source_with_metric(Box::new(source), None, ids, config)
+        Self::try_build_from_source_with_metric(Box::new(source), None, ids, config)
     }
 
-    /// QuIVer build for the 1-bit TurboQuant tier: construct the graph on the
+    /// `QuIVer` build for the 1-bit `TurboQuant` tier: construct the graph on the
     /// popcount metric (rotated sign vectors) so the cheap popcount walk can
     /// follow its edges, while keeping the f32 `vectors` for rerank. Falls back
     /// to identical topology as [`build`](Self::build) only in the sense that
@@ -662,7 +662,7 @@ impl VamanaIndex {
         ids: Vec<u64>,
         dim: usize,
         config: &VamanaConfig,
-    ) -> VamanaIndex {
+    ) -> Self {
         // The shared check runs again in the root build; here it runs before
         // the metric pass rotates and sign-quantises the whole dataset.
         check_build_config(config).unwrap_or_else(|e| panic!("{e}"));
@@ -672,7 +672,7 @@ impl VamanaIndex {
         let metric = crate::quant::tq1_sign_metric_vectors(&vectors, ids.len(), dim);
         let storage: Box<dyn VectorSource> = Box::new(InMemoryVectorSource::new(vectors, dim));
         let metric_src: Box<dyn VectorSource> = Box::new(InMemoryVectorSource::new(metric, dim));
-        VamanaIndex::build_from_source_with_metric(storage, Some(metric_src), ids, config)
+        Self::build_from_source_with_metric(storage, Some(metric_src), ids, config)
     }
 
     /// Build a Vamana index, drawing the f32 vectors from `source`. The source
@@ -691,7 +691,7 @@ impl VamanaIndex {
         vectors: Box<dyn VectorSource>,
         ids: Vec<u64>,
         config: &VamanaConfig,
-    ) -> VamanaIndex {
+    ) -> Self {
         Self::build_from_source_with_metric(vectors, None, ids, config)
     }
 
@@ -699,7 +699,7 @@ impl VamanaIndex {
     /// constructed using distances from `metric` (when `Some`) rather than the
     /// stored `vectors`. `metric` must have the same length/order as `vectors`.
     /// The index still holds `vectors` for `save`/rerank; only edge selection
-    /// uses `metric`. This is the hook for QuIVer (build on the 1-bit popcount
+    /// uses `metric`. This is the hook for `QuIVer` (build on the 1-bit popcount
     /// metric via [`build_quiver_tq1`](Self::build_quiver_tq1)); passing `None`
     /// reproduces the exact-f32 build.
     ///
@@ -714,8 +714,8 @@ impl VamanaIndex {
         metric: Option<Box<dyn VectorSource>>,
         ids: Vec<u64>,
         config: &VamanaConfig,
-    ) -> VamanaIndex {
-        VamanaIndex::try_build_from_source_with_metric(vectors, metric, ids, config)
+    ) -> Self {
+        Self::try_build_from_source_with_metric(vectors, metric, ids, config)
             .unwrap_or_else(|e| panic!("{e}"))
     }
 
@@ -737,7 +737,7 @@ impl VamanaIndex {
         metric: Option<Box<dyn VectorSource>>,
         ids: Vec<u64>,
         config: &VamanaConfig,
-    ) -> io::Result<VamanaIndex> {
+    ) -> io::Result<Self> {
         check_build_config(config)?;
         assert!(!ids.is_empty(), "Vamana needs at least one vector");
         assert_eq!(vectors.len(), ids.len(), "source/ids length mismatch");
@@ -787,7 +787,7 @@ impl VamanaIndex {
         patch_connectivity(&mut nodes, metric_src, n, medoid, config.r);
         drop(metric);
 
-        Ok(VamanaIndex {
+        Ok(Self {
             dim,
             n,
             vectors,
@@ -1015,8 +1015,8 @@ impl std::ops::Deref for NodeBacking {
 
     fn deref(&self) -> &[Node] {
         match self {
-            NodeBacking::Owned(v) => v.as_slice(),
-            NodeBacking::Mapped {
+            Self::Owned(v) => v.as_slice(),
+            Self::Mapped {
                 file,
                 offset,
                 count,
@@ -1037,8 +1037,8 @@ impl NodeBacking {
     fn heap_mapped_bytes(&self) -> (u64, u64) {
         let bytes = (self.len() * std::mem::size_of::<Node>()) as u64;
         match self {
-            NodeBacking::Owned(_) => (bytes, 0),
-            NodeBacking::Mapped { .. } => (0, bytes),
+            Self::Owned(_) => (bytes, 0),
+            Self::Mapped { .. } => (0, bytes),
         }
     }
 }
@@ -1073,7 +1073,7 @@ struct Segment {
     /// this segment is bound to this id, never to whatever the directory
     /// holds when the router is published.
     id: BaseId,
-    /// Asked to map its TurboQuant codes, this segment holds them on the heap
+    /// Asked to map its `TurboQuant` codes, this segment holds them on the heap
     /// instead: its tier cache could not be written (a failed write, or a
     /// read-only open that rebuilt it in memory). Taken once by whoever
     /// reports it, see [`DiskVamanaIndex::take_code_fallbacks`].
@@ -1104,8 +1104,8 @@ impl EntrySlotCache {
     /// A slot never spills, its seeds taken eight at most.
     const BYTES: usize = Self::SLOTS * std::mem::size_of::<Option<(u16, SmallVec<[VecId; 8]>)>>();
 
-    fn new() -> EntrySlotCache {
-        EntrySlotCache {
+    fn new() -> Self {
+        Self {
             slots: vec![None; Self::SLOTS],
             epoch: 0,
         }
@@ -1262,7 +1262,7 @@ const VACUUM_MIN_ROWS: usize = 4_096;
 /// about twenty minutes and whose symptoms (merges tripled, RSS climbing
 /// 89 -> 117 MB while idle) were nearly reported as a measurement.
 ///
-/// Clean run: garbage_ratio 0.0. Half stale: 0.5. The number means what it
+/// Clean run: `garbage_ratio` 0.0. Half stale: 0.5. The number means what it
 /// says, and a vacuum that runs drives it down.
 pub fn run_vacuum_debt() -> f32 {
     static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -1951,7 +1951,7 @@ impl RowSlotCache {
     /// A budget too small for a single row buys no cache rather than one
     /// slot of any size: the caller asked for a ceiling, and a cache that
     /// cannot hold a row under it is not a smaller cache, it is none.
-    fn new(budget_bytes: usize, dim: usize, governor: &Arc<QueryCacheGovernor>) -> Option<RowSlotCache> {
+    fn new(budget_bytes: usize, dim: usize, governor: &Arc<QueryCacheGovernor>) -> Option<Self> {
         let n = row_cache_admission::row_cache_slots(budget_bytes, dim);
         if n == 0 {
             return None;
@@ -1960,7 +1960,7 @@ impl RowSlotCache {
             governor.skipped_table();
             return None;
         };
-        Some(RowSlotCache {
+        Some(Self {
             slots: vec![None; n],
             governor: Arc::clone(governor),
             table,
@@ -2169,7 +2169,7 @@ pub struct ConsolidateJob {
     /// The version of each `delta_ids` row, in the same order.
     delta_versions: Vec<u64>,
     /// Base/run survivors, read OFF-THREAD in `build` from `seg_files`.
-    /// `(id, seg_index, row, version)`; seg_index 0 = base, 1.. = runs.
+    /// `(id, seg_index, row, version)`; `seg_index` 0 = base, 1.. = runs.
     survivors: Vec<(u64, usize, u32, u64)>,
     /// Duplicated `vectors.bin` handles [base, run0, run1, ...]. `try_clone`
     /// dups the fd (O(1)); the reads happen off the caller in `build`. A
@@ -2254,7 +2254,7 @@ impl ConsolidateJob {
         pace: ConsolidatePace,
     ) -> io::Result<ConsolidateBuilt> {
         let phase_start = std::time::Instant::now();
-        let ConsolidateJob {
+        let Self {
             lease,
             covered_flush,
             staging,
@@ -2400,8 +2400,7 @@ fn consolidate_thread_cap(pace: ConsolidatePace) -> Option<usize> {
     const SERVING_NUM: usize = 1;
     const SERVING_DEN: usize = 4;
     let avail = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(4);
+        .map_or(4, std::num::NonZeroUsize::get);
     // The override, when set, applies to the serving case: it exists to protect
     // queries, and there are none to protect when idle.
     let n = match pace {
@@ -2430,8 +2429,8 @@ pub struct RunMergeJob {
     /// finish checks they are still the first runs of the index.
     sources: Vec<(u64, (u64, u64))>,
     staging: BuildDirGuard,
-    /// (seg_index, row) survivor locations, id-sorted; read OFF-THREAD in build
-    /// from the duped fds. seg_index parallels `seg_files`.
+    /// (`seg_index`, row) survivor locations, id-sorted; read OFF-THREAD in build
+    /// from the duped fds. `seg_index` parallels `seg_files`.
     survivors: Vec<(usize, u32)>,
     ids: Vec<u64>,
     /// Version per row of `ids`, carried into the merged run's column.
@@ -2478,7 +2477,7 @@ impl RunMergeJob {
     ///
     /// Returns an I/O error if writing the run fails.
     pub fn build(self, index_dir: &Path) -> io::Result<RunMergeBuilt> {
-        let RunMergeJob {
+        let Self {
             lease,
             vacuum_of,
             sources,
@@ -2618,7 +2617,7 @@ static NEXT_JOB_LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 impl JobLease {
     fn new() -> Arc<Self> {
-        Arc::new(JobLease { id: NEXT_JOB_LEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
+        Arc::new(Self { id: NEXT_JOB_LEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
     }
 }
 
@@ -2685,7 +2684,7 @@ impl IvfJob {
     ///
     /// I/O error if a base-vector read fails.
     pub fn build(self) -> io::Result<IvfBuilt> {
-        let IvfJob {
+        let Self {
             seg_file,
             n,
             dim,
@@ -2713,7 +2712,7 @@ impl FlushJob {
     ///
     /// I/O error if writing or opening the run fails.
     pub fn build(self, index_dir: &Path) -> io::Result<FlushBuilt> {
-        let FlushJob {
+        let Self {
             lease,
             staging,
             vectors,
@@ -2744,7 +2743,7 @@ impl FlushJob {
 /// Snapshot for a background delete-patch of the base graph. Removes the base
 /// rows that are dead at `begin` (tombstoned, or shadowed by a newer copy in a
 /// run) by re-pruning only the nodes that pointed at a removed node - the
-/// FreshDiskANN lazy-deletion rule - instead of rebuilding the whole graph
+/// `FreshDiskANN` lazy-deletion rule - instead of rebuilding the whole graph
 /// from scratch. Cost is O(#nodes touching a deleted node), not O(live-set), so
 /// it reclaims dead base rows far cheaper than a full consolidate. Runs are left
 /// intact: the insert side is handled by a run-merge / flush, not here.
@@ -2790,7 +2789,7 @@ impl DeletePatchJob {
     ///
     /// Returns an I/O error if writing the sidecar files fails.
     pub fn build(self, index_dir: &Path) -> io::Result<DeletePatchBuilt> {
-        let DeletePatchJob {
+        let Self {
             lease,
             staging,
             seg_file,
@@ -2870,7 +2869,7 @@ fn next_write_stamp() -> u64 {
     WRITE_STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Where a disk index keeps its graph and its TurboQuant codes: on the heap,
+/// Where a disk index keeps its graph and its `TurboQuant` codes: on the heap,
 /// or mapped from their files, which the kernel can page out. A property of
 /// the index, applied to every segment it opens, writes or rebuilds, so that
 /// no maintenance job silently brings a mapped index back onto the heap.
@@ -3008,7 +3007,7 @@ pub struct DiskVamanaIndex {
     tq1: Box<Tq1Runtime>,
     /// Coarse IVF router: the "cells" branch of hybrid filtered search (sparse /
     /// medium filters). `None` until built via [`build_ivf`](Self::build_ivf).
-    /// Boxed to keep DiskVamanaIndex small (VectorBackend large_enum_variant).
+    /// Boxed to keep `DiskVamanaIndex` small (`VectorBackend` `large_enum_variant`).
     ivf: Option<Box<IvfRouter>>,
     /// What the last open did with the persisted router, and why.
     ivf_verdict: ivf::IvfSidecarVerdict,
@@ -3071,7 +3070,7 @@ pub enum MaintenanceKind {
 /// What an index holds on the heap whatever its rows, dim or tier, beside
 /// the structures its resident bytes size one by one: its boxed tq1 runtime
 /// and the small allocations of its making. Measured at 174 B (int8) and
-/// 270 B (TurboQuant) at every dim from 4 to 3072, plus up to 256 B the
+/// 270 B (`TurboQuant`) at every dim from 4 to 3072, plus up to 256 B the
 /// first index made in a process allocates once. A bound with room, kept
 /// out of `resident_bytes`, which estimates and never exceeds the heap: a
 /// holder promises it beside that estimate, for as long as the index lives.
@@ -3169,7 +3168,7 @@ impl DiskVamanaIndex {
     /// This deliberately over-counts. At the peak a graph rewrite can retain
     /// the snapshot, contiguous f32 rows, mutable graph, saved graph reopened
     /// for serving, quantised tier and per-worker visited bitsets at once.
-    /// `12 * dim` covers three full f32 copies (including the optional QuIVer
+    /// `12 * dim` covers three full f32 copies (including the optional `QuIVer`
     /// metric); four `Node` copies cover snapshot/mutable/result/reopen; the
     /// metadata allowance covers ids, versions, origins and hash tables. The
     /// fixed allowance covers bounded I/O buffers and allocator/rayon slack.
@@ -3191,8 +3190,7 @@ impl DiskVamanaIndex {
                 .saturating_add(node.saturating_mul(4))
                 .saturating_add(META_PER_ROW);
             let worker_count = std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(4) as u64;
+                .map_or(4, std::num::NonZeroUsize::get) as u64;
             // Two bitsets per build worker, rounded conservatively to a byte
             // per row each. Real storage is one bit per row.
             let scratch = (rows as u64).saturating_mul(2).saturating_mul(worker_count);
@@ -3228,8 +3226,7 @@ impl DiskVamanaIndex {
                 let cells = IvfRouter::cells_for(rows).min(rows) as u64;
                 let dim = self.dim as u64;
                 let workers = std::thread::available_parallelism()
-                    .map(std::num::NonZeroUsize::get)
-                    .unwrap_or(4) as u64;
+                    .map_or(4, std::num::NonZeroUsize::get) as u64;
                 // Full f32 input + final assignments + one centroid
                 // accumulator per rayon worker and two reduce generations.
                 FIXED
@@ -3258,7 +3255,7 @@ impl DiskVamanaIndex {
     ///
     /// Panics if the two files disagree on `n` or `dim`.
     #[allow(clippy::cast_possible_truncation)] // row < n, and n was read as a u32
-    pub fn open(dir: &Path) -> io::Result<DiskVamanaIndex> {
+    pub fn open(dir: &Path) -> io::Result<Self> {
         Self::open_with_tier(dir, read_tier(dir)?)
     }
 
@@ -3276,17 +3273,17 @@ impl DiskVamanaIndex {
     ///
     /// Panics if the two files disagree on `n` or `dim`.
     #[allow(clippy::cast_possible_truncation)] // row < n, and n was read as a u32
-    pub fn open_with_tier(dir: &Path, tier: QuantKind) -> io::Result<DiskVamanaIndex> {
+    pub fn open_with_tier(dir: &Path, tier: QuantKind) -> io::Result<Self> {
         Self::open_with_tier_mmap(dir, tier, false)
     }
 
     /// Like [`open_with_tier`](Self::open_with_tier) but with an opt-in
-    /// memory-mapped TurboQuant tier. With `mmap_tier == true` the tier
+    /// memory-mapped `TurboQuant` tier. With `mmap_tier == true` the tier
     /// codes are persisted to `tier.cache.bin` after build and the in-RAM
     /// `Vec<u8>` is replaced by a memory-mapped view of that file: the OS
     /// page cache decides which pages stay resident, freeing anonymous
     /// memory under pressure. `int8` and `pq` tiers are unaffected by
-    /// this flag for now; the experiment runs on TurboQuant only.
+    /// this flag for now; the experiment runs on `TurboQuant` only.
     ///
     /// # Errors
     ///
@@ -3300,7 +3297,7 @@ impl DiskVamanaIndex {
         dir: &Path,
         tier: QuantKind,
         mmap_tier: bool,
-    ) -> io::Result<DiskVamanaIndex> {
+    ) -> io::Result<Self> {
         Self::open_with_tier_full(dir, tier, mmap_tier, false)
     }
 
@@ -3329,7 +3326,7 @@ impl DiskVamanaIndex {
         tier: QuantKind,
         mmap_tier: bool,
         mmap_graph: bool,
-    ) -> io::Result<DiskVamanaIndex> {
+    ) -> io::Result<Self> {
         Self::open_with_tier_full_mode(dir, tier, mmap_tier, mmap_graph, false)
     }
 
@@ -3340,17 +3337,17 @@ impl DiskVamanaIndex {
         tier: QuantKind,
         mmap_tier: bool,
         mmap_graph: bool,
-    ) -> io::Result<DiskVamanaIndex> {
+    ) -> io::Result<Self> {
         Self::open_with_tier_full_mode(dir, tier, mmap_tier, mmap_graph, true)
     }
 
     /// A writable open under `placement`: what every rebuild and reopen of
     /// an index uses, so the index keeps its placement through them.
-    pub(crate) fn open_placed(dir: &Path, tier: QuantKind, placement: Placement) -> io::Result<DiskVamanaIndex> {
+    pub(crate) fn open_placed(dir: &Path, tier: QuantKind, placement: Placement) -> io::Result<Self> {
         Self::open_with_tier_full_mode(dir, tier, placement.mmap_tier, placement.mmap_graph, false)
     }
 
-    /// How many of this index's segments, asked to map their TurboQuant
+    /// How many of this index's segments, asked to map their `TurboQuant`
     /// codes, hold them on the heap and have not been reported yet. Each is
     /// counted once: the caller that takes it says so.
     #[must_use]
@@ -3374,7 +3371,7 @@ impl DiskVamanaIndex {
         mmap_tier: bool,
         mmap_graph: bool,
         read_only: bool,
-    ) -> io::Result<DiskVamanaIndex> {
+    ) -> io::Result<Self> {
         let (base, dim, l_search) = open_segment(dir, tier, mmap_tier, mmap_graph, !read_only)?;
 
         // Reopen the durable runs. A run directory with a `run.ok` marker was
@@ -3459,7 +3456,7 @@ impl DiskVamanaIndex {
             wal_ops: wal_records,
         });
 
-        let mut index = DiskVamanaIndex {
+        let mut index = Self {
             dim,
             l_search,
             base,
@@ -3624,7 +3621,7 @@ impl DiskVamanaIndex {
     /// Returns `InvalidInput` if `dim` is outside
     /// `1..=`[`MAX_VECTOR_DIM`] or `l_search` is invalid; otherwise returns an
     /// I/O error if the directory or files cannot be written.
-    pub fn create_empty(dir: &Path, dim: usize, l_search: usize) -> io::Result<DiskVamanaIndex> {
+    pub fn create_empty(dir: &Path, dim: usize, l_search: usize) -> io::Result<Self> {
         Self::create_empty_with_tier(dir, dim, l_search, QuantKind::Int8)
     }
 
@@ -3642,7 +3639,7 @@ impl DiskVamanaIndex {
         dim: usize,
         l_search: usize,
         tier: QuantKind,
-    ) -> io::Result<DiskVamanaIndex> {
+    ) -> io::Result<Self> {
         Self::create_empty_placed(dir, dim, l_search, tier, Placement::default())
     }
 
@@ -3658,7 +3655,7 @@ impl DiskVamanaIndex {
         l_search: usize,
         tier: QuantKind,
         placement: Placement,
-    ) -> io::Result<DiskVamanaIndex> {
+    ) -> io::Result<Self> {
         check_l_search(l_search, false)?;
         if dim == 0 {
             return Err(io::Error::new(
@@ -3733,7 +3730,7 @@ impl DiskVamanaIndex {
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             fsx::sync_dir(parent)?;
         }
-        DiskVamanaIndex::open_placed(dir, read_tier(dir)?, placement)
+        Self::open_placed(dir, read_tier(dir)?, placement)
     }
 
     /// Vector dimension.
@@ -6072,7 +6069,7 @@ mod tests {
     }
 
     /// Write a graph file with a deliberately corrupt node region and try to
-    /// open it both ways. Returns (owned_result_is_err, mmap_result_is_err).
+    /// open it both ways. Returns (`owned_result_is_err`, `mmap_result_is_err`).
     fn open_corrupt_both_ways(bad_degree: Option<u32>, dangling: bool) -> (bool, bool) {
         let dim = 8;
         let tier = QuantKind::TurboQuant { bits: 2 };

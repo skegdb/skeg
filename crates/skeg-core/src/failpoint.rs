@@ -85,10 +85,10 @@ impl ReclaimFailpoint {
     #[cfg(any(test, feature = "failpoints"))]
     const fn bit(self) -> u64 {
         match self {
-            ReclaimFailpoint::SourceUnlink => 1 << 8,
-            ReclaimFailpoint::DestinationSync => 1 << 9,
-            ReclaimFailpoint::RotationSync => 1 << 10,
-            ReclaimFailpoint::SourceRemovalSync => 1 << 11,
+            Self::SourceUnlink => 1 << 8,
+            Self::DestinationSync => 1 << 9,
+            Self::RotationSync => 1 << 10,
+            Self::SourceRemovalSync => 1 << 11,
         }
     }
 }
@@ -99,10 +99,10 @@ impl CommitFailpoint {
     #[cfg(any(test, feature = "failpoints"))]
     const fn bit(self) -> u64 {
         match self {
-            CommitFailpoint::PerFileBatchWrite => 1 << 0,
-            CommitFailpoint::PerFileBatchSync => 1 << 1,
-            CommitFailpoint::SharedBatchWrite => 1 << 2,
-            CommitFailpoint::SharedBatchSync => 1 << 3,
+            Self::PerFileBatchWrite => 1 << 0,
+            Self::PerFileBatchSync => 1 << 1,
+            Self::SharedBatchWrite => 1 << 2,
+            Self::SharedBatchSync => 1 << 3,
         }
     }
 }

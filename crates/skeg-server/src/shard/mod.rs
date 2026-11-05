@@ -1063,15 +1063,15 @@ type BackendHits = std::io::Result<(Vec<(u64, f32)>, Option<skeg_vector::SearchS
 impl VectorBackend {
     fn dim(&self) -> usize {
         match self {
-            VectorBackend::Flat(i) => i.dim(),
-            VectorBackend::Disk(i) => i.dim(),
+            Self::Flat(i) => i.dim(),
+            Self::Disk(i) => i.dim(),
         }
     }
 
     fn len(&self) -> usize {
         match self {
-            VectorBackend::Flat(i) => i.len(),
-            VectorBackend::Disk(i) => i.len(),
+            Self::Flat(i) => i.len(),
+            Self::Disk(i) => i.len(),
         }
     }
 
@@ -1094,8 +1094,8 @@ impl VectorBackend {
             // so a workload of deletes grew the process while `SKEG.STATS`,
             // the tiering controller and memory admission all read a number
             // that was going down.
-            VectorBackend::Flat(i) => i.resident_bytes() as u64,
-            VectorBackend::Disk(i) => i.resident_bytes() as u64,
+            Self::Flat(i) => i.resident_bytes() as u64,
+            Self::Disk(i) => i.resident_bytes() as u64,
         }
     }
 
@@ -1105,16 +1105,16 @@ impl VectorBackend {
     /// is for REPORTING: `VINDEX.INFO`, the tiering controller and metrics.
     fn memory_breakdown(&self) -> skeg_vector::IndexMemory {
         match self {
-            VectorBackend::Flat(i) => i.memory_breakdown(),
-            VectorBackend::Disk(i) => i.memory_breakdown(),
+            Self::Flat(i) => i.memory_breakdown(),
+            Self::Disk(i) => i.memory_breakdown(),
         }
     }
 
     /// Wire backend byte: 0 = flat, 1 = disk Vamana.
     fn backend_byte(&self) -> u8 {
         match self {
-            VectorBackend::Flat(_) => 0,
-            VectorBackend::Disk(_) => 1,
+            Self::Flat(_) => 0,
+            Self::Disk(_) => 1,
         }
     }
 
@@ -1148,7 +1148,7 @@ impl VectorBackend {
         payload_ref: PayloadRef,
     ) -> std::io::Result<()> {
         match self {
-            VectorBackend::Flat(i) => {
+            Self::Flat(i) => {
                 // `FlatIndex::insert` panics on a dim mismatch and its
                 // signature is shared with callers that rely on that. Check
                 // here so a bad dimension from one client cannot take down a
@@ -1163,7 +1163,7 @@ impl VectorBackend {
                 i.insert_versioned(id, vector, version);
                 Ok(())
             }
-            VectorBackend::Disk(i) => {
+            Self::Disk(i) => {
                 // Append only. The geometric fold (delta >= built size) runs
                 // OFF-THREAD in the background maintenance loop (with the cheap
                 // consolidate_begin), so ingest never blocks the shard on a fold.
@@ -1174,16 +1174,16 @@ impl VectorBackend {
 
     fn delete(&mut self, id: u64, version: VectorVersion) -> std::io::Result<bool> {
         match self {
-            VectorBackend::Flat(i) => Ok(i.delete_versioned(id, version)),
-            VectorBackend::Disk(i) => i.delete_versioned(id, version),
+            Self::Flat(i) => Ok(i.delete_versioned(id, version)),
+            Self::Disk(i) => i.delete_versioned(id, version),
         }
     }
 
     /// The newest version this shard holds for `id`, live or tombstoned.
     fn version_of(&self, id: u64) -> VectorVersion {
         match self {
-            VectorBackend::Flat(i) => i.version_of(id),
-            VectorBackend::Disk(i) => i.version_of(id),
+            Self::Flat(i) => i.version_of(id),
+            Self::Disk(i) => i.version_of(id),
         }
     }
 
@@ -1192,16 +1192,16 @@ impl VectorBackend {
     /// versions say which of them holds the one to serve.
     fn live_ids_with_versions(&self) -> Vec<(u64, VectorVersion)> {
         match self {
-            VectorBackend::Flat(i) => i.live_ids_with_versions(),
-            VectorBackend::Disk(i) => i.live_ids_with_versions(),
+            Self::Flat(i) => i.live_ids_with_versions(),
+            Self::Disk(i) => i.live_ids_with_versions(),
         }
     }
 
     /// A window of the live rows' walk; see [`skeg_vector::DiskVamanaIndex::live_window`].
     fn live_window(&self, from: usize, max: usize, out: &mut Vec<(usize, u64, VectorVersion)>) -> skeg_vector::LiveWindow {
         match self {
-            VectorBackend::Flat(i) => i.live_window(from, max, out),
-            VectorBackend::Disk(i) => i.live_window(from, max, out),
+            Self::Flat(i) => i.live_window(from, max, out),
+            Self::Disk(i) => i.live_window(from, max, out),
         }
     }
 
@@ -1209,8 +1209,8 @@ impl VectorBackend {
     /// index has no ladder and nothing to fold.
     fn has_unfolded_state(&self) -> bool {
         match self {
-            VectorBackend::Flat(_) => false,
-            VectorBackend::Disk(i) => i.has_unfolded_state(),
+            Self::Flat(_) => false,
+            Self::Disk(i) => i.has_unfolded_state(),
         }
     }
 
@@ -1218,8 +1218,8 @@ impl VectorBackend {
     /// contract on what is visited.
     fn sample_live_ids_with_versions(&self, limit: usize) -> skeg_vector::LiveSample {
         match self {
-            VectorBackend::Flat(i) => i.sample_live_ids_with_versions(limit),
-            VectorBackend::Disk(i) => i.sample_live_ids_with_versions(limit),
+            Self::Flat(i) => i.sample_live_ids_with_versions(limit),
+            Self::Disk(i) => i.sample_live_ids_with_versions(limit),
         }
     }
 
@@ -1228,8 +1228,8 @@ impl VectorBackend {
     /// high-water mark and is in no list of live ones.
     fn max_version(&self) -> VectorVersion {
         match self {
-            VectorBackend::Flat(i) => i.max_version(),
-            VectorBackend::Disk(i) => i.max_version(),
+            Self::Flat(i) => i.max_version(),
+            Self::Disk(i) => i.max_version(),
         }
     }
 
@@ -1237,15 +1237,15 @@ impl VectorBackend {
     /// quota tell a new insert from an overwrite.
     fn contains(&self, id: u64) -> bool {
         match self {
-            VectorBackend::Flat(i) => i.contains(id),
-            VectorBackend::Disk(i) => i.contains(id),
+            Self::Flat(i) => i.contains(id),
+            Self::Disk(i) => i.contains(id),
         }
     }
 
     fn get(&self, id: u64) -> std::io::Result<Option<Vec<f32>>> {
         match self {
-            VectorBackend::Flat(i) => Ok(i.get(id)),
-            VectorBackend::Disk(i) => i.get(id),
+            Self::Flat(i) => Ok(i.get(id)),
+            Self::Disk(i) => i.get(id),
         }
     }
 
@@ -1288,8 +1288,8 @@ impl VectorBackend {
     /// `VINDEX.DROP`, where the blobs live in the KV vLog under a reserved key.
     fn live_ids(&self) -> Vec<u64> {
         match self {
-            VectorBackend::Flat(i) => i.live_ids(),
-            VectorBackend::Disk(i) => i.live_ids(),
+            Self::Flat(i) => i.live_ids(),
+            Self::Disk(i) => i.live_ids(),
         }
     }
 
@@ -1299,24 +1299,24 @@ impl VectorBackend {
     /// delete-patch trigger against the tombstone count.
     fn main_len(&self) -> usize {
         match self {
-            VectorBackend::Flat(i) => i.len(),
-            VectorBackend::Disk(i) => i.main_len(),
+            Self::Flat(i) => i.len(),
+            Self::Disk(i) => i.main_len(),
         }
     }
 
     /// LSM run count (0 for flat). Drives the runs-merge trigger.
     fn run_count(&self) -> usize {
         match self {
-            VectorBackend::Flat(_) => 0,
-            VectorBackend::Disk(i) => i.run_count(),
+            Self::Flat(_) => 0,
+            Self::Disk(i) => i.run_count(),
         }
     }
 
     /// Total rows in flushed runs (0 for flat). Drives the consolidate trigger.
     fn run_rows(&self) -> usize {
         match self {
-            VectorBackend::Flat(_) => 0,
-            VectorBackend::Disk(i) => i.run_rows(),
+            Self::Flat(_) => 0,
+            Self::Disk(i) => i.run_rows(),
         }
     }
 
@@ -1324,24 +1324,24 @@ impl VectorBackend {
     /// the count and the sum while leaving one enormous segment behind.
     fn max_run_rows(&self) -> usize {
         match self {
-            VectorBackend::Flat(_) => 0,
-            VectorBackend::Disk(i) => i.max_run_rows(),
+            Self::Flat(_) => 0,
+            Self::Disk(i) => i.max_run_rows(),
         }
     }
 
     /// `(physical, live, garbage)` rows in the runs.
     fn run_contents(&self) -> (usize, usize, usize) {
         match self {
-            VectorBackend::Flat(_) => (0, 0, 0),
-            VectorBackend::Disk(i) => i.run_contents(),
+            Self::Flat(_) => (0, 0, 0),
+            Self::Disk(i) => i.run_contents(),
         }
     }
 
     /// Run debt over live rows, from the engine that owns the definition.
     fn run_debt_ratio(&self) -> f32 {
         match self {
-            VectorBackend::Flat(_) => 0.0,
-            VectorBackend::Disk(i) => i.run_debt_ratio(),
+            Self::Flat(_) => 0.0,
+            Self::Disk(i) => i.run_debt_ratio(),
         }
     }
 
@@ -1349,46 +1349,46 @@ impl VectorBackend {
     /// already flushing / flat.
     fn flush_begin(&mut self) -> std::io::Result<Option<FlushJob>> {
         match self {
-            VectorBackend::Flat(_) => Ok(None),
-            VectorBackend::Disk(i) => i.flush_begin(),
+            Self::Flat(_) => Ok(None),
+            Self::Disk(i) => i.flush_begin(),
         }
     }
 
     fn flush_finish(&mut self, built: FlushBuilt) -> skeg_vector::FinishResult {
         match self {
-            VectorBackend::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
-            VectorBackend::Disk(i) => i.flush_finish(built),
+            Self::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
+            Self::Disk(i) => i.flush_finish(built),
         }
     }
 
     /// IVF rebuild, off-thread: dup the base fd. `None` if flat / empty.
     fn ivf_begin(&self) -> std::io::Result<Option<IvfJob>> {
         match self {
-            VectorBackend::Flat(_) => Ok(None),
-            VectorBackend::Disk(i) => i.ivf_begin(0, 8),
+            Self::Flat(_) => Ok(None),
+            Self::Disk(i) => i.ivf_begin(0, 8),
         }
     }
 
     fn ivf_finish(&mut self, built: IvfBuilt) -> skeg_vector::FinishResult {
         match self {
-            VectorBackend::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
-            VectorBackend::Disk(i) => i.ivf_finish(built),
+            Self::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
+            Self::Disk(i) => i.ivf_finish(built),
         }
     }
 
     /// Live tombstones (0 for flat). Cheap gate for the delete-patch trigger.
     fn tombstone_count(&self) -> usize {
         match self {
-            VectorBackend::Flat(_) => 0,
-            VectorBackend::Disk(i) => i.tombstone_count(),
+            Self::Flat(_) => 0,
+            Self::Disk(i) => i.tombstone_count(),
         }
     }
 
     /// Dead base rows, rewritten or deleted (0 for flat).
     fn base_dead_count(&self) -> usize {
         match self {
-            VectorBackend::Flat(_) => 0,
-            VectorBackend::Disk(i) => i.base_dead_count(),
+            Self::Flat(_) => 0,
+            Self::Disk(i) => i.base_dead_count(),
         }
     }
 
@@ -1400,15 +1400,15 @@ impl VectorBackend {
     /// fresh base). `None` if nothing to fold or flat.
     fn consolidate_begin(&mut self) -> std::io::Result<Option<ConsolidateJob>> {
         match self {
-            VectorBackend::Flat(_) => Ok(None),
-            VectorBackend::Disk(i) => i.consolidate_begin(),
+            Self::Flat(_) => Ok(None),
+            Self::Disk(i) => i.consolidate_begin(),
         }
     }
 
     fn consolidate_finish(&mut self, built: ConsolidateBuilt) -> skeg_vector::FinishResult {
         match self {
-            VectorBackend::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
-            VectorBackend::Disk(i) => i.consolidate_finish(built),
+            Self::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
+            Self::Disk(i) => i.consolidate_finish(built),
         }
     }
 
@@ -1416,15 +1416,15 @@ impl VectorBackend {
     /// untouched). `None` if fewer than two runs or flat.
     fn merge_runs_begin(&mut self) -> std::io::Result<Option<RunMergeJob>> {
         match self {
-            VectorBackend::Flat(_) => Ok(None),
-            VectorBackend::Disk(i) => i.merge_runs_begin(),
+            Self::Flat(_) => Ok(None),
+            Self::Disk(i) => i.merge_runs_begin(),
         }
     }
 
     fn merge_runs_finish(&mut self, built: RunMergeBuilt) -> skeg_vector::FinishResult {
         match self {
-            VectorBackend::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
-            VectorBackend::Disk(i) => i.merge_runs_finish(built),
+            Self::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
+            Self::Disk(i) => i.merge_runs_finish(built),
         }
     }
 
@@ -1432,15 +1432,15 @@ impl VectorBackend {
     /// untouched). `None` if there is nothing to reclaim or flat.
     fn delete_patch_begin(&mut self) -> std::io::Result<Option<DeletePatchJob>> {
         match self {
-            VectorBackend::Flat(_) => Ok(None),
-            VectorBackend::Disk(i) => i.delete_patch_begin(),
+            Self::Flat(_) => Ok(None),
+            Self::Disk(i) => i.delete_patch_begin(),
         }
     }
 
     fn delete_patch_finish(&mut self, built: DeletePatchBuilt) -> skeg_vector::FinishResult {
         match self {
-            VectorBackend::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
-            VectorBackend::Disk(i) => i.delete_patch_finish(built),
+            Self::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
+            Self::Disk(i) => i.delete_patch_finish(built),
         }
     }
 
@@ -1448,8 +1448,8 @@ impl VectorBackend {
     /// The background idle-consolidate builds it off the ingest path.
     fn wants_ivf(&self) -> bool {
         match self {
-            VectorBackend::Flat(_) => false,
-            VectorBackend::Disk(i) => i.wants_ivf(),
+            Self::Flat(_) => false,
+            Self::Disk(i) => i.wants_ivf(),
         }
     }
 
@@ -1457,8 +1457,8 @@ impl VectorBackend {
     /// leaves behind). 0 for flat. Drives the idle-consolidate trigger.
     fn delta_len(&self) -> usize {
         match self {
-            VectorBackend::Flat(_) => 0,
-            VectorBackend::Disk(i) => i.delta_len(),
+            Self::Flat(_) => 0,
+            Self::Disk(i) => i.delta_len(),
         }
     }
 
@@ -1466,8 +1466,8 @@ impl VectorBackend {
     /// cardinality, this grows under repeated updates to a bounded id set.
     fn wal_records(&self) -> usize {
         match self {
-            VectorBackend::Flat(_) => 0,
-            VectorBackend::Disk(i) => i.wal_records(),
+            Self::Flat(_) => 0,
+            Self::Disk(i) => i.wal_records(),
         }
     }
 
@@ -1476,15 +1476,15 @@ impl VectorBackend {
     /// maintenance to be quiet for.
     fn write_stamp(&self) -> u64 {
         match self {
-            VectorBackend::Flat(_) => 0,
-            VectorBackend::Disk(i) => i.write_stamp(),
+            Self::Flat(_) => 0,
+            Self::Disk(i) => i.write_stamp(),
         }
     }
 
     fn records_versions(&self) -> bool {
         match self {
-            VectorBackend::Flat(_) => true,
-            VectorBackend::Disk(i) => i.records_versions(),
+            Self::Flat(_) => true,
+            Self::Disk(i) => i.records_versions(),
         }
     }
 
@@ -1499,8 +1499,8 @@ impl VectorBackend {
             // exempted the only backend that never gives anything back - and
             // did not even exempt it kindly, since a cost that never grows
             // rounds every insert up to one whole chunk.
-            VectorBackend::Flat(i) => i.resident_bytes() as u64,
-            VectorBackend::Disk(i) => i.resident_bytes() as u64,
+            Self::Flat(i) => i.resident_bytes() as u64,
+            Self::Disk(i) => i.resident_bytes() as u64,
         }
     }
 
@@ -1516,8 +1516,8 @@ impl VectorBackend {
             other => panic!("maintenance label has no byte estimator: {other}"),
         };
         match self {
-            VectorBackend::Flat(_) => 0,
-            VectorBackend::Disk(i) => i.maintenance_working_set_bytes(kind),
+            Self::Flat(_) => 0,
+            Self::Disk(i) => i.maintenance_working_set_bytes(kind),
         }
     }
 
@@ -1526,8 +1526,8 @@ impl VectorBackend {
     /// published; flat indexes have no durable state.
     fn sync_wal(&self) -> std::io::Result<()> {
         match self {
-            VectorBackend::Flat(_) => Ok(()),
-            VectorBackend::Disk(i) => i.sync_wal(),
+            Self::Flat(_) => Ok(()),
+            Self::Disk(i) => i.sync_wal(),
         }
     }
 
@@ -1542,7 +1542,7 @@ impl VectorBackend {
         let k = k.min(MAX_VSEARCH_K);
         let rerank = (k * RERANK).max(64);
         match self {
-            VectorBackend::Flat(i) => {
+            Self::Flat(i) => {
                 if i.dim() != query.len() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -1551,7 +1551,7 @@ impl VectorBackend {
                 }
                 Ok(i.score_ids_stats(query, s, k))
             }
-            VectorBackend::Disk(i) => i.search_filtered_hybrid_stats(query, s, k, rerank),
+            Self::Disk(i) => i.search_filtered_hybrid_stats(query, s, k, rerank),
         }
     }
 
@@ -1569,7 +1569,7 @@ impl VectorBackend {
         let (k, l_search) = Self::clamp_search(k, l_search);
         match self {
             // Flat is brute-force: no search-list, l_search does not apply.
-            VectorBackend::Flat(i) => {
+            Self::Flat(i) => {
                 if i.dim() != query.len() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -1578,7 +1578,7 @@ impl VectorBackend {
                 }
                 Ok(i.search_stats_excluding(query, k, exclude))
             }
-            VectorBackend::Disk(i) => i.search_with_l_stats_excluding(query, k, l_search as usize, exclude),
+            Self::Disk(i) => i.search_with_l_stats_excluding(query, k, l_search as usize, exclude),
         }
     }
 }
@@ -1827,24 +1827,24 @@ impl ShardError {
     /// whose copy is corrupt behind "not found".
     fn reporting_priority(&self) -> u8 {
         match self {
-            ShardError::Unavailable
-            | ShardError::Storage(_)
-            | ShardError::IndexUnreadable { .. }
-            | ShardError::IndexStateUnknown { .. }
-            | ShardError::IndexIncomplete { .. }
-            | ShardError::ShardsDisagree { .. }
-            | ShardError::IndexInconsistent { .. }
-            | ShardError::IndexPredatesGenerations { .. }
-            | ShardError::IndexNeedsConversion { .. } => 2,
-            ShardError::Busy => 1,
-            ShardError::Admission(a) => match a.retryability() {
+            Self::Unavailable
+            | Self::Storage(_)
+            | Self::IndexUnreadable { .. }
+            | Self::IndexStateUnknown { .. }
+            | Self::IndexIncomplete { .. }
+            | Self::ShardsDisagree { .. }
+            | Self::IndexInconsistent { .. }
+            | Self::IndexPredatesGenerations { .. }
+            | Self::IndexNeedsConversion { .. } => 2,
+            Self::Busy => 1,
+            Self::Admission(a) => match a.retryability() {
                 crate::admission::Retryability::Retryable => 1,
                 crate::admission::Retryability::Permanent => 0,
             },
-            ShardError::InvalidRequest(_)
-            | ShardError::AlreadyExists(_)
-            | ShardError::NotFound { .. }
-            | ShardError::DimMismatch { .. } => 0,
+            Self::InvalidRequest(_)
+            | Self::AlreadyExists(_)
+            | Self::NotFound { .. }
+            | Self::DimMismatch { .. } => 0,
         }
     }
 }
@@ -1877,29 +1877,29 @@ impl ShardError {
     /// What this per-shard error says about presence: see [`ShardOutcome`].
     pub(crate) fn outcome(self) -> ShardOutcome {
         match self {
-            ShardError::NotFound { .. } => ShardOutcome::Absent,
-            ShardError::Unavailable
-            | ShardError::Storage(_)
-            | ShardError::IndexUnreadable { .. }
-            | ShardError::IndexStateUnknown { .. }
-            | ShardError::IndexIncomplete { .. }
-            | ShardError::ShardsDisagree { .. }
-            | ShardError::IndexInconsistent { .. }
-            | ShardError::IndexPredatesGenerations { .. }
-            | ShardError::IndexNeedsConversion { .. } => ShardOutcome::Fault(self),
-            ShardError::Busy
-            | ShardError::Admission(_)
-            | ShardError::InvalidRequest(_)
-            | ShardError::AlreadyExists(_)
-            | ShardError::DimMismatch { .. } => ShardOutcome::Refused(self),
+            Self::NotFound { .. } => ShardOutcome::Absent,
+            Self::Unavailable
+            | Self::Storage(_)
+            | Self::IndexUnreadable { .. }
+            | Self::IndexStateUnknown { .. }
+            | Self::IndexIncomplete { .. }
+            | Self::ShardsDisagree { .. }
+            | Self::IndexInconsistent { .. }
+            | Self::IndexPredatesGenerations { .. }
+            | Self::IndexNeedsConversion { .. } => ShardOutcome::Fault(self),
+            Self::Busy
+            | Self::Admission(_)
+            | Self::InvalidRequest(_)
+            | Self::AlreadyExists(_)
+            | Self::DimMismatch { .. } => ShardOutcome::Refused(self),
         }
     }
 
     /// A refusal the client may retry as it is.
     fn is_retryable_refusal(&self) -> bool {
         match self {
-            ShardError::Busy => true,
-            ShardError::Admission(a) => {
+            Self::Busy => true,
+            Self::Admission(a) => {
                 matches!(a.retryability(), crate::admission::Retryability::Retryable)
             }
             _ => false,
@@ -2203,8 +2203,8 @@ impl Incarnation {
     /// that index are written under.
     fn generation(self) -> IndexGeneration {
         match self {
-            Incarnation::Known(g) => g,
-            Incarnation::LegacyUnknown => IndexGeneration::LEGACY,
+            Self::Known(g) => g,
+            Self::LegacyUnknown => IndexGeneration::LEGACY,
         }
     }
 }
@@ -2212,9 +2212,9 @@ impl Incarnation {
 impl From<IndexGeneration> for Incarnation {
     fn from(g: IndexGeneration) -> Self {
         if g.is_legacy() {
-            Incarnation::LegacyUnknown
+            Self::LegacyUnknown
         } else {
-            Incarnation::Known(g)
+            Self::Known(g)
         }
     }
 }
@@ -2236,7 +2236,7 @@ impl IndexIdentity {
     /// shards was re-created since generations existed and the other was
     /// not.
     #[must_use]
-    pub fn agreement(&self, other: &IndexIdentity) -> Agreement {
+    pub fn agreement(&self, other: &Self) -> Agreement {
         let same_configuration = self.dim == other.dim
             && self.kind == other.kind
             && self.disk == other.disk
@@ -2277,23 +2277,23 @@ impl ReopenFailure {
     /// detail does not travel.
     pub(crate) fn unreadable(index: &str, detail: String) -> Self {
         tracing::error!(index, %detail, "a registered vindex cannot be opened");
-        ReopenFailure::Unreadable(detail)
+        Self::Unreadable(detail)
     }
 
     /// The registry cannot be read. Logged here, once, with the detail.
     pub(crate) fn state_unknown(index: &str, detail: String) -> Self {
         tracing::error!(index, %detail, "whether a vindex exists cannot be determined");
-        ReopenFailure::StateUnknown(detail)
+        Self::StateUnknown(detail)
     }
 
     /// The typed error for `index`. Nothing is logged here: the constructor
     /// did, at the source.
     pub(crate) fn into_error(self, index: &str) -> ShardError {
         match self {
-            ReopenFailure::Unreadable(_) => ShardError::IndexUnreadable {
+            Self::Unreadable(_) => ShardError::IndexUnreadable {
                 index: index.to_owned(),
             },
-            ReopenFailure::StateUnknown(_) => ShardError::IndexStateUnknown {
+            Self::StateUnknown(_) => ShardError::IndexStateUnknown {
                 index: index.to_owned(),
             },
         }
@@ -2311,7 +2311,7 @@ enum ShardReq {
     /// done with the write - or when the request is dropped unserved - and
     /// never by a caller's future that may be gone first.
     Held {
-        req: Box<ShardReq>,
+        req: Box<Self>,
         credit: crate::memory::MemoryReservation,
     },
     /// Everything the shard holds, for a test of the converter's verification.
@@ -2330,7 +2330,7 @@ enum ShardReq {
     /// A read whose answer goes with `credit`: whoever holds the answer last
     /// lets both go, the answer first.
     Answered {
-        req: Box<ShardReq>,
+        req: Box<Self>,
         credit: crate::memory::MemoryReservation,
     },
     /// Observe readiness without loading anything or using process-global telemetry.
@@ -3345,7 +3345,7 @@ pub struct IndexGeneration(u128);
 
 impl IndexGeneration {
     /// An index recorded before generations existed.
-    pub const LEGACY: IndexGeneration = IndexGeneration(0);
+    pub const LEGACY: Self = Self(0);
 
     /// A generation from its raw value.
     #[must_use]
@@ -3410,7 +3410,7 @@ fn mint_generation() -> IndexGeneration {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
     h.write_u128(nanos);
-    let v = ((nanos as u64) as u128) << 64 | u128::from(h.finish());
+    let v = u128::from(nanos as u64) << 64 | u128::from(h.finish());
     // Zero is the legacy generation and means "recorded before generations
     // existed". A minted one must never be mistaken for it.
     IndexGeneration::new(if v == 0 { 1 } else { v })
@@ -5226,41 +5226,38 @@ async fn drop_vindex(
     // Measured as a hang, not reasoned about. `clippy::await_holding_lock` is
     // denied workspace-wide so the compiler holds this rule now.
     let resident = vindexes.write().remove(name);
-    let target = match resident {
-        Some(arc) => DropTarget::Live(arc),
-        None => {
-            // Not resident. Readiness built the catalogue fail-closed and
-            // create/drop update it with the registry commit, so it is the
-            // process-lifetime answer without synchronous filesystem work.
-            let listed = catalogue.read().contains_key(name);
-            if !listed {
-                // Not catalogued means not held by this live shard. It may be
-                // gone because an earlier drop of it published a registry it
-                // could not certify - and the caller clears the drop's intent
-                // on this answer. The registry is certified first, so that
-                // intent never goes with the removal it records undurable.
-                catalogue.write().remove(name);
-                registry::certify_registry(dir)
-                    .map_err(|e| format!("vindex registry not made durable: {e}"))?;
-                return Ok(false);
-            }
-            // Listed. Reopening is worth attempting because only the open index
-            // knows its quota fragment; if it will not open, the entry is still
-            // committed and still has to go.
-            match get_or_reopen(
-                vindexes, dir, tier, mmap_tier, mmap_graph, read_only, name, memory,
-            )
-            .await
-            {
-                // `None` from the map means a concurrent drop won the race.
-                Ok(Some(_)) => match vindexes.write().remove(name) {
-                    Some(arc) => DropTarget::Live(arc),
-                    None => return Ok(false),
-                },
-                // Listed a moment ago and now neither resident nor openable:
-                // an orphan either way, and the drop goes on.
-                Ok(None) | Err(_) => DropTarget::Orphan,
-            }
+    let target = if let Some(arc) = resident { DropTarget::Live(arc) } else {
+        // Not resident. Readiness built the catalogue fail-closed and
+        // create/drop update it with the registry commit, so it is the
+        // process-lifetime answer without synchronous filesystem work.
+        let listed = catalogue.read().contains_key(name);
+        if !listed {
+            // Not catalogued means not held by this live shard. It may be
+            // gone because an earlier drop of it published a registry it
+            // could not certify - and the caller clears the drop's intent
+            // on this answer. The registry is certified first, so that
+            // intent never goes with the removal it records undurable.
+            catalogue.write().remove(name);
+            registry::certify_registry(dir)
+                .map_err(|e| format!("vindex registry not made durable: {e}"))?;
+            return Ok(false);
+        }
+        // Listed. Reopening is worth attempting because only the open index
+        // knows its quota fragment; if it will not open, the entry is still
+        // committed and still has to go.
+        match get_or_reopen(
+            vindexes, dir, tier, mmap_tier, mmap_graph, read_only, name, memory,
+        )
+        .await
+        {
+            // `None` from the map means a concurrent drop won the race.
+            Ok(Some(_)) => match vindexes.write().remove(name) {
+                Some(arc) => DropTarget::Live(arc),
+                None => return Ok(false),
+            },
+            // Listed a moment ago and now neither resident nor openable:
+            // an orphan either way, and the drop goes on.
+            Ok(None) | Err(_) => DropTarget::Orphan,
         }
     };
     let arc = match target {
@@ -6264,7 +6261,7 @@ impl ShardSet {
     ///
     /// Tradeoff: with the pool enabled, KV latency under mixed VSEARCH+KV
     /// load no longer queues behind multi-ms vector searches; in exchange
-    /// the VindexSet is touched under a `RwLock` (uncontended ~10ns on M1).
+    /// the `VindexSet` is touched under a `RwLock` (uncontended ~10ns on M1).
     ///
     /// # Errors
     ///
@@ -6285,7 +6282,7 @@ impl ShardSet {
 
     /// Like [`open_mode_with_workers`](Self::open_mode_with_workers), plus
     /// the opt-in `mmap_tier` and `mmap_graph` flags that swap, respectively,
-    /// the TurboQuant codes buffer and the graph Node array for memory-mapped
+    /// the `TurboQuant` codes buffer and the graph Node array for memory-mapped
     /// views at open time. Other tiers (`int8`, `pq`) are unaffected by
     /// `mmap_tier`; `mmap_graph` applies to any disk VINDEX regardless of
     /// tier (the graph file format is the same).
@@ -7017,13 +7014,11 @@ impl ShardSet {
         Ok(ids
             .iter()
             .map(|&id| {
-                self.owner_entry_at(&placement, name, id)
-                    .map(|(p, r, _)| (p, r))
-                    .unwrap_or_else(|| {
+                self.owner_entry_at(&placement, name, id).map_or_else(|| {
                         // Unrouted vindex: placement is computable from the id.
                         #[allow(clippy::cast_possible_truncation)] // n <= 255 shards
                         (shard_for(&id.to_le_bytes(), self.inner.n) as u8, None)
-                    })
+                    }, |(p, r, _)| (p, r))
             })
             .collect())
     }
@@ -8925,7 +8920,7 @@ mod tests {
         tokio::pin!(rebuild);
         tokio::select! {
             result = &mut rebuild => panic!("rebuild ended before publication gate: {result:?}"),
-            _ = wait_search_reached(SearchFailpoint::PayloadRebuildBeforePublish, "idx-mutation-gap") => {}
+            () = wait_search_reached(SearchFailpoint::PayloadRebuildBeforePublish, "idx-mutation-gap") => {}
         }
 
         let fields = vec![("tag".into(), Value::Keyword("new".into()))];
@@ -10935,7 +10930,7 @@ mod tests {
 
     /// The governor is built, tested, and asked by nobody: the write path never
     /// consults it. Measured in a 256 MiB container - 90,200 rows acknowledged,
-    /// then OOMKilled, exit 137, not one write refused.
+    /// then `OOMKilled`, exit 137, not one write refused.
     ///
     /// A store whose whole budget is smaller than the vectors it is being sent
     /// must refuse, and say so, rather than accept until the kernel intervenes.
@@ -11456,7 +11451,7 @@ mod tests {
         }
     }
 
-    /// owners_of answers for a routed index from the map, and for an
+    /// `owners_of` answers for a routed index from the map, and for an
     /// unrouted one from the id itself - so a benchmark can always report
     /// its placement, resharded or not.
     #[tokio::test]
@@ -11878,7 +11873,7 @@ mod tests {
     ///   write locks are disjoint, so both can hold their lock at the
     ///   same time in the worker pool).
     ///
-    /// SoL gate: `baseline / concurrent >= 1.2×`. The theoretical
+    /// `SoL` gate: `baseline / concurrent >= 1.2×`. The theoretical
     /// ceiling is 2.0× (perfect parallelism on two cores); a floor of
     /// 1.2× is enough to distinguish "the per-vindex locks
     /// parallelise the work" (always above the floor in practice)
@@ -12036,7 +12031,7 @@ mod tests {
     /// In particular, the payload fold below has written and validated its
     /// candidate file but has not swapped it into the in-memory index yet.
     /// Stopping the worker by cancelling that task, or joining it only after
-    /// the final VLog flush, leaves a lifecycle window that normal request
+    /// the final `VLog` flush, leaves a lifecycle window that normal request
     /// tests cannot see.
     ///
     /// The gate is reached by the actual open-time persistence pass: recovery
@@ -12633,9 +12628,9 @@ mod tests {
                 &arc,
                 "flush",
                 true,
-                |b| b.flush_begin(),
+                super::super::VectorBackend::flush_begin,
                 move |job| job.build(&d),
-                |b, built| b.flush_finish(built),
+                super::super::VectorBackend::flush_finish,
                 |_| {},
                 budget,
             )
@@ -12655,9 +12650,9 @@ mod tests {
                     &arc2,
                     "consolidate",
                     true,
-                    |b| b.consolidate_begin(),
+                    super::super::VectorBackend::consolidate_begin,
                     move |job| job.build(&d2),
-                    |b, built| b.consolidate_finish(built),
+                    super::super::VectorBackend::consolidate_finish,
                     |_| {},
                     budget,
                 )
@@ -12713,7 +12708,7 @@ mod tests {
                     mark.store(true, Ordering::Release);
                     Ok(Some(()))
                 },
-                |_| Ok(()),
+                |()| Ok(()),
                 |_, ()| Ok(skeg_vector::FinishOutcome::Committed),
             )
             .await;
@@ -12768,7 +12763,7 @@ mod tests {
                 "consolidate",
                 true,
                 |_| Ok(Some(())),
-                move |_| -> std::io::Result<()> {
+                move |()| -> std::io::Result<()> {
                     assert!(
                         in_build.reserved_bytes() > vector,
                         "build ran without its byte permit"
@@ -12794,7 +12789,7 @@ mod tests {
                     "consolidate",
                     true,
                     |_| Ok(Some(())),
-                    move |_| {
+                    move |()| {
                         started_tx.send(()).unwrap();
                         release_rx
                             .recv_timeout(Duration::from_secs(5))
@@ -12908,11 +12903,11 @@ mod tests {
                 &arc,
                 "flush",
                 true,
-                |b| b.flush_begin(),
+                super::super::VectorBackend::flush_begin,
                 |_job| -> std::io::Result<FlushBuilt> {
                     Err(std::io::Error::other("injected build failure"))
                 },
-                |b, built| b.flush_finish(built),
+                super::super::VectorBackend::flush_finish,
                 |_| {},
             )
             .await;
@@ -12957,9 +12952,9 @@ mod tests {
                 &arc,
                 "flush",
                 true,
-                |b| b.flush_begin(),
+                super::super::VectorBackend::flush_begin,
                 move |job| job.build(&build_dir),
-                |b, built| b.flush_finish(built),
+                super::super::VectorBackend::flush_finish,
                 |_| {},
             )
             .await;
@@ -13033,9 +13028,9 @@ mod tests {
                 &arc,
                 "runs-merge",
                 0,
-                |b| b.merge_runs_begin(),
+                super::super::VectorBackend::merge_runs_begin,
                 move |job| job.build(&build_dir),
-                |b, built| b.merge_runs_finish(built),
+                super::super::VectorBackend::merge_runs_finish,
             )
             .await;
             std::fs::set_permissions(&old_run, saved).unwrap();
@@ -13095,9 +13090,9 @@ mod tests {
                 &arc,
                 "consolidate",
                 0,
-                |b| b.consolidate_begin(),
+                super::super::VectorBackend::consolidate_begin,
                 move |job| job.build(&build_dir),
-                |b, built| b.consolidate_finish(built),
+                super::super::VectorBackend::consolidate_finish,
             )
             .await;
             std::fs::set_permissions(&run, saved).unwrap();
@@ -13151,9 +13146,9 @@ mod tests {
                 &arc,
                 "consolidate",
                 0,
-                |b| b.consolidate_begin(),
+                super::super::VectorBackend::consolidate_begin,
                 move |job| job.build(&d),
-                |b, built| b.consolidate_finish(built),
+                super::super::VectorBackend::consolidate_finish,
             )
             .await;
             assert_eq!(
@@ -13176,9 +13171,9 @@ mod tests {
                 &arc,
                 "flush",
                 0,
-                |b| b.flush_begin(),
+                super::super::VectorBackend::flush_begin,
                 move |job| job.build(&d),
-                |b, built| b.flush_finish(built),
+                super::super::VectorBackend::flush_finish,
             )
             .await;
             assert_eq!(
@@ -13532,9 +13527,9 @@ mod tests {
                 &arc,
                 "consolidate",
                 true,
-                |b| b.consolidate_begin(),
+                super::super::VectorBackend::consolidate_begin,
                 move |job| job.build(&d),
-                |b, built| b.consolidate_finish(built),
+                super::super::VectorBackend::consolidate_finish,
             )
             .await
             .expect("the fold must not fail");
@@ -13756,9 +13751,9 @@ mod tests {
                     &arc,
                     "runs-merge",
                     0,
-                    |b| b.merge_runs_begin(),
+                    super::super::VectorBackend::merge_runs_begin,
                     move |job| job.build(&d),
-                    |b, built| b.merge_runs_finish(built),
+                    super::super::VectorBackend::merge_runs_finish,
                 )
                 .await
                     == MaintenanceOutcome::Ran
@@ -13793,9 +13788,9 @@ mod tests {
                     &arc,
                     "delete-patch",
                     0,
-                    |b| b.delete_patch_begin(),
+                    super::super::VectorBackend::delete_patch_begin,
                     move |job| job.build(&d),
-                    |b, built| b.delete_patch_finish(built),
+                    super::super::VectorBackend::delete_patch_finish,
                 )
                 .await
                     == MaintenanceOutcome::Ran
@@ -13935,7 +13930,7 @@ mod tests {
         }
 
         impl Shard {
-            async fn with(name: &str, rows: u64) -> (Shard, VectorEntry) {
+            async fn with(name: &str, rows: u64) -> (Self, VectorEntry) {
                 let dir = TempDir::new().unwrap();
                 let vlog = VLog::open(dir.path()).await.unwrap();
                 let entry = disk_entry(&dir.path().join(format!("vindex-{name}")), name, rows);
@@ -13943,7 +13938,7 @@ mod tests {
                 catalogue.write().insert(name.to_owned(), Cataloged::recovered(name, entry.read().identity(), &crate::memory::MemoryGovernor::unlimited_for_tests()));
                 persist_registry(dir.path(), &catalogue).unwrap();
                 let vindexes: RwLock<VindexSet> = RwLock::new(HashMap::from([(name.to_owned(), Arc::clone(&entry))]));
-                let shard = Shard {
+                let shard = Self {
                     dir,
                     vlog,
                     vindexes,
@@ -13987,9 +13982,9 @@ mod tests {
                     &entry,
                     "consolidate",
                     0,
-                    |b| b.consolidate_begin(),
+                    super::super::VectorBackend::consolidate_begin,
                     move |job| job.build(&vdir),
-                    |b, built| b.consolidate_finish(built),
+                    super::super::VectorBackend::consolidate_finish,
                 )
                 .await
             })
@@ -14063,9 +14058,9 @@ mod tests {
                         &entry,
                         "flush",
                         false,
-                        |b| b.flush_begin(),
+                        super::super::VectorBackend::flush_begin,
                         move |job| job.build(&vdir),
-                        |b, built| b.flush_finish(built),
+                        super::super::VectorBackend::flush_finish,
                         |_| {},
                     )
                     .await
@@ -14241,9 +14236,9 @@ mod tests {
                     &arc,
                     "flush",
                     true,
-                    |b| b.flush_begin(),
+                    super::VectorBackend::flush_begin,
                     move |job| job.build(&d),
-                    |b, built| b.flush_finish(built),
+                    super::VectorBackend::flush_finish,
                     |_| {},
                     &BUDGET,
                 )
@@ -14279,13 +14274,13 @@ mod tests {
                     &arc,
                     "flush",
                     true,
-                    |b| b.flush_begin(),
+                    super::VectorBackend::flush_begin,
                     move |job| {
                         building_tx.send(()).unwrap();
                         let _ = go_rx.recv();
                         job.build(&d)
                     },
-                    |b, built| b.flush_finish(built),
+                    super::VectorBackend::flush_finish,
                     |_| {},
                     &BUDGET,
                 )
@@ -14324,13 +14319,13 @@ mod tests {
                     &arc,
                     "flush",
                     true,
-                    |b| b.flush_begin(),
+                    super::VectorBackend::flush_begin,
                     move |_job| {
                         building_tx.send(()).unwrap();
                         let _ = go_rx.recv();
                         Err::<skeg_vector::FlushBuilt, _>(std::io::Error::other("no disk"))
                     },
-                    |b, built| b.flush_finish(built),
+                    super::VectorBackend::flush_finish,
                     move |_| aborted.store(true, std::sync::atomic::Ordering::Relaxed),
                     &BUDGET,
                 )

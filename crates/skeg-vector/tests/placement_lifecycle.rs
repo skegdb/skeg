@@ -1,7 +1,7 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A disk index opened with its graph and TurboQuant codes mapped keeps them
+//! A disk index opened with its graph and `TurboQuant` codes mapped keeps them
 //! mapped through every way it rebuilds or reopens a segment. Each transition
 //! is its own case, checked right after it: a later reopen would map again
 //! and hide a loss in between.

@@ -245,12 +245,9 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
             (Some("--declare-auth"), Some(v)) if auth.is_none() => auth = Some(declared(v)),
             (Some("--declare-quotas"), Some(v)) if quotas.is_none() => quotas = Some(declared(v)),
             (Some("--memory-budget"), Some(v)) if budget.is_none() => {
-                match v.to_str().and_then(|v| v.parse::<u64>().ok()).filter(|b| *b > 0) {
-                    Some(b) => budget = Some(b),
-                    None => {
-                        eprintln!("{usage}");
-                        return 2;
-                    }
+                if let Some(b) = v.to_str().and_then(|v| v.parse::<u64>().ok()).filter(|b| *b > 0) { budget = Some(b) } else {
+                    eprintln!("{usage}");
+                    return 2;
                 }
             }
             (Some("--declare-prefixed-keys"), Some(v)) if prefixed.is_none() => {
@@ -320,7 +317,7 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
             match c.prefixed {
                 (_, 0) => eprintln!("keys decided by a declaration: none needed one"),
                 (skeg_server::convert::PrefixedKeys::Tenant, n) => {
-                    eprintln!("keys decided by a declaration: {n}, declared the tenant's their prefix names")
+                    eprintln!("keys decided by a declaration: {n}, declared the tenant's their prefix names");
                 }
                 (_, n) => eprintln!("keys decided by a declaration: {n}, declared the anonymous subject's, whole"),
             }
@@ -648,7 +645,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// - `None` (flag absent): `tq2`, the product tier of record
 /// - `int8`: 8-bit symmetric, max recall
 /// - `pq` / `pq:M:K`: Product Quantization (default M=128 K=256)
-/// - `turboquant-N` where N in {1, 2, 4}: TurboQuant data-oblivious tier
+/// - `turboquant-N` where N in {1, 2, 4}: `TurboQuant` data-oblivious tier
 ///   (`turboquant-1` matches the PQ-128 footprint without k-means training)
 ///
 /// An unknown value is an error: falling back to int8 with a warning
@@ -671,9 +668,9 @@ fn parse_tier(arg: Option<&str>) -> Result<QuantKind, String> {
                 _ => return Err("expected pq:M:K with two integers".to_owned()),
             }
         }
-        Some("turboquant-1") | Some("tq1") => QuantKind::TurboQuant { bits: 1 },
-        Some("turboquant-2") | Some("tq2") => QuantKind::TurboQuant { bits: 2 },
-        Some("turboquant-4") | Some("tq4") => QuantKind::TurboQuant { bits: 4 },
+        Some("turboquant-1" | "tq1") => QuantKind::TurboQuant { bits: 1 },
+        Some("turboquant-2" | "tq2") => QuantKind::TurboQuant { bits: 2 },
+        Some("turboquant-4" | "tq4") => QuantKind::TurboQuant { bits: 4 },
         Some(_) => {
             return Err(
                 "expected tq2, int8, pq, pq:M:K, turboquant-1, turboquant-2 or \
@@ -837,8 +834,8 @@ fn env_str(name: &str) -> Result<Option<String>, String> {
 /// rather than a silent `false`.
 fn env_bool(name: &str) -> Result<bool, String> {
     match env_str(name)?.as_deref() {
-        None | Some("") | Some("0") | Some("false") | Some("off") | Some("no") => Ok(false),
-        Some("1") | Some("true") | Some("on") | Some("yes") => Ok(true),
+        None | Some("" | "0" | "false" | "off" | "no") => Ok(false),
+        Some("1" | "true" | "on" | "yes") => Ok(true),
         Some(other) => Err(format!(
             "{name}={other}: expected 1/true/on/yes or 0/false/off/no"
         )),
@@ -919,8 +916,8 @@ enum Protocol {
 impl std::fmt::Display for Protocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Protocol::Resp3 => "resp3",
-            Protocol::Native => "native",
+            Self::Resp3 => "resp3",
+            Self::Native => "native",
         })
     }
 }
@@ -929,8 +926,8 @@ impl std::str::FromStr for Protocol {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
         match s {
-            "resp3" => Ok(Protocol::Resp3),
-            "native" => Ok(Protocol::Native),
+            "resp3" => Ok(Self::Resp3),
+            "native" => Ok(Self::Native),
             other => Err(format!(
                 "unknown --protocol '{other}': expected resp3 or native"
             )),
@@ -965,7 +962,7 @@ struct Config {
     /// bench numbers). `> 0` creates that many dedicated VSEARCH workers per
     /// shard so KV ops do not queue behind VSEARCH.
     workers: usize,
-    /// Opt-in TurboQuant tier paging. When set, the TurboQuant
+    /// Opt-in `TurboQuant` tier paging. When set, the `TurboQuant`
     /// `codes` buffer is persisted to `tier.cache.bin` at open and
     /// memory-mapped: the OS page cache can reclaim tier pages under
     /// pressure instead of pushing anonymous memory to swap. `int8` and
@@ -1179,7 +1176,7 @@ impl Limits {
     /// (flag, environment, file; never the auto file), checked against its
     /// own range; then the absent ones derived, and every explicit value
     /// checked against the ones it depends on, derived or not.
-    fn resolve(flags: &std::collections::HashMap<&'static str, u64>, file: &FileLayer) -> Result<Limits, String> {
+    fn resolve(flags: &std::collections::HashMap<&'static str, u64>, file: &FileLayer) -> Result<Self, String> {
         let mut given: std::collections::HashMap<&'static str, u64> = std::collections::HashMap::new();
         for (key, flag, legacy, lo, hi) in LIMIT_KEYS {
             let (value, at) = match flags.get(key) {
@@ -1236,7 +1233,7 @@ impl Limits {
         }
         // Default entries carry no dependency: only the derived ones are kept.
         derived.retain(|(_, from)| !from.is_empty());
-        Ok(Limits {
+        Ok(Self {
             max_connections: max_connections as usize,
             pre_auth_deadline_ms: deadline,
             password_waiters: waiters as usize,
@@ -1275,8 +1272,8 @@ struct Cli {
 }
 
 impl Cli {
-    fn parse(args: &[String]) -> Result<Cli, String> {
-        let mut cli = Cli::default();
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut cli = Self::default();
         let mut given = std::collections::HashSet::new();
         let mut i = 0;
         while i < args.len() {
@@ -1385,14 +1382,14 @@ impl Config {
     /// `--tenant-auth` as lenient and `--metrics-port nope` with no
     /// exporter, and let `--addr` with no value swallow the next flag.
     /// None of that is a default.
-    fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
+    fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
         Self::resolve(args, false)
     }
 
     /// [`parse`](Self::parse), the one resolution the server and `skeg config`
     /// share. `no_config` leaves `SKEG_CONFIG` unread, as `config check
     /// --no-config` asks.
-    fn resolve(args: impl Iterator<Item = String>, no_config: bool) -> Result<Config, String> {
+    fn resolve(args: impl Iterator<Item = String>, no_config: bool) -> Result<Self, String> {
         let args: Vec<String> = args.collect();
         let cli = Cli::parse(&args)?;
         let given = cli.clone();
@@ -1486,7 +1483,7 @@ impl Config {
             Ok(file.bool(key).unwrap_or(false))
         };
         let profile = memory_profile(cli.memory_profile, &file)?;
-        let cfg = Config {
+        let cfg = Self {
             protocol,
             addr,
             data_dir,
@@ -1954,7 +1951,7 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         })
         .map(|o| match (&cfg.listeners, o.key) {
             (Some(l), "server.protocol") => listener_origin(o, &l.protocol, |p| format!("{p:?}").to_ascii_lowercase(), auto_label),
-            (Some(l), "server.addr") => listener_origin(o, &l.address, |a| a.to_string(), auto_label),
+            (Some(l), "server.addr") => listener_origin(o, &l.address, std::string::ToString::to_string, auto_label),
             (Some(l), "observability.metrics_port") => listener_origin(o, &l.metrics_port, |p| p.map_or("null".to_owned(), |p| p.to_string()), auto_label),
             // A budget replaces the fraction: its default is not in force.
             (_, "memory.ingress_fraction") if cfg.ingress.budget_bytes.is_some() => Origin { value: Value::Null, ..o },

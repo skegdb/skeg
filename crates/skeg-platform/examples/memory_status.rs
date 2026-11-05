@@ -8,8 +8,8 @@
 //! answer comes from execution rather than from the tests agreeing with
 //! themselves.
 //!
-//!   docker run --rm --memory 256m -v "$PWD:/src" -w /src rust:1.88 \
-//!       cargo run -q -p skeg-platform --example memory_status
+//!   docker run --rm --memory 256m -v "$<PWD:/src>" -w /src rust:1.88 \
+//!       cargo run -q -p skeg-platform --example `memory_status`
 
 fn main() {
     let m = skeg_platform::memory_status();

@@ -349,7 +349,7 @@ async fn read_line(stream: &mut TcpStream) -> String {
     loop {
         let mut byte = [0u8; 1];
         match tokio::time::timeout_at(deadline, stream.read(&mut byte)).await {
-            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+            Ok(Ok(0) | Err(_)) | Err(_) => break,
             Ok(Ok(_)) => {
                 buf.push(byte[0]);
                 if buf.ends_with(b"\r\n") {

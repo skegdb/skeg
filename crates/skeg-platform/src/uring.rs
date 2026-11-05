@@ -557,12 +557,9 @@ mod tests {
             }
 
             fn pick(&mut self, label: &str, options: Vec<String>) -> Option<String> {
-                match self.ch.pick(label, options) {
-                    Ok(c) => Some(c),
-                    Err(Pruned) => {
-                        self.pruned = true;
-                        None
-                    }
+                if let Ok(c) = self.ch.pick(label, options) { Some(c) } else {
+                    self.pruned = true;
+                    None
                 }
             }
 

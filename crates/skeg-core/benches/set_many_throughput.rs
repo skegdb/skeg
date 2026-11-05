@@ -7,7 +7,7 @@
 //! flush PER KEY. `set_many` puts the whole batch in one append -> one flush,
 //! and it is atomic on top. Two honest baselines:
 //!   - sequential: N awaited `set`s (one flush each), the baseline.
-//!   - concurrent: N `set`s in flight via buffer_unordered (the committer
+//!   - concurrent: N `set`s in flight via `buffer_unordered` (the committer
 //!     batches them, so flushes are already shared) - the fair rival.
 //!
 //! `set_many` should match or beat concurrent while ALSO being atomic, and

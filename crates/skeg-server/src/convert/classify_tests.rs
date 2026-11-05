@@ -1135,7 +1135,7 @@ fn a_read_refused_at_any_ask_is_a_refusal() {
             budget.asks().refuse.store(k, std::sync::atomic::Ordering::Release);
             let scratch = tempfile::TempDir::new().unwrap();
             match rt.block_on(counted_verdict(&locks, &budget, scratch.path(), PrefixedKeys::Undeclared)) {
-                Err(e) if e.get_ref().is_some_and(|i| i.is::<Refusal>()) => {}
+                Err(e) if e.get_ref().is_some_and(<dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<Refusal>) => {}
                 other => panic!("{what}, ask {k} of {asks}: {:?}", other.map(|r| r.map(|_| ()).map_err(|r| r.lines().to_vec()))),
             }
             assert_eq!(budget.reserved(), 0, "{what}, ask {k}: credit left");

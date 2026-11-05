@@ -42,7 +42,7 @@ const MAGIC: u32 = 0x5350_4958;
 /// answer to the question it is being asked. The caller rebuilds from the log,
 /// which is always correct.
 const VERSION: u32 = 2;
-/// magic + version + hwm + hwm_offset + n_ids + body_len + crc32c(body)
+/// magic + version + hwm + `hwm_offset` + `n_ids` + `body_len` + crc32c(body)
 /// + generation.
 const HEADER: usize = 4 + 4 + 8 + 8 + 8 + 8 + 4 + 16;
 
@@ -511,7 +511,7 @@ impl DiskPostings {
         }
         #[cfg(test)]
         crate::payload::ACCOUNTING_WORK.with(|w| {
-            let walked = directory.len() + directory.values().map(|vs| vs.len()).sum::<usize>();
+            let walked = directory.len() + directory.values().map(std::collections::BTreeMap::len).sum::<usize>();
             let (calls, units) = w.get();
             w.set((calls, units + walked as u64));
         });

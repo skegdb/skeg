@@ -17,14 +17,14 @@ pub struct TenantId([u8; 16]);
 impl TenantId {
     /// The "no tenant" sentinel. Used as the default when no resolver is
     /// configured and as the bucket every single-tenant key lives under.
-    pub const ZERO: TenantId = TenantId([0u8; 16]);
+    pub const ZERO: Self = Self([0u8; 16]);
 
     pub const LEN: usize = 16;
 
     /// Construct from raw bytes.
     #[must_use]
     pub const fn from_bytes(b: [u8; 16]) -> Self {
-        TenantId(b)
+        Self(b)
     }
 
     /// Hash a UTF-8 name into a stable `TenantId` (`xxh3_128`). Two servers
@@ -50,7 +50,7 @@ impl TenantId {
 
 impl Default for TenantId {
     fn default() -> Self {
-        TenantId::ZERO
+        Self::ZERO
     }
 }
 

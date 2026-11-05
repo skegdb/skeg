@@ -218,7 +218,7 @@ fn a_crash_during_a_publish_leaves_one_router_whole() {
     every_crash_of(
         tmp.path(),
         || assert!(matches!(ivf::publish_ivf_sidecar(tmp.path(), &next), SidecarPublish::Durable)),
-        &mut |_, last, tree| {
+        &mut |(), last, tree| {
             let found = tree.files.get("ivf.bin").ok_or("no sidecar: the old one was lost")?;
             if *found != before && *found != next {
                 return Err(format!("{} bytes, neither router", found.len()));
@@ -244,7 +244,7 @@ fn a_crash_during_the_first_publish_leaves_none_or_the_router() {
     every_crash_of(
         tmp.path(),
         || idx.build_ivf(4, 2).unwrap().expect_clean(),
-        &mut |_, last, tree| match tree.files.get("ivf.bin") {
+        &mut |(), last, tree| match tree.files.get("ivf.bin") {
             None if last => Err("built, and a crash takes the router".into()),
             None => Ok(()),
             Some(found) => check_sidecar(found, identity).map(drop).map_err(|v| format!("{} bytes refused: {v:?}", found.len())),
@@ -263,7 +263,7 @@ fn a_crash_while_a_legacy_base_gets_its_id_leaves_no_sidecar_without_it() {
     every_crash_of(
         tmp.path(),
         || idx.build_ivf(4, 2).unwrap().expect_clean(),
-        &mut |_, last, tree| {
+        &mut |(), last, tree| {
             let id = tree.files.get("base.id");
             if id.is_some_and(|b| b.len() != 16) {
                 return Err(format!("an id of {} bytes refuses every open", id.unwrap().len()));
@@ -501,7 +501,7 @@ fn a_crash_after_an_install_reaches_its_slot_and_not_what_it_removed() {
     every_crash_of(
         flat.path(),
         || assert!(matches!(super::install_base_generation(flat.path(), &staged).unwrap(), super::Installed::Certified { cleanup: None })),
-        &mut |_, last, tree| {
+        &mut |(), last, tree| {
             let base = live_base(tree)?;
             if last && base != "g0/" {
                 return Err(format!("returned, and a crash reaches {base:?}, not its slot"));
@@ -526,7 +526,7 @@ fn a_crash_after_an_install_reaches_its_slot_and_not_what_it_removed() {
     every_crash_of(
         slotted.path(),
         || assert!(matches!(super::install_base_generation(slotted.path(), &staged).unwrap(), super::Installed::Certified { cleanup: None })),
-        &mut |_, last, tree| {
+        &mut |(), last, tree| {
             let base = live_base(tree)?;
             if last && base != "g1/" {
                 return Err(format!("returned, and a crash reaches {base:?}, not its slot"));
@@ -659,7 +659,7 @@ fn a_crash_during_set_attr_leaves_one_column_whole() {
         every_crash_of(
             root,
             || idx.set_attr(&next).unwrap(),
-            &mut |_, last, tree| {
+            &mut |(), last, tree| {
                 let found = tree.files.get(&name).ok_or("the column was lost")?;
                 if *found != old && *found != new {
                     return Err(format!("{} bytes, neither column", found.len()));

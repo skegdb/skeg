@@ -7,10 +7,10 @@
 //! and 0.7x reference).
 //!
 //! Same env-tunable shape as `flat_throughput.rs`:
-//!   SKEG_BLOCK_N         corpus size       (default 100000)
-//!   SKEG_BLOCK_DIMS      comma list of dim (default 384,1024,1536)
-//!   SKEG_BLOCK_QUERIES   query count       (default 200)
-//!   SKEG_BLOCK_WARMUP    warmup queries    (default 8)
+//!   `SKEG_BLOCK_N`         corpus size       (default 100000)
+//!   `SKEG_BLOCK_DIMS`      comma list of dim (default 384,1024,1536)
+//!   `SKEG_BLOCK_QUERIES`   query count       (default 200)
+//!   `SKEG_BLOCK_WARMUP`    warmup queries    (default 8)
 
 #![deny(unsafe_code)]
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -50,7 +50,7 @@ fn env_list_usize(k: &str, default: &[usize]) -> Vec<usize> {
 }
 
 /// Generate random vectors in `[-1, 1]^dim` then unit-normalise (so the
-/// rotation invariant matters for TurboQuant). Distribution shape is
+/// rotation invariant matters for `TurboQuant`). Distribution shape is
 /// distribution-agnostic for throughput.
 fn generate_normalised(n: usize, dim: usize, seed: u64) -> Vec<f32> {
     let mut rng = StdRng::seed_from_u64(seed);

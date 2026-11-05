@@ -149,7 +149,7 @@ impl TenantHandle {
         self.inner.flush().map_err(MultiTenantError::from)
     }
 
-    /// Trigger a DiskVamana consolidation. Forwards to the wrapped
+    /// Trigger a `DiskVamana` consolidation. Forwards to the wrapped
     /// adapter.
     pub fn consolidate(&self) -> Result<(), MultiTenantError> {
         self.inner.consolidate().map_err(MultiTenantError::from)

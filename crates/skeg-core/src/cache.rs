@@ -89,20 +89,17 @@ impl TenantBytes {
         if let Some(&handle) = self.handles.get(&id) {
             return handle;
         }
-        let handle = match self.free.pop() {
-            Some(reused) => {
-                self.slots[reused as usize] = (id, 0);
-                reused
-            }
-            None => {
-                self.slots.push((id, 0));
-                // A tenant is only here while it holds at least one entry, and
-                // every entry costs at least `ENTRY_OVERHEAD`, so running out
-                // of handles would take a cache of hundreds of gigabytes made
-                // entirely of single-entry tenants.
-                TenantHandle::try_from(self.slots.len() - 1)
-                    .expect("one handle per tenant holding a cached entry")
-            }
+        let handle = if let Some(reused) = self.free.pop() {
+            self.slots[reused as usize] = (id, 0);
+            reused
+        } else {
+            self.slots.push((id, 0));
+            // A tenant is only here while it holds at least one entry, and
+            // every entry costs at least `ENTRY_OVERHEAD`, so running out
+            // of handles would take a cache of hundreds of gigabytes made
+            // entirely of single-entry tenants.
+            TenantHandle::try_from(self.slots.len() - 1)
+                .expect("one handle per tenant holding a cached entry")
         };
         self.handles.insert(id, handle);
         handle

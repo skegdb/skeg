@@ -444,18 +444,15 @@ pub(in crate::shard) async fn on_vset(
             &name,
             Err("failpoint: post-commit blob cleanup refused".to_owned())
         );
-        let outcome = match refused {
-            Err(e) => Err(e),
-            Ok(()) => {
-                let mut out = Ok(());
-                for key in std::iter::once(scope.key(id, old)).chain(scope.legacy_key(id)) {
-                    if let Err(e) = vlog.del(&key, PAYLOAD_DURABILITY).await {
-                        out = Err(format!("{e}"));
-                        break;
-                    }
+        let outcome = if let Err(e) = refused { Err(e) } else {
+            let mut out = Ok(());
+            for key in std::iter::once(scope.key(id, old)).chain(scope.legacy_key(id)) {
+                if let Err(e) = vlog.del(&key, PAYLOAD_DURABILITY).await {
+                    out = Err(format!("{e}"));
+                    break;
                 }
-                out
             }
+            out
         };
         if let Err(e) = outcome {
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::PayloadPostCommitFailures);
@@ -548,32 +545,29 @@ pub(in crate::shard) async fn on_vdel(
                     // touches neither the vector nor the payload.
                     let growth = g.payload.estimate_remove_growth_bytes(id);
                     let want = g.payload.payload_heap_bytes().saturating_add(growth);
-                    match g.reserve_payload_memory(memory, want) {
-                        Err(e) => Err(ShardResp::Refused(ShardError::Admission(
-                            crate::admission::AdmissionError::MemoryAtWrite(e),
-                        ))),
-                        Ok(()) => {
-                            let r = g.backend.delete(id, version);
-                            if matches!(r, Ok(true)) {
-                                g.payload.remove(id);
-                                // Settles to exactly `want` (the
-                                // reservation just admitted), asserted
-                                // rather than assumed - the same
-                                // discipline every other true-up here
-                                // follows.
-                                let settled = g.payload.payload_heap_bytes();
-                                if let Err(e) = g.reserve_payload_memory(memory, settled) {
-                                    tracing::warn!(
-                                        index = %name,
-                                        error = %e,
-                                        "payload memory promise could not be trued up \
-                                         after a delete: it stays at its wider estimate \
-                                         until the next write recomputes it"
-                                    );
-                                }
+                    if let Err(e) = g.reserve_payload_memory(memory, want) { Err(ShardResp::Refused(ShardError::Admission(
+                        crate::admission::AdmissionError::MemoryAtWrite(e),
+                    ))) } else {
+                        let r = g.backend.delete(id, version);
+                        if matches!(r, Ok(true)) {
+                            g.payload.remove(id);
+                            // Settles to exactly `want` (the
+                            // reservation just admitted), asserted
+                            // rather than assumed - the same
+                            // discipline every other true-up here
+                            // follows.
+                            let settled = g.payload.payload_heap_bytes();
+                            if let Err(e) = g.reserve_payload_memory(memory, settled) {
+                                tracing::warn!(
+                                    index = %name,
+                                    error = %e,
+                                    "payload memory promise could not be trued up \
+                                     after a delete: it stays at its wider estimate \
+                                     until the next write recomputes it"
+                                );
                             }
-                            Ok((r, held, generation))
                         }
+                        Ok((r, held, generation))
                     }
                 }
             };
@@ -601,24 +595,21 @@ pub(in crate::shard) async fn on_vdel(
                         // reclaimable garbage, collected at the next
                         // open. Harmless when the id never had one
                         // (del returns false).
-                        let outcome: Result<(), String> = match crate::fp_check_at!(
+                        let outcome: Result<(), String> = if let Err(e) = crate::fp_check_at!(
                             crate::failpoint::WriteFailpoint::VdelBlobDelete,
                             &name,
                             Err("failpoint: blob reclamation refused".to_owned())
-                        ) {
-                            Err(e) => Err(e),
-                            Ok(()) => {
-                                let mut out = Ok(());
-                                for key in
-                                    std::iter::once(scope.key(id, held)).chain(scope.legacy_key(id))
-                                {
-                                    if let Err(e) = vlog.del(&key, PAYLOAD_DURABILITY).await {
-                                        out = Err(format!("{e}"));
-                                        break;
-                                    }
+                        ) { Err(e) } else {
+                            let mut out = Ok(());
+                            for key in
+                                std::iter::once(scope.key(id, held)).chain(scope.legacy_key(id))
+                            {
+                                if let Err(e) = vlog.del(&key, PAYLOAD_DURABILITY).await {
+                                    out = Err(format!("{e}"));
+                                    break;
                                 }
-                                out
                             }
+                            out
                         };
                         if let Err(e) = outcome {
                             skeg_telemetry::tick_counter(

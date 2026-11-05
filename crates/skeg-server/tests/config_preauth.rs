@@ -192,7 +192,7 @@ fn explicit_values_that_disagree_are_refused() {
 
 /// The environment, canonical names: invalid is refused where it decides,
 /// and only diagnostic below a flag that decides. The legacy
-/// SKEG_MAX_CONNECTIONS is read by the resolver too, and no longer ignored
+/// `SKEG_MAX_CONNECTIONS` is read by the resolver too, and no longer ignored
 /// when invalid.
 #[test]
 fn the_environment_follows_the_layers() {

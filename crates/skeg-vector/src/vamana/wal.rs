@@ -52,16 +52,16 @@ impl PayloadRef {
     /// Encoded length: the tag, plus a sequence for a blob.
     const fn encoded_len(self) -> usize {
         match self {
-            PayloadRef::Unchanged | PayloadRef::Cleared => 1,
-            PayloadRef::Blob(_) => 1 + 8,
+            Self::Unchanged | Self::Cleared => 1,
+            Self::Blob(_) => 1 + 8,
         }
     }
 
     fn encode(self, out: &mut Vec<u8>) {
         match self {
-            PayloadRef::Unchanged => out.push(Self::TAG_UNCHANGED),
-            PayloadRef::Cleared => out.push(Self::TAG_CLEARED),
-            PayloadRef::Blob(seq) => {
+            Self::Unchanged => out.push(Self::TAG_UNCHANGED),
+            Self::Cleared => out.push(Self::TAG_CLEARED),
+            Self::Blob(seq) => {
                 out.push(Self::TAG_BLOB);
                 out.extend_from_slice(&seq.to_le_bytes());
             }
@@ -80,11 +80,11 @@ impl PayloadRef {
             return Ok(None);
         };
         match tag {
-            Self::TAG_UNCHANGED => Ok(Some((PayloadRef::Unchanged, 1))),
-            Self::TAG_CLEARED => Ok(Some((PayloadRef::Cleared, 1))),
+            Self::TAG_UNCHANGED => Ok(Some((Self::Unchanged, 1))),
+            Self::TAG_CLEARED => Ok(Some((Self::Cleared, 1))),
             Self::TAG_BLOB => match bytes.get(1..9) {
                 Some(w) => Ok(Some((
-                    PayloadRef::Blob(u64::from_le_bytes(
+                    Self::Blob(u64::from_le_bytes(
                         w.try_into().expect("8-byte window by construction"),
                     )),
                     9,
@@ -783,7 +783,7 @@ mod tests {
     /// every file state it lets a crash leave, opened by the engine.
     ///
     /// Each state must decode as the model's mirror of the decoder says:
-    /// refused with InvalidData and the file untouched, read-only or not; or
+    /// refused with `InvalidData` and the file untouched, read-only or not; or
     /// opened, read-only and writable alike, with exactly the live rows the
     /// decoded records leave - their number, vectors, versions and payload
     /// references - and, writable, take an append and reopen with all of it.

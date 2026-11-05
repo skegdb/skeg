@@ -127,20 +127,17 @@ fn planner_search(disk: &DiskVamanaIndex, q: &[f32], s: &[u64]) -> (Vec<u64>, Du
 #[test]
 #[ignore = "needs SKEG_CORPUS/SKEG_QUERIES (or SKEG_EMBED_DIR) with mxbai embeddings"]
 fn filtered_search_quality_on_real_embeddings() {
-    let (corpus_path, queries_path) = match std::env::var("SKEG_CORPUS") {
-        Ok(c) => (
-            c,
-            std::env::var("SKEG_QUERIES").expect("set SKEG_QUERIES too"),
-        ),
-        Err(_) => {
-            let d = std::env::var("SKEG_EMBED_DIR").expect(
-                "explicit quality gate requires SKEG_CORPUS/SKEG_QUERIES or SKEG_EMBED_DIR",
-            );
-            (
-                format!("{d}/corpus_mxbai-embed-large_10000.npy"),
-                format!("{d}/queries_mxbai-embed-large_200.npy"),
-            )
-        }
+    let (corpus_path, queries_path) = if let Ok(c) = std::env::var("SKEG_CORPUS") { (
+        c,
+        std::env::var("SKEG_QUERIES").expect("set SKEG_QUERIES too"),
+    ) } else {
+        let d = std::env::var("SKEG_EMBED_DIR").expect(
+            "explicit quality gate requires SKEG_CORPUS/SKEG_QUERIES or SKEG_EMBED_DIR",
+        );
+        (
+            format!("{d}/corpus_mxbai-embed-large_10000.npy"),
+            format!("{d}/queries_mxbai-embed-large_200.npy"),
+        )
     };
     let (corpus, n, cols) = load_npy(Path::new(&corpus_path));
     let (queries, nq, _) = load_npy(Path::new(&queries_path));

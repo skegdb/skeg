@@ -198,7 +198,7 @@ pub(super) const ATTR_TMP_FILE: &str = "attr.bin.tmp";
 /// Persists which tier-1 quantiser a read-write disk index rebuilds at `open`
 /// and `consolidate`. Absent => `Int8` (the historical default). Only the KIND
 /// is stored, not codes: every tier here is deterministic from `vectors.bin`
-/// (int8 calibrates a scale; TurboQuant is data-oblivious, seed-derived).
+/// (int8 calibrates a scale; `TurboQuant` is data-oblivious, seed-derived).
 pub(super) const TIER_FILE: &str = "tier.kind";
 
 /// Read the persisted RW tier kind.

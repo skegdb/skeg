@@ -560,13 +560,13 @@ fn stat_at(dir: &File, name: &[u8]) -> io::Result<Stat> {
     #[allow(clippy::unnecessary_cast)]
     Ok(Stat {
         kind,
-        mode: st.st_mode as u32,
+        mode: u32::from(st.st_mode),
         uid: st.st_uid as u32,
         gid: st.st_gid as u32,
         size: st.st_size as u64,
         mtime: (st.st_mtime as i64, st.st_mtime_nsec as u32),
         ctime: (st.st_ctime as i64, st.st_ctime_nsec as u32),
-        nlink: st.st_nlink as u64,
+        nlink: u64::from(st.st_nlink),
         dev: st.st_dev as u64,
         ino: st.st_ino as u64,
     })

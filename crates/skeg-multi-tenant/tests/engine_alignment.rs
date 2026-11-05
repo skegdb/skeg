@@ -44,14 +44,12 @@ fn assert_single_workspace_engine(tree: &str) {
         !lines.is_empty(),
         "skeg-vector absent from the graph:\n{tree}"
     );
-    let expected_source = std::env::var_os("SKEG_EXPECTED_VECTOR_SOURCE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
+    let expected_source = std::env::var_os("SKEG_EXPECTED_VECTOR_SOURCE").map_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .unwrap()
                 .join("skeg-vector")
-        });
+        }, std::path::PathBuf::from);
     for l in &lines {
         assert!(
             l.contains(&expected_source.display().to_string()),

@@ -5,7 +5,7 @@
 //! authenticated `skeg` server via RESP3 instead of opening on-disk tenants.
 //!
 //! Uses a tiny mock RESP3 server (copied from the resp3 crate's own
-//! mock_roundtrip, trimmed) so this test runs without a real
+//! `mock_roundtrip`, trimmed) so this test runs without a real
 //! server.
 
 #![cfg(feature = "live-attach")]

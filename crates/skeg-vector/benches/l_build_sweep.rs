@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![allow(clippy::cast_precision_loss)]
-//! l_build sweep: the graph build dominates consolidate (~97%, measured). This
-//! trades build time against plain-search recall@10 at l_build in {64,48,32} on
-//! mxbai 100k tq2. Gate: pick the smallest l_build that holds recall.
-//!   SKEG_BENCH_N=100000  SKEG_NQ=200
+//! `l_build` sweep: the graph build dominates consolidate (~97%, measured). This
+//! trades build time against plain-search recall@10 at `l_build` in {64,48,32} on
+//! mxbai 100k tq2. Gate: pick the smallest `l_build` that holds recall.
+//!   `SKEG_BENCH_N=100000`  `SKEG_NQ=200`
 
 use ahash::AHashSet;
 use rayon::prelude::*;

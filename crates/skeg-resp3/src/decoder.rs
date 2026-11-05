@@ -214,13 +214,10 @@ impl FrameDecoder {
                 // A scalar is read whole, or refused, on its first line; only
                 // a length-prefixed one can still be waiting for its payload,
                 // and its header, read without error, says how long it is.
-                None => match check_frame(rest, depth)? {
-                    Some((_, n)) => return Ok(Some(n)),
-                    None => {
-                        let payload = std::str::from_utf8(&rest[1..cr]).ok().and_then(|l| l.parse::<usize>().ok());
-                        let payload = payload.ok_or(ParseError::Protocol("frame length out of step with its header"))?;
-                        self.whole = Some(cr + 2 + payload + 2);
-                    }
+                None => if let Some((_, n)) = check_frame(rest, depth)? { return Ok(Some(n)) } else {
+                    let payload = std::str::from_utf8(&rest[1..cr]).ok().and_then(|l| l.parse::<usize>().ok());
+                    let payload = payload.ok_or(ParseError::Protocol("frame length out of step with its header"))?;
+                    self.whole = Some(cr + 2 + payload + 2);
                 },
                 Some(header) => match header? {
                     Header::Null | Header::Frames(0) => return Ok(Some(cr + 2)),

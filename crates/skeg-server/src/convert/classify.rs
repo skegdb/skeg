@@ -252,7 +252,7 @@ fn verify(locks: &SourceLocks, shard: usize, budget: &Budget, scratch: &std::pat
         (Ok(verified), _) => Ok(Checked { verified, _charge: charge }),
         (Err(_), Some(r)) => Err(refused(r)),
         // A refusal the join's sort met, as it came.
-        (Err(e), None) if e.get_ref().is_some_and(|i| i.is::<super::budget::Refusal>()) => Err(e),
+        (Err(e), None) if e.get_ref().is_some_and(<dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<super::budget::Refusal>) => Err(e),
         (Err(e), None) => Err(io::Error::new(e.kind(), Unverified { shard, source: e })),
     }
 }

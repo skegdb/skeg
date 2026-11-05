@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `skeg-simd` - distance kernels, SIMD-accelerated on aarch64 (NEON) and
-//! x86_64 (AVX2/FMA when available).
+//! `x86_64` (AVX2/FMA when available).
 //!
 //! The public functions ([`cosine_f32`], [`hamming_binary`], [`dot_int8`])
 //! dispatch to whichever kernel benchmarks fastest on the target: a hand-rolled
 //! NEON and AVX2/FMA kernels for `cosine_f32` on their respective targets, and the
-//! portable scalar fallback for `dot_int8` (AArch64 keeps it because LLVM
+//! portable scalar fallback for `dot_int8` (`AArch64` keeps it because LLVM
 //! auto-vectorizes its multiply-accumulate better than baseline NEON without
 //! `dotprod`, as benchmarks confirmed). Each scalar kernel doubles as the
 //! reference oracle for its SIMD counterpart.
@@ -22,7 +22,7 @@
 //! it gates, not the crate as a whole.
 //!
 //! Measured on an EPYC 4564P (Zen 4, 2026-08-08): AVX-512 wins on hamming
-//! (2.74 ns vs 4.05 ns), the int8 dot (14.2 ns vs 32.7 ns) and tq1_masked_sum
+//! (2.74 ns vs 4.05 ns), the int8 dot (14.2 ns vs 32.7 ns) and `tq1_masked_sum`
 //! (49 ns vs 559 ns). The tq2/tq4 ADC kernels keep their table in a register
 //! and permute it (`vpermps`) instead of gathering it from memory.
 #![cfg_attr(feature = "avx512", allow(clippy::incompatible_msrv))]

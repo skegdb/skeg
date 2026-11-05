@@ -27,7 +27,7 @@ const DIM: usize = 8;
 fn vec_at(id: u64, phase: u64) -> Vec<f32> {
     let mut s = ((id << 3) | phase) | 1;
     let mut v = vec![0f32; DIM];
-    for slot in v.iter_mut() {
+    for slot in &mut v {
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;

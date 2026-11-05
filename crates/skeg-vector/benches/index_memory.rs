@@ -152,9 +152,7 @@ fn main() {
     assert_eq!(cols, DIM);
     assert!(rows >= N + QUERIES, "corpus holds {rows} vectors");
 
-    let dir: PathBuf = std::env::var("MXBAI_BENCH_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("mxbai-index-memory"));
+    let dir: PathBuf = std::env::var("MXBAI_BENCH_DIR").map_or_else(|_| std::env::temp_dir().join("mxbai-index-memory"), PathBuf::from);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let tier = QuantKind::TurboQuant { bits: 2 };

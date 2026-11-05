@@ -319,12 +319,9 @@ fn plan_index(
     }
     let base = match &current {
         None => dir.to_path_buf(),
-        Some((b, _)) => match std::str::from_utf8(b).map(str::trim) {
-            Ok(slot @ ("0" | "1")) => dir.join(format!("g{slot}")),
-            _ => {
-                held.defect(defects, defect(&dir.join(CURRENT), Some(0), DefectKind::CurrentLayout, "names no slot"))?;
-                return Ok(None);
-            }
+        Some((b, _)) => if let Ok(slot @ ("0" | "1")) = std::str::from_utf8(b).map(str::trim) { dir.join(format!("g{slot}")) } else {
+            held.defect(defects, defect(&dir.join(CURRENT), Some(0), DefectKind::CurrentLayout, "names no slot"))?;
+            return Ok(None);
         },
     };
     drop(current);

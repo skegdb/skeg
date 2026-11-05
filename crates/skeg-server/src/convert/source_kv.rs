@@ -218,7 +218,7 @@ pub(crate) trait Absorbs {
 
 impl Absorbs for Charge {
     fn absorb(&mut self, credit: Charge) {
-        Charge::absorb(self, credit);
+        Self::absorb(self, credit);
     }
 }
 

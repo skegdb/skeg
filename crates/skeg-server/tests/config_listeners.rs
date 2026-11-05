@@ -309,7 +309,7 @@ struct Started {
     listen: PathBuf,
 }
 
-/// The server started with `args`, without RUST_LOG, once its listen file
+/// The server started with `args`, without `RUST_LOG`, once its listen file
 /// names its port.
 fn start(dir: &Path, args: &[&str]) -> Started {
     start_within(dir, args, Duration::from_secs(20), None)

@@ -16,7 +16,7 @@
 //! rather than the governor under real pressure, which is the risk this gate
 //! exists for. Each row's payload is one field whose value is
 //! [`payload_value`] - deterministic, high-cardinality (unique per id) and
-//! high-entropy (a SplitMix64 stream, not a repeating pattern), so its cost
+//! high-entropy (a `SplitMix64` stream, not a repeating pattern), so its cost
 //! is dominated by its own length rather than by fixed per-entry overhead,
 //! and a rerun of the same env vars reproduces the identical fixture (see
 //! `fixture_digest` in the runner script).
@@ -40,7 +40,7 @@ fn vector(id: usize, dim: usize) -> Vec<f32> {
         .collect()
 }
 
-/// `bytes` hex characters (`bytes / 2` bytes' worth) of a SplitMix64 stream
+/// `bytes` hex characters (`bytes / 2` bytes' worth) of a `SplitMix64` stream
 /// seeded from `id`. Deterministic - the same `id` always yields the same
 /// text - and, unlike `format!("v{id}")`, long and irregular enough that its
 /// cost in `PayloadIndex` is the text length, not the fixed per-entry

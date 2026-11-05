@@ -98,7 +98,7 @@ fn main() {
     let path = std::env::var("SKEG_BATCH_BENCH_FILE")
         .unwrap_or_else(|_| "/tmp/skeg-batch-bench.bin".to_owned());
 
-    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) < FILE_BYTES {
+    if std::fs::metadata(&path).map_or(0, |m| m.len()) < FILE_BYTES {
         eprintln!("creating {path} ({} MiB)", FILE_BYTES >> 20);
         let mut f = File::create(&path).expect("create bench file");
         let chunk = vec![0x5Au8; 1 << 20];

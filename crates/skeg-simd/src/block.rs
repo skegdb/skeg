@@ -1,7 +1,7 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Block-SIMD scoring for 4-bit TurboQuant codes.
+//! Block-SIMD scoring for 4-bit `TurboQuant` codes.
 //!
 //! First stage of the block-kernel work: scalar reference and codes-layout
 //! helpers, gated by an equivalence test against [`tq4_adc_i8_scalar`](crate::adc::tq4_adc_i8_scalar). NEON
@@ -225,7 +225,7 @@ pub fn tq4_block32_score_u8_scalar(
 /// has already been built via [`build_tq4_lut_f32`]. The result is
 /// the unscaled per-vector sum-of-LUT-contributions; the caller
 /// multiplies by each vector's `scales[v]` factor as usual for
-/// TurboQuant.
+/// `TurboQuant`.
 ///
 /// # Panics
 ///
@@ -697,7 +697,7 @@ mod tests {
 
         // Interleave the codes.
         let mut codes_block = vec![0u8; n_groups * BLOCK];
-        let row_refs: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
+        let row_refs: Vec<&[u8]> = rows.iter().map(std::vec::Vec::as_slice).collect();
         interleave_tq4_codes(&row_refs, dim, &mut codes_block);
 
         // Score via both paths.
@@ -765,7 +765,7 @@ mod tests {
         let (inv_scale, bias_per_group) = quantize_tq4_lut_u8(&lut_f32, &mut lut_u8);
 
         let mut codes_block = vec![0u8; n_groups * BLOCK];
-        let row_refs: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
+        let row_refs: Vec<&[u8]> = rows.iter().map(std::vec::Vec::as_slice).collect();
         interleave_tq4_codes(&row_refs, dim, &mut codes_block);
 
         let mut scores_scalar = [0.0f32; BLOCK];
@@ -877,7 +877,7 @@ mod tests {
             .collect();
 
         let mut blocked = vec![0u8; n_groups * BLOCK];
-        let row_refs: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
+        let row_refs: Vec<&[u8]> = rows.iter().map(std::vec::Vec::as_slice).collect();
         interleave_tq4_codes(&row_refs, dim, &mut blocked);
 
         // De-interleave: codes[g * BLOCK + v] must equal rows[v][g].

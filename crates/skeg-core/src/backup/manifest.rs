@@ -1,14 +1,14 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Proposed canonical manifest for a single VLog cut.
+//! Proposed canonical manifest for a single `VLog` cut.
 //!
 //! This module validates a producer's attestations against an independently held
 //! inventory. Its hash is an integrity binding, not a signature or a proof of
 //! persistence. The caller must obtain the context, inventory and receipt from
 //! the trusted producer and derive the durability class from its actual barrier.
 //!
-//! A VLog cut takes its [`Context`] from here, and `BackupLease::seal` binds
+//! A `VLog` cut takes its [`Context`] from here, and `BackupLease::seal` binds
 //! the cut's attestations through [`Manifest`] into the export receipt.
 
 use super::{ATTESTATION_VERSION, ObjectAttestation, ObjectId};
@@ -47,7 +47,7 @@ pub struct Context {
     /// Unique producer incarnation, supplied by the embedding application.
     /// Must not be reused across process restarts. Not an authentication token.
     pub producer: [u8; 16],
-    /// Native VLog opening id; unique only within that producer incarnation.
+    /// Native `VLog` opening id; unique only within that producer incarnation.
     pub opening: u64,
     /// Native lease session; unique within opening.
     pub session: u64,
@@ -157,7 +157,7 @@ pub fn encode_object(a: &ObjectAttestation) -> [u8; OBJECT_BYTES] {
 }
 
 /// Decode all fields without accepting the attestation into a manifest.
-/// Use validate_entry or Manifest::new against the trusted inventory afterwards.
+/// Use `validate_entry` or `Manifest::new` against the trusted inventory afterwards.
 pub fn decode_object(bytes: &[u8; OBJECT_BYTES]) -> ObjectAttestation {
     // Array sizes make every conversion exact; no fallible parsing or allocation.
     let mut opening = [0; 8];

@@ -83,9 +83,9 @@ impl Record {
     /// What the record holds beside its own size.
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
-            Record::Index { name, .. } => name.len(),
-            Record::Row { index, payload, .. } => index.len() + payload.as_ref().map_or(0, Bytes::len),
-            Record::Key(k) => k.len(),
+            Self::Index { name, .. } => name.len(),
+            Self::Row { index, payload, .. } => index.len() + payload.as_ref().map_or(0, Bytes::len),
+            Self::Key(k) => k.len(),
         }
     }
 }

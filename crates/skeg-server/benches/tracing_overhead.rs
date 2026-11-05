@@ -6,14 +6,14 @@
 //!
 //! Measures three configurations on the same synthetic loop:
 //!
-//!   no_tracing       no subscriber installed; spans are no-ops.
-//!   fmt_only         stdout fmt layer, EnvFilter set to `off` so
+//!   `no_tracing`       no subscriber installed; spans are no-ops.
+//!   `fmt_only`         stdout fmt layer, `EnvFilter` set to `off` so
 //!                    nothing is actually serialised.
-//!   fmt_with_filter  stdout fmt layer, EnvFilter `info`; spans the
+//!   `fmt_with_filter`  stdout fmt layer, `EnvFilter` `info`; spans the
 //!                    handler creates land in the filter check + drop.
 //!
 //! The benchmark only exercises tracing primitives (span creation,
-//! `record()`, enter/exit). It does NOT spin up an OTel exporter
+//! `record()`, enter/exit). It does NOT spin up an `OTel` exporter
 //! because the production overhead with OTel-bridge is dominated by
 //! the same primitives plus a per-span clone into the batch queue.
 //!
@@ -21,8 +21,8 @@
 //! hardware.
 //!
 //! Env knobs:
-//!   SKEG_TRACE_BENCH_ITERS   span ops per run (default 5_000_000)
-//!   SKEG_TRACE_BENCH_WARMUP  warmup iters     (default 200_000)
+//!   `SKEG_TRACE_BENCH_ITERS`   span ops per run (default `5_000_000`)
+//!   `SKEG_TRACE_BENCH_WARMUP`  warmup iters     (default `200_000`)
 
 #![deny(unsafe_code)]
 #![allow(clippy::cast_precision_loss)]
@@ -44,7 +44,7 @@ fn env_usize(k: &str, default: usize) -> usize {
 /// Synthesised hot loop mimicking the per-call cost of the `vsearch`
 /// span: create span, record three dynamic fields, enter, do trivial
 /// work, exit. The dynamic fields use the same shapes as the handlers
-/// (vindex string, k usize, l_search u32, vector_dim usize, hits usize).
+/// (vindex string, k usize, `l_search` u32, `vector_dim` usize, hits usize).
 fn run_loop(iters: usize) -> u64 {
     let mut acc: u64 = 0;
     for i in 0..iters {

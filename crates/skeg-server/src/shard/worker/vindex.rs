@@ -696,9 +696,9 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
                 &arc,
                 "consolidate",
                 true,
-                |b| b.consolidate_begin(),
+                super::super::VectorBackend::consolidate_begin,
                 move |job| job.build(&vdir),
-                |b, built| b.consolidate_finish(built),
+                super::super::VectorBackend::consolidate_finish,
             )
             .await
             {
@@ -716,8 +716,8 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
                             "ivf",
                             true,
                             |b| b.ivf_begin(),
-                            |job| job.build(),
-                            |b, built| b.ivf_finish(built),
+                            skeg_vector::IvfJob::build,
+                            super::super::VectorBackend::ivf_finish,
                         )
                         .await;
                     }
@@ -879,7 +879,7 @@ pub(in crate::shard) async fn on_census(cx: WorkerCx<'_>, name: String) -> Shard
                         }
                         crate::shard::VectorBackend::Flat(_) => Vec::new(),
                     };
-                    let held = |r: &Option<crate::memory::MemoryReservation>| r.as_ref().map_or(0, |r| r.bytes());
+                    let held = |r: &Option<crate::memory::MemoryReservation>| r.as_ref().map_or(0, crate::memory::MemoryReservation::bytes);
                     out.push(("memory", held(&idx.memory), held(&idx.memory)));
                     out.push(("catalog_memory", held(&idx.catalog_memory), held(&idx.catalog_memory)));
                     out.push(("payload_memory", held(&idx.payload_memory), held(&idx.payload_memory)));

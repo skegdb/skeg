@@ -1670,20 +1670,17 @@ fn summarise_snapshot_tail(
                     offset: off as u32,
                     size: padded_record_size(r.key.len(), r.value.len()) as u32,
                 };
-                match winners.get_mut(&r.key) {
-                    Some(won) => {
-                        if r.ts > won.0 {
-                            *won = (r.ts, r.kind, entry);
-                        }
+                if let Some(won) = winners.get_mut(&r.key) {
+                    if r.ts > won.0 {
+                        *won = (r.ts, r.kind, entry);
                     }
-                    None => {
-                        summary_bytes += tail_summary_cost(r.key.len());
-                        if summary_bytes > MAX_TRACKED_TAIL_BYTES {
-                            over_budget = true;
-                            return;
-                        }
-                        winners.insert(r.key, (r.ts, r.kind, entry));
+                } else {
+                    summary_bytes += tail_summary_cost(r.key.len());
+                    if summary_bytes > MAX_TRACKED_TAIL_BYTES {
+                        over_budget = true;
+                        return;
                     }
+                    winners.insert(r.key, (r.ts, r.kind, entry));
                 }
             });
         })?;
@@ -3277,18 +3274,15 @@ impl VLog {
                         scanned += 1;
                         return std::ops::ControlFlow::Continue(());
                     }
-                    match window_take(taken, bytes, rec.key.len(), max_keys, max_bytes) {
-                        Some(b) => {
-                            scanned += 1;
-                            bytes = b;
-                            taken += 1;
-                            f(rec.key);
-                            std::ops::ControlFlow::Continue(())
-                        }
-                        None => {
-                            wide = Some(rec.key.len());
-                            std::ops::ControlFlow::Break(())
-                        }
+                    if let Some(b) = window_take(taken, bytes, rec.key.len(), max_keys, max_bytes) {
+                        scanned += 1;
+                        bytes = b;
+                        taken += 1;
+                        f(rec.key);
+                        std::ops::ControlFlow::Continue(())
+                    } else {
+                        wide = Some(rec.key.len());
+                        std::ops::ControlFlow::Break(())
                     }
                 },
             )?;
@@ -4661,13 +4655,10 @@ impl VLog {
         let mut growth = self.inner.growth.borrow_mut();
         let (list, segment, committer_credit, room) = match growth.as_mut() {
             Some(hold) => {
-                let list = match slots {
-                    0 => None,
-                    _ => {
-                        let base = self.inner.list_growth.borrow().0;
-                        let grown = self.inner.read_segments.borrow().capacity() + slots - base;
-                        Some(hold((grown * std::mem::size_of::<ReadSegment>()) as u64, Keeper::Store)?)
-                    }
+                let list = if slots == 0 { None } else {
+                    let base = self.inner.list_growth.borrow().0;
+                    let grown = self.inner.read_segments.borrow().capacity() + slots - base;
+                    Some(hold((grown * std::mem::size_of::<ReadSegment>()) as u64, Keeper::Store)?)
                 };
                 let segment = hold(SEGMENT_STORE, Keeper::Store)?;
                 let committer = hold(SEGMENT_COMMITTER, Keeper::Store)?;
@@ -7783,7 +7774,7 @@ mod tests {
     /// total 5.3x the limit.
     ///
     /// The check and the counter update are one atomic step (no
-    /// `.await` between them, under the tenant_disk mutex), so this bound is
+    /// `.await` between them, under the `tenant_disk` mutex), so this bound is
     /// exact, not a margin: nothing concurrent can ever push the tenant's
     /// live bytes past its limit, full stop - not "limit plus one in-flight
     /// blob".
@@ -8314,7 +8305,7 @@ mod tests {
     // ── MSET disk quota ──────
 
     /// A batch whose SUM would cross the tenant's limit writes NONE of its
-    /// members - set_many's own all-or-nothing contract, extended to the
+    /// members - `set_many`'s own all-or-nothing contract, extended to the
     /// disk quota rather than stopped short of it.
     #[tokio::test]
     async fn set_many_all_or_nothing_when_the_batch_would_exceed_the_limit() {
@@ -8428,7 +8419,7 @@ mod tests {
     }
 
     /// The reservation is atomic with `set_scoped`'s: both go through the
-    /// same tenant_disk critical section, so a plain `SET` racing an `MSET`
+    /// same `tenant_disk` critical section, so a plain `SET` racing an `MSET`
     /// batch for the same tenant's headroom cannot see stale room either.
     #[tokio::test]
     async fn set_many_and_set_scoped_reserve_against_the_same_atomic_counter() {
@@ -8679,12 +8670,9 @@ mod tests {
         if how == Recovery::FromSnapshot {
             v.write_snapshot().await.unwrap();
         }
-        let v = match how {
-            Recovery::Live => v,
-            _ => {
-                drop(v);
-                VLog::open_with_max_segment(dir, 256).await.unwrap()
-            }
+        let v = if how == Recovery::Live { v } else {
+            drop(v);
+            VLog::open_with_max_segment(dir, 256).await.unwrap()
         };
         // That the snapshot file decodes is not the same as the store having
         // used it: a snapshot refused at the door would turn this case into

@@ -237,7 +237,7 @@ pub fn fwht_f32_neon(x: &mut [f32]) {
 }
 
 /// In-place Walsh-Hadamard transform, unnormalised. Dispatches to AVX2 on
-/// x86_64 when available (see the module docs for its scope), to the
+/// `x86_64` when available (see the module docs for its scope), to the
 /// hand-written NEON kernel on aarch64 (see [`fwht_f32_neon`]; LLVM does not
 /// auto-vectorise the scalar loop there, it emits scalar `s0`/`s1`/`s2`
 /// registers, so the hand-written kernel is measured faster: 1.39 us against
@@ -261,7 +261,7 @@ pub fn fwht_f32(x: &mut [f32]) {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        fwht_f32_neon(x)
+        fwht_f32_neon(x);
     }
     #[cfg(not(target_arch = "aarch64"))]
     fwht_f32_scalar(x);
@@ -427,7 +427,7 @@ pub fn flip_signs_neon(x: &mut [f32], mask: &[u8]) {
 }
 
 /// In-place sign flip on the indices marked by `mask`. Dispatches to AVX2
-/// on x86_64 when available, NEON on aarch64, scalar elsewhere.
+/// on `x86_64` when available, NEON on aarch64, scalar elsewhere.
 pub fn flip_signs(x: &mut [f32], mask: &[u8]) {
     assert!(
         mask.len() >= x.len().div_ceil(8),
@@ -453,7 +453,7 @@ pub fn flip_signs(x: &mut [f32], mask: &[u8]) {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        flip_signs_neon(x, mask)
+        flip_signs_neon(x, mask);
     }
     #[cfg(not(target_arch = "aarch64"))]
     flip_signs_scalar(x, mask);
@@ -638,7 +638,7 @@ pub fn bucketize_x8_neon(x: &[f32], boundaries: &[f32], out: &mut [u8]) {
 }
 
 /// Map every coordinate in `x` to its bucket index (how many sorted
-/// `boundaries` it exceeds). Dispatches to AVX2 on x86_64 when available,
+/// `boundaries` it exceeds). Dispatches to AVX2 on `x86_64` when available,
 /// NEON on aarch64, scalar elsewhere.
 ///
 /// # Panics
@@ -660,7 +660,7 @@ pub fn bucketize_x8(x: &[f32], boundaries: &[f32], out: &mut [u8]) {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        bucketize_x8_neon(x, boundaries, out)
+        bucketize_x8_neon(x, boundaries, out);
     }
     #[cfg(not(target_arch = "aarch64"))]
     bucketize_x8_scalar(x, boundaries, out);

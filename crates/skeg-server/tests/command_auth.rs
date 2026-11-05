@@ -14,8 +14,8 @@ enum Reply {
     Error(String),
     Bulk(Vec<u8>),
     Integer(i64),
-    Array(Vec<Reply>),
-    Map(Vec<Reply>),
+    Array(Vec<Self>),
+    Map(Vec<Self>),
     Null,
     Boolean(bool),
 }
@@ -198,10 +198,10 @@ fn matrix(addr: SocketAddr, profile: Profile) {
                         "{context}: {answer:?}"
                     ),
                     (Reply::Error(text), Profile::Strict, Credentials::Absent) => {
-                        assert!(text.starts_with("NOAUTH"), "{context}: {answer:?}")
+                        assert!(text.starts_with("NOAUTH"), "{context}: {answer:?}");
                     }
                     (Reply::Error(text), _, Credentials::Invalid) => {
-                        assert!(text.starts_with("WRONGPASS"), "{context}: {answer:?}")
+                        assert!(text.starts_with("WRONGPASS"), "{context}: {answer:?}");
                     }
                     _ => panic!("HELLO was not rejected as required: {context}: {answer:?}"),
                 }

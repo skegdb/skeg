@@ -92,7 +92,7 @@ async fn skeg_stats_body(addr: std::net::SocketAddr) -> String {
         }
         let mut chunk = [0u8; 65536];
         match tokio::time::timeout_at(deadline, conn.read(&mut chunk)).await {
-            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => panic!("SKEG.STATS did not answer"),
+            Ok(Ok(0) | Err(_)) | Err(_) => panic!("SKEG.STATS did not answer"),
             Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
         }
     }

@@ -1,7 +1,7 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The hot copy's sixteen restore cases, driven on the real VLog: for each,
+//! The hot copy's sixteen restore cases, driven on the real `VLog`: for each,
 //! a new store takes the fixture's history up to its cut, a lease is begun,
 //! the case's schedule runs against the producer or the consumer's staging,
 //! and the consumer copies, checks every object against its attestation,

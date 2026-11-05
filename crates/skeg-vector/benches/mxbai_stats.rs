@@ -6,7 +6,7 @@
 //! engine's own counters beside the clock.
 //!
 //! One corpus, one set of parameters, two versions of the engine. Build is RW
-//! insert into a tq2 DiskVamana followed by one consolidate; search is k=10 and k=100 over the reopened
+//! insert into a tq2 `DiskVamana` followed by one consolidate; search is k=10 and k=100 over the reopened
 //! index; recall is against brute force on the same 100k vectors, so it
 //! answers "did the answers change" and not only "was it fast".
 //!
@@ -61,9 +61,7 @@ fn main() {
     assert!(rows >= N + QUERIES);
     let vector = |i: usize| &data[i * DIM..(i + 1) * DIM];
 
-    let dir: PathBuf = std::env::var("MXBAI_BENCH_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("mxbai-100k-bench"));
+    let dir: PathBuf = std::env::var("MXBAI_BENCH_DIR").map_or_else(|_| std::env::temp_dir().join("mxbai-100k-bench"), PathBuf::from);
     let tier = QuantKind::TurboQuant { bits: 2 };
     let idx = DiskVamanaIndex::open_with_tier(&dir, tier)
         .expect("run the mxbai_100k bench first: this one reads the index it left");

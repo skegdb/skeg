@@ -54,7 +54,7 @@ const KNOWN_FLAGS: u64 = KEYSPACE_OWNER_PREFIX;
 ///
 /// The operational ceiling is the number of distinct per-shard telemetry
 /// identities. Above it metrics alias shard ids, while the server would still
-/// allocate one OS thread, current-thread runtime, channel and VLog per shard.
+/// allocate one OS thread, current-thread runtime, channel and `VLog` per shard.
 /// A topology the process cannot observe unambiguously is not supported.
 pub const MAX_SHARDS: usize = skeg_telemetry::MAX_SHARDS;
 

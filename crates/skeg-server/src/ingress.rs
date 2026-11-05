@@ -126,8 +126,8 @@ impl IngressCap {
     #[must_use]
     pub fn bytes(self) -> u64 {
         match self {
-            IngressCap::Room(b) | IngressCap::Default(b) => b,
-            IngressCap::FloorOnly => 0,
+            Self::Room(b) | Self::Default(b) => b,
+            Self::FloorOnly => 0,
         }
     }
 
@@ -135,9 +135,9 @@ impl IngressCap {
     #[must_use]
     pub fn state_name(self) -> &'static str {
         match self {
-            IngressCap::Room(_) => "known",
-            IngressCap::Default(_) => "default",
-            IngressCap::FloorOnly => "unreadable",
+            Self::Room(_) => "known",
+            Self::Default(_) => "default",
+            Self::FloorOnly => "unreadable",
         }
     }
 }

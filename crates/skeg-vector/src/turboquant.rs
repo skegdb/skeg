@@ -1,7 +1,7 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! TurboQuant 4-bit quantizer (prototype, gate-driven).
+//! `TurboQuant` 4-bit quantizer (prototype, gate-driven).
 //!
 //! Pipeline:
 //!   - Random orthogonal rotation `Q` (deterministic from seed)
@@ -14,7 +14,7 @@
 //!
 //! Distance to query `q`:
 //!   - Rotate query once: q' = Q * q
-//!   - Estimated <v, q> ~= scale * sum_i q'[i] * centroid[code[i]]
+//!   - Estimated <v, q> ~= scale * `sum_i` q'[i] * centroid[code[i]]
 //!
 //! Approximations vs the public reference implementation:
 //!   - Lloyd-Max levels: Gaussian N(0,1) (Joel Max 1960) scaled 1/sqrt(d-1).
@@ -25,8 +25,8 @@
 //!     out of scope for the prototype.
 //!
 //! References:
-//!   - Zandieh, Daliri, Hadian, Mirrokni (2025). TurboQuant. arXiv:2504.19874.
-//!   - the public TurboQuant reference implementation (oracle for
+//!   - Zandieh, Daliri, Hadian, Mirrokni (2025). `TurboQuant`. arXiv:2504.19874.
+//!   - the public `TurboQuant` reference implementation (oracle for
 //!     pipeline shape, scale-correction formula).
 //!   - Max (1960). Quantizing for Minimum Distortion. IRE Trans. Information
 //!     Theory (source of the Gaussian Lloyd-Max levels).
@@ -109,7 +109,7 @@ impl Rotation {
             q[i] = z0;
         }
         gram_schmidt(&mut q, dim);
-        Rotation { dim, q }
+        Self { dim, q }
     }
 
     /// Dimension of vectors this rotation operates on.
@@ -181,7 +181,7 @@ fn gram_schmidt(q: &mut [f32], dim: usize) {
     }
 }
 
-/// TurboQuant 4-bit quantizer parameterised by dimension. Holds the
+/// `TurboQuant` 4-bit quantizer parameterised by dimension. Holds the
 /// orthogonal rotation and the dimension-scaled Lloyd-Max boundaries
 /// and centroids.
 pub struct TurboQuant4 {
@@ -213,7 +213,7 @@ impl TurboQuant4 {
         for (c, &n) in centroids.iter_mut().zip(LM_CENTROIDS_N01.iter()) {
             *c = n * scale;
         }
-        TurboQuant4 {
+        Self {
             rotation: Rotation::new(dim, seed),
             boundaries,
             centroids,
@@ -313,7 +313,7 @@ impl TurboQuant4 {
 ///
 /// `dim` does not need to be a power of two: it is broken into
 /// `dim / largest_pow2(dim)` blocks of `largest_pow2(dim)` floats. mxbai
-/// 1024d -> one block of 1024; MiniLM 384d -> three blocks of 128. The
+/// 1024d -> one block of 1024; `MiniLM` 384d -> three blocks of 128. The
 /// rotation is still orthogonal because each block is independent and
 /// each block transform is orthogonal.
 #[derive(Debug)]
@@ -358,7 +358,7 @@ impl FastRotation {
             make_mask(&mut rng),
         ];
         let pass_scale = 1.0 / (block as f32).sqrt();
-        FastRotation {
+        Self {
             dim,
             block,
             sign_masks,
@@ -554,10 +554,10 @@ const TQ1_LEVELS: usize = 2;
 /// the underlying f32 vectors much better than a plain sign-only proxy.
 const LM1_CENTROIDS_N01: [f32; TQ1_LEVELS] = [-0.7978846, 0.7978846];
 
-/// TurboQuant 1-bit quantizer. Eight codes per byte: at dim 1024 that is
+/// `TurboQuant` 1-bit quantizer. Eight codes per byte: at dim 1024 that is
 /// 128 bytes per vector, matching the PQ-128 footprint. The walk-navigation
 /// barrier failed at this resolution for `binary` (0.748) and `RaBitQ` (0.881);
-/// the unknown is whether the per-vector scale correction (which RaBitQ in
+/// the unknown is whether the per-vector scale correction (which `RaBitQ` in
 /// our 2026 implementation lacked) carries the proxy past 0.95 - the same
 /// jump the scale correction delivered from `4-bit naive` (0.689) to
 /// `TurboQuant 2-bit` (0.984).
@@ -581,7 +581,7 @@ impl TurboQuant1 {
         for (c, &n) in centroids.iter_mut().zip(LM1_CENTROIDS_N01.iter()) {
             *c = n * scale;
         }
-        TurboQuant1 {
+        Self {
             rotation: Rotation::new(dim, seed),
             centroids,
         }
@@ -669,9 +669,9 @@ const LM2_CENTROIDS_N01: [f32; TQ2_LEVELS] = [-1.5104, -0.4528, 0.4528, 1.5104];
 /// Midpoints between consecutive centroids: 3 thresholds.
 const LM2_BOUNDARIES_N01: [f32; TQ2_LEVELS - 1] = [-0.9816, 0.0, 0.9816];
 
-/// TurboQuant 2-bit quantizer. Four codes per byte instead of two, half the
+/// `TurboQuant` 2-bit quantizer. Four codes per byte instead of two, half the
 /// bytes per vector at the cost of resolution. Walk-navigation gate is the
-/// barrier: 1-bit (binary, RaBitQ) failed at 0.75-0.88; naive 4-bit failed at
+/// barrier: 1-bit (binary, `RaBitQ`) failed at 0.75-0.88; naive 4-bit failed at
 /// 0.69; 4-bit rotated + scale passed at 0.99. 2-bit rotated + scale sits in
 /// the middle and is the unknown to measure.
 pub struct TurboQuant2 {
@@ -699,7 +699,7 @@ impl TurboQuant2 {
         for (c, &n) in centroids.iter_mut().zip(LM2_CENTROIDS_N01.iter()) {
             *c = n * scale;
         }
-        TurboQuant2 {
+        Self {
             rotation: Rotation::new(dim, seed),
             boundaries,
             centroids,

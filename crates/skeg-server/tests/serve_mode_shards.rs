@@ -109,7 +109,7 @@ async fn serve_mode_opens_every_shard_it_was_written_with() {
 
 /// The request filter is not enough to make serve mode read-only: its storage
 /// handles must use shared locks and recovery that never writes. Holding one
-/// read-only VLog per shard makes an accidental writable open fail before the
+/// read-only `VLog` per shard makes an accidental writable open fail before the
 /// server can claim readiness.
 #[tokio::test]
 async fn serve_mode_uses_shared_read_only_vlog_locks() {
@@ -382,7 +382,7 @@ async fn serve_control_mutations_leave_the_store_unchanged() {
     let before = inventory(dir.path());
     let ro = ShardSet::open_mode_with_workers(dir.path(), SHARDS, true, TIER, 1).unwrap();
     let results = [
-        ro.vindex_consolidate("sv").await.map(|_| ()),
+        ro.vindex_consolidate("sv").await.map(|()| ()),
         ro.erase_tenant(1, skeg_core::Durability::Kernel)
             .await
             .map(|_| ()),

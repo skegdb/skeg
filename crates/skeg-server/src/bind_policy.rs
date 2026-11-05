@@ -39,14 +39,11 @@ pub const ALLOW_ENV: &str = "SKEG_ALLOW_UNAUTHENTICATED_NETWORK";
 ///   bind is allowed, but the caller should warn that it is
 ///   unauthenticated - otherwise `Err` with an operator-facing message.
 pub fn check_unauthenticated_bind(addr: &str, allow_network: bool) -> Result<bool, String> {
-    let resolved: Vec<std::net::SocketAddr> = match addr.parse::<std::net::SocketAddr>() {
-        Ok(sock_addr) => vec![sock_addr],
-        Err(_) => {
-            use std::net::ToSocketAddrs;
-            match addr.to_socket_addrs() {
-                Ok(iter) => iter.collect(),
-                Err(_) => return Ok(false),
-            }
+    let resolved: Vec<std::net::SocketAddr> = if let Ok(sock_addr) = addr.parse::<std::net::SocketAddr>() { vec![sock_addr] } else {
+        use std::net::ToSocketAddrs;
+        match addr.to_socket_addrs() {
+            Ok(iter) => iter.collect(),
+            Err(_) => return Ok(false),
         }
     };
     if resolved.iter().all(|a| a.ip().is_loopback()) {

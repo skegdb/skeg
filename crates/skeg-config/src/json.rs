@@ -231,7 +231,7 @@ mod tests {
     /// The budget refuses at its limits without charging the refused one.
     /// A JSON document cannot reach the node limit first: every node past
     /// the root comes with an entry, two at most per entry (a key and its
-    /// value), so nodes stay within 2 * MAX_ENTRIES + 1.
+    /// value), so nodes stay within 2 * `MAX_ENTRIES` + 1.
     #[test]
     fn nodes_are_bounded_at_the_limit() {
         let mut b = Budget { nodes: MAX_NODES - 1, entries: 0 };

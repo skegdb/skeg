@@ -4,7 +4,7 @@
 //! A dimension a client chooses must not be able to kill the process.
 //!
 //! `SKEG.VINDEX.CREATE name dim [kind] backend` parses `dim` as a plain u32
-//! and the default tier is 2-bit TurboQuant, whose packing asserts
+//! and the default tier is 2-bit `TurboQuant`, whose packing asserts
 //! `dim % 4 == 0`. The crate builds with `panic = "abort"`, so an assertion
 //! is not an error a client sees - it is the process, for every tenant.
 //!

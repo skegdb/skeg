@@ -69,7 +69,7 @@ pub enum Finding {
 impl Finding {
     fn structure(&self) -> Structure {
         match self {
-            Finding::DamageBeforeData { .. } => Structure::Damaged,
+            Self::DamageBeforeData { .. } => Structure::Damaged,
             _ => Structure::Indeterminate,
         }
     }
@@ -606,12 +606,9 @@ pub fn snapshot_against_scans(
         }
         record.clear();
         record.resize(size, 0);
-        let file = match files.iter().position(|(id, _)| *id == segment) {
-            Some(i) => &files[i].1,
-            None => {
-                files.push((segment, open(segment)?));
-                &files.last().expect("just pushed").1
-            }
+        let file = if let Some(i) = files.iter().position(|(id, _)| *id == segment) { &files[i].1 } else {
+            files.push((segment, open(segment)?));
+            &files.last().expect("just pushed").1
         };
         let read = file.pread_sync(at, &mut record)?;
         let mismatch = match (read == size).then(|| crate::record::decode_record_ref(&record)).and_then(Result::ok) {

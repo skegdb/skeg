@@ -374,7 +374,7 @@ struct Scaled {
     run: std::collections::BTreeMap<String, i64>,
     /// `{side}_w{k}` -> each shard's WAL at that checkpoint, `shard:bytes:ops;...`.
     maps: std::collections::BTreeMap<String, String>,
-    /// Phase name -> (heap_peak, heap_start).
+    /// Phase name -> (`heap_peak`, `heap_start`).
     phases: std::collections::BTreeMap<String, (i64, i64)>,
 }
 
@@ -858,7 +858,7 @@ fn write_fixpoint(fixpoint: &dyn Fn() -> bool, entry: isize, budget: Option<&sup
         if !fixpoint() {
             return Err("the held state moved".to_owned());
         }
-        Ok(WriteAt { live: process_live_bytes() - entry, reserved: budget.map(|b| b.reserved()), passed: crate::shard::hold::passed("docs") })
+        Ok(WriteAt { live: process_live_bytes() - entry, reserved: budget.map(super::budget::Budget::reserved), passed: crate::shard::hold::passed("docs") })
     })();
     crate::shard::hold::release("docs");
     r

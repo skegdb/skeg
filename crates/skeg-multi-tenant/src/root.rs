@@ -148,12 +148,9 @@ impl MultiTenantRoot {
             let mut id = [0u8; 16];
             let mut ok = true;
             for i in 0..16 {
-                match u8::from_str_radix(&name_str[i * 2..i * 2 + 2], 16) {
-                    Ok(b) => id[i] = b,
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
+                if let Ok(b) = u8::from_str_radix(&name_str[i * 2..i * 2 + 2], 16) { id[i] = b } else {
+                    ok = false;
+                    break;
                 }
             }
             if !ok {

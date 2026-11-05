@@ -230,7 +230,7 @@ pub enum Command {
     SkegQosSet {
         args: Vec<Bytes>,
     },
-    /// `SKEG.QOS.GET tenant`. Arity 1. Admin only; reads a tenant's QoS limits.
+    /// `SKEG.QOS.GET tenant`. Arity 1. Admin only; reads a tenant's `QoS` limits.
     SkegQosGet {
         args: Vec<Bytes>,
     },

@@ -4,7 +4,7 @@
 //! F.41 release gates - live-attach open + concurrent throughput.
 //!
 //! Run with:
-//!   cargo test --release --test live_gates -p skeg-multi-tenant --features live-attach
+//!   cargo test --release --test `live_gates` -p skeg-multi-tenant --features live-attach
 
 #![cfg(feature = "live-attach")]
 

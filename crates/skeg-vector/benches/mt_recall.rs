@@ -4,10 +4,10 @@
 #![allow(clippy::cast_precision_loss)]
 //! Multitenant FILTERED recall@10 + recall@100 on tq1, via the real RESP path
 //! (`search_filtered_hybrid`, IVF-routed). One shared index holds T tenants
-//! (M=N/T vectors each, tenant_of(id)=id/M); each query is filtered to one
+//! (M=N/T vectors each, `tenant_of(id)=id/M`); each query is filtered to one
 //! tenant. Ground truth = within-tenant brute-force cosine. Config via env:
-//!   SKEG_BENCH_N total, SKEG_MT_TENANTS T, SKEG_TQ1_MODE, SKEG_TQ1_BITPLANE_B,
-//!   SKEG_RR rerank, SKEG_CORPUS, SKEG_QUERY, SKEG_DIM, SKEG_NQ.
+//!   `SKEG_BENCH_N` total, `SKEG_MT_TENANTS` T, `SKEG_TQ1_MODE`, `SKEG_TQ1_BITPLANE_B`,
+//!   `SKEG_RR` rerank, `SKEG_CORPUS`, `SKEG_QUERY`, `SKEG_DIM`, `SKEG_NQ`.
 
 use ahash::AHashSet;
 use rayon::prelude::*;

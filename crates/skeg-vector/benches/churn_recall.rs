@@ -9,13 +9,13 @@
 //!   gold   - the final live set built fresh and consolidated once (the ceiling)
 //!   inline - churn + the server's inline delta-size consolidate
 //!   bg     - churn + the background begin/build/finish consolidate (new path)
-//! For each, sweep the query budget (l_search) to separate a graph-quality loss
+//! For each, sweep the query budget (`l_search`) to separate a graph-quality loss
 //! (does not recover with budget) from a budget artifact (does).
 //!
-//! Env: SKEG_BENCH_N (seed live), SKEG_CHURN, SKEG_NQ, SKEG_DIM, SKEG_BITS,
-//!      SKEG_LS (csv l_search sweep), SKEG_L_BUILD (build width), SKEG_MAXRUNS
-//!      (bg fold trigger), SKEG_CORPUS, SKEG_QUERY.
-//! Run: cargo bench -p skeg-vector --bench churn_recall
+//! Env: `SKEG_BENCH_N` (seed live), `SKEG_CHURN`, `SKEG_NQ`, `SKEG_DIM`, `SKEG_BITS`,
+//!      `SKEG_LS` (csv `l_search` sweep), `SKEG_L_BUILD` (build width), `SKEG_MAXRUNS`
+//!      (bg fold trigger), `SKEG_CORPUS`, `SKEG_QUERY`.
+//! Run: cargo bench -p skeg-vector --bench `churn_recall`
 
 #![allow(clippy::too_many_arguments, clippy::explicit_counter_loop)] // bench harness
 
@@ -59,7 +59,7 @@ fn cos(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// (successor_id, successor_src_row, victim_id) per churn step, plus the corpus
+/// (`successor_id`, `successor_src_row`, `victim_id`) per churn step, plus the corpus
 /// rows that are live at the end. id == corpus row, so pool must exceed n+churn.
 fn gen_ops(n: usize, churn: usize) -> (Vec<(u64, u64)>, Vec<u64>) {
     let mut ops = Vec::with_capacity(churn);
@@ -261,9 +261,7 @@ fn main() {
     let bits: u8 = env("SKEG_BITS", 2);
     let max_runs: usize = env("SKEG_MAXRUNS", 4);
     let ls_sweep: Vec<usize> = std::env::var("SKEG_LS")
-        .ok()
-        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-        .unwrap_or_else(|| vec![300usize, 600, 1200]);
+        .ok().map_or_else(|| vec![300usize, 600, 1200], |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
     let dim = dim_native.next_multiple_of(8);
     let tier = QuantKind::TurboQuant { bits };
     let name = std::env::var("SKEG_NAME").unwrap_or_else(|_| "wiki".into());

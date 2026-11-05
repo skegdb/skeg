@@ -126,8 +126,7 @@ pub fn num_performance_cores() -> usize {
 
 fn fallback_parallelism() -> usize {
     std::thread::available_parallelism()
-        .map(std::num::NonZero::get)
-        .unwrap_or(1)
+        .map_or(1, std::num::NonZero::get)
 }
 
 #[cfg(target_os = "macos")]

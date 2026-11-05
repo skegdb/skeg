@@ -7,16 +7,16 @@
 //! `GroupCommitter` façade and prints median wall-clock + ops/s for
 //! each. Gates:
 //!
-//!   RECOVERY    (macOS): 4sh_devglobal / 1sh_perfile ≤ 1.5×
-//!   IMPROVEMENT (macOS): 4sh_perfile  / 4sh_devglobal ≥ 1.5×
-//!   PERFILE     (linux): 4sh_perfile  / 1sh_perfile  ≤ 1.5×
+//!   RECOVERY    (macOS): `4sh_devglobal` / `1sh_perfile` ≤ 1.5×
+//!   IMPROVEMENT (macOS): `4sh_perfile`  / `4sh_devglobal` ≥ 1.5×
+//!   PERFILE     (linux): `4sh_perfile`  / `1sh_perfile`  ≤ 1.5×
 //!
 //! Invoked as `cargo bench -p skeg-core --bench sharded_commit`.
 //! Run-tunable via env:
-//!   SKEG_M4_WRITES   per-shard Power appends (default 2000)
-//!   SKEG_M4_BYTES    bytes per record         (default 128)
-//!   SKEG_M4_RUNS     runs per variant         (default 5, median wins)
-//!   SKEG_M4_SHARDS   shards in the "big" tier (default 4)
+//!   `SKEG_M4_WRITES`   per-shard Power appends (default 2000)
+//!   `SKEG_M4_BYTES`    bytes per record         (default 128)
+//!   `SKEG_M4_RUNS`     runs per variant         (default 5, median wins)
+//!   `SKEG_M4_SHARDS`   shards in the "big" tier (default 4)
 
 #![deny(unsafe_code)]
 

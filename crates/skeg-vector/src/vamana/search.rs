@@ -644,7 +644,7 @@ impl DiskVamanaIndex {
                 // 1/sqrt(dim), so one margin value holds across dimensions
                 // (calibrated at dim 1024; at dim 16 it widens 8x and the
                 // skip goes quiet instead of eating recall).
-                let tau = topk.peek().map(|r| r.0.0).unwrap_or(f32::MIN);
+                let tau = topk.peek().map_or(f32::MIN, |r| r.0.0);
                 match seg.quant.tq1_recon_g(row as usize) {
                     // Per-vector bound: a poor code further down may still
                     // pass, so only this candidate is skipped.
@@ -1454,7 +1454,7 @@ mod tests {
     }
 
     /// The recall the carried entry cache buys right after a base swap (MS80's
-    /// churn: three swaps): GloVe 100k from `SKEG_B7_DATA`, two thirds built,
+    /// churn: three swaps): `GloVe` 100k from `SKEG_B7_DATA`, two thirds built,
     /// the 200 queries run once to fill the cache, then per cycle a ninth more
     /// rows and a fold; right after each, recall@10 at L 100 with the cache
     /// carried and with it emptied, against the exact truth of the rows then

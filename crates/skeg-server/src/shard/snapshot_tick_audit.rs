@@ -90,7 +90,7 @@ impl Fixture {
         index
             .with_write(|g| {
                 g.payload
-                    .upsert(1, vec![("tag".into(), Value::Keyword(value.into()))])
+                    .upsert(1, vec![("tag".into(), Value::Keyword(value.into()))]);
             })
             .await;
     }
@@ -335,8 +335,8 @@ async fn a_write_in_the_real_fold_gap_is_not_replaced_by_the_stale_file() {
         );
         tokio::pin!(tick);
         tokio::select! {
-            _ = &mut tick => panic!("the fold completed without entering its gate"),
-            _ = wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, "fold-write") => {}
+            () = &mut tick => panic!("the fold completed without entering its gate"),
+            () = wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, "fold-write") => {}
         }
 
         // This is the mutation whose fields the just-written file cannot contain.
@@ -348,7 +348,7 @@ async fn a_write_in_the_real_fold_gap_is_not_replaced_by_the_stale_file() {
         index
             .with_write(|g| {
                 g.payload
-                    .upsert(1, vec![("tag".into(), Value::Keyword("new".into()))])
+                    .upsert(1, vec![("tag".into(), Value::Keyword("new".into()))]);
             })
             .await;
 
@@ -397,8 +397,8 @@ async fn a_delete_in_the_real_fold_gap_does_not_resurrect_a_stale_posting() {
         );
         tokio::pin!(tick);
         tokio::select! {
-            _ = &mut tick => panic!("the fold completed without entering its gate"),
-            _ = wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, "fold-delete") => {}
+            () = &mut tick => panic!("the fold completed without entering its gate"),
+            () = wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, "fold-delete") => {}
         }
 
         assert!(

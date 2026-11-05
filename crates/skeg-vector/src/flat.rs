@@ -143,7 +143,7 @@ pub struct FlatIndex {
     live_count: usize,
     /// Quantized scan form; `None` means dirty (rebuilt on next search).
     quant: Option<QuantizedVectors>,
-    /// Block-interleaved TurboQuant 4-bit codes, built lazily by
+    /// Block-interleaved `TurboQuant` 4-bit codes, built lazily by
     /// [`FlatIndex::search_block_tq4`] and reused across subsequent
     /// queries. Invalidated alongside `quant` whenever the index
     /// mutates.
@@ -157,16 +157,16 @@ impl FlatIndex {
     ///
     /// Panics if `dim` is outside `1..=`[`crate::MAX_VECTOR_DIM`], or if
     /// `kind` cannot quantize vectors of `dim`
-    /// (a TurboQuant `bits` this crate does not implement, or a dimension
+    /// (a `TurboQuant` `bits` this crate does not implement, or a dimension
     /// off its packing multiple): the refusal is here, before any row is
     /// stored, not in the quantizer's assert on the first search.
     #[must_use]
-    pub fn new(dim: usize, kind: QuantKind) -> FlatIndex {
+    pub fn new(dim: usize, kind: QuantKind) -> Self {
         assert!(dim > 0, "dim must be positive");
         if let Err(reason) = kind.validate_dim(dim) {
             panic!("{reason}");
         }
-        FlatIndex {
+        Self {
             dim,
             kind,
             f32_data: Vec::new(),
@@ -337,24 +337,21 @@ impl FlatIndex {
         if version.get() < self.known_version(id) {
             return false;
         }
-        match self.id_to_row.get(&id).copied() {
-            Some(row) => {
-                self.versions[row] = version.get();
-                if self.live.contains(row) {
-                    self.live.set(row, false);
-                    self.live_count -= 1;
-                    true
-                } else {
-                    false
-                }
-            }
-            None => {
-                // The VERSION, not a row. See `absent_tombstones`.
-                if !version.is_legacy() {
-                    self.absent_tombstones.insert(id, version.get());
-                }
+        if let Some(row) = self.id_to_row.get(&id).copied() {
+            self.versions[row] = version.get();
+            if self.live.contains(row) {
+                self.live.set(row, false);
+                self.live_count -= 1;
+                true
+            } else {
                 false
             }
+        } else {
+            // The VERSION, not a row. See `absent_tombstones`.
+            if !version.is_legacy() {
+                self.absent_tombstones.insert(id, version.get());
+            }
+            false
         }
     }
 
@@ -670,7 +667,7 @@ impl FlatIndex {
         cosine_f32(query, &self.f32_data[row * self.dim..(row + 1) * self.dim])
     }
 
-    /// Search using the block-32 SIMD scoring path for TurboQuant
+    /// Search using the block-32 SIMD scoring path for `TurboQuant`
     /// 4-bit. Returns the top-`k` `(id, cosine)` pairs after a
     /// candidate-and-rerank pass: the block kernel preselects
     /// `rerank_width(k)` candidates by their proxy score, then each
@@ -1238,7 +1235,7 @@ mod tests {
         assert!(recall >= 0.99, "int8 recall@10 = {recall:.4}");
     }
 
-    /// TurboQuant 4-bit block-32 path: same semantic guarantee as the
+    /// `TurboQuant` 4-bit block-32 path: same semantic guarantee as the
     /// row-major search (exact-match query returns its own id at top-1)
     /// and recall@10 stays >= 0.95 across a 256-vector corpus.
     #[test]
@@ -1277,7 +1274,7 @@ mod tests {
         assert!(recall >= 0.95, "tq4 block recall@10 = {recall:.4}");
     }
 
-    /// The public entry point must route 4-bit TurboQuant through the block
+    /// The public entry point must route 4-bit `TurboQuant` through the block
     /// kernel. Before this wiring the block path existed, was tested, was
     /// 12.7x its scalar reference, and nothing outside the tests ever called
     /// it.
@@ -1291,7 +1288,7 @@ mod tests {
         for (i, v) in vectors.iter().enumerate() {
             index.insert(i as u64, v);
         }
-        for q in random_vectors(8, dim, 5150).iter() {
+        for q in &random_vectors(8, dim, 5150) {
             let via_search = index.search(q, 10);
             let via_block = index
                 .search_block_tq4(q, 10)

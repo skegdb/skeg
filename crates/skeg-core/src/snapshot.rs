@@ -970,8 +970,7 @@ mod tests {
             );
         }
         let half = std::fs::metadata(snapshot_tmp_path(dir.path()))
-            .map(|m| m.len())
-            .unwrap_or(0);
+            .map_or(0, |m| m.len());
         assert!(
             half >= STREAM_BUFFER as u64,
             "the temporary file holds {half} bytes: the failure did not come \

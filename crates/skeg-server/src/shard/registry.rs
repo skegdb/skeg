@@ -125,7 +125,7 @@ impl std::fmt::Display for RegistryWriteError {
 
 impl From<RegistryWriteError> for std::io::Error {
     fn from(e: RegistryWriteError) -> Self {
-        std::io::Error::new(e.error.kind(), e.to_string())
+        Self::new(e.error.kind(), e.to_string())
     }
 }
 

@@ -76,7 +76,7 @@ impl DiskVamanaIndex {
         self.publish_run(&staging.path, seq)?;
         // Open the run with this index's tier and keep only its base segment; the
         // rest of the opened index (an empty delta/WAL over the run dir) is dropped.
-        let run = DiskVamanaIndex::open_placed(&run_dir, self.tier, self.placement)?;
+        let run = Self::open_placed(&run_dir, self.tier, self.placement)?;
         self.runs.push(run.base);
         self.run_dirs.push(seq);
         self.delta.clear();

@@ -27,9 +27,9 @@
 //! up as a recall drop, not as a silent pass.
 //!
 //! `harness = false`, custom main, markdown table to stdout. Knobs (env):
-//!   SKEG_TENANTS (4)  SKEG_N (20000, vectors per tenant)  SKEG_NQ (200)
-//!   SKEG_LS (200)     SKEG_BITS (2 -> tq2, the RW default)
-//!   SKEG_EMBEDS (comma-separated roster names, default: all found in hf_data)
+//!   `SKEG_TENANTS` (4)  `SKEG_N` (20000, vectors per tenant)  `SKEG_NQ` (200)
+//!   `SKEG_LS` (200)     `SKEG_BITS` (2 -> tq2, the RW default)
+//!   `SKEG_EMBEDS` (comma-separated roster names, default: all found in `hf_data`)
 
 use std::time::Instant;
 

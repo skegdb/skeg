@@ -29,7 +29,7 @@ mod tests {
     use super::*;
     use skeg_proto::{Flags, Op};
 
-    /// The table's numbers are the protocol's: NO_REPLY's bit, SET's and
+    /// The table's numbers are the protocol's: `NO_REPLY`'s bit, SET's and
     /// VSET's codes.
     #[test]
     fn the_table_names_the_protocol_s_bits_and_codes() {

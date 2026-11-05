@@ -47,14 +47,11 @@ async fn without_a_usable_snapshot_the_bound_is_the_full_scan() {
         let d = tempfile::TempDir::new().unwrap();
         store(d.path(), 300, 50).await;
         let snap = snapshot::snapshot_path(d.path());
-        match damage {
-            "absent" => std::fs::remove_file(&snap).unwrap(),
-            _ => {
-                let mut bytes = std::fs::read(&snap).unwrap();
-                let at = bytes.len() / 2;
-                bytes[at] ^= 0xff;
-                std::fs::write(&snap, bytes).unwrap();
-            }
+        if damage == "absent" { std::fs::remove_file(&snap).unwrap() } else {
+            let mut bytes = std::fs::read(&snap).unwrap();
+            let at = bytes.len() / 2;
+            bytes[at] ^= 0xff;
+            std::fs::write(&snap, bytes).unwrap();
         }
         let b = open_bound(d.path()).unwrap();
         let (keys, key_bytes) = held(d.path()).await;
