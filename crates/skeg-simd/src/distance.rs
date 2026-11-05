@@ -7,18 +7,69 @@
 //! of them at once.
 
 /// Cosine similarity of two equal-length f32 slices. Result in `[-1.0, 1.0]`.
+///
+/// Sums in f64: one accumulator over the whole row would lose up to
+/// `len * 2^-24` of each f32 sum, past 1e-3 at 65,536 dims.
 #[must_use]
 pub fn cosine_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
     for (x, y) in a.iter().zip(b.iter()) {
+        let (x, y) = (f64::from(*x), f64::from(*y));
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    finish_scalar(a, na.sqrt() as f32, dot, nb)
+}
+
+/// The scalar kernels' end, in f64, where the products of any finite f32 are
+/// normal and 65,536 of their sums stay far from overflow. Only the norm of
+/// `a`, handed over as f32, can be short: when it is not a normal f32 it is
+/// taken again from `a`.
+fn finish_scalar(a: &[f32], a_norm: f32, dot: f64, nb: f64) -> f32 {
+    let a_norm = if a_norm.is_normal() {
+        f64::from(a_norm)
+    } else {
+        a.iter().map(|x| f64::from(*x) * f64::from(*x)).sum::<f64>().sqrt()
+    };
+    let denom = a_norm * nb.sqrt();
+    if denom == 0.0 { 0.0 } else { (dot / denom) as f32 }
+}
+
+/// Smallest norm of a `len`-long row whose f32 sums keep f32 accuracy. A
+/// product or square below the normal range loses up to 2^-150, so `len` of
+/// them lose up to `len * 2^-150`: 2^-24 of a squared norm of
+/// `len * f32::MIN_POSITIVE`, and of any product of two norms at least this.
+fn least_norm(len: usize) -> f32 {
+    (len as f32 * f32::MIN_POSITIVE).sqrt()
+}
+
+/// `dot / (a_norm * b_norm)` when every f32 sum held its value. An admitted
+/// row can still push a sum past `f32::MAX` at the top of the admitted lengths,
+/// or lose its small terms below the normal range at the bottom, and then the
+/// cosine is taken again in `f64`, where the products of any finite f32 are
+/// normal.
+fn finish_cosine(a: &[f32], b: &[f32], dot: f32, a_norm: f32, b_norm: f32) -> f32 {
+    let denom = a_norm * b_norm;
+    let least = least_norm(a.len());
+    if a_norm >= least && b_norm >= least && denom.is_finite() && dot.is_finite() {
+        dot / denom
+    } else {
+        cosine_f64(a, b)
+    }
+}
+
+#[cold]
+fn cosine_f64(a: &[f32], b: &[f32]) -> f32 {
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (x, y) in a.iter().zip(b.iter()) {
+        let (x, y) = (f64::from(*x), f64::from(*y));
         dot += x * y;
         na += x * x;
         nb += y * y;
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 { 0.0 } else { dot / denom }
+    if denom == 0.0 { 0.0 } else { (dot / denom) as f32 }
 }
 
 /// Longest input a popcount kernel answers exactly: the result is a u32 and
@@ -97,8 +148,7 @@ pub fn cosine_f32_neon(a: &[f32], b: &[f32]) -> f32 {
         sna += a[i] * a[i];
         snb += b[i] * b[i];
     }
-    let denom = sna.sqrt() * snb.sqrt();
-    if denom == 0.0 { 0.0 } else { sdot / denom }
+    finish_cosine(a, b, sdot, sna.sqrt(), snb.sqrt())
 }
 
 /// Cosine similarity, AVX2 plus FMA. Four independent accumulator groups
@@ -157,8 +207,7 @@ pub unsafe fn cosine_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
         sna += a[i] * a[i];
         snb += b[i] * b[i];
     }
-    let denom = sna.sqrt() * snb.sqrt();
-    if denom == 0.0 { 0.0 } else { sdot / denom }
+    finish_cosine(a, b, sdot, sna.sqrt(), snb.sqrt())
 }
 
 /// Bytes per flush of the NEON popcount accumulators. A u16 lane gains at
@@ -697,24 +746,23 @@ pub fn cosine_f32_normed(a: &[f32], a_norm: f32, b: &[f32]) -> f32 {
 /// Scalar reference of [`norm_f32`], [`cosine_f32_scalar`]'s order.
 #[must_use]
 pub fn norm_f32_scalar(a: &[f32]) -> f32 {
-    let mut na = 0.0f32;
+    let mut na = 0.0f64;
     for x in a {
-        na += x * x;
+        na += f64::from(*x) * f64::from(*x);
     }
-    na.sqrt()
+    na.sqrt() as f32
 }
 
 /// Scalar reference of [`cosine_f32_normed`], [`cosine_f32_scalar`]'s order.
 #[must_use]
 pub fn cosine_f32_normed_scalar(a: &[f32], a_norm: f32, b: &[f32]) -> f32 {
-    let mut dot = 0.0f32;
-    let mut nb = 0.0f32;
+    let (mut dot, mut nb) = (0.0f64, 0.0f64);
     for (x, y) in a.iter().zip(b.iter()) {
+        let (x, y) = (f64::from(*x), f64::from(*y));
         dot += x * y;
         nb += y * y;
     }
-    let denom = a_norm * nb.sqrt();
-    if denom == 0.0 { 0.0 } else { dot / denom }
+    finish_scalar(a, a_norm, dot, nb)
 }
 
 /// [`norm_f32`], NEON: [`cosine_f32_neon`]'s blocks, accumulators and tail.
@@ -775,8 +823,7 @@ pub fn cosine_f32_normed_neon(a: &[f32], a_norm: f32, b: &[f32]) -> f32 {
         sdot += a[i] * b[i];
         snb += b[i] * b[i];
     }
-    let denom = a_norm * snb.sqrt();
-    if denom == 0.0 { 0.0 } else { sdot / denom }
+    finish_cosine(a, b, sdot, a_norm, snb.sqrt())
 }
 
 /// [`norm_f32`], AVX2 plus FMA: [`cosine_f32_avx2`]'s blocks and reduction.
@@ -863,8 +910,7 @@ pub unsafe fn cosine_f32_normed_avx2(a: &[f32], a_norm: f32, b: &[f32]) -> f32 {
         sdot += a[i] * b[i];
         snb += b[i] * b[i];
     }
-    let denom = a_norm * snb.sqrt();
-    if denom == 0.0 { 0.0 } else { sdot / denom }
+    finish_cosine(a, b, sdot, a_norm, snb.sqrt())
 }
 
 /// Cosine similarity of two f32 slices. Result in `[-1.0, 1.0]`.
@@ -1526,5 +1572,104 @@ mod normed_tests {
             lines.push(format!("{{\"dim\": {dim}, \"cosine_ns\": {old:.1}, \"normed_ns\": {new:.1}, \"ratio\": {:.3}}}", new / old));
         }
         std::fs::write(out, format!("[{}]\n", lines.join(",\n"))).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod admitted_rows_tests {
+    use super::*;
+
+    /// The server's admission of a dense row: finite components and a finite
+    /// squared norm, summed in this order with `mul_add`.
+    fn admitted(v: &[f32]) -> bool {
+        v.iter().all(|x| x.is_finite()) && v.iter().fold(0.0f32, |s, x| x.mul_add(*x, s)).is_finite()
+    }
+
+    fn truth(a: &[f32], b: &[f32]) -> f64 {
+        let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (x, y) in a.iter().zip(b) {
+            let (x, y) = (f64::from(*x), f64::from(*y));
+            d += x * y;
+            na += x * x;
+            nb += y * y;
+        }
+        d / (na.sqrt() * nb.sqrt())
+    }
+
+    /// Components spread over both signs, scaled to `length` in `f64`.
+    fn spread(dim: usize, length: f64) -> Vec<f32> {
+        let raw: Vec<f64> = (0..dim).map(|j| ((j * 977 + 131) % 1000) as f64 / 1000.0 - 0.5).collect();
+        let norm = raw.iter().map(|x| x * x).sum::<f64>().sqrt();
+        raw.iter().map(|x| (x / norm * length) as f32).collect()
+    }
+
+    /// Each kernel's score of `a` against `b` that is not within 1e-3 of the
+    /// cosine in `f64`.
+    fn wrong_scores(what: &str, a: &[f32], b: &[f32]) -> Vec<String> {
+        let want = truth(a, b);
+        let plain = cosine_f32_scalar(a, b);
+        let normed = cosine_f32_normed_scalar(a, norm_f32_scalar(a), b);
+        let dispatch = cosine_f32(a, b);
+        let normed_dispatch = cosine_f32_normed(a, norm_f32(a), b);
+        [("scalar", plain), ("normed scalar", normed), ("dispatch", dispatch), ("normed dispatch", normed_dispatch)]
+            .into_iter()
+            .filter(|(_, got)| (f64::from(*got) - want).abs().partial_cmp(&1e-3) != Some(std::cmp::Ordering::Less))
+            .map(|(kernel, got)| format!("{kernel} {what}: {got} for {want}"))
+            .collect()
+    }
+
+    /// Every admitted row, at the top of the admitted lengths and far below
+    /// the smallest normal square, scores within 1e-3 of the cosine in `f64`
+    /// on the scalar kernels and on the kernels this target dispatches to,
+    /// plain and normed, in both orders.
+    #[test]
+    fn the_cosine_kernels_score_every_admitted_row() {
+        let top = f64::from(f32::MAX).sqrt();
+        let mut wrong = Vec::new();
+        let mut checked = 0;
+        let mut check = |what: &str, a: &[f32], b: &[f32]| {
+            checked += 1;
+            wrong.extend(wrong_scores(what, a, b));
+        };
+        // Two rows at the top whose squared norms fit in f32 and whose dot does not.
+        let a = [f32::from_bits(0x5f43_a9fd), f32::from_bits(0xdf25_149f)];
+        let b = [f32::from_bits(0x5f43_a9fc), f32::from_bits(0xdf25_14a0)];
+        assert!(admitted(&a) && admitted(&b), "both rows are admitted");
+        assert!(!a.iter().zip(&b).fold(0.0f32, |s, (x, y)| s + x * y).is_finite(), "their dot leaves f32");
+        check("near-parallel at the top", &a, &b);
+        check("near-parallel at the top", &b, &a);
+        // Components on the subnormal grid: the norm is not a normal f32 either.
+        let tiny = [f32::from_bits(2), f32::from_bits(3)];
+        assert!(admitted(&tiny), "a row of subnormal components is admitted");
+        check("subnormal components", &tiny, &tiny);
+        check("subnormal components", &tiny, &[0.6, 0.8]);
+        // Constant rows, cosine 1, at the largest dim the server admits: every
+        // product below the normal range while the sums are not; one long f32
+        // sum of equal terms, at its worst near (1.8977, 1.1012).
+        for dim in [1024usize, 65_536] {
+            let least = f64::from(least_norm(dim)) / (dim as f64).sqrt();
+            for (x, y) in [(4.3e-22, 4.73e-22), (5e-22, 7e-22), (least * 0.99, least * 1.01), (least * 1.01, least * 1.5), (1.0, 1.1), (1.897_741_1, 1.101_240_2)] {
+                let (a, b) = (vec![x as f32; dim], vec![y as f32; dim]);
+                assert!(admitted(&a) && admitted(&b), "constant rows {x:e}, {y:e} are admitted");
+                let what = format!("constant dim {dim} {x:e}/{y:e}");
+                check(&what, &a, &b);
+                check(&what, &b, &a);
+            }
+        }
+        for dim in [3usize, 8, 16, 17, 64, 128, 1024, 65_536] {
+            for length in [top, top * 0.99999, top * 0.999, 1e-20, 1e-25, 1e-30, 1e-38] {
+                let row = spread(dim, length);
+                if !admitted(&row) {
+                    continue;
+                }
+                for other in [spread(dim, 1.0), row.clone()] {
+                    let what = format!("dim {dim} length {length:e}");
+                    check(&what, &row, &other);
+                    check(&what, &other, &row);
+                }
+            }
+        }
+        assert!(checked > 150, "only {checked} pairs reached the kernels");
+        assert!(wrong.is_empty(), "admitted rows scored wrong: {wrong:#?}");
     }
 }
