@@ -182,6 +182,23 @@ pub(crate) async fn under_server<F: std::future::Future>(closing: tokio::sync::w
     SERVER.scope(ServerSide { closing, passwords }, conn).await
 }
 
+/// The shutdown signal of the server this task's connection belongs to; none
+/// outside a listener.
+pub(crate) fn server_closing() -> Option<tokio::sync::watch::Receiver<bool>> {
+    SERVER.try_with(|s| s.closing.clone()).ok()
+}
+
+/// Resolves once `closing` turns true or its sender is gone; never when there
+/// is no signal.
+pub(crate) async fn until_closed(closing: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match closing {
+        Some(c) => {
+            let _ = c.wait_for(|&closed| closed).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// A login's verification, and the instant it ended: on the blocking thread
 /// that ran it, not when its caller came back to it. `source` is the peer's
 /// address; `deadline` the connection's pre-auth deadline, if it has one.
@@ -205,7 +222,7 @@ pub(crate) async fn verify(
     queued(passwords.queue, backend, memory, user, password, source, wait_until, deadline, closing).await
 }
 
-fn closed(closing: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+pub(crate) fn closed(closing: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
     closing.is_some_and(|c| *c.borrow() || c.has_changed().is_err())
 }
 

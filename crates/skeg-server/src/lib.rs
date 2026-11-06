@@ -772,7 +772,7 @@ impl Server {
                 crate::gate_at!(crate::failpoint::PlacementFailpoint::ConnectionStarting, &*fp_key);
                 match protocol {
                     WireProtocol::Native => {
-                        handle_connection(stream, shards, budget, fp_key, admin_channel).await;
+                        auth_admission::under_server(closing, passwords, handle_connection(stream, shards, budget, fp_key, admin_channel)).await;
                     }
                     WireProtocol::Resp3 => {
                         let conn = auth_admission::under_server(closing, passwords, resp3_handler::handle_connection_resp3(stream, shards, backend, budget, fp_key, admin_channel));
@@ -1059,23 +1059,36 @@ fn shutdown_timeout_from_env() -> Duration {
         .map_or(DEFAULT_SHUTDOWN_TIMEOUT, Duration::from_millis)
 }
 
-/// Wait for Ctrl-C or SIGTERM. The signal stream is installed before waiting,
-/// so a Unix termination request is consumed by the graceful lifecycle rather
-/// than by the kernel's default immediate exit.
-pub async fn shutdown_signal() -> io::Result<()> {
+/// Register for SIGTERM and Ctrl-C now, and return the wait for either.
+///
+/// From this call on a termination request is kept until the returned future
+/// is polled, and consumed by the graceful lifecycle; before it, SIGTERM's
+/// default action ends the process with no barrier. So arm it before
+/// announcing readiness: a supervisor may stop the server the moment it sees
+/// the banner or the listen file. Must be called inside a Tokio runtime.
+pub fn arm_shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>> + Send + 'static> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut terminate = signal(SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! {
+                _ = terminate.recv() => Ok(()),
+                _ = interrupt.recv() => Ok(()),
+            }
+        })
     }
     #[cfg(not(unix))]
     {
-        tokio::signal::ctrl_c().await
+        Ok(tokio::signal::ctrl_c())
     }
+}
+
+/// Wait for Ctrl-C or SIGTERM, registering for them on the first poll. A
+/// process that announces readiness first wants [`arm_shutdown_signal`].
+pub async fn shutdown_signal() -> io::Result<()> {
+    arm_shutdown_signal()?.await
 }
 
 /// Apply per-connection socket tuning: `TCP_NODELAY` for low-latency

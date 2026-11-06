@@ -583,6 +583,11 @@ pub async fn handle_connection_resp3(
     let mut authenticated = false;
     let mut decoder = FrameDecoder::new();
     let mut out = BytesMut::with_capacity(4096);
+    // At shutdown nothing new is started: the commands already dispatched are
+    // answered (the drain below the loop), the wait for the next request ends,
+    // and the connection closes. A frame received but not dispatched was not
+    // run.
+    let mut closing = crate::auth_admission::server_closing();
 
     // Pipelined dispatch: data-plane commands from one connection run
     // concurrently (bounded window, responses emitted in submission order) so a
@@ -633,6 +638,9 @@ pub async fn handle_connection_resp3(
     }
 
     'conn: loop {
+        if crate::auth_admission::closed(closing.as_ref()) {
+            break 'conn;
+        }
         match decoder.decode() {
             Ok(Some(frame)) => match gate_before_auth(
                 parse_command(frame),
@@ -838,7 +846,11 @@ pub async fn handle_connection_resp3(
                     break 'conn;
                 }
                 grow_for_read(decoder.buf_mut(), to);
-                match stream.read_buf(decoder.buf_mut()).await {
+                let read = tokio::select! {
+                    read = stream.read_buf(decoder.buf_mut()) => read,
+                    () = crate::auth_admission::until_closed(&mut closing) => break 'conn,
+                };
+                match read {
                     Ok(0) => break,
                     Ok(_) => {
                         // Re-checked AFTER the read. `read_buf` fills the whole

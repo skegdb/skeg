@@ -621,10 +621,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_pre_auth_deadline(std::time::Duration::from_millis(l.pre_auth_deadline_ms))
         .with_pre_auth_limits(l.pre_auth_connections, l.pre_auth_connections_per_source)
         .with_password_queue(l.password_waiters, l.password_waiters_per_source, std::time::Duration::from_millis(l.password_wait_ms));
+    // Before readiness is announced: a SIGTERM from then on is an orderly stop.
+    let shutdown = skeg_server::arm_shutdown_signal()?;
     print_startup_summary(&server, &cfg).await;
+    // Holds the process between readiness and its run loop, so a test can put
+    // a signal in that window every time.
+    #[cfg(feature = "failpoints")]
+    if let Some(ms) = std::env::var("SKEG_TEST_AFTER_READY_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
     let run_result = match cfg.protocol {
-        Protocol::Resp3 => server.run_resp3_until(skeg_server::shutdown_signal()).await,
-        Protocol::Native => server.run_until(skeg_server::shutdown_signal()).await,
+        Protocol::Resp3 => server.run_resp3_until(shutdown).await,
+        Protocol::Native => server.run_until(shutdown).await,
     };
     // After the connections drained and the shards stopped: every search
     // trace has ended by now, or is counted open.

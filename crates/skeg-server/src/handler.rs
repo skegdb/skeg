@@ -60,8 +60,14 @@ pub async fn handle_connection(
     // pin real memory for existing; the buffer grows below, under the budget,
     // once there is something to read.
     let mut buf = BytesMut::with_capacity(4096);
+    // At shutdown the request being served is answered and nothing new is
+    // started: the wait for the next frame ends and the connection closes.
+    let mut closing = crate::auth_admission::server_closing();
 
     loop {
+        if crate::auth_admission::closed(closing.as_ref()) {
+            break;
+        }
         #[cfg(any(test, feature = "failpoints"))]
         let fed_from = (buf.capacity(), parser.buffered_capacity());
         let fed = parser.feed(&mut buf);
@@ -172,7 +178,11 @@ pub async fn handle_connection(
                     break;
                 }
                 crate::resp3_handler::grow_for_read(&mut buf, to);
-                match stream.read_buf(&mut buf).await {
+                let read = tokio::select! {
+                    read = stream.read_buf(&mut buf) => read,
+                    () = crate::auth_admission::until_closed(&mut closing) => break,
+                };
+                match read {
                     Ok(0) => break,
                     Ok(_) => {
                         if let Err(e) = budget.grow_to(native_held_for(buf.capacity(), in_flight)) {
