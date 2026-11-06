@@ -1737,7 +1737,7 @@ async fn run_command(
 /// through the typed path; this fallback only handles
 /// genuinely unknown command names and unknown `SKEG.*` verbs.
 fn unknown_command(name: &str) -> Frame {
-    Frame::Error(format!("ERR unknown command '{name}'"))
+    typed_err("UNKNOWN_COMMAND", &format!("unknown command '{name}'"))
 }
 
 /// Parse a bulk-string argument as raw little-endian `f32` bytes.
@@ -4531,7 +4531,7 @@ async fn incr_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: u128) ->
     // A KV error names no index, so no tenant is needed to descope one.
     match shards.tenant(tenant).incr_by(key, delta, DEFAULT_DURABILITY).await {
         Ok(Ok(new)) => Frame::Integer(new),
-        Ok(Err(Refused::NotInteger)) => Frame::Error("ERR value is not an integer or out of range".into()),
+        Ok(Err(Refused::NotInteger)) => typed_err("NOT_INTEGER", "value is not an integer or out of range"),
         Ok(Err(Refused::Overflow)) => typed_err("INTEGER_OVERFLOW", "increment or decrement would overflow"),
         Err(e) => shard_error(&e, TenantId::ZERO),
     }

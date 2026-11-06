@@ -50,7 +50,7 @@
 {"id": "ctr.incrby.negative.delta", "cmd": ["INCRBY", "cf:ctr", "-2"], "want": {"integer": 10}}
 {"id": "ctr.incrby.not.an.integer", "cmd": ["INCRBY", "cf:ctr", "abc"], "want": {"error_contains": "value is not an integer or out of range"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "ctr.incr.on.text.value", "cmd": ["SET", "cf:txt", "abc"], "want": {"simple": "OK"}}
-{"id": "ctr.incr.rejects.text", "cmd": ["INCR", "cf:txt"], "want": {"error_contains": "not an integer"}}
+{"id": "ctr.incr.rejects.text", "cmd": ["INCR", "cf:txt"], "want": {"error_word": "ERR", "error_code_tag": "NOT_INTEGER", "error_contains": "not an integer"}}
 {"id": "ctr.overflow.setup", "cmd": ["SET", "cf:big", "9223372036854775807"], "want": {"simple": "OK"}}
 {"id": "ctr.overflow", "cmd": ["INCR", "cf:big"], "want": {"error_word": "ERR", "error_code_tag": "INTEGER_OVERFLOW", "error_contains": "overflow"}}
 {"id": "ctr.overflow.leaves.the.value", "cmd": ["GET", "cf:big"], "want": {"bulk": "9223372036854775807"}}
@@ -63,8 +63,8 @@
 {"id": "admin.whoami.anonymous", "profile": "anon", "cmd": ["SKEG.WHOAMI"], "want": {"bulk_contains": ["tenant=00000000000000000000000000000000", "mode=single-tenant"]}}
 {"id": "admin.shards", "cmd": ["SKEG.SHARDS"], "want": {"any": true}}
 {"id": "admin.auth.reserved", "cmd": ["SKEG.AUTH", "u", "p"], "want": {"error_contains": "SKEG.AUTH is reserved"}}
-{"id": "admin.unknown.verb", "cmd": ["SKEG.WHATEVER"], "want": {"error_contains": "unknown command 'SKEG.WHATEVER'"}, "wire_only": "an SDK has no method for an unknown command; validate.py covers it"}
-{"id": "admin.unknown.command", "cmd": ["NOSUCHCOMMAND"], "want": {"error_contains": "unknown command"}, "wire_only": "an SDK has no method for an unknown command; validate.py covers it"}
+{"id": "admin.unknown.verb", "cmd": ["SKEG.WHATEVER"], "want": {"error_word": "ERR", "error_code_tag": "UNKNOWN_COMMAND", "error_contains": "unknown command 'SKEG.WHATEVER'"}, "wire_only": "an SDK has no method for an unknown command; validate.py covers it"}
+{"id": "admin.unknown.command", "cmd": ["NOSUCHCOMMAND"], "want": {"error_word": "ERR", "error_code_tag": "UNKNOWN_COMMAND", "error_contains": "unknown command"}, "wire_only": "an SDK has no method for an unknown command; validate.py covers it"}
 {"id": "vindex.create.f32.flat", "cmd": ["SKEG.VINDEX.CREATE", "cfidxf32", "8", "KIND", "f32", "BACKEND", "flat", "PERSISTENCE", "ephemeral"], "want": {"simple": "OK"}}
 {"id": "vindex.create.int8.flat", "cmd": ["SKEG.VINDEX.CREATE", "cfidxi8", "8", "KIND", "int8", "BACKEND", "flat", "PERSISTENCE", "ephemeral"], "want": {"simple": "OK"}}
 {"id": "vindex.create.binary.flat", "cmd": ["SKEG.VINDEX.CREATE", "cfidxbin", "8", "KIND", "binary", "BACKEND", "flat", "PERSISTENCE", "ephemeral"], "want": {"simple": "OK"}}
