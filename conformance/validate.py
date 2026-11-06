@@ -32,8 +32,12 @@ HERE = Path(__file__).resolve().parent
 
 
 def encode_arg(a: str) -> bytes:
-    """Case args are text by default, with two escapes: `b64:` for arbitrary
-    bytes and `f32:[..]` for a little-endian f32 vector."""
+    """Case args are text by default, with three escapes: `b64:` for arbitrary
+    bytes, `f32:[..]` for a little-endian f32 vector, and `rep:<n>:<text>` for
+    `text` repeated n times."""
+    if a.startswith("rep:"):
+        n, text = a[4:].split(":", 1)
+        return text.encode() * int(n)
     if a.startswith("b64:"):
         return base64.b64decode(a[4:])
     if a.startswith("f32:"):
@@ -126,14 +130,26 @@ class Conn:
         return self.read()
 
 
+RETRYABLE_WORDS = {"BACKPRESSURE", "RATELIMITED"}
+_CODE_TAG = re.compile(r"\[([A-Z][A-Z0-9_]{0,31})\] ")
+
+
+def error_parts(text: str) -> tuple[str, str | None]:
+    """An error line's first word, and the bracketed code after it if any:
+    `ERR [NOT_FOUND] vindex 'x' not found` is ("ERR", "NOT_FOUND")."""
+    word, _, rest = text.partition(" ")
+    m = _CODE_TAG.match(rest)
+    return word, (m.group(1) if m else None)
+
+
 def retryability(reply: Reply) -> bool:
     """Does this reply tell the client the same command is worth resending?
 
-    The first word of a RESP error IS its code, and `BACKPRESSURE` is the only
-    one that means "no room right now". Everything else - including a plain
-    `ERR` in front of a condition that clears - means give up.
+    Decided by the first word alone: `BACKPRESSURE` (a refusal the server
+    decides) and `RATELIMITED` (a tenant backend's) mean "no room right now".
+    Every other word, known or not, means give up.
     """
-    return reply.kind == "error" and reply.value.split(" ", 1)[0] == "BACKPRESSURE"
+    return reply.kind == "error" and error_parts(reply.value)[0] in RETRYABLE_WORDS
 
 
 def check(reply: Reply, want: dict) -> str | None:
@@ -149,6 +165,16 @@ def check(reply: Reply, want: dict) -> str | None:
         )
     if "any" in want:
         return None if reply.kind != "error" else f"unexpected error {reply.value!r}"
+    if "error_word" in want or "error_code_tag" in want:
+        if reply.kind != "error":
+            return f"expected an error, got {reply}"
+        word, tag = error_parts(reply.value)
+        if "error_word" in want and word != want["error_word"]:
+            return f"error word {word!r} != {want['error_word']!r} in {reply.value!r}"
+        if "error_code_tag" in want and tag != want["error_code_tag"]:
+            return f"error code {tag!r} != {want['error_code_tag']!r} in {reply.value!r}"
+        if "error_contains" not in want:
+            return None
     if "error_contains" in want:
         if reply.kind != "error":
             return f"expected an error, got {reply}"
@@ -191,6 +217,20 @@ def check(reply: Reply, want: dict) -> str | None:
             reason = check(reply.value[i], item_want)
             if reason:
                 return f"item[{i}]: {reason}"
+        return None
+    if "map_at" in want:
+        if reply.kind != "map":
+            return f"want map, got {reply}"
+        fields = {
+            (k.value.decode() if isinstance(k.value, bytes) else str(k.value)): v
+            for k, v in reply.value
+        }
+        for k, inner in want["map_at"].items():
+            if k not in fields:
+                return f"map lacks {k!r}"
+            reason = check(fields[k], inner)
+            if reason:
+                return f"map[{k}]: {reason}"
         return None
     if "map_has" in want or "map_field" in want or "map_field_matches" in want:
         if reply.kind != "map":

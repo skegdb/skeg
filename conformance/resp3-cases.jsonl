@@ -6,6 +6,7 @@
 {"id": "hello.v3.skeg", "cmd": ["HELLO", "3"], "want": {"map_has": ["skeg"]}, "note": "the capabilities map rides in HELLO 3 under one namespaced key; RESP2 HELLO carries none (hello.v2 stays 14 elements)"}
 {"id": "capabilities.keys", "cmd": ["SKEG.CAPABILITIES"], "want": {"map_has": ["server", "version", "wire", "resp_versions", "kinds", "kind_constraints", "create_default_kind", "backends", "persistence", "features", "limits", "access_mode", "auth"]}, "note": "a contract: keys never disappear or change type; the server only adds; a client ignores what it does not know"}
 {"id": "capabilities.kinds", "cmd": ["SKEG.CAPABILITIES"], "want": {"map_field": {"server": "skeg", "wire": "resp", "create_default_kind": "tq2", "access_mode": "read-write"}}}
+{"id": "capabilities.limits", "profile": "anon", "cmd": ["SKEG.CAPABILITIES"], "want": {"map_at": {"limits": {"map_field": {"max_dim": 65536, "max_k": 4096, "max_l": 8192, "vmset_max_items": 4096, "vmset_max_vector_bytes": 67108864, "payload_max_bytes": 1048576, "index_name_max_bytes": 240}}}}, "note": "ceilings the handlers enforce, not admission: memory, ingress and quotas can refuse under them; index_name_max_bytes is the asking connection's, a tenant's scope takes from it"}
 {"id": "hello.bad.protover", "cmd": ["HELLO", "5"], "want": {"error_contains": "invalid protover, expected 2 or 3"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "hello.auth.without.backend", "cmd": ["HELLO", "3", "AUTH", "cf", "cf"], "want": {"error_contains": "HELLO AUTH is not available on a server started without --tenant-auth"}, "profile": "anon", "note": "no backend verifies credentials, so no AUTH is correct: refused before the HELLO applies"}
 {"id": "ping.msg", "cmd": ["PING", "cf-hi"], "want": {"bulk": "cf-hi"}}
@@ -34,7 +35,7 @@
 {"id": "kv.exists.counts.present.only", "cmd": ["EXISTS", "cf:k1", "cf:a", "cf:missing"], "want": {"integer": 2}}
 {"id": "kv.del.counts.removed.only", "cmd": ["DEL", "cf:k1", "cf:a", "cf:missing"], "want": {"integer": 2}}
 {"id": "kv.del.gone", "cmd": ["GET", "cf:k1"], "want": {"null": true}}
-{"id": "kv.get.arity", "cmd": ["GET"], "want": {"error_contains": "wrong number of arguments for 'GET'"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
+{"id": "kv.get.arity", "cmd": ["GET"], "want": {"error_word": "ERR", "error_code_tag": "SYNTAX", "error_contains": "wrong number of arguments for 'GET'"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "kv.set.arity", "cmd": ["SET", "cf:k"], "want": {"error_contains": "wrong number of arguments for 'SET'"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "kv.del.arity", "cmd": ["DEL"], "want": {"error_contains": "wrong number of arguments for 'DEL'"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "kv.exists.arity", "cmd": ["EXISTS"], "want": {"error_contains": "wrong number of arguments"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
@@ -51,7 +52,9 @@
 {"id": "ctr.incr.on.text.value", "cmd": ["SET", "cf:txt", "abc"], "want": {"simple": "OK"}}
 {"id": "ctr.incr.rejects.text", "cmd": ["INCR", "cf:txt"], "want": {"error_contains": "not an integer"}}
 {"id": "ctr.overflow.setup", "cmd": ["SET", "cf:big", "9223372036854775807"], "want": {"simple": "OK"}}
-{"id": "ctr.overflow", "cmd": ["INCR", "cf:big"], "want": {"error_contains": "overflow"}}
+{"id": "ctr.overflow", "cmd": ["INCR", "cf:big"], "want": {"error_word": "ERR", "error_code_tag": "INTEGER_OVERFLOW", "error_contains": "overflow"}}
+{"id": "ctr.overflow.leaves.the.value", "cmd": ["GET", "cf:big"], "want": {"bulk": "9223372036854775807"}}
+{"id": "ctr.decrby.min.overflows", "cmd": ["DECRBY", "cf:ctr", "-9223372036854775808"], "want": {"error_word": "ERR", "error_code_tag": "INTEGER_OVERFLOW"}, "note": "negating the delta overflows i64: the same arithmetic refusal as the sum"}
 {"id": "ctr.incrby.arity", "cmd": ["INCRBY", "cf:ctr"], "want": {"error_contains": "wrong number of arguments"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "select.db.zero", "cmd": ["SELECT", "0"], "want": {"simple": "OK"}}
 {"id": "select.db.nonzero", "cmd": ["SELECT", "1"], "want": {"error_contains": "DB index out of range"}}
@@ -76,7 +79,7 @@
 {"id": "vindex.info.fields.agree.with.list", "cmd": ["SKEG.VINDEX.INFO", "cfidxtq4"], "want": {"map_field": {"dim": 8, "kind": "tq4", "backend": "disk"}}}
 {"id": "vindex.info.incarnation.is.an.opaque.token", "cmd": ["SKEG.VINDEX.INFO", "cfidxtq4"], "want": {"map_field_matches": {"incarnation": "[0-9a-f]{32}"}}, "note": "32 lowercase hex digits, to compare and not to read; null only for a store written before identities existed"}
 {"id": "vindex.info.default.tier.is.tq2", "cmd": ["SKEG.VINDEX.INFO", "cfidxdef"], "want": {"map_field": {"kind": "tq2", "backend": "flat", "r": 0, "l": 0}}, "note": "a flat index has no graph: r and l are 0"}
-{"id": "vindex.info.missing.index.names.it.and.list", "cmd": ["SKEG.VINDEX.INFO", "cfnope"], "want": {"error_contains": "vindex 'cfnope' not found; SKEG.VINDEX.LIST"}}
+{"id": "vindex.info.missing.index.names.it.and.list", "cmd": ["SKEG.VINDEX.INFO", "cfnope"], "want": {"error_word": "ERR", "error_code_tag": "NOT_FOUND", "error_contains": "vindex 'cfnope' not found; SKEG.VINDEX.LIST"}}
 {"id": "vindex.info.arity", "cmd": ["SKEG.VINDEX.INFO"], "want": {"error_contains": "wrong number of arguments"}}
 {"id": "vindex.create.keyword.form", "cmd": ["SKEG.VINDEX.CREATE", "cfkw", "8", "KIND", "tq2", "BACKEND", "disk", "L", "37"], "want": {"simple": "OK"}}
 {"id": "vindex.create.keyword.form.sets.l", "cmd": ["SKEG.VINDEX.INFO", "cfkw"], "want": {"map_field": {"dim": 8, "kind": "tq2", "backend": "disk", "l": 37}}}
@@ -84,7 +87,7 @@
 {"id": "vindex.create.keyword.form.without.kind.reads.tq2", "cmd": ["SKEG.VINDEX.INFO", "cfkw2"], "want": {"map_field": {"kind": "tq2", "backend": "flat"}}}
 {"id": "vindex.create.ifnotexists.identical.is.a.no.op", "cmd": ["SKEG.VINDEX.CREATE", "cfkw", "8", "KIND", "tq2", "BACKEND", "disk", "L", "37", "IFNOTEXISTS"], "want": {"simple": "OK"}}
 {"id": "vindex.create.ifnotexists.divergent.names.the.field", "cmd": ["SKEG.VINDEX.CREATE", "cfkw", "8", "KIND", "tq2", "BACKEND", "disk", "L", "99", "IFNOTEXISTS"], "want": {"error_contains": "different l: expected 99, found 37"}}
-{"id": "vindex.create.existing.without.ifnotexists.is.an.error", "cmd": ["SKEG.VINDEX.CREATE", "cfkw", "8", "KIND", "tq2", "BACKEND", "disk", "L", "37"], "want": {"error_contains": "already exists"}}
+{"id": "vindex.create.existing.without.ifnotexists.is.an.error", "cmd": ["SKEG.VINDEX.CREATE", "cfkw", "8", "KIND", "tq2", "BACKEND", "disk", "L", "37"], "want": {"error_word": "ERR", "error_code_tag": "EXISTS", "error_contains": "already exists"}}
 {"id": "vindex.create.existing.is.still.there.after.the.refusal", "cmd": ["SKEG.VINDEX.INFO", "cfkw"], "want": {"map_field": {"l": 37}}, "note": "a refused create used to drop the existing index on every shard"}
 {"id": "vindex.create.l.on.a.flat.index.is.refused", "cmd": ["SKEG.VINDEX.CREATE", "cfkw3", "8", "BACKEND", "flat", "PERSISTENCE", "ephemeral", "L", "37"], "want": {"error_contains": "L applies to BACKEND disk"}}
 {"id": "vindex.create.unknown.keyword.is.refused", "cmd": ["SKEG.VINDEX.CREATE", "cfkw3", "8", "BACKEND", "disk", "R", "64"], "want": {"error_contains": "unknown keyword"}}
@@ -126,9 +129,14 @@
 {"id": "vset.dim.mismatch", "cmd": ["SKEG.VSET", "cfidxi8", "4", "f32:[1,0,0]"], "want": {"error_contains": "ERR"}}
 {"id": "vset.bad.id", "cmd": ["SKEG.VSET", "cfidxi8", "abc", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "id"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "vmset.bulk", "cmd": ["SKEG.VMSET", "cfidxf32", "10", "f32:[1,0,0,0,0,0,0,0]", "p10", "11", "f32:[0,1,0,0,0,0,0,0]", "p11", "12", "f32:[0,0,1,0,0,0,0,0]", ""], "want": {"array_len": 3, "items": [{"simple": "OK"}, {"simple": "OK"}, {"simple": "OK"}]}}
-{"id": "vmset.per_item_errors", "cmd": ["SKEG.VMSET", "cfidxf32", "13", "f32:[0,0,0,1,0,0,0,0]", "p13", "14", "f32:[1,1]", "p14", "15", "f32:[0,0,0,0,1,0,0,0]", "p15"], "want": {"array_len": 3, "items": [{"simple": "OK"}, {"error_contains": "expects 8, got 2 (SKEG.VINDEX.INFO cfidxf32)"}, {"simple": "OK"}]}}
+{"id": "vmset.per_item_errors", "cmd": ["SKEG.VMSET", "cfidxf32", "13", "f32:[0,0,0,1,0,0,0,0]", "p13", "14", "f32:[1,1]", "p14", "15", "f32:[0,0,0,0,1,0,0,0]", "p15"], "want": {"array_len": 3, "items": [{"simple": "OK"}, {"error_word": "ERR", "error_code_tag": "DIM_MISMATCH", "error_contains": "expects 8, got 2 (SKEG.VINDEX.INFO cfidxf32)"}, {"simple": "OK"}]}}
 {"id": "vmset.sibling_of_a_failed_item_is_stored", "cmd": ["SKEG.VGET", "cfidxf32", "15"], "want": {"bulk": "f32:[0,0,0,0,1,0,0,0]"}}
 {"id": "vmset.arity", "cmd": ["SKEG.VMSET", "cfidxf32", "10", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "want name (id vector payload)+"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
+{"id": "vset.payload.at.the.limit", "cmd": ["SKEG.VSET", "cfidxf32", "900", "f32:[1,0,0,0,0,0,0,0]", "PAYLOAD", "rep:1048576:p"], "want": {"simple": "OK"}}
+{"id": "vset.payload.one.past.the.limit", "cmd": ["SKEG.VSET", "cfidxf32", "901", "f32:[1,0,0,0,0,0,0,0]", "PAYLOAD", "rep:1048577:p"], "want": {"error_word": "ERR", "error_code_tag": "TOO_LARGE", "error_contains": "payload bytes"}}
+{"id": "vindex.name.at.the.limit", "profile": "anon", "cmd": ["SKEG.VINDEX.CREATE", "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "4", "KIND", "int8", "BACKEND", "disk"], "want": {"simple": "OK"}}
+{"id": "vindex.name.at.the.limit.drop", "profile": "anon", "cmd": ["SKEG.VINDEX.DROP", "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"], "want": {"simple": "OK"}}
+{"id": "vindex.name.one.past.the.limit", "profile": "anon", "cmd": ["SKEG.VINDEX.CREATE", "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "4", "KIND", "int8", "BACKEND", "disk"], "want": {"error_word": "ERR", "error_code_tag": null, "error_contains": "1-240 bytes"}, "note": "an argument checked inline, not from a typed decision: no code, a client reports a generic error"}
 {"id": "vsearch.flat.pairs", "cmd": ["SKEG.VSEARCH", "cfidxi8", "2", "32", "f32:[1,0.5,0,0,0,0,0,0]"], "want": {"array_len": 4, "items": [{"bulk": "1"}, {"double": true}, {"bulk": "2"}, {"double": true}]}, "note": "query separates every candidate: ties have no defined order"}
 {"id": "vsearch.withpayload.triples", "cmd": ["SKEG.VSEARCH", "cfidxi8", "1", "32", "f32:[0,0,1,0,0,0,0,0]", "WITHPAYLOAD"], "want": {"array_len": 3, "items": [{"bulk": "3"}, {"double": true}, {"bulk": "hello"}]}}
 {"id": "vsearch.withpayload.null.when.absent", "cmd": ["SKEG.VSEARCH", "cfidxi8", "1", "32", "f32:[1,0,0,0,0,0,0,0]", "WITHPAYLOAD"], "want": {"array_len": 3, "items": [{"bulk": "1"}, {"double": true}, {"null": true}]}}
@@ -138,9 +146,9 @@
 {"id": "vsearch.explain.twice", "cmd": ["SKEG.VSEARCH", "cfidxi8", "1", "32", "f32:[1,0,0,0,0,0,0,0]", "EXPLAIN", "EXPLAIN"], "want": {"error_contains": "EXPLAIN given twice"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "vsearch.unexpected.tail", "cmd": ["SKEG.VSEARCH", "cfidxi8", "1", "32", "f32:[1,0,0,0,0,0,0,0]", "NOPE"], "want": {"error_contains": "want WITHPAYLOAD, FILTER or EXPLAIN"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "vsearch.arity", "cmd": ["SKEG.VSEARCH", "cfidxi8", "1"], "want": {"error_contains": "want name k l_search vector"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
-{"id": "vset.dim.mismatch.names.expected.received.and.the.fix", "cmd": ["SKEG.VSET", "cfidxf32", "99", "f32:[1,1]"], "want": {"error_contains": "vector dim mismatch: index 'cfidxf32' expects 8, got 2 (SKEG.VINDEX.INFO cfidxf32)"}}
+{"id": "vset.dim.mismatch.names.expected.received.and.the.fix", "cmd": ["SKEG.VSET", "cfidxf32", "99", "f32:[1,1]"], "want": {"error_word": "ERR", "error_code_tag": "DIM_MISMATCH", "error_contains": "vector dim mismatch: index 'cfidxf32' expects 8, got 2 (SKEG.VINDEX.INFO cfidxf32)"}}
 {"id": "vsearch.dim.mismatch.names.expected.received.and.the.fix", "cmd": ["SKEG.VSEARCH", "cfidxf32", "1", "32", "f32:[1,1]"], "want": {"error_contains": "vector dim mismatch: index 'cfidxf32' expects 8, got 2 (SKEG.VINDEX.INFO cfidxf32)"}}
-{"id": "vset.missing.index.names.it.and.list", "cmd": ["SKEG.VSET", "cfnope", "1", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "vindex 'cfnope' not found; SKEG.VINDEX.LIST"}}
+{"id": "vset.missing.index.names.it.and.list", "cmd": ["SKEG.VSET", "cfnope", "1", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_word": "ERR", "error_code_tag": "NOT_FOUND", "error_contains": "vindex 'cfnope' not found; SKEG.VINDEX.LIST"}}
 {"id": "vsearch.missing.index.names.it.and.list", "cmd": ["SKEG.VSEARCH", "cfnope", "1", "32", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "vindex 'cfnope' not found; SKEG.VINDEX.LIST"}}
 {"id": "vsearch.unknown.index", "cmd": ["SKEG.VSEARCH", "cfidxabsent", "1", "32", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "ERR"}}
 {"id": "vdel.removes", "cmd": ["SKEG.VDEL", "cfidxi8", "2"], "want": {"integer": 1}}
@@ -158,7 +166,7 @@
 {"id": "qos.get.needs.backend", "profile": "anon", "cmd": ["SKEG.QOS.GET", "someone"], "want": {"error_contains": "multi-tenant backend not configured"}}
 {"id": "qos.set.needs.backend", "profile": "anon", "cmd": ["SKEG.QOS.SET", "someone", "10", "20", "2"], "want": {"error_contains": "multi-tenant backend not configured"}}
 {"id": "subject.erase.scoped", "profile": "tenant", "cmd": ["SKEG.SUBJECT.ERASE", "cf:"], "want": {"integer_min": 0}, "unvalidated": "no CLI creates an auth.kdb; written from the source, never run"}
-{"id": "tenant.erase.not.admin", "profile": "tenant", "cmd": ["SKEG.TENANT.ERASE", "other"], "want": {"error_contains": "admin privileges required"}, "unvalidated": "no CLI creates an auth.kdb; written from the source, never run"}
+{"id": "tenant.erase.not.admin", "profile": "tenant", "cmd": ["SKEG.TENANT.ERASE", "other"], "want": {"error_word": "ERR", "error_code_tag": "DENIED", "error_contains": "admin privileges required"}, "unvalidated": "no CLI creates an auth.kdb; written from the source, never run"}
 {"id": "quota.get.admin", "profile": "admin", "cmd": ["SKEG.QUOTA.GET", "cftenant"], "want": {"array_len": 2}, "unvalidated": "no CLI creates an auth.kdb; written from the source, never run"}
 {"id": "quota.set.admin", "profile": "admin", "cmd": ["SKEG.QUOTA.SET", "cftenant", "1000", "*"], "want": {"simple": "OK"}, "unvalidated": "no CLI creates an auth.kdb; written from the source, never run"}
 {"id": "quota.get.after.set", "profile": "admin", "cmd": ["SKEG.QUOTA.GET", "cftenant"], "want": {"array_len": 2, "items": [{"bulk": "1000"}, {"bulk": "*"}]}, "unvalidated": "no CLI creates an auth.kdb; written from the source, never run"}

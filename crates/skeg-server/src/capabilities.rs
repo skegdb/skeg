@@ -30,7 +30,9 @@
 //! enforced, not a copy: the kinds and their dimension rule from the wire
 //! table and `QuantKind::required_dim_multiple`, which `validate_dim` uses, the
 //! default kind from the constant `VINDEX.CREATE` applies, the limits from
-//! the clamps and ceilings `VSEARCH` and `VINDEX.CREATE` apply. O(1): no
+//! the clamps and ceilings `VSEARCH`, `VINDEX.CREATE`, `VSET` and `VMSET`
+//! apply. The limits are ceilings, not admission: memory, the ingress budget
+//! and quotas can refuse a request under them. O(1): no
 //! shard is asked, nothing beyond the map is allocated, and the command
 //! follows the normal authentication and admission rules.
 
@@ -61,6 +63,16 @@ pub(crate) struct ServerProfile<'a> {
     pub max_dim: usize,
     pub max_k: usize,
     pub max_l: usize,
+    /// Items in one `SKEG.VMSET`.
+    pub vmset_max_items: usize,
+    /// The vector arguments' bytes summed over one `SKEG.VMSET`; payloads
+    /// are not counted.
+    pub vmset_max_vector_bytes: usize,
+    /// One item's payload, `SKEG.VSET` or `SKEG.VMSET`.
+    pub payload_max_bytes: usize,
+    /// The longest index name this connection may create: the stored limit
+    /// less its tenant's scope.
+    pub index_name_max_bytes: usize,
     /// Serve mode: every mutation is refused.
     pub read_only: bool,
     /// A tenant backend is configured (`HELLO 2|3 AUTH` means something).
@@ -133,8 +145,8 @@ pub(crate) fn capabilities(profile: ServerProfile<'_>) -> Frame {
         // Two properties, advertised separately because that is how
         // `SKEG.VINDEX.CREATE` takes them: `backends` is the search
         // algorithm, `persistence` whether the index survives a restart.
-        // Not every pairing is accepted - a durable flat index is designed
-        // and not yet built, an ephemeral disk index is not offered - and
+        // Not every pairing is accepted - a durable flat index and an
+        // ephemeral disk index are not offered - and
         // the create's own refusals name which, rather than this map
         // enumerating pairs a client would then have to parse.
         (
@@ -152,6 +164,10 @@ pub(crate) fn capabilities(profile: ServerProfile<'_>) -> Frame {
                 (bulk_static("max_dim"), int(profile.max_dim)),
                 (bulk_static("max_k"), int(profile.max_k)),
                 (bulk_static("max_l"), int(profile.max_l)),
+                (bulk_static("vmset_max_items"), int(profile.vmset_max_items)),
+                (bulk_static("vmset_max_vector_bytes"), int(profile.vmset_max_vector_bytes)),
+                (bulk_static("payload_max_bytes"), int(profile.payload_max_bytes)),
+                (bulk_static("index_name_max_bytes"), int(profile.index_name_max_bytes)),
             ]),
         ),
         (

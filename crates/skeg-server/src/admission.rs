@@ -280,7 +280,25 @@ impl AdmissionError {
         }
     }
 
-    /// The whole RESP3 error line: code word, then the reason.
+    /// The finer code a RESP3 line carries after its first word, in
+    /// brackets: what the refusal is, where the first word says only whether
+    /// to retry. `None` where the first word is already specific
+    /// (`CROSSSLOT`) and for a backend's line, which passes through as
+    /// written. Exhaustive, like `retryability`.
+    #[must_use]
+    pub fn code_tag(&self) -> Option<&'static str> {
+        match self {
+            Self::Ingress(_) | Self::MemoryAtWrite(_) | Self::MemoryAtRead(_) => Some("MEMORY"),
+            Self::QuotaExceeded { .. } | Self::DiskQuota { .. } => Some("QUOTA"),
+            Self::RequestTooLarge { .. } => Some("TOO_LARGE"),
+            Self::Busy | Self::MaintenanceBusy | Self::PlacementJobBusy => Some("BUSY"),
+            Self::ValueChangedUnderRead { .. } => Some("CHANGED"),
+            Self::CrossSlot | Self::Backend { .. } => None,
+        }
+    }
+
+    /// The whole RESP3 error line: code word, the bracketed code where there
+    /// is one, then the reason.
     ///
     /// A backend refusal is the exception, and passes through untouched: the
     /// string already IS a complete error line, code word included, and
@@ -289,9 +307,10 @@ impl AdmissionError {
     /// they do not.
     #[must_use]
     pub fn wire_message(&self) -> String {
-        match self {
-            Self::Backend { message } => message.clone(),
-            other => format!("{} {other}", other.resp3_code()),
+        match (self, self.code_tag()) {
+            (Self::Backend { message }, _) => message.clone(),
+            (other, Some(tag)) => format!("{} [{tag}] {other}", other.resp3_code()),
+            (other, None) => format!("{} {other}", other.resp3_code()),
         }
     }
 
@@ -1096,22 +1115,22 @@ mod tests {
             "what fills a bounded queue is other traffic, and other traffic ends"
         );
         assert_eq!(e.code(), ErrCode::Backpressure);
-        assert_eq!(e.wire_message(), "BACKPRESSURE vsearch queue is full");
+        assert_eq!(e.wire_message(), "BACKPRESSURE [BUSY] vsearch queue is full");
     }
 
     #[test]
-    fn the_wire_message_is_the_code_word_then_the_reason() {
+    fn the_wire_message_is_the_code_word_its_code_then_the_reason() {
         let e = AdmissionError::Ingress(IngressRejected::ClassFull {
             held: 1,
             requested: 2,
             cap: 3,
         });
-        assert_eq!(e.wire_message(), format!("BACKPRESSURE {e}"));
+        assert_eq!(e.wire_message(), format!("BACKPRESSURE [MEMORY] {e}"));
         let e = AdmissionError::QuotaExceeded {
             tenant: 1,
             limit: 10,
         };
-        assert_eq!(e.wire_message(), format!("ERR {e}"));
+        assert_eq!(e.wire_message(), format!("ERR [QUOTA] {e}"));
     }
 
     // ── the log is a bounded resource ─────────────────────
@@ -1234,7 +1253,7 @@ mod tests {
         assert_eq!(disk.code(), vectors.code());
         assert_eq!(disk.resp3_code(), vectors.resp3_code());
         assert_eq!(disk.code(), ErrCode::InvalidRequest);
-        assert_eq!(disk.wire_message(), format!("ERR {disk}"));
+        assert_eq!(disk.wire_message(), format!("ERR [QUOTA] {disk}"));
         assert!(
             disk.to_string().contains("4096") && disk.to_string().contains("1000"),
             "the message must name both the limit and what the write needed: {disk}"

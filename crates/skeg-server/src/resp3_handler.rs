@@ -299,14 +299,23 @@ const SKEG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The capabilities map of this process, built from the constants the
 /// handlers enforce and the configuration this process runs with: see
-/// `crate::capabilities`.
-fn server_capabilities(shards: &ShardSet, tenant_backend: Option<&dyn TenantBackend>) -> Frame {
+/// `crate::capabilities`. `tenant` is the asking connection's: a tenant's
+/// scope shortens the names it may create.
+fn server_capabilities(
+    shards: &ShardSet,
+    tenant_backend: Option<&dyn TenantBackend>,
+    tenant: TenantId,
+) -> Frame {
     crate::capabilities::capabilities(crate::capabilities::ServerProfile {
         version: SKEG_VERSION,
         create_default_kind: DEFAULT_KIND_TQ2,
         max_dim: skeg_vector::MAX_VECTOR_DIM,
         max_k: crate::shard::MAX_VSEARCH_K,
         max_l: skeg_vector::MAX_L_SEARCH,
+        vmset_max_items: MAX_VMSET_ITEMS,
+        vmset_max_vector_bytes: MAX_VMSET_BYTES,
+        payload_max_bytes: MAX_PAYLOAD_BYTES,
+        index_name_max_bytes: crate::shard::MAX_VINDEX_NAME - scoped_vindex_name(tenant, "").len(),
         read_only: shards.is_read_only(),
         auth_supported: tenant_backend.is_some(),
         auth_required: tenant_backend
@@ -1024,7 +1033,7 @@ enum Refusal {
 impl Refusal {
     fn into_frame(self) -> Frame {
         match self {
-            Self::Parse(e) => Frame::Error(format!("ERR {e}")),
+            Self::Parse(e) => Frame::Error(format!("ERR [SYNTAX] {e}")),
             Self::NoAuth => Frame::Error(NOAUTH_STRICT.into()),
         }
     }
@@ -1609,7 +1618,7 @@ async fn run_command(
             state.apply_hello_with(
                 &args,
                 SKEG_VERSION,
-                Some(server_capabilities(shards, tenant_backend.map(|b| &**b))),
+                Some(server_capabilities(shards, tenant_backend.map(|b| &**b), *tenant)),
             )
         }
         Command::Ping(msg) => handle_ping(msg),
@@ -1662,7 +1671,7 @@ async fn run_command(
             // check would silently wrap on i64::MIN; reject explicitly.
             let signed = match skeg_core::counter::decrement_delta(delta) {
                 Some(v) => v,
-                None => return Frame::Error("ERR value out of range".into()),
+                None => return typed_err("INTEGER_OVERFLOW", "value out of range"),
             };
             kv_incrby_apply(&key, signed, shards, *tenant).await
         }
@@ -1670,10 +1679,10 @@ async fn run_command(
         Command::SkegStats | Command::SkegShards | Command::SkegReclaim
             if !is_operator(*tenant, *authenticated, tenant_backend, peer) =>
         {
-            Frame::Error("ERR admin privileges required".into())
+            typed_err("DENIED", "admin privileges required")
         }
         Command::SkegStats => skeg_stats(shards).await,
-        Command::SkegCapabilities => server_capabilities(shards, tenant_backend.map(|b| &**b)),
+        Command::SkegCapabilities => server_capabilities(shards, tenant_backend.map(|b| &**b), *tenant),
         Command::SkegShards => skeg_shards(shards).await,
         Command::SkegWhoami => skeg_whoami(*tenant, tenant_backend.is_some()),
         Command::SkegAuth { args } => skeg_auth(&args),
@@ -2900,7 +2909,7 @@ fn admin_target_by<'a>(
         ));
     };
     if !(caller.verified && backend.is_admin(caller.tenant)) {
-        return Err(Frame::Error("ERR admin privileges required".into()));
+        return Err(typed_err("DENIED", "admin privileges required"));
     }
     let name = parse_utf8_arg(name_arg, "tenant")?;
     resolve(backend.as_ref(), name)
@@ -3827,8 +3836,15 @@ async fn skeg_stats(shards: &ShardSet) -> Frame {
 /// that names one.
 fn not_found_frame(public_name: &str) -> Frame {
     Frame::Error(format!(
-        "ERR vindex '{public_name}' not found; SKEG.VINDEX.LIST lists the indexes you can see"
+        "ERR [NOT_FOUND] vindex '{public_name}' not found; SKEG.VINDEX.LIST lists the indexes you can see"
     ))
+}
+
+/// A permanent refusal decided from a typed value: `ERR`, its code in
+/// brackets, the reason. The codes are the contract's table; a client reads
+/// the code, never the reason.
+fn typed_err(code: &'static str, reason: &str) -> Frame {
+    Frame::Error(format!("ERR [{code}] {reason}"))
 }
 
 fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
@@ -3854,7 +3870,7 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
         crate::shard::ShardError::InvalidRequest(msg) => {
             crate::admission::debug_assert_not_a_smuggled_refusal(msg);
             crate::admission::log_invalid_request(msg);
-            Frame::Error(format!("ERR {msg}"))
+            typed_err("INVALID", msg)
         }
         // A name that exists is the caller's mistake, not the server's
         // fault: the same class as an invalid request.
@@ -3867,7 +3883,7 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
                 public_vindex_name(tenant, index)
             );
             crate::admission::log_invalid_request(&msg);
-            Frame::Error(format!("ERR {msg}"))
+            typed_err("EXISTS", &msg)
         }
         crate::shard::ShardError::NotFound { index } => {
             let public = public_vindex_name(tenant, index);
@@ -3885,7 +3901,7 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
                  (SKEG.VINDEX.INFO {public})"
             );
             crate::admission::log_invalid_request(&msg);
-            Frame::Error(format!("ERR {msg}"))
+            typed_err("DIM_MISMATCH", &msg)
         }
         // The server's fault, said as such, with the public name and no
         // diagnosis: paths and I/O errors were logged where they happened.
@@ -3893,28 +3909,28 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
             warn!("shard error: {e}");
             let public = public_vindex_name(tenant, index);
             Frame::Error(format!(
-                "ERR storage error: vindex '{public}' is registered but cannot be opened"
+                "ERR [INDEX_FAULT] storage error: vindex '{public}' is registered but cannot be opened"
             ))
         }
         crate::shard::ShardError::IndexStateUnknown { index } => {
             warn!("shard error: {e}");
             let public = public_vindex_name(tenant, index);
             Frame::Error(format!(
-                "ERR storage error: whether vindex '{public}' exists cannot be determined"
+                "ERR [INDEX_FAULT] storage error: whether vindex '{public}' exists cannot be determined"
             ))
         }
         crate::shard::ShardError::ShardsDisagree { index } => {
             warn!("shard error: {e}");
             let public = public_vindex_name(tenant, index);
             Frame::Error(format!(
-                "ERR storage error: the shards disagree about vindex '{public}'"
+                "ERR [INDEX_FAULT] storage error: the shards disagree about vindex '{public}'"
             ))
         }
         crate::shard::ShardError::IndexInconsistent { index } => {
             warn!("shard error: {e}");
             let public = public_vindex_name(tenant, index);
             Frame::Error(format!(
-                "ERR storage error: the shards hold different incarnations or configurations \
+                "ERR [INDEX_FAULT] storage error: the shards hold different incarnations or configurations \
                  of vindex '{public}'"
             ))
         }
@@ -3922,7 +3938,7 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
             warn!("shard error: {e}");
             let public = public_vindex_name(tenant, index);
             Frame::Error(format!(
-                "ERR storage error: vindex '{public}' predates index generations: its \
+                "ERR [INDEX_FAULT] storage error: vindex '{public}' predates index generations: its \
                  copies cannot be certified as one index; {}",
                 crate::shard::legacy_remedy!()
             ))
@@ -3931,7 +3947,7 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
             warn!("shard error: {e}");
             let public = public_vindex_name(tenant, index);
             Frame::Error(format!(
-                "ERR storage error: vindex '{public}' was written by an older skeg and takes \
+                "ERR [NEEDS_CONVERSION] storage error: vindex '{public}' was written by an older skeg and takes \
                  no writes; convert it offline into a new store"
             ))
         }
@@ -3939,18 +3955,18 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
             warn!("shard error: {e}");
             let public = public_vindex_name(tenant, index);
             Frame::Error(format!(
-                "ERR storage error: vindex '{public}' is held by {held} of {of} shards; a partial \
+                "ERR [INDEX_FAULT] storage error: vindex '{public}' is held by {held} of {of} shards; a partial \
                  index is neither served nor reported as missing"
             ))
         }
         crate::shard::ShardError::Unavailable => {
             warn!("shard error: {e}");
-            Frame::Error(format!("ERR {e}"))
+            typed_err("STORAGE", &e.to_string())
         }
         crate::shard::ShardError::Storage(msg) => {
             crate::admission::debug_assert_not_a_smuggled_refusal(msg);
             warn!("shard error: {e}");
-            Frame::Error(format!("ERR {e}"))
+            typed_err("STORAGE", &e.to_string())
         }
     }
 }
@@ -4516,7 +4532,7 @@ async fn incr_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: u128) ->
     match shards.tenant(tenant).incr_by(key, delta, DEFAULT_DURABILITY).await {
         Ok(Ok(new)) => Frame::Integer(new),
         Ok(Err(Refused::NotInteger)) => Frame::Error("ERR value is not an integer or out of range".into()),
-        Ok(Err(Refused::Overflow)) => Frame::Error("ERR increment or decrement would overflow".into()),
+        Ok(Err(Refused::Overflow)) => typed_err("INTEGER_OVERFLOW", "increment or decrement would overflow"),
         Err(e) => shard_error(&e, TenantId::ZERO),
     }
 }
@@ -5422,7 +5438,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(&f, Frame::Error(e) if e.contains("admin privileges required")),
+            matches!(&f, Frame::Error(e) if e == "ERR [DENIED] admin privileges required"),
             "RECLAIM must require admin, got {f:?}"
         );
 
@@ -5985,7 +6001,7 @@ mod tests {
         // in the log at the source, not on the wire.
         assert_eq!(
             message,
-            "ERR storage error: vindex 'docs' is registered but cannot be opened"
+            "ERR [INDEX_FAULT] storage error: vindex 'docs' is registered but cannot be opened"
         );
     }
 
@@ -7172,7 +7188,12 @@ mod tests {
         let max = i64::MAX.to_string();
         let _ = kv_set(&args(&["big", &max]), &shards, TenantId::ZERO, None).await;
         let r = kv_incr_by(&args(&["big"]), &shards, 1, TenantId::ZERO).await;
-        assert!(matches!(r, Frame::Error(ref e) if e.contains("overflow")));
+        assert!(
+            matches!(r, Frame::Error(ref e) if e == "ERR [INTEGER_OVERFLOW] increment or decrement would overflow"),
+            "{r:?}"
+        );
+        let kept = kv_get(&args(&["big"]), &shards, TenantId::ZERO, None).await;
+        assert!(matches!(kept, Frame::Bulk(ref b) if b.as_ref() == max.as_bytes()), "{kept:?}");
     }
 
     #[tokio::test]
@@ -8527,8 +8548,15 @@ mod tests {
     }
 
     async fn capabilities_of(shards: &ShardSet, backend: Option<&Arc<dyn TenantBackend>>) -> Frame {
+        capabilities_as(shards, backend, TenantId::ZERO).await
+    }
+
+    async fn capabilities_as(
+        shards: &ShardSet,
+        backend: Option<&Arc<dyn TenantBackend>>,
+        mut tenant: TenantId,
+    ) -> Frame {
         let mut state = ConnectionState::new(0);
-        let mut tenant = TenantId::ZERO;
         let mut authed = false;
         dispatch_command(
             Command::SkegCapabilities,
@@ -8801,7 +8829,15 @@ mod tests {
         let limits = caps_map(&caps["limits"]);
         assert_eq!(
             limits.keys().collect::<Vec<_>>(),
-            ["max_dim", "max_k", "max_l"]
+            [
+                "index_name_max_bytes",
+                "max_dim",
+                "max_k",
+                "max_l",
+                "payload_max_bytes",
+                "vmset_max_items",
+                "vmset_max_vector_bytes",
+            ]
         );
         let max_dim = int(&limits["max_dim"]);
         let max_k = int(&limits["max_k"]);
@@ -8852,6 +8888,201 @@ mod tests {
             "{explained}"
         );
         assert!(explained.contains(&format!(" k {max_k} ")), "{explained}");
+    }
+
+    /// The contract's table: each typed refusal's line is `ERR [CODE] ...`,
+    /// one code per decision, and the reason follows unchanged.
+    #[test]
+    fn every_typed_shard_refusal_carries_its_code() {
+        use crate::shard::ShardError as E;
+        let ix = || "docs".to_owned();
+        let table: Vec<(E, &str)> = vec![
+            (E::NotFound { index: ix() }, "NOT_FOUND"),
+            (E::AlreadyExists(ix()), "EXISTS"),
+            (E::DimMismatch { index: ix(), expected: 4, got: 3 }, "DIM_MISMATCH"),
+            (E::InvalidRequest("bad".into()), "INVALID"),
+            (E::IndexUnreadable { index: ix() }, "INDEX_FAULT"),
+            (E::IndexStateUnknown { index: ix() }, "INDEX_FAULT"),
+            (E::IndexIncomplete { index: ix(), held: 1, of: 2 }, "INDEX_FAULT"),
+            (E::ShardsDisagree { index: ix() }, "INDEX_FAULT"),
+            (E::IndexInconsistent { index: ix() }, "INDEX_FAULT"),
+            (E::IndexPredatesGenerations { index: ix() }, "INDEX_FAULT"),
+            (E::IndexNeedsConversion { index: ix() }, "NEEDS_CONVERSION"),
+            (E::Storage("disk".into()), "STORAGE"),
+            (E::Unavailable, "STORAGE"),
+            (E::Busy, "BUSY"),
+        ];
+        for (e, code) in table {
+            let Frame::Error(line) = shard_error(&e, TenantId::ZERO) else {
+                panic!("{e:?}: an error line");
+            };
+            let word = if code == "BUSY" { "BACKPRESSURE" } else { "ERR" };
+            assert!(line.starts_with(&format!("{word} [{code}] ")), "{e:?}: {line}");
+        }
+        // CROSSSLOT names itself and a backend's line passes as written.
+        let cross = crate::admission::AdmissionError::CrossSlot.wire_message();
+        assert!(cross.starts_with("CROSSSLOT ") && !cross.contains('['), "{cross}");
+        let backend = crate::admission::AdmissionError::Backend {
+            message: "RATELIMITED tenant request rate exceeded".into(),
+        };
+        assert_eq!(backend.wire_message(), "RATELIMITED tenant request rate exceeded");
+    }
+
+    /// A command the parser refuses is `ERR [SYNTAX] ...`.
+    #[test]
+    fn a_parse_refusal_is_syntax() {
+        let reply = Refusal::Parse(skeg_resp3::CommandError::WrongArity { command: "GET" }).into_frame();
+        assert!(
+            matches!(reply, Frame::Error(ref e) if e == "ERR [SYNTAX] wrong number of arguments for 'GET'"),
+            "{reply:?}"
+        );
+    }
+
+    /// The announced write limits are the enforced constants, and each holds
+    /// at its value and refuses one past it.
+    #[tokio::test]
+    async fn the_announced_write_limits_hold_at_the_boundary() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        let caps = caps_map(&capabilities_of(&shards, None).await);
+        let limits = caps_map(&caps["limits"]);
+        let at = |k: &str| usize::try_from(int(&limits[k])).unwrap();
+        assert_eq!(at("vmset_max_items"), MAX_VMSET_ITEMS);
+        assert_eq!(at("vmset_max_vector_bytes"), MAX_VMSET_BYTES);
+        assert_eq!(at("payload_max_bytes"), MAX_PAYLOAD_BYTES);
+        assert_eq!(at("index_name_max_bytes"), crate::shard::MAX_VINDEX_NAME);
+
+        let name = "n".repeat(at("index_name_max_bytes"));
+        let made = skeg_vindex_create(&args(&[&name, "4", "int8", "disk"]), &shards, tenant).await;
+        assert!(matches!(made, Frame::Simple(ref s) if s == "OK"), "{made:?}");
+        let past = format!("{name}n");
+        let refused = skeg_vindex_create(&args(&[&past, "4", "int8", "disk"]), &shards, tenant).await;
+        assert!(matches!(refused, Frame::Error(_)), "{refused:?}");
+
+        let v = vec_arg(&[1.0, 0.0, 0.0, 0.0]);
+        let vset = |payload: usize| {
+            let a = vec![
+                Bytes::from(name.clone()),
+                Bytes::from_static(b"1"),
+                v.clone(),
+                Bytes::from_static(b"PAYLOAD"),
+                Bytes::from(vec![b'p'; payload]),
+            ];
+            let shards = &shards;
+            async move { skeg_vset(&a, shards, tenant, None).await }
+        };
+        let ok = vset(at("payload_max_bytes")).await;
+        assert!(matches!(ok, Frame::Simple(ref s) if s == "OK"), "{ok:?}");
+        let over = vset(at("payload_max_bytes") + 1).await;
+        assert!(matches!(over, Frame::Error(ref e) if e.contains("payload bytes")), "{over:?}");
+
+        // Exactly the item cap is one array of answers, one per item.
+        let mut items = vec![Bytes::from(name.clone())];
+        for id in 0..at("vmset_max_items") {
+            items.extend([Bytes::from(id.to_string()), v.clone(), Bytes::new()]);
+        }
+        let Frame::Array(answers) = skeg_vmset(&items, &shards, tenant, None).await else {
+            panic!("exactly the item cap is admitted");
+        };
+        assert_eq!(answers.len(), at("vmset_max_items"));
+
+        // Exactly the vector-byte cap passes that gate: each item is then
+        // refused on its own (its dimension), in an array, not the frame.
+        let half = Bytes::from(vec![0u8; at("vmset_max_vector_bytes") / 2]);
+        let two = |extra: usize| {
+            let mut last = half.to_vec();
+            last.extend(std::iter::repeat_n(0u8, extra));
+            vec![
+                Bytes::from(name.clone()),
+                Bytes::from_static(b"1"),
+                half.clone(),
+                Bytes::new(),
+                Bytes::from_static(b"2"),
+                Bytes::from(last),
+                Bytes::new(),
+            ]
+        };
+        let exact = skeg_vmset(&two(0), &shards, tenant, None).await;
+        assert!(matches!(exact, Frame::Array(ref a) if a.len() == 2), "{exact:?}");
+        let over = skeg_vmset(&two(4), &shards, tenant, None).await;
+        assert!(matches!(over, Frame::Error(ref e) if e.contains("vector bytes")), "{over:?}");
+    }
+
+    /// One error for a whole `SKEG.VMSET` applies none of its items, and the
+    /// store reopened says the same; a mixed batch answers per item and keeps
+    /// the items that succeeded.
+    #[tokio::test]
+    async fn a_vmset_refused_whole_changes_no_row_across_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = TenantId::ZERO;
+        let old = vec_arg(&[1.0, 0.0, 0.0, 0.0]);
+        let new = vec_arg(&[0.0, 1.0, 0.0, 0.0]);
+        let item = |id: &'static str, v: &Bytes, payload: Bytes| [Bytes::from_static(id.as_bytes()), v.clone(), payload];
+        {
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            let made = skeg_vindex_create(&args(&["docs", "4", "int8", "disk"]), &shards, t).await;
+            assert!(matches!(made, Frame::Simple(ref s) if s == "OK"), "{made:?}");
+            let set = skeg_vset(&[Bytes::from_static(b"docs"), Bytes::from_static(b"1"), old.clone()], &shards, t, None).await;
+            assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
+
+            // Each batch overwrites row 1 and adds row 2, and is refused whole.
+            let name = Bytes::from_static(b"docs");
+            let too_big = Bytes::from(vec![b'p'; MAX_PAYLOAD_BYTES + 1]);
+            let wide = Bytes::from(vec![0u8; MAX_VMSET_BYTES]);
+            let refused: Vec<(&str, Vec<Bytes>)> = vec![
+                ("arity", [name.clone()].into_iter().chain(item("1", &new, Bytes::new())).chain([Bytes::from_static(b"2")]).collect()),
+                ("payload", [name.clone()].into_iter().chain(item("1", &new, Bytes::new())).chain(item("2", &new, too_big)).collect()),
+                ("vector bytes", [name.clone()].into_iter().chain(item("1", &new, Bytes::new())).chain(item("2", &wide, Bytes::new())).collect()),
+            ];
+            for (what, batch) in refused {
+                let reply = skeg_vmset(&batch, &shards, t, None).await;
+                assert!(matches!(reply, Frame::Error(_)), "{what}: one error for the whole batch, got {reply:?}");
+            }
+
+            // A mixed batch: row 3 is written, the short vector is refused alone.
+            let mixed: Vec<Bytes> = [name.clone()]
+                .into_iter()
+                .chain(item("3", &new, Bytes::from_static(b"k=v")))
+                .chain(item("4", &vec_arg(&[1.0, 0.0]), Bytes::new()))
+                .collect();
+            let Frame::Array(answers) = skeg_vmset(&mixed, &shards, t, None).await else {
+                panic!("a mixed batch answers per item");
+            };
+            assert!(matches!(answers[0], Frame::Simple(ref s) if s == "OK"), "{answers:?}");
+            assert!(matches!(answers[1], Frame::Error(ref e) if e.starts_with("ERR [DIM_MISMATCH] ")), "{answers:?}");
+            shards.shutdown().await.unwrap();
+        }
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let get = |id: &'static str| {
+            let a = [Bytes::from_static(b"docs"), Bytes::from_static(id.as_bytes())];
+            let shards = &shards;
+            async move { skeg_vget(&a, shards, t).await }
+        };
+        assert!(matches!(get("1").await, Frame::Bulk(ref b) if *b == old), "row 1 keeps its vector");
+        assert!(matches!(get("2").await, Frame::Null), "row 2 was never written");
+        assert!(matches!(get("3").await, Frame::Bulk(ref b) if *b == new), "the item that succeeded stays");
+        assert!(matches!(get("4").await, Frame::Null), "the refused item is absent");
+        shards.shutdown().await.unwrap();
+    }
+
+    /// A tenant's scope takes from the name limit, and the map says so for
+    /// the connection that asks.
+    #[tokio::test]
+    async fn the_name_limit_announced_to_a_tenant_is_its_own() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::from_bytes([7; 16]);
+        let caps = caps_map(&capabilities_as(&shards, None, tenant).await);
+        let most = usize::try_from(int(&caps_map(&caps["limits"])["index_name_max_bytes"])).unwrap();
+        assert_eq!(most, crate::shard::MAX_VINDEX_NAME - scoped_vindex_name(tenant, "").len());
+        let name = "t".repeat(most);
+        let made = skeg_vindex_create(&args(&[&name, "4", "int8", "disk"]), &shards, tenant).await;
+        assert!(matches!(made, Frame::Simple(ref s) if s == "OK"), "{made:?}");
+        let past = format!("{name}t");
+        let refused = skeg_vindex_create(&args(&[&past, "4", "int8", "disk"]), &shards, tenant).await;
+        assert!(
+            matches!(refused, Frame::Error(ref e) if e.contains(&format!("at most {most} bytes"))),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
@@ -8930,6 +9161,15 @@ mod tests {
         backend: Option<&Arc<dyn TenantBackend>>,
         auth: Option<(&str, &str)>,
     ) -> Frame {
+        hello_skeg_as(shards, backend, auth).await.0
+    }
+
+    /// `hello_skeg`, with the tenant the connection ended up as.
+    async fn hello_skeg_as(
+        shards: &ShardSet,
+        backend: Option<&Arc<dyn TenantBackend>>,
+        auth: Option<(&str, &str)>,
+    ) -> (Frame, TenantId) {
         let mut state = ConnectionState::new(0);
         let mut tenant = TenantId::ZERO;
         let mut authed = false;
@@ -8948,9 +9188,10 @@ mod tests {
             None,
         )
         .await;
-        caps_map(&reply)
+        let skeg = caps_map(&reply)
             .remove("skeg")
-            .unwrap_or_else(|| panic!("HELLO 3 carries skeg: {reply:?}"))
+            .unwrap_or_else(|| panic!("HELLO 3 carries skeg: {reply:?}"));
+        (skeg, tenant)
     }
 
     #[tokio::test]
@@ -8988,10 +9229,11 @@ mod tests {
         assert_eq!(hello_skeg(&rw, Some(&lenient), None).await, on_lenient);
         let on_strict = capabilities_of(&rw, Some(&strict)).await;
         expect_auth(&on_strict, true, true);
-        assert_eq!(
-            hello_skeg(&rw, Some(&strict), Some(("u", "pw"))).await,
-            on_strict
-        );
+        // After AUTH the connection is a tenant's, and so is the name limit
+        // its map carries: the same frame CAPABILITIES gives that tenant.
+        let (hello, tenant) = hello_skeg_as(&rw, Some(&strict), Some(("u", "pw"))).await;
+        assert_ne!(tenant, TenantId::ZERO);
+        assert_eq!(hello, capabilities_as(&rw, Some(&strict), tenant).await);
         assert_eq!(text(&caps_map(&on_strict)["access_mode"]), "read-write");
         drop(rw);
 
@@ -9246,7 +9488,7 @@ mod tests {
         };
         assert_eq!(
             message,
-            "ERR vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"
+            "ERR [DIM_MISMATCH] vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"
         );
         let searched = skeg_vsearch(
             &[
@@ -9264,7 +9506,7 @@ mod tests {
         };
         assert_eq!(
             message,
-            "ERR vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"
+            "ERR [DIM_MISMATCH] vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"
         );
         // The same, filtered: the check that runs before the payload index
         // loads says the same words.
@@ -9282,7 +9524,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(filtered, Frame::Error(ref e) if e == "ERR vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"),
+            matches!(filtered, Frame::Error(ref e) if e == "ERR [DIM_MISMATCH] vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"),
             "{filtered:?}"
         );
     }
@@ -9291,7 +9533,7 @@ mod tests {
     async fn a_missing_index_names_the_command_that_lists_them() {
         let (_dir, shards) = fresh_shards().await;
         let tenant = TenantId::ZERO;
-        let want = "ERR vindex 'nope' not found; SKEG.VINDEX.LIST lists the indexes you can see";
+        let want = "ERR [NOT_FOUND] vindex 'nope' not found; SKEG.VINDEX.LIST lists the indexes you can see";
         let set = skeg_vset(
             &[
                 Bytes::from_static(b"nope"),
@@ -9425,7 +9667,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(set, Frame::Error(ref e) if e == "ERR vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"),
+            matches!(set, Frame::Error(ref e) if e == "ERR [DIM_MISMATCH] vector dim mismatch: index 'docs' expects 4, got 3 (SKEG.VINDEX.INFO docs)"),
             "{set:?}"
         );
         let searched = skeg_vsearch(
@@ -9440,12 +9682,12 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(searched, Frame::Error(ref e) if e == "ERR vindex 'nope' not found; SKEG.VINDEX.LIST lists the indexes you can see"),
+            matches!(searched, Frame::Error(ref e) if e == "ERR [NOT_FOUND] vindex 'nope' not found; SKEG.VINDEX.LIST lists the indexes you can see"),
             "{searched:?}"
         );
         let again = skeg_vindex_create(&args(&["docs", "4", "tq2", "disk"]), &shards, tenant).await;
         assert!(
-            matches!(again, Frame::Error(ref e) if e == "ERR vindex 'docs' already exists"),
+            matches!(again, Frame::Error(ref e) if e == "ERR [EXISTS] vindex 'docs' already exists"),
             "{again:?}"
         );
         // And nothing in any of them names the tenant.
@@ -9601,7 +9843,7 @@ mod tests {
                 panic!("{what}: must fail, got {reply:?}");
             };
             assert!(
-                message.starts_with("ERR storage error: vindex 'docs' "),
+                message.starts_with("ERR [INDEX_FAULT] storage error: vindex 'docs' "),
                 "{what}: {message}"
             );
             assert!(message.contains("cannot be opened"), "{what}: {message}");
@@ -9629,7 +9871,7 @@ mod tests {
         };
         assert_eq!(
             inconsistent,
-            "ERR storage error: the shards hold different incarnations or configurations \
+            "ERR [INDEX_FAULT] storage error: the shards hold different incarnations or configurations \
              of vindex 'docs'"
         );
         let Frame::Error(legacy) = shard_error(
@@ -9640,7 +9882,7 @@ mod tests {
         };
         assert_eq!(
             legacy,
-            "ERR storage error: vindex 'docs' predates index generations: its copies cannot \
+            "ERR [INDEX_FAULT] storage error: vindex 'docs' predates index generations: its copies cannot \
              be certified as one index; a store holding it opens only read-only: load its \
              rows from their source into a new store"
         );
@@ -9684,7 +9926,7 @@ mod tests {
             };
             assert_eq!(
                 message,
-                "ERR storage error: vindex 'docs' is held by 1 of 2 shards; a partial index is \
+                "ERR [INDEX_FAULT] storage error: vindex 'docs' is held by 1 of 2 shards; a partial index is \
                  neither served nor reported as missing",
                 "absent on {absent}"
             );
@@ -9723,7 +9965,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(reply, Frame::Error(ref e) if e == "ERR vindex 'docs' not found; SKEG.VINDEX.LIST lists the indexes you can see"),
+            matches!(reply, Frame::Error(ref e) if e == "ERR [NOT_FOUND] vindex 'docs' not found; SKEG.VINDEX.LIST lists the indexes you can see"),
             "{reply:?}"
         );
     }
@@ -9772,7 +10014,7 @@ mod tests {
             };
             assert_eq!(
                 message,
-                "ERR storage error: whether vindex 'never-created' exists cannot be determined",
+                "ERR [INDEX_FAULT] storage error: whether vindex 'never-created' exists cannot be determined",
                 "{what}"
             );
             assert!(!message.contains("registered"), "{what}: {message}");

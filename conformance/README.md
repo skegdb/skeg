@@ -58,8 +58,10 @@ frame version (1 or 2).
 ```
 
 **Argument escapes.** Arguments are text by default. `b64:<base64>` carries
-arbitrary bytes; `f32:[1,0,0]` carries a little-endian f32 vector. Both work
-inside `want` too, so a binary round-trip is one line.
+arbitrary bytes; `f32:[1,0,0]` carries a little-endian f32 vector;
+`rep:<n>:<text>` is `text` repeated `n` times, for an argument at a size
+limit. `b64:` and `f32:` work inside `want` too, so a binary round-trip is
+one line.
 
 **Order matters.** Cases run top to bottom on one connection, and a case may
 rely on the state an earlier one left. `HELLO` cases get their own connection
@@ -86,9 +88,10 @@ and `cfn` (native).
 
 RESP3: `simple`, `bulk`, `bulk_contains` (list of fragments), `integer`,
 `integer_min`, `double` (asserts the type, not the value), `null`,
-`error_contains`, `array_len`, `items` (per position, each a nested matcher),
-`map_has` (list of keys), `map_field` (key to expected value), `any` (anything
-but an error).
+`error_word` (the error line's first word), `error_code_tag` (the bracketed
+code after it, `null` for none), `error_contains`, `array_len`, `items` (per position, each a nested matcher),
+`map_has` (list of keys), `map_field` (key to expected value), `map_at` (key
+to a nested matcher for its value), `any` (anything but an error).
 
 Native: `op: "ok"`, `version`, `req_id`, `value`, `bool`, `mget` (list, `null`
 for a miss), `rows_contain`, `hits_top_id`, `hits_len`, `error_contains`,

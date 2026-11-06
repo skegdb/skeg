@@ -1889,7 +1889,7 @@ async fn a_connection_waits_for_the_capacity_another_lets_go_and_is_charged_once
     drop(held.remove(0));
     let text = read_one_reply(&mut waiting, Duration::from_secs(10)).await;
     assert!(
-        text.starts_with("-ERR vindex 'idx' not found"),
+        text.starts_with("-ERR [NOT_FOUND] vindex 'idx' not found"),
         "the waiting frame did not reach the handler whole: {text:?}"
     );
 
