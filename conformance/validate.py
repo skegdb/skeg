@@ -264,6 +264,33 @@ def check(reply: Reply, want: dict) -> str | None:
     return f"case has no known matcher: {want!r}"
 
 
+# The admin and tenant profiles' identities. The tenant's name is the one the
+# quota cases name.
+ADMIN_TENANT, ADMIN_USER = "cfops", "cfadmin"
+TENANT, TENANT_USER = "cftenant", "cfuser"
+CHEAP_KDF = ["--argon2-memory-kib", "8", "--argon2-iterations", "1", "--argon2-parallelism", "1"]
+
+
+def write_auth_store(cli: str, root: Path, profile: str) -> tuple[Path, list[str]]:
+    """An auth store with an admin of ADMIN_TENANT and a user of TENANT,
+    written by skeg-cli; returns it and the profile's login."""
+    root.mkdir(mode=0o700)
+    store = root / "auth.kdb"
+    pw = {}
+    for user in (ADMIN_USER, TENANT_USER):
+        f = root / f"{user}.pw"
+        f.write_text(f"{user}-conformance-pw")
+        f.chmod(0o600)
+        pw[user] = f
+    for cmd in (
+        ["auth", "init", "--store", str(store), "--admin-user", ADMIN_USER, "--admin-tenant", ADMIN_TENANT, "--password-file", str(pw[ADMIN_USER])],
+        ["auth", "user", "create", "--store", str(store), "--user", TENANT_USER, "--tenant", TENANT, "--password-file", str(pw[TENANT_USER])],
+    ):
+        subprocess.run([cli, *cmd, *CHEAP_KDF], check=True, capture_output=True)
+    user = ADMIN_USER if profile == "admin" else TENANT_USER
+    return store, [user, f"{user}-conformance-pw"]
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -285,12 +312,15 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True, help="path to the skeg binary")
     ap.add_argument("--cases", default=str(HERE / "resp3-cases.jsonl"))
-    ap.add_argument("--profile", default="anon", help="run cases of this profile (plus unlabelled ones)")
+    ap.add_argument("--profile", default="anon", choices=["anon", "admin", "tenant"],
+                    help="run cases of this profile (plus unlabelled ones)")
+    ap.add_argument("--cli", help="skeg-cli binary; required by the admin and tenant profiles, to write the auth store")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
     cases = [json.loads(l) for l in open(args.cases) if l.strip()]
-    cases = [c for c in cases if c.get("profile", args.profile) == args.profile]
+    # A case's profile is one name or a list of them; unlabelled runs in all.
+    cases = [c for c in cases if args.profile in ([p] if isinstance(p := c.get("profile", args.profile), str) else p)]
 
     port = free_port()
     data_dir = Path(tempfile.mkdtemp(prefix="skeg-conformance-"))
@@ -306,10 +336,20 @@ def main() -> int:
         "RUST_LOG": os.environ.get("RUST_LOG", "warn"),
         "SKEG_SHARDS": "4",
     }
-    proc = subprocess.Popen(
+    if args.profile == "anon":
         # The anonymous profile's connection is the local operator: the cases
         # read the store-wide figures. Who else may is command_scope.rs's.
-        [args.bin, "--mode", "rw", "--admin-channel", "loopback", "--addr", f"127.0.0.1:{port}", "--data-dir", str(data_dir)],
+        server_args, login = ["--admin-channel", "loopback"], None
+    else:
+        if not args.cli:
+            print(f"--profile {args.profile} needs --cli to write the auth store", file=sys.stderr)
+            return 2
+        store, login = write_auth_store(args.cli, data_dir.parent / f"{data_dir.name}-auth", args.profile)
+        # Lenient: an anonymous HELLO still opens a session, so the HELLO
+        # cases run as written; the shared connection logs in.
+        server_args = ["--tenant-auth", str(store), "--admin-tenant", ADMIN_TENANT]
+    proc = subprocess.Popen(
+        [args.bin, "--mode", "rw", *server_args, "--addr", f"127.0.0.1:{port}", "--data-dir", str(data_dir)],
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -319,7 +359,10 @@ def main() -> int:
             print("server did not start", file=sys.stderr)
             return 1
         conn = Conn(port)
-        conn.call(["HELLO", "3"])  # cases assume RESP3 typing unless fresh_conn
+        hello = conn.call(["HELLO", "3", *(["AUTH", *login] if login else [])])  # RESP3 typing unless fresh_conn
+        if hello.kind == "error":
+            print(f"login refused: {hello.value!r}", file=sys.stderr)
+            return 1
 
         failures, known_bugs = [], []
         for case in cases:
@@ -367,6 +410,7 @@ def main() -> int:
             proc.kill()
             proc.wait()
         shutil.rmtree(data_dir, ignore_errors=True)
+        shutil.rmtree(data_dir.parent / f"{data_dir.name}-auth", ignore_errors=True)
 
 
 if __name__ == "__main__":

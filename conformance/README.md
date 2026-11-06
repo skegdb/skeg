@@ -100,8 +100,11 @@ for a miss), `rows_contain`, `hits_top_id`, `hits_len`, `error_contains`,
 
 ### Case flags
 
-- `profile`: which server setup the case needs. `anon` (default) is a plain
-  single-tenant server; `tenant` and `admin` need a multi-tenant backend.
+- `profile`: which server setup and identity the case needs, one name or a
+  list. `anon` is a single-tenant server and its local operator; `admin` and
+  `tenant` are a server with an auth store (`--tenant-auth`, lenient), logged
+  in as the admin or as a tenant's user. A case without one runs in every
+  profile.
 - `bug`: the case documents a **server** defect and is expected to fail. When it
   starts passing, the validator reports it as loudly as a failure so the marker
   gets removed with the fix.
@@ -146,14 +149,15 @@ them green until a client started looping.
 
 | suite | result |
 |---|---|
-| `resp3-cases.jsonl`, profile `anon` | all pass |
-| `resp3-cases.jsonl`, profiles `tenant` / `admin` | **unvalidated** |
+| `resp3-cases.jsonl`, profiles `anon`, `admin`, `tenant` | all pass |
 | `native-cases.jsonl` | all pass |
 
-**Unvalidated profiles**: `tenant` and `admin` need a server started with an
-`auth.kdb` (`skeg-cli auth init`, `skeg-cli auth user create`), and
-`validate.py` starts an anonymous one. Those cases are written from the source
-and have not run through it.
+The `admin` and `tenant` profiles need `skeg-cli`, which writes the auth store
+(an admin of `cfops`, a user of `cftenant`):
+
+```sh
+python3 conformance/validate.py --bin target/debug/skeg --cli /path/to/skeg-cli --profile tenant
+```
 
 **Native ops defined but not implemented**: `Op::Exists` (0x06), `Op::Mset`
 (0x05), `Op::Mexists` (0x07) and `Op::Flush` (0x82) exist in `skeg-proto` and
