@@ -67,22 +67,29 @@ pub struct ControlHandle { /* clones an Arc'd ShardSet; cheap to clone */ }
 
 impl ControlHandle {
     /// One row per (shard, index) across all shards. The caller aggregates.
-    pub async fn open_indices(&self) -> Vec<IndexStat>;
+    /// Every shard answers or this is an error: never a partial inventory.
+    pub async fn open_indices(&self) -> Result<Vec<IndexStat>, ShardError>;
     /// Non-destructive evict on every shard; reopens lazily on next access.
+    /// `Ok(true)` only once the RAM is actually free; a copy a request still
+    /// holds answers `Err(ShardError::Busy)` and stays resident.
     pub async fn evict(&self, tenant: u128, index: &str) -> Result<bool, ShardError>;
-    pub async fn total_resident_bytes(&self) -> usize;
+    pub async fn total_resident_bytes(&self) -> Result<usize, ShardError>;
 }
 
 pub struct IndexStat {
     pub tenant: u128,         // unscoped from "{tenant}::{index}" (tenant 0 = raw name)
     pub index: String,
     pub shard: usize,
-    pub resident_bytes: usize,
+    pub resident_bytes: usize, // as of the last release of the index's write lock
     pub last_access_ms: u64,
     pub vectors: usize,
-    pub evictable: bool,
+    pub evictable: bool,       // false while busy
+    pub busy: bool,            // a write lock (a search walk) is held right now
 }
 ```
+
+`IndexStat` is `#[non_exhaustive]` with a `new` and `with_*` setters, so a
+field added later is not a breaking change for the policy crate.
 
 That is the whole surface: **enumerate, report RAM, evict, reload-lazily.** A fork
 of the engine gets these knobs - not a controller.
