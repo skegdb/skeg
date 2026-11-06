@@ -218,6 +218,9 @@ def check(reply: Reply, want: dict, case: dict) -> str | None:
             return f"expected an error, got {reply}"
         if want["error_contains"] not in reply.error_text():
             return f"error {reply.error_text()!r} lacks {want['error_contains']!r}"
+        # The code and the reason together, when a case names both.
+        if "error_code" in want and reply.error_code() != want["error_code"]:
+            return f"code {reply.error_code()} != {want['error_code']}"
         return None
     if "error_code" in want:
         if not reply.is_error:

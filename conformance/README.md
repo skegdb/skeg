@@ -92,7 +92,8 @@ but an error).
 
 Native: `op: "ok"`, `version`, `req_id`, `value`, `bool`, `mget` (list, `null`
 for a miss), `rows_contain`, `hits_top_id`, `hits_len`, `error_contains`,
-`error_code`, `closed_or_error`.
+`error_code`, `closed_or_error`. A case may give `error_code` with
+`error_contains`: both must hold.
 
 ### Case flags
 
@@ -142,13 +143,14 @@ them green until a client started looping.
 
 | suite | result |
 |---|---|
-| `resp3-cases.jsonl`, profile `anon` | 161/161 pass (2026-09-21) |
-| `resp3-cases.jsonl`, profiles `tenant` / `admin` | 12 cases, **unvalidated** |
-| `native-cases.jsonl` | 74/74 pass (2026-09-21) |
+| `resp3-cases.jsonl`, profile `anon` | all pass |
+| `resp3-cases.jsonl`, profiles `tenant` / `admin` | **unvalidated** |
+| `native-cases.jsonl` | all pass |
 
-**Unvalidated profiles**: `tenant` and `admin` need an `auth.kdb`, and nothing
-ships a CLI that creates one (users are added only through the Rust `AuthStore`
-API). Those 12 cases are written from the source and have never run.
+**Unvalidated profiles**: `tenant` and `admin` need a server started with an
+`auth.kdb` (`skeg-cli auth init`, `skeg-cli auth user create`), and
+`validate.py` starts an anonymous one. Those cases are written from the source
+and have not run through it.
 
 **Native ops defined but not implemented**: `Op::Exists` (0x06), `Op::Mset`
 (0x05), `Op::Mexists` (0x07) and `Op::Flush` (0x82) exist in `skeg-proto` and
