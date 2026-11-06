@@ -1,8 +1,8 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Offline configuration checking and typed process-setting resolution.
-//! Server startup and runtime installation remain separate integration steps.
+//! Configuration checking and typed process-setting resolution for the
+//! `skeg` server. The server decides which settings it applies; see README.
 pub mod checker;
 mod document;
 pub mod files;
