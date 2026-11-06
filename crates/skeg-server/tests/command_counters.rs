@@ -131,7 +131,7 @@ async fn a_refused_update_leaves_the_counter_as_it_was() {
         let min = i64::MIN.to_string();
         assert_eq!(c.call(&["SET", "top", &below]), Reply::Simple("OK".into()));
         assert_eq!(c.call(&["INCR", "top"]), Reply::Integer(i64::MAX));
-        let overflow = Reply::Error("ERR increment or decrement would overflow".into());
+        let overflow = Reply::Error("ERR [INTEGER_OVERFLOW] increment or decrement would overflow".into());
         assert_eq!(c.call(&["INCR", "top"]), overflow);
         assert_eq!(c.call(&["INCRBY", "top", "1"]), overflow);
         assert_eq!(c.call(&["GET", "top"]), Reply::Bulk(max.clone().into_bytes()));
@@ -143,12 +143,12 @@ async fn a_refused_update_leaves_the_counter_as_it_was() {
 
         // -1 - MIN is MAX, which fits: DECRBY MIN is refused for its delta.
         assert_eq!(c.call(&["SET", "d", "-1"]), Reply::Simple("OK".into()));
-        assert_eq!(c.call(&["DECRBY", "d", &min]), Reply::Error("ERR value out of range".into()));
+        assert_eq!(c.call(&["DECRBY", "d", &min]), Reply::Error("ERR [INTEGER_OVERFLOW] value out of range".into()));
         assert_eq!(c.call(&["GET", "d"]), Reply::Bulk(b"-1".to_vec()));
         assert_eq!(c.call(&["DECRBY", "d", "7"]), Reply::Integer(-8));
 
         assert_eq!(c.call(&["SET", "word", "abc"]), Reply::Simple("OK".into()));
-        let not_integer = Reply::Error("ERR value is not an integer or out of range".into());
+        let not_integer = Reply::Error("ERR [NOT_INTEGER] value is not an integer or out of range".into());
         assert_eq!(c.call(&["INCR", "word"]), not_integer);
         assert_eq!(c.call(&["DECRBY", "word", "1"]), not_integer);
         assert_eq!(c.call(&["GET", "word"]), Reply::Bulk(b"abc".to_vec()));
