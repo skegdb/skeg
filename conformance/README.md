@@ -29,6 +29,10 @@ python3 conformance/validate.py        --bin target/release/skeg
 python3 conformance/validate_native.py --bin target/release/skeg
 ```
 
+The server's output is kept after the run, pass or fail: in the file given
+by `--server-log`, or else in a new directory under the system temp. Both
+validators print where it is, and the server's exit status.
+
 A client repo points `SKEG_CONFORMANCE_DIR` at this directory and runs
 its own runner over the same files:
 

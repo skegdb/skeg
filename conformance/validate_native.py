@@ -275,18 +275,23 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True, help="path to the skeg binary-protocol server")
     ap.add_argument("--cases", default=str(HERE / "native-cases.jsonl"))
+    ap.add_argument("--server-log", help="where the server's output goes; kept after the run, pass or fail "
+                    "(default: a new directory under the system temp)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
     cases = [json.loads(l) for l in open(args.cases) if l.strip()]
     port = free_port()
     data_dir = Path(tempfile.mkdtemp(prefix="skeg-native-conformance-"))
+    log_path = Path(args.server_log) if args.server_log else Path(tempfile.mkdtemp(prefix="skeg-conformance-log-")) / "server.log"
+    log = open(log_path, "ab")
+    print(f"server log: {log_path}", flush=True)
     proc = subprocess.Popen(
         # Stats and Shards are the local operator's; see validate.py.
         [args.bin, "--protocol", "native", "--mode", "rw", "--admin-channel", "loopback", "--addr", f"127.0.0.1:{port}", "--data-dir", str(data_dir)],
         env={**os.environ, "RUST_LOG": os.environ.get("RUST_LOG", "warn")},
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=log,
+        stderr=subprocess.STDOUT,
     )
     try:
         if not wait_tcp(port):
@@ -340,6 +345,8 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+        log.close()
+        print(f"server exited {proc.returncode}; its log is kept: {log_path}", flush=True)
         shutil.rmtree(data_dir, ignore_errors=True)
 
 
