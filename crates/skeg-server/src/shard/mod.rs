@@ -82,6 +82,8 @@ mod provenance_tests;
 #[cfg(test)]
 mod conversion_tests;
 #[cfg(test)]
+mod vget_row_tests;
+#[cfg(test)]
 pub(crate) use conversion::ShardContents;
 #[cfg(test)]
 pub(crate) use conversion::hold;
@@ -1724,6 +1726,10 @@ pub enum ShardError {
     Unavailable,
     #[error("vsearch queue is full")]
     Busy,
+    /// A whole-row read (`VGET ... WITHPAYLOAD`) found the row changed after
+    /// each of its attempts: retryable, like `Busy`, with its own reason.
+    #[error("the row changed during each of {attempts} reads; retry")]
+    RowKeptChanging { attempts: u32 },
     #[error("storage error: {0}")]
     Storage(String),
     /// The request was REFUSED before any of it happened, and the refusal
@@ -1836,7 +1842,7 @@ impl ShardError {
             | Self::IndexInconsistent { .. }
             | Self::IndexPredatesGenerations { .. }
             | Self::IndexNeedsConversion { .. } => 2,
-            Self::Busy => 1,
+            Self::Busy | Self::RowKeptChanging { .. } => 1,
             Self::Admission(a) => match a.retryability() {
                 crate::admission::Retryability::Retryable => 1,
                 crate::admission::Retryability::Permanent => 0,
@@ -1888,6 +1894,7 @@ impl ShardError {
             | Self::IndexPredatesGenerations { .. }
             | Self::IndexNeedsConversion { .. } => ShardOutcome::Fault(self),
             Self::Busy
+            | Self::RowKeptChanging { .. }
             | Self::Admission(_)
             | Self::InvalidRequest(_)
             | Self::AlreadyExists(_)
@@ -1898,7 +1905,7 @@ impl ShardError {
     /// A refusal the client may retry as it is.
     fn is_retryable_refusal(&self) -> bool {
         match self {
-            Self::Busy => true,
+            Self::Busy | Self::RowKeptChanging { .. } => true,
             Self::Admission(a) => {
                 matches!(a.retryability(), crate::admission::Retryability::Retryable)
             }
@@ -2536,6 +2543,13 @@ enum ShardReq {
         payload: Option<Bytes>,
     },
     Vget {
+        name: String,
+        id: u64,
+    },
+    /// The row's vector, payload, version and the index's generation, from
+    /// one observation (`SKEG.VGET ... WITHPAYLOAD`); answered with
+    /// `RowRead`.
+    VgetWithPayload {
         name: String,
         id: u64,
     },

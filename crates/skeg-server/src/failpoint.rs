@@ -697,6 +697,10 @@ pub enum PlacementFailpoint {
     /// published in the owner map: the caller free to give up meanwhile.
     /// Keyed `<index>#<id>`.
     RoutedVsetBeforePublish,
+    /// A drop, every shard's copy removed and the catalogue lock held,
+    /// before it takes the index's placement exclusively to remove its
+    /// derived state. Keyed by the index's name.
+    DropBeforeRouterState,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -774,6 +778,11 @@ pub enum SearchFailpoint {
     /// before its hits' payloads are attached: a write to a scored row can
     /// land here. Keyed by the index's name.
     WalkReleasedTheIndex,
+    /// A whole-row read (`VGET ... WITHPAYLOAD`), after it has read the row's
+    /// payload and before it checks the row is still the one it read: an
+    /// overwrite, a delete or a drop and re-create can land here. Keyed by
+    /// the index's name.
+    RowReadBeforeRecheck,
 }
 
 impl SearchFailpoint {
@@ -798,6 +807,7 @@ impl SearchFailpoint {
             Self::ShardHoldsTheSizes => 1 << 14,
             Self::ShardAnswered => 1 << 15,
             Self::WalkReleasedTheIndex => 1 << 16,
+            Self::RowReadBeforeRecheck => 1 << 17,
         }
     }
 }
@@ -828,6 +838,7 @@ impl PlacementFailpoint {
             Self::AfterPayloadBarrier => 1 << 17,
             Self::RoutedVsetBeforePublish => 1 << 18,
             Self::VsetDone => 1 << 19,
+            Self::DropBeforeRouterState => 1 << 20,
         }
     }
 }
@@ -857,6 +868,7 @@ const _: () = {
         AfterPayloadBarrier,
         RoutedVsetBeforePublish,
         VsetDone,
+        DropBeforeRouterState,
     ];
     let mut seen = 0u64;
     let mut i = 0;
@@ -1398,6 +1410,29 @@ mod search_gate_state {
         SEARCH.release(fp.bit(), key);
     }
 
+    /// [`wait_search_reached`] for a site `task` should reach: `Err` with the
+    /// task's output as soon as the task ends without reaching it, so a test
+    /// fails on its own assertion instead of waiting out the park bound.
+    pub async fn search_reached_or_ended<T: std::fmt::Debug>(
+        fp: SearchFailpoint,
+        key: &str,
+        task: &mut tokio::task::JoinHandle<T>,
+    ) -> Result<(), String> {
+        let since = std::time::Instant::now();
+        loop {
+            if SEARCH.fired(fp.bit(), key) {
+                return Ok(());
+            }
+            if task.is_finished() {
+                return Err(format!("ended before {fp:?} at '{key}': {:?}", task.await));
+            }
+            if since.elapsed() > std::time::Duration::from_secs(60) {
+                return Err(format!("{fp:?} at '{key}' not reached in 60 s"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// Did `fp` fire for `key` since it was armed?
     #[must_use]
     pub fn fired_search_gate_at(fp: SearchFailpoint, key: &str) -> bool {
@@ -1408,8 +1443,8 @@ mod search_gate_state {
 #[cfg(any(test, feature = "failpoints"))]
 pub use search_gate_state::{
     arm_search_gate_at, fired_search_gate_at, release_search_gate_at, search_gate_at,
-    search_gate_blocking_at, wait_search_entries_at, wait_search_reached,
-    wait_search_reached_blocking,
+    search_gate_blocking_at, search_reached_or_ended, wait_search_entries_at,
+    wait_search_reached, wait_search_reached_blocking,
 };
 
 /// PARK at `$fp` for `$key` while the gate is armed.

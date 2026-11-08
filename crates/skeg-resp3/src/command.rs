@@ -178,6 +178,8 @@ pub enum Command {
     },
     /// `SKEG.VGET name id`: the stored f32 vector for a live id, as
     /// little-endian bytes (the same encoding VSEARCH accepts), or Null.
+    /// `SKEG.VGET name id WITHPAYLOAD`: the whole row from one observation,
+    /// `[vector, payload, version, incarnation]`.
     SkegVget {
         args: Vec<Bytes>,
     },
@@ -571,10 +573,14 @@ fn parse_skeg(verb: &str, args: Vec<Bytes>, raw_name: String) -> Result<Command,
             Ok(Command::SkegVgraph { args })
         }
         "VGET" => {
-            if args.len() != 2 {
+            // A third argument is `WITHPAYLOAD` or the form is wrong: an
+            // unknown word never falls back to the vector-only reply.
+            let form_ok = args.len() == 2
+                || (args.len() == 3 && args[2].eq_ignore_ascii_case(b"WITHPAYLOAD"));
+            if !form_ok {
                 return Err(CommandError::WrongAritySkeg {
                     command: "SKEG.VGET",
-                    want: "name id",
+                    want: "name id [WITHPAYLOAD]",
                 });
             }
             Ok(Command::SkegVget { args })
@@ -1704,6 +1710,31 @@ mod tests {
             "wrong number of arguments for 'SKEG.QOS.SET'; \
              want tenant rate burst max_concurrent"
         );
+    }
+
+    #[test]
+    fn skeg_vget_takes_withpayload_in_any_case_and_nothing_else() {
+        for word in [&b"WITHPAYLOAD"[..], b"withpayload", b"WithPayload"] {
+            let cmd = parse_command(arr(&[b"SKEG.VGET", b"x", b"1", word])).unwrap();
+            let Command::SkegVget { args } = cmd else {
+                panic!("expected SkegVget");
+            };
+            assert_eq!(args.len(), 3);
+        }
+        let plain = parse_command(arr(&[b"SKEG.VGET", b"x", b"1"])).unwrap();
+        assert!(matches!(plain, Command::SkegVget { ref args } if args.len() == 2));
+        for bad in [
+            &[&b"SKEG.VGET"[..], b"x"][..],
+            &[b"SKEG.VGET", b"x", b"1", b"WITHPAYLOADS"],
+            &[b"SKEG.VGET", b"x", b"1", b"PAYLOAD"],
+            &[b"SKEG.VGET", b"x", b"1", b"WITHPAYLOAD", b"WITHPAYLOAD"],
+        ] {
+            let err = parse_command(arr(bad)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "wrong number of arguments for 'SKEG.VGET'; want name id [WITHPAYLOAD]"
+            );
+        }
     }
 
     #[test]

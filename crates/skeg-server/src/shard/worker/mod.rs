@@ -956,6 +956,7 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::Answered { .. }
         | ShardReq::CountTenantKeys(_)
         | ShardReq::Vget { .. }
+        | ShardReq::VgetWithPayload { .. }
         | ShardReq::RowRead { .. }
         | ShardReq::SampleVectors { .. }
         | ShardReq::CollectMoves { .. }
@@ -1156,6 +1157,9 @@ async fn process(
             resp
         }
         ShardReq::Vget { name, id } => crate::shard::worker::vector::on_vget(cx, name, id).await,
+        ShardReq::VgetWithPayload { name, id } => {
+            crate::shard::worker::vector::on_vget_with_payload(cx, name, id).await
+        }
         ShardReq::RowRead { name, id } => crate::shard::conversion::on_row_read(cx, name, id).await,
         ShardReq::SampleVectors { name, count } => {
             crate::shard::worker::vector::on_sample_vectors(cx, name, count).await
@@ -1296,7 +1300,7 @@ fn answered_key(req: &ShardReq) -> Option<String> {
             .first()
             .and_then(|(_, key, _)| skeg_core::keyspace::split(key))
             .map(|(_, key)| String::from_utf8_lossy(key).into_owned()),
-        ShardReq::Vget { name, .. } => Some(name.clone()),
+        ShardReq::Vget { name, .. } | ShardReq::VgetWithPayload { name, .. } => Some(name.clone()),
         _ => None,
     }
 }

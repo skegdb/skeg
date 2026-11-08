@@ -19,7 +19,7 @@ use super::super::{
     Admitted, BlobScope, LiveIdsAnswer, MoveRow,
     PAYLOAD_DURABILITY, ShardError, ShardResp, StagePayloadError, VectorBackend, VectorEntry,
     VindexSet, attach_payloads, disk_quota_refused, ensure_payload_loaded, get_or_reopen,
-    read_payload_blob, search_vindex, stage_payload_blob,
+    read_payload_blob, search_vindex, stage_payload_blob, unscope_key,
 };
 use super::WorkerCx;
 
@@ -881,6 +881,96 @@ pub(in crate::shard) async fn on_vget(cx: WorkerCx<'_>, name: String, id: u64) -
             }
         }
     }
+}
+
+/// How many times a whole-row read starts again when the row moved under it,
+/// before it answers `RowKeptChanging`.
+const ROW_READ_ATTEMPTS: u32 = 3;
+
+/// `VGET ... WITHPAYLOAD`: the row's vector, its version and the index's
+/// generation under one read guard, then the payload filed under that
+/// version, then the three checked again. The payload is read with no guard
+/// held, as a search reads it: an overwrite, a delete, or a drop and
+/// re-create of the index can land in between, and each changes the live
+/// state, the version or the generation. A read that sees any of them moved
+/// starts again, at most [`ROW_READ_ATTEMPTS`] times, then answers
+/// `RowKeptChanging`, retryable:
+/// it never pairs a vector with a payload of another version or another
+/// incarnation.
+pub(in crate::shard) async fn on_vget_with_payload(
+    cx: WorkerCx<'_>,
+    name: String,
+    id: u64,
+) -> ShardResp {
+    let WorkerCx {
+        vlog,
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        read_only,
+        ..
+    } = cx;
+    let tenant = unscope_key(&name).0;
+    for _ in 0..ROW_READ_ATTEMPTS {
+        let arc = match resolve_vindex(
+            vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+        )
+        .await
+        {
+            Err(e) => return ShardResp::Refused(e),
+            Ok(arc) => arc,
+        };
+        let (vector, version, generation) = {
+            let idx = arc.read_async().await;
+            match idx.backend.get(id) {
+                Ok(v) => (v, idx.backend.version_of(id).get(), idx.generation),
+                Err(e) => return ShardResp::Err(format!("vget failed: {e}")),
+            }
+        };
+        drop(arc);
+        let payload = match vector {
+            None => None,
+            Some(_) => {
+                let scope = BlobScope { tenant, generation, name: &name };
+                match read_payload_blob(vlog, scope, id, version).await {
+                    Ok(p) => p,
+                    Err(e) => return ShardResp::Err(e.to_string()),
+                }
+            }
+        };
+        crate::search_gate_at!(crate::failpoint::SearchFailpoint::RowReadBeforeRecheck, &name);
+        // Gone since the first look is a change, and the next attempt
+        // answers it as a missing index. Any other failure is the shard's
+        // own and is answered as it is, never as contention.
+        let unchanged = match resolve_vindex(
+            vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+        )
+        .await
+        {
+            Err(ShardError::NotFound { .. }) => false,
+            Err(e) => return ShardResp::Refused(e),
+            Ok(now) => {
+                let idx = now.read_async().await;
+                idx.generation.get() == generation.get()
+                    && idx.backend.version_of(id).get() == version
+                    && idx.backend.contains(id) == vector.is_some()
+            }
+        };
+        if unchanged {
+            return ShardResp::RowRead(Some(Box::new(crate::shard::conversion::RowRead {
+                vector,
+                version,
+                generation: generation.get(),
+                payload,
+            })));
+        }
+    }
+    ShardResp::Refused(ShardError::RowKeptChanging {
+        attempts: ROW_READ_ATTEMPTS,
+    })
 }
 
 pub(in crate::shard) async fn on_still_current(

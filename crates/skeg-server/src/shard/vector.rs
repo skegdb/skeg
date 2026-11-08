@@ -448,6 +448,34 @@ impl ShardSet {
         }
     }
 
+    /// `id`'s row in `name` from one observation: vector, payload, version
+    /// and the index's generation (`SKEG.VGET ... WITHPAYLOAD`). Routes by
+    /// `id`, holding the placement across the call as [`vget`](Self::vget)
+    /// does, so no relocation can move the row while it is read.
+    ///
+    /// # Errors
+    ///
+    /// As [`vget`](Self::vget); `Busy` when the row kept changing under the
+    /// read.
+    pub(crate) async fn vget_with_payload(
+        &self,
+        name: &str,
+        id: u64,
+    ) -> Result<super::conversion::RowRead, ShardError> {
+        let placement = self.placement_shared(name).await?;
+        let shard = self.point_shard_at(&placement, name, id);
+        let req = ShardReq::VgetWithPayload {
+            name: name.to_owned(),
+            id,
+        };
+        match self.call(shard, req).await? {
+            ShardResp::RowRead(Some(r)) => Ok(*r),
+            ShardResp::Err(e) => Err(ShardError::Storage(e)),
+            ShardResp::Refused(e) => Err(e),
+            _ => Err(ShardError::Unavailable),
+        }
+    }
+
     /// Sample the base graph of one shard of `name` for visual exploration.
     ///
     /// # Errors

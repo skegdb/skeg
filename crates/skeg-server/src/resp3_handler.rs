@@ -1164,6 +1164,17 @@ pub(crate) fn vget_reply_upper_bound() -> usize {
     MAX_VGET_VECTOR_BYTES.saturating_add(FRAME_NODE_OVERHEAD)
 }
 
+/// `SKEG.VGET ... WITHPAYLOAD`: the vector's bound, a payload at its staged
+/// ceiling, a 20-digit version, a 32-digit incarnation and the array's four
+/// nodes and its own.
+pub(crate) fn vget_row_reply_upper_bound() -> usize {
+    vget_reply_upper_bound()
+        .saturating_add(MAX_PAYLOAD_BYTES)
+        .saturating_add(20)
+        .saturating_add(32)
+        .saturating_add(4 * FRAME_NODE_OVERHEAD)
+}
+
 /// The upper bound of a `SKEG.VSEARCH` reply, computed from the request
 /// alone: `k` hits (clamped to [`crate::shard::MAX_VSEARCH_K`] the same way
 /// the shard clamps it), each an id (a `u64` printed as decimal, at most 20
@@ -1319,6 +1330,7 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
         // one reply on the order of several MiB - the same hundreds-of-MiB
         // shape under `PIPELINE_WINDOW`, with no structural reason
         // `VGET`/`VSEARCH` should not share it). ----
+        Command::SkegVget { args } if args.len() == 3 => Some(vget_row_reply_upper_bound()),
         Command::SkegVget { .. } => Some(vget_reply_upper_bound()),
         Command::SkegVsearch { args } => Some(vsearch_reply_upper_bound(args)),
         Command::SkegVgraph { args } => Some(vgraph_reply_upper_bound(args)),
@@ -2649,6 +2661,9 @@ async fn skeg_vdel(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame
 /// The read twin of VSET: what went in comes back bit-exact, so a client
 /// never re-embeds a document whose vector the index already holds.
 async fn skeg_vget(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
+    if args.len() == 3 && args[2].eq_ignore_ascii_case(b"WITHPAYLOAD") {
+        return skeg_vget_row(&args[..2], shards, tenant).await;
+    }
     if args.len() != 2 {
         return Frame::Error("ERR wrong number of arguments for 'SKEG.VGET'; want name id".into());
     }
@@ -2675,6 +2690,56 @@ async fn skeg_vget(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame
         Ok(None) => Frame::Null,
         Err(e) => shard_error(&e, tenant),
     }
+}
+
+/// `SKEG.VGET name id WITHPAYLOAD`: the row from one observation, always an
+/// array of four:
+///
+/// 1. the vector, f32 little-endian bytes, or Null when no row is live;
+/// 2. the payload: a bulk when one is stored (empty included), Null when
+///    none is, and Null when no row is live;
+/// 3. the row's version, a decimal `u64` as a bulk, Null when no row is live;
+/// 4. the index's incarnation as `VINDEX.INFO` gives it, 32 hex digits, Null
+///    for an index from before incarnations; answered for an absent row too.
+///
+/// The four come from one observation: the shard re-checks liveness,
+/// version and incarnation after the payload is read and starts again if
+/// any moved, answering `Busy` when it keeps moving.
+async fn skeg_vget_row(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
+    let raw_name = match parse_utf8_arg(&args[0], "name") {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let id = match parse_u64_arg(&args[1], "id") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let scoped = match scope_vindex_or_reject(tenant, raw_name) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let row = match shards.vget_with_payload(&scoped, id).await {
+        Ok(row) => row,
+        Err(e) => return shard_error(&e, tenant),
+    };
+    let incarnation = if crate::shard::IndexGeneration::new(row.generation).is_legacy() {
+        Frame::Null
+    } else {
+        Frame::Bulk(Bytes::from(format!("{:032x}", row.generation)))
+    };
+    let Some(vector) = row.vector else {
+        return Frame::Array(vec![Frame::Null, Frame::Null, Frame::Null, incarnation]);
+    };
+    let mut bytes = Vec::with_capacity(vector.len() * 4);
+    for x in vector {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    Frame::Array(vec![
+        Frame::Bulk(bytes.into()),
+        row.payload.map_or(Frame::Null, Frame::Bulk),
+        Frame::Bulk(Bytes::from(row.version.to_string())),
+        incarnation,
+    ])
 }
 
 /// `SKEG.VINDEX.RESHARD name`: train the router, move every row to its
@@ -3878,6 +3943,12 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
             let busy = crate::admission::AdmissionError::Busy;
             crate::admission::log_refusal(&busy);
             Frame::Error(busy.wire_message())
+        }
+        // The same retryable word and code as `Busy`, with the reason that
+        // is true for a whole-row read.
+        e @ crate::shard::ShardError::RowKeptChanging { .. } => {
+            tracing::debug!(error = %e, "a whole-row read kept seeing the row change");
+            Frame::Error(format!("BACKPRESSURE [BUSY] {e}"))
         }
         crate::shard::ShardError::InvalidRequest(msg) => {
             crate::admission::debug_assert_not_a_smuggled_refusal(msg);
@@ -7658,15 +7729,19 @@ mod tests {
     /// (see `docs_with_rows`): this fixture still needs one to exercise
     /// EXPLAIN on a flat index.
     async fn explain_fixture(backend: &str) -> (TempDir, ShardSet) {
+        explain_fixture_named(backend, "docs").await
+    }
+
+    async fn explain_fixture_named(backend: &str, name: &str) -> (TempDir, ShardSet) {
         let (dir, shards) = fresh_shards().await;
         let tenant = TenantId::ZERO;
         if backend == "flat" {
             shards
-                .vindex_create("docs", 4, DEFAULT_KIND_TQ2, 0)
+                .vindex_create(name, 4, DEFAULT_KIND_TQ2, 0)
                 .await
                 .unwrap();
         } else {
-            let form = vec!["docs", "4", "KIND", "tq2", "BACKEND", backend, "L", "37"];
+            let form = vec![name, "4", "KIND", "tq2", "BACKEND", backend, "L", "37"];
             let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
             assert!(
                 matches!(created, Frame::Simple(ref s) if s == "OK"),
@@ -7680,7 +7755,7 @@ mod tests {
         ] {
             let set = skeg_vset(
                 &[
-                    Bytes::from_static(b"docs"),
+                    Bytes::from(name.to_owned()),
                     Bytes::from(id.to_string()),
                     vec_arg(&[1.0, 0.0, 0.0, id as f32]),
                     Bytes::from_static(b"PAYLOAD"),
@@ -8772,6 +8847,7 @@ mod tests {
             "vsearch.withpayload",
             "vsearch.filter",
             "vsearch.explain",
+            "vget.withpayload",
         ] {
             assert!(
                 features.iter().any(|x| x == f),
@@ -9586,6 +9662,189 @@ mod tests {
             matches!(info, Frame::Error(ref e) if e == want),
             "INFO: {info:?}"
         );
+    }
+
+    /// WITHPAYLOAD: four fields, payload states, absent row; plain VGET unchanged.
+    #[tokio::test]
+    async fn vget_withpayload_answers_the_row_in_four_fields() {
+        let (_dir, shards) = fresh_shards().await;
+        let tenant = TenantId::ZERO;
+        shards.vindex_create("rowdocs", 4, 4, 1).await.unwrap();
+        let vec = [1.0f32, 0.0, 0.5, 2.0];
+        let set = |id: &'static str, payload: Option<&'static [u8]>| {
+            let mut a = vec![Bytes::from_static(b"rowdocs"), Bytes::from_static(id.as_bytes()), vec_arg(&vec)];
+            if let Some(p) = payload {
+                a.push(Bytes::from_static(b"PAYLOAD"));
+                a.push(Bytes::from_static(p));
+            }
+            a
+        };
+        assert_eq!(skeg_vset(&set("1", Some(b"lang=it")), &shards, tenant, None).await, Frame::Simple("OK".into()));
+        assert_eq!(skeg_vset(&set("2", Some(b"")), &shards, tenant, None).await, Frame::Simple("OK".into()));
+        assert_eq!(skeg_vset(&set("3", None), &shards, tenant, None).await, Frame::Simple("OK".into()));
+        let incarnation = match skeg_vindex_info(b"rowdocs", &shards, tenant).await {
+            Frame::Map(fields) => fields
+                .into_iter()
+                .find(|(k, _)| matches!(k, Frame::Bulk(b) if &b[..] == b"incarnation") || matches!(k, Frame::Simple(s) if s == "incarnation"))
+                .map(|(_, v)| v)
+                .expect("INFO names the incarnation"),
+            other => panic!("INFO: {other:?}"),
+        };
+        assert!(matches!(incarnation, Frame::Bulk(ref b) if b.len() == 32), "{incarnation:?}");
+
+        let row = |id: &str, word: &str| args(&["rowdocs", id, word]);
+        let raw = vec_arg(&vec);
+        let Frame::Array(one) = skeg_vget(&row("1", "WITHPAYLOAD"), &shards, tenant).await else {
+            panic!("not an array");
+        };
+        assert_eq!(one[0], Frame::Bulk(raw.clone()));
+        assert_eq!(one[1], Frame::Bulk(Bytes::from_static(b"lang=it")));
+        assert!(matches!(one[2], Frame::Bulk(ref v) if std::str::from_utf8(v).unwrap().parse::<u64>().unwrap() > 0));
+        assert_eq!(one[3], incarnation);
+        assert_eq!(one.len(), 4);
+
+        // The word in any case; an empty payload is an empty bulk, none is Null.
+        let Frame::Array(two) = skeg_vget(&row("2", "withpayload"), &shards, tenant).await else {
+            panic!("not an array");
+        };
+        assert_eq!(two[1], Frame::Bulk(Bytes::new()));
+        let Frame::Array(three) = skeg_vget(&row("3", "WithPayload"), &shards, tenant).await else {
+            panic!("not an array");
+        };
+        assert_eq!(three[1], Frame::Null);
+
+        // No live row: three Nulls and the incarnation.
+        assert_eq!(
+            skeg_vget(&row("9", "WITHPAYLOAD"), &shards, tenant).await,
+            Frame::Array(vec![Frame::Null, Frame::Null, Frame::Null, incarnation.clone()])
+        );
+
+        // The plain form is the vector alone, as before.
+        assert_eq!(skeg_vget(&args(&["rowdocs", "1"]), &shards, tenant).await, Frame::Bulk(raw));
+        assert_eq!(skeg_vget(&args(&["rowdocs", "9"]), &shards, tenant).await, Frame::Null);
+    }
+
+    /// A WITHPAYLOAD read of `docs` `id` whose first two re-checks see an
+    /// overwrite and whose third sees `last`.
+    async fn third_recheck_sees(
+        shards: &ShardSet,
+        name: &'static str,
+        id: u64,
+        last: impl std::future::Future<Output = ()>,
+    ) -> Frame {
+        use crate::failpoint::{
+            SearchFailpoint, arm_search_gate_at, release_search_gate_at, search_reached_or_ended,
+        };
+        let key = id.to_string();
+        let tenant = TenantId::ZERO;
+        let write = |seed: f32| {
+            let shards = shards.clone();
+            async move {
+                let set = skeg_vset(
+                    &[
+                        Bytes::from_static(name.as_bytes()),
+                        Bytes::from(id.to_string()),
+                        vec_arg(&[1.0, seed, 0.0, 1.0]),
+                        Bytes::from_static(b"PAYLOAD"),
+                        Bytes::from(format!("n={seed}")),
+                    ],
+                    &shards,
+                    tenant,
+                    None,
+                )
+                .await;
+                assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
+            }
+        };
+        write(0.0).await;
+        arm_search_gate_at(SearchFailpoint::RowReadBeforeRecheck, name);
+        let mut reader = tokio::spawn({
+            let shards = shards.clone();
+            async move {
+                let a = [Bytes::from_static(name.as_bytes()), Bytes::from(id.to_string()), Bytes::from_static(b"WITHPAYLOAD")];
+                skeg_vget(&a, &shards, tenant).await
+            }
+        });
+        for attempt in 1..=2u8 {
+            search_reached_or_ended(SearchFailpoint::RowReadBeforeRecheck, name, &mut reader).await.unwrap();
+            arm_search_gate_at(SearchFailpoint::PayloadReadHolds, &key);
+            write(f32::from(attempt)).await;
+            release_search_gate_at(SearchFailpoint::RowReadBeforeRecheck, name);
+            search_reached_or_ended(SearchFailpoint::PayloadReadHolds, &key, &mut reader).await.unwrap();
+            arm_search_gate_at(SearchFailpoint::RowReadBeforeRecheck, name);
+            release_search_gate_at(SearchFailpoint::PayloadReadHolds, &key);
+        }
+        search_reached_or_ended(SearchFailpoint::RowReadBeforeRecheck, name, &mut reader).await.unwrap();
+        last.await;
+        release_search_gate_at(SearchFailpoint::RowReadBeforeRecheck, name);
+        reader.await.unwrap()
+    }
+
+    /// A fault in the last re-check is answered as the fault, not BUSY.
+    #[tokio::test]
+    async fn a_fault_in_the_last_recheck_is_answered_as_the_fault_not_as_busy() {
+        let name = "recheck-fault";
+        let (dir, shards) = explain_fixture_named("disk", name).await;
+        let reply = third_recheck_sees(&shards, name, 7_200_001, async {
+            assert!(shards.control_handle().evict(0, name).await.unwrap());
+            let graph = walkdir_find(&dir.path().join("shard-0").join(format!("vindex-{name}")), "graph.vmn")
+                .or_else(|| walkdir_find(dir.path(), "graph.vmn"))
+                .expect("a base graph on disk");
+            std::fs::write(&graph, b"not a graph").unwrap();
+        })
+        .await;
+        let Frame::Error(message) = reply else {
+            panic!("a corrupt index must fail the read, got {reply:?}");
+        };
+        assert!(message.starts_with("ERR [INDEX_FAULT]"), "{message}");
+    }
+
+    /// Three changed re-checks: BUSY with the read's reason; VSEARCH's unchanged.
+    #[tokio::test]
+    async fn a_row_that_keeps_changing_answers_busy_with_its_own_reason() {
+        let name = "recheck-busy";
+        let (_dir, shards) = explain_fixture_named("flat", name).await;
+        let s2 = shards.clone();
+        let reply = third_recheck_sees(&shards, name, 7_200_002, async move {
+            let set = skeg_vset(
+                &[
+                    Bytes::from_static(name.as_bytes()),
+                    Bytes::from_static(b"7200002"),
+                    vec_arg(&[1.0, 9.0, 0.0, 1.0]),
+                ],
+                &s2,
+                TenantId::ZERO,
+                None,
+            )
+            .await;
+            assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
+        })
+        .await;
+        assert_eq!(
+            reply,
+            Frame::Error("BACKPRESSURE [BUSY] the row changed during each of 3 reads; retry".into())
+        );
+        assert_eq!(
+            Frame::Error(crate::admission::AdmissionError::Busy.wire_message()),
+            shard_error(&crate::shard::ShardError::Busy, TenantId::ZERO),
+            "the search queue's own reply is unchanged"
+        );
+    }
+
+    /// The WITHPAYLOAD reservation covers its largest reply.
+    #[test]
+    fn the_vget_withpayload_reservation_covers_its_largest_reply() {
+        let worst = Frame::Array(vec![
+            Frame::Bulk(Bytes::from(vec![0u8; MAX_VGET_VECTOR_BYTES])),
+            Frame::Bulk(Bytes::from(vec![0u8; MAX_PAYLOAD_BYTES])),
+            Frame::Bulk(Bytes::from(u64::MAX.to_string())),
+            Frame::Bulk(Bytes::from(format!("{:032x}", u128::MAX))),
+        ]);
+        assert!(frame_upper_bound(&worst) <= vget_row_reply_upper_bound());
+        let cmd = Command::SkegVget { args: args(&["d", "1", "WITHPAYLOAD"]) };
+        assert_eq!(reply_upper_bound(&cmd), Some(vget_row_reply_upper_bound()));
+        let plain = Command::SkegVget { args: args(&["d", "1"]) };
+        assert_eq!(reply_upper_bound(&plain), Some(vget_reply_upper_bound()));
     }
 
     #[tokio::test]

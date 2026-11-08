@@ -353,3 +353,97 @@ async fn a_payload_reply_refused_its_frame_nodes_frees_the_hits_before_their_cre
     }
     assert_eq!(payloads.reserved_bytes(), base, "a refused reply kept credit");
 }
+
+/// Replies to `requests` on one connection of a class of `cap`, and what the
+/// class held before and after them.
+async fn over_a_class(shards: &crate::shard::ShardSet, cap: u64, requests: &[Vec<u8>]) -> (Vec<Frame>, u64, u64) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let class = ingress(cap);
+    let server = {
+        let (shards, class) = (shards.clone(), Arc::clone(&class));
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let conn = class.try_accept().unwrap();
+            super::handle_connection_resp3(stream, shards, None, conn, Arc::from("vget-row-credit"), crate::AdminChannel::default()).await;
+        })
+    };
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // HELLO 3 first, so the replies are RESP3 frames.
+    client.write_all(&command(&[b"HELLO", b"3"])).await.unwrap();
+    let mut buf = BytesMut::new();
+    let _hello = read_frame(&mut client, &mut buf).await;
+    let before = class.held_bytes();
+    let mut replies = Vec::new();
+    for r in requests {
+        client.write_all(r).await.unwrap();
+        replies.push(read_frame(&mut client, &mut buf).await);
+    }
+    let after = class.held_bytes();
+    drop(client);
+    let _ = server.await;
+    (replies, before, after)
+}
+
+async fn read_frame(client: &mut tokio::net::TcpStream, buf: &mut BytesMut) -> Frame {
+    loop {
+        if let Some((frame, used)) = skeg_resp3::parser::parse_frame(buf).unwrap() {
+            let _ = buf.split_to(used);
+            return frame;
+        }
+        let mut chunk = vec![0u8; 1 << 20];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), client.read(&mut chunk))
+            .await
+            .expect("a reply")
+            .unwrap();
+        assert!(n > 0, "the connection closed before the reply");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// WITHPAYLOAD is admitted for its whole bound before dispatch: refused
+/// whole on a class too small, credit returned; whole on a large one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_row_read_is_admitted_for_its_bound_before_it_runs() {
+    use crate::failpoint::{SearchFailpoint, arm_search_gate_at, fired_search_gate_at, release_search_gate_at};
+    let dir = tempfile::TempDir::new().unwrap();
+    let shards = crate::shard::ShardSet::open_full_with_memory(dir.path(), 1, false, skeg_vector::QuantKind::Int8, 0, false, false, governor()).unwrap();
+    let name = "vget-row-credit";
+    shards.vindex_create(name, 4, 0, 0).await.unwrap();
+    let q = [1.0f32, 0.0, 0.0, 0.0];
+    let payload = vec![b'p'; super::MAX_PAYLOAD_BYTES];
+    shards.vset(name, 1, q.to_vec(), 0, None, Some(Bytes::from(payload.clone()))).await.unwrap();
+    let plain = command(&[b"SKEG.VGET", name.as_bytes(), b"1"]);
+    let row = command(&[b"SKEG.VGET", name.as_bytes(), b"1", b"WITHPAYLOAD"]);
+    // A class of 12 MiB, 3 MiB per connection: plain fits, WITHPAYLOAD not.
+    // The gate stops a read that gets in: it is released as soon as it fires,
+    // so that read ends and the test fails on the assertion below.
+    arm_search_gate_at(SearchFailpoint::RowReadBeforeRecheck, name);
+    let small = tokio::spawn({
+        let (shards, requests) = (shards.clone(), [plain.clone(), row.clone()]);
+        async move { over_a_class(&shards, 12 << 20, &requests).await }
+    });
+    let reached = loop {
+        if fired_search_gate_at(SearchFailpoint::RowReadBeforeRecheck, name) {
+            break true;
+        }
+        if small.is_finished() {
+            break false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    release_search_gate_at(SearchFailpoint::RowReadBeforeRecheck, name);
+    let (replies, before, after) = small.await.unwrap();
+    assert!(!reached, "the refused read reached the shard: {:?}", replies[1]);
+    assert!(matches!(replies[0], Frame::Bulk(ref b) if b.len() == 16), "{:?}", replies[0]);
+    assert!(matches!(replies[1], Frame::Error(ref e) if e.starts_with("ERR [MEMORY]")), "{:?}", replies[1]);
+    assert_eq!(after, before, "the refused read's credit was not given back");
+
+    let (replies, before, after) = over_a_class(&shards, 32 << 20, &[row]).await;
+    let Frame::Array(fields) = &replies[0] else {
+        panic!("{:?}", replies[0]);
+    };
+    assert_eq!(fields.len(), 4);
+    assert!(matches!(fields[1], Frame::Bulk(ref b) if b[..] == payload[..]));
+    assert_eq!(after, before);
+}

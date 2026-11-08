@@ -428,6 +428,7 @@ impl ShardSet {
         // describes: without this, recreating the same name inherits stale
         // centroids and an owner map for gone data. Drop the
         // sidecar and the in-RAM state, propagating a sidecar-removal error.
+        crate::gate_at!(crate::failpoint::PlacementFailpoint::DropBeforeRouterState, &name);
         self.drop_router_state(&name).await?;
         Ok(())
     }

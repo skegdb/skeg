@@ -51,6 +51,7 @@ const FEATURES: &[&str] = &[
     "vsearch.withpayload",
     "vsearch.filter",
     "vsearch.explain",
+    "vget.withpayload",
 ];
 
 /// What this process does with the surface: read from the process's

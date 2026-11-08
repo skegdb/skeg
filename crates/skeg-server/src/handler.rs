@@ -348,6 +348,9 @@ fn shard_err_to_response(req_id: u64, e: &ShardError) -> Bytes {
             crate::admission::log_refusal(&busy);
             (busy.code(), busy.to_string())
         }
+        // Not reached from this listener (no whole-row read on the native
+        // wire); answered as `Busy` is, with its own reason.
+        ShardError::RowKeptChanging { .. } => (crate::admission::AdmissionError::Busy.code(), e.to_string()),
         ShardError::InvalidRequest(msg) => {
             crate::admission::debug_assert_not_a_smuggled_refusal(msg);
             crate::admission::log_invalid_request(msg);
