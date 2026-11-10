@@ -1,0 +1,12 @@
+[package]
+name = "quickstart"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+skeg-client = "0.3.0"
+tokio = { version = "1", features = ["full"] }
+
+# A project of its own, also when it sits inside another workspace.
+[workspace]
