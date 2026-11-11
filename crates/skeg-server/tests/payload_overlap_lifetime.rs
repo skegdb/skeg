@@ -1,8 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Worker-lifetime regressions. Run with --features failpoints and
-//! --ignored --test-threads=1. These test contracts, not timing performance.
+//! Worker lifetime: no payload read starts for a search whose caller has
+//! gone, by cancellation or by the coordinator's deadline. The gates are
+//! keyed by index name and row id, so the tests can share a process.
 use bytes::Bytes;
 use skeg_server::failpoint::{
     SearchFailpoint, arm_search_gate_at, fired_search_gate_at, release_search_gate_at,
@@ -127,13 +128,11 @@ async fn late_payload_read(stop: Stop, name: &'static str, id: u64) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "E05 audit: keyed gates and worker lifetime, run explicitly"]
 async fn control_a_live_search_reaches_the_payload_read() {
     assert!(late_payload_read(Stop::None, "audit-e05-control", 920071).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "E05 regression: worker must observe coordinator deadline"]
 async fn expired_search_starts_no_new_payload_read() {
     assert!(
         !late_payload_read(Stop::Deadline, "audit-e05-deadline", 920072).await,
@@ -142,7 +141,6 @@ async fn expired_search_starts_no_new_payload_read() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "E05 regression: worker must observe caller cancellation"]
 async fn cancelled_search_starts_no_new_payload_read() {
     assert!(
         !late_payload_read(Stop::Cancel, "audit-e05-cancel", 920073).await,
