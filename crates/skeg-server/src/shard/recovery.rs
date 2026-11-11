@@ -15,7 +15,7 @@ use parking_lot::RwLock;
 use skeg_vector::{DiskVamanaIndex, QuantKind};
 
 use super::{
-    IdentityCatalogue, ReopenFailure, VectorBackend, VectorEntry, Vindex, VindexSet, clear_scratch,
+    IdentityCatalogue, LegacyForm, ReopenFailure, VectorBackend, VectorEntry, Vindex, VindexSet, clear_scratch,
     persist_registry_removing, read_registry,
 };
 use super::registry::VINDEX_REGISTRY;
@@ -43,15 +43,30 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
         Err(e) => return Err(e),
     };
     let intents = crate::catalog_intent::pending(base_dir)?;
-    let refuse = |name: &str| {
+    let refuse = |name: &str, form: LegacyForm| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "vindex '{name}' was written by an older skeg: this build does not open the \
-                 store for writing; open it read-only (--mode serve) or convert it offline \
-                 into a new store"
+                "vindex '{name}' {}: this build does not open the store for writing; open it \
+                 read-only (--mode serve), or {}",
+                form.what(),
+                form.remedy()
             ),
         )
+    };
+    // The layout of a copy recorded before generations, read as `skeg
+    // convert` reads it. No directory to read is no layout it converts.
+    let legacy_form = |vdir: &Path| -> std::io::Result<LegacyForm> {
+        match std::fs::symlink_metadata(vdir) {
+            Ok(m) if m.is_dir() => Ok(LegacyForm::of_legacy(
+                std::fs::symlink_metadata(vdir.join("CURRENT")).is_ok(),
+                skeg_vector::delta_log_records_versions(vdir)?,
+                std::fs::symlink_metadata(vdir.join("delta.log")).is_ok(),
+            )),
+            Ok(_) => Ok(LegacyForm::Rewritten),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LegacyForm::Rewritten),
+            Err(e) => Err(e),
+        }
     };
     let mut registries = Vec::new();
     for shard in shards {
@@ -87,7 +102,8 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
     for (entries, sdir) in &registries {
         for entry in entries.clone() {
             if entry.generation.is_legacy() {
-                return Err(refuse(&entry.name));
+                let vdir = sdir.join(format!("vindex-{}", entry.name));
+                return Err(refuse(&entry.name, legacy_form(&vdir)?));
             }
             if removed(&entry.name) {
                 continue;
@@ -120,7 +136,7 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
                 Err(e) => return Err(e),
             }
             if !skeg_vector::delta_log_records_versions(&vdir)? {
-                return Err(refuse(&entry.name));
+                return Err(refuse(&entry.name, LegacyForm::Unversioned));
             }
         }
     }

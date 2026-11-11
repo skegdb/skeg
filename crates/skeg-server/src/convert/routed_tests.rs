@@ -510,7 +510,7 @@ async fn a_routed_write_held_by_the_shards_keeps_its_credit_and_does_not_return_
             async move {
                 let _released = Released { disarm: false };
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                while !(fired_gate_at(HELD, NAME) && fired_gate_at(STOPPED, NAME)) && !done.load(Relaxed) {
+                while !(done.load(Relaxed) || (fired_gate_at(HELD, NAME) && fired_gate_at(STOPPED, NAME))) {
                     if std::time::Instant::now() > deadline {
                         return None;
                     }

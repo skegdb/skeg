@@ -900,6 +900,7 @@ fn raise_descriptor_limit() -> u64 {
 /// Answered BY NAME rather than shut in the peer's face: a connection dropped
 /// without a word looks to a client like a network fault, and the retry it
 /// schedules is the one thing a server out of room cannot afford.
+#[allow(clippy::result_large_err)] // the refusal is a future spawned once, moved and never copied
 fn admit_or_refuse(
     ingress: &Arc<IngressBudget>,
     stream: TcpStream,

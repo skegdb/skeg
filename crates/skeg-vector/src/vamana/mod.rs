@@ -3110,6 +3110,10 @@ pub struct DiskVamanaIndex {
     write_stamp: u64,
     /// Encoding used by `delta_log`.
     wal_format: DeltaWalFormat,
+    /// Whether `CURRENT` named a generation slot when this index opened: the
+    /// layout 0.8 builds write, not the flat base of earlier ones. Fixed at
+    /// the open; an install later does not change it.
+    opened_from_slot: bool,
     /// Online tq1 proxy controller, `None` unless enabled via
     /// [`enable_tq1_controller`](Self::enable_tq1_controller). Behind a mutex
     /// because `search` is `&self`; only touched on shadow queries.
@@ -3578,6 +3582,7 @@ impl DiskVamanaIndex {
         mmap_graph: bool,
         read_only: bool,
     ) -> io::Result<Self> {
+        let opened_from_slot = current_slot(dir)?.is_some();
         let (base, dim, l_search) = open_segment(dir, tier, mmap_tier, mmap_graph, !read_only)?;
 
         // Reopen the durable runs. A run directory with a `run.ok` marker was
@@ -3691,6 +3696,7 @@ impl DiskVamanaIndex {
             wal_unrolled: false,
             write_stamp: next_write_stamp(),
             wal_format,
+            opened_from_slot,
             tq1: Box::default(),
             ivf: None,
             ivf_verdict: ivf::IvfSidecarVerdict::Absent,
@@ -4031,6 +4037,13 @@ impl DiskVamanaIndex {
     #[must_use]
     pub fn records_versions(&self) -> bool {
         self.wal_format == DeltaWalFormat::V3Versioned
+    }
+
+    /// Whether `CURRENT` named a generation slot when this index opened (the
+    /// layout 0.8 builds write), rather than a flat base.
+    #[must_use]
+    pub fn opened_from_slot(&self) -> bool {
+        self.opened_from_slot
     }
 
     /// Number of vectors in the consolidated main graph.

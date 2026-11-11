@@ -642,7 +642,17 @@ impl Vindex {
         } else {
             Err(ShardError::IndexNeedsConversion {
                 index: name.to_owned(),
+                form: if self.generation.is_legacy() { self.legacy_form() } else { LegacyForm::Unversioned },
             })
+        }
+    }
+
+    /// The form of this copy were it recorded before generations, from the
+    /// layout it opened in. A flat index is never recorded, so never one.
+    fn legacy_form(&self) -> LegacyForm {
+        match &self.backend {
+            VectorBackend::Disk(d) => LegacyForm::of_legacy(d.opened_from_slot(), d.records_versions(), true),
+            VectorBackend::Flat(_) => LegacyForm::Rewritten,
         }
     }
 
@@ -783,7 +793,7 @@ impl Vindex {
             disk,
             persistence: self.persistence,
             l_search,
-            incarnation: Incarnation::from(self.generation),
+            incarnation: Incarnation::of(self.generation, self.legacy_form()),
         }
     }
 
@@ -1900,19 +1910,18 @@ pub enum ShardError {
     /// one - searching every copy would avoid an omission, not prove the
     /// copies belong together . The remedy is
     /// in the message because the native wire carries only this text.
+    /// `convertible`: every copy is in the layout 0.7 wrote.
     #[error(
         "vindex '{index}' predates index generations: its copies cannot be certified as one index; {}",
-        crate::shard::legacy_remedy!()
+        if *convertible { crate::shard::convert_remedy!() } else { crate::shard::legacy_remedy!() }
     )]
-    IndexPredatesGenerations { index: String },
+    IndexPredatesGenerations { index: String, convertible: bool },
     /// The copy was written by an older server: registered before index
     /// generations, or with a delta log that records no row versions. A
     /// write to it could be lost on replay, so it takes none, maintenance
-    /// included, until it is converted offline into a new store.
-    #[error(
-        "vindex '{index}' was written by an older skeg and takes no writes; convert it offline into a new store"
-    )]
-    IndexNeedsConversion { index: String },
+    /// included. `form` says which, and so the remedy.
+    #[error("vindex '{index}' {} and takes no writes; {}", form.what(), form.remedy())]
+    IndexNeedsConversion { index: String, form: LegacyForm },
 }
 
 impl ShardError {
@@ -2069,6 +2078,7 @@ impl FanOut {
         let Some((first, _)) = self.identities.first() else {
             return out;
         };
+        out.convertible = self.identities.iter().all(|(identity, _)| identity.incarnation.convertible());
         for (identity, _) in &self.identities[1..] {
             match first.agreement(identity) {
                 Agreement::Same => {}
@@ -2155,7 +2165,10 @@ impl FanOut {
             return Err(ShardError::IndexInconsistent { index: t.index });
         }
         if agreement.unknown {
-            return Err(ShardError::IndexPredatesGenerations { index: t.index });
+            return Err(ShardError::IndexPredatesGenerations {
+                index: t.index,
+                convertible: agreement.convertible,
+            });
         }
         let mut refusals = t.refusals;
         if let Some(pos) = refusals.iter().position(ShardError::is_retryable_refusal) {
@@ -2206,6 +2219,8 @@ impl FanOut {
 struct IdentitiesAgreement {
     different: bool,
     unknown: bool,
+    /// Every copy recorded before generations in the layout 0.7 wrote.
+    convertible: bool,
 }
 
 /// [`FanOut`]'s outcomes, counted.
@@ -2294,7 +2309,9 @@ impl Persistence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Incarnation {
     Known(IndexGeneration),
-    LegacyUnknown,
+    /// The layout the copy opened in, which decides its remedy; it is not
+    /// part of what two copies are compared on.
+    LegacyUnknown(LegacyForm),
 }
 
 impl Incarnation {
@@ -2305,18 +2322,21 @@ impl Incarnation {
     fn generation(self) -> IndexGeneration {
         match self {
             Self::Known(g) => g,
-            Self::LegacyUnknown => IndexGeneration::LEGACY,
+            Self::LegacyUnknown(_) => IndexGeneration::LEGACY,
         }
     }
 }
 
-impl From<IndexGeneration> for Incarnation {
-    fn from(g: IndexGeneration) -> Self {
-        if g.is_legacy() {
-            Self::LegacyUnknown
-        } else {
-            Self::Known(g)
-        }
+impl Incarnation {
+    /// The incarnation of a copy recorded under `g`, `form` being its layout
+    /// were `g` the legacy value.
+    fn of(g: IndexGeneration, form: LegacyForm) -> Self {
+        if g.is_legacy() { Self::LegacyUnknown(form) } else { Self::Known(g) }
+    }
+
+    /// A copy recorded before generations, in a layout `skeg convert` reads.
+    fn convertible(self) -> bool {
+        self == Self::LegacyUnknown(LegacyForm::Of07)
     }
 }
 
@@ -2347,7 +2367,7 @@ impl IndexIdentity {
         }
         match (self.incarnation, other.incarnation) {
             (Incarnation::Known(a), Incarnation::Known(b)) if a == b => Agreement::Same,
-            (Incarnation::LegacyUnknown, Incarnation::LegacyUnknown) => Agreement::Unknown,
+            (Incarnation::LegacyUnknown(_), Incarnation::LegacyUnknown(_)) => Agreement::Unknown,
             _ => Agreement::Different,
         }
     }
@@ -3482,6 +3502,59 @@ impl std::fmt::Display for IndexGeneration {
         write!(f, "g{:032x}", self.0)
     }
 }
+
+/// What an index this build takes no writes into is, which decides what an
+/// operator can do about it: `skeg convert` reads only the layout 0.7 wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyForm {
+    /// Recorded before generations, a flat base and a delta log older than
+    /// V3: the layout 0.7 wrote. `skeg convert` converts it.
+    Of07,
+    /// Recorded before generations, and not in that layout: a generation
+    /// slot, a V3 log (a 0.8 build wrote into it) or no log. `skeg convert`
+    /// leaves it out.
+    Rewritten,
+    /// Recorded with a generation, its delta log missing or older than V3:
+    /// no row versions. `skeg convert` leaves it out.
+    Unversioned,
+}
+
+impl LegacyForm {
+    /// The form of a copy recorded before generations, from its files' layout:
+    /// whether `CURRENT` names a slot, whether its delta log is V3, whether it
+    /// has one.
+    pub(crate) fn of_legacy(slotted: bool, v3_log: bool, log: bool) -> Self {
+        if slotted || v3_log || !log { Self::Rewritten } else { Self::Of07 }
+    }
+
+    /// What the index is, after its name.
+    pub(crate) fn what(self) -> &'static str {
+        match self {
+            Self::Of07 => "was written by an older skeg",
+            Self::Rewritten => "predates index generations in a layout 0.7 did not write",
+            Self::Unversioned => "has a delta log that records no row versions",
+        }
+    }
+
+    /// What the operator can do.
+    pub(crate) fn remedy(self) -> &'static str {
+        match self {
+            Self::Of07 => "convert the store offline into a new one with `skeg convert`",
+            Self::Rewritten | Self::Unversioned => {
+                "`skeg convert` does not read it: load its rows from their source into a new store"
+            }
+        }
+    }
+}
+
+/// What an operator can do about copies recorded before generations, every
+/// one in the layout 0.7 wrote: `skeg convert` reads them.
+macro_rules! convert_remedy {
+    () => {
+        "a store holding it opens only read-only: convert the store offline into a new one with `skeg convert`"
+    };
+}
+pub(crate) use convert_remedy;
 
 /// What an operator can do about an index recorded before generations. One
 /// text for every report that names one: this build opens a store holding
@@ -5177,7 +5250,8 @@ pub(crate) enum CopiesVerdict {
     /// Two or more copies that name no incarnation. Nothing can tell them
     /// apart, so no search is served: not a routed one, and not a full
     /// fan-out either, which would merge two indexes into one answer.
-    Uncertified { copies: usize },
+    /// `convertible`: every copy is in the layout 0.7 wrote.
+    Uncertified { copies: usize, convertible: bool },
     /// Copies that differ in incarnation or configuration: two indexes
     /// under one name. `copies` is how many were found, which is not the
     /// shard count when the index is missing on some shard.
@@ -5204,6 +5278,7 @@ pub(crate) fn verdict_over_copies(copies: &[IndexIdentity]) -> CopiesVerdict {
     if uncertified {
         CopiesVerdict::Uncertified {
             copies: copies.len(),
+            convertible: copies.iter().all(|c| c.incarnation.convertible()),
         }
     } else {
         CopiesVerdict::OneIndex
@@ -5218,7 +5293,8 @@ fn describe_copies(copies: &[(usize, IndexIdentity)]) -> String {
         .map(|(shard, i)| {
             let incarnation = match i.incarnation {
                 Incarnation::Known(g) => g.to_string(),
-                Incarnation::LegacyUnknown => "legacy".to_owned(),
+                Incarnation::LegacyUnknown(LegacyForm::Of07) => "legacy (0.7 layout)".to_owned(),
+                Incarnation::LegacyUnknown(_) => "legacy (rewritten by 0.8)".to_owned(),
             };
             let backend = if i.disk { "disk" } else { "flat" };
             format!(
@@ -5254,7 +5330,7 @@ fn report_copies_that_are_not_one_index(reports: &[ShardReady], n_shards: usize)
         let identities: Vec<IndexIdentity> = copies.iter().map(|(_, i)| *i).collect();
         match verdict_over_copies(&identities) {
             CopiesVerdict::OneIndex => {}
-            CopiesVerdict::Uncertified { copies: held_by } => tracing::warn!(
+            CopiesVerdict::Uncertified { copies: held_by, convertible } => tracing::warn!(
                 state = "LEGACY_MULTI_SHARD_UNADOPTED",
                 index = %name,
                 tenant,
@@ -5265,12 +5341,10 @@ fn report_copies_that_are_not_one_index(reports: &[ShardReady], n_shards: usize)
                 // Which shards hold it, as for copies that differ: a count
                 // does not say which shard to look at or recreate.
                 copies = %describe_copies(&copies),
-                concat!(
-                    "this index predates index generations and is held by more than \
-                     one shard: nothing tells its copies apart, so every search of \
-                     it is refused; ",
-                    crate::shard::legacy_remedy!()
-                )
+                "this index predates index generations and is held by more than \
+                 one shard: nothing tells its copies apart, so every search of \
+                 it is refused; {}",
+                if convertible { crate::shard::convert_remedy!() } else { crate::shard::legacy_remedy!() }
             ),
             CopiesVerdict::NotOneIndex { copies: held_by } => tracing::warn!(
                 state = "INDEX_INCONSISTENT",
@@ -13973,7 +14047,7 @@ mod tests {
             disk: true,
             persistence: Persistence::Durable,
             l_search: 100,
-            incarnation: Incarnation::from(IndexGeneration::new(generation)),
+            incarnation: Incarnation::of(IndexGeneration::new(generation), LegacyForm::Of07),
         }
     }
 

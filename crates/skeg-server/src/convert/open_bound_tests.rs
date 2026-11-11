@@ -162,11 +162,11 @@ fn an_open_whose_peak_one_term_leads_holds_no_more_than_its_bound() {
                 idx.insert(id, &row(id, dim)).unwrap();
             }
             flush(&mut idx, d.path(), 1024);
-            if what != "eight runs" {
-                if let Some(job) = idx.consolidate_begin().unwrap() {
-                    let built = job.build(d.path()).unwrap();
-                    let _ = idx.consolidate_finish(built).unwrap();
-                }
+            if what != "eight runs"
+                && let Some(job) = idx.consolidate_begin().unwrap()
+            {
+                let built = job.build(d.path()).unwrap();
+                let _ = idx.consolidate_finish(built).unwrap();
             }
             drop(idx);
             if what == "a stale cache" {

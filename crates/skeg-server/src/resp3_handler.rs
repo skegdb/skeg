@@ -4024,21 +4024,22 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
                  of vindex '{public}'"
             ))
         }
-        crate::shard::ShardError::IndexPredatesGenerations { index } => {
+        crate::shard::ShardError::IndexPredatesGenerations { index, convertible } => {
             warn!("shard error: {e}");
             let public = public_vindex_name(tenant, index);
             Frame::Error(format!(
                 "ERR [INDEX_FAULT] storage error: vindex '{public}' predates index generations: its \
                  copies cannot be certified as one index; {}",
-                crate::shard::legacy_remedy!()
+                if *convertible { crate::shard::convert_remedy!() } else { crate::shard::legacy_remedy!() }
             ))
         }
-        crate::shard::ShardError::IndexNeedsConversion { index } => {
+        crate::shard::ShardError::IndexNeedsConversion { index, form } => {
             warn!("shard error: {e}");
             let public = public_vindex_name(tenant, index);
             Frame::Error(format!(
-                "ERR [NEEDS_CONVERSION] storage error: vindex '{public}' was written by an older skeg and takes \
-                 no writes; convert it offline into a new store"
+                "ERR [NEEDS_CONVERSION] storage error: vindex '{public}' {} and takes no writes; {}",
+                form.what(),
+                form.remedy()
             ))
         }
         crate::shard::ShardError::IndexIncomplete { index, held, of } => {
@@ -9001,8 +9002,8 @@ mod tests {
             (E::IndexIncomplete { index: ix(), held: 1, of: 2 }, "INDEX_FAULT"),
             (E::ShardsDisagree { index: ix() }, "INDEX_FAULT"),
             (E::IndexInconsistent { index: ix() }, "INDEX_FAULT"),
-            (E::IndexPredatesGenerations { index: ix() }, "INDEX_FAULT"),
-            (E::IndexNeedsConversion { index: ix() }, "NEEDS_CONVERSION"),
+            (E::IndexPredatesGenerations { index: ix(), convertible: false }, "INDEX_FAULT"),
+            (E::IndexNeedsConversion { index: ix(), form: crate::shard::LegacyForm::Of07 }, "NEEDS_CONVERSION"),
             (E::Storage("disk".into()), "STORAGE"),
             (E::Unavailable, "STORAGE"),
             (E::Busy, "BUSY"),
@@ -10153,7 +10154,7 @@ mod tests {
              of vindex 'docs'"
         );
         let Frame::Error(legacy) = shard_error(
-            &crate::shard::ShardError::IndexPredatesGenerations { index: scoped },
+            &crate::shard::ShardError::IndexPredatesGenerations { index: scoped.clone(), convertible: false },
             tenant,
         ) else {
             panic!("an error frame");
@@ -10164,6 +10165,44 @@ mod tests {
              be certified as one index; a store holding it opens only read-only: load its \
              rows from their source into a new store"
         );
+        let Frame::Error(of07) = shard_error(
+            &crate::shard::ShardError::IndexPredatesGenerations { index: scoped.clone(), convertible: true },
+            tenant,
+        ) else {
+            panic!("an error frame");
+        };
+        assert_eq!(
+            of07,
+            "ERR [INDEX_FAULT] storage error: vindex 'docs' predates index generations: its copies cannot \
+             be certified as one index; a store holding it opens only read-only: convert the store \
+             offline into a new one with `skeg convert`"
+        );
+        for (form, line) in [
+            (
+                crate::shard::LegacyForm::Of07,
+                "ERR [NEEDS_CONVERSION] storage error: vindex 'docs' was written by an older skeg and takes \
+                 no writes; convert the store offline into a new one with `skeg convert`",
+            ),
+            (
+                crate::shard::LegacyForm::Rewritten,
+                "ERR [NEEDS_CONVERSION] storage error: vindex 'docs' predates index generations in a layout \
+                 0.7 did not write and takes no writes; `skeg convert` does not read it: load its rows \
+                 from their source into a new store",
+            ),
+            (
+                crate::shard::LegacyForm::Unversioned,
+                "ERR [NEEDS_CONVERSION] storage error: vindex 'docs' has a delta log that records no row \
+                 versions and takes no writes; `skeg convert` does not read it: load its rows from their \
+                 source into a new store",
+            ),
+        ] {
+            let Frame::Error(got) =
+                shard_error(&crate::shard::ShardError::IndexNeedsConversion { index: scoped.clone(), form }, tenant)
+            else {
+                panic!("an error frame");
+            };
+            assert_eq!(got, line, "{form:?}");
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use bytes::Bytes;
 use skeg_vector::QuantKind;
 use tempfile::TempDir;
 
-use super::ShardSet;
+use super::{LegacyForm, ShardSet};
 use super::registry::{VINDEX_REGISTRY, read_registry, write_registry};
 
 const SHARDS: usize = 2;
@@ -130,21 +130,25 @@ fn differences<V: PartialEq>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -
     keys.into_iter().filter(|k| a.get(*k) != b.get(*k)).cloned().collect()
 }
 
-fn names_the_conversion(msg: &str) -> bool {
-    msg.contains("convert it offline into a new store")
+/// The refusal says what the index is and the remedy for that form, and no
+/// other form's remedy.
+fn names(msg: &str, form: LegacyForm) -> bool {
+    let others = [LegacyForm::Of07, LegacyForm::Rewritten].into_iter().filter(|f| f.remedy() != form.remedy());
+    msg.contains(form.what()) && msg.contains(form.remedy()) && others.into_iter().all(|f| !msg.contains(f.remedy()))
 }
 
 /// A named way of turning a store this server made into one it cannot write.
 type Shape = (&'static str, fn(&Path));
 
-/// A writable open refuses, twice, and the store is as it was, byte for byte.
-fn writable_open_refused(dir: &Path, shards: usize, shape: &str) {
+/// A writable open refuses, twice, naming `form`, and the store is as it
+/// was, byte for byte.
+fn writable_open_refused(dir: &Path, shards: usize, shape: &str, form: LegacyForm) {
     let untouched = every_file(dir);
     for attempt in 0..2 {
         let Err(e) = ShardSet::open(dir, shards) else {
             panic!("{shape}: a writable open accepted the store (attempt {attempt})");
         };
-        assert!(names_the_conversion(&e.to_string()), "{shape}: {e}");
+        assert!(names(&e.to_string(), form), "{shape}: {e}");
     }
     let changed = differences(&untouched, &every_file(dir));
     assert!(changed.is_empty(), "{shape}: a refused open changed {changed:?}");
@@ -152,17 +156,19 @@ fn writable_open_refused(dir: &Path, shards: usize, shape: &str) {
 
 #[tokio::test]
 async fn a_writable_open_refuses_a_store_that_needs_conversion() {
-    let shapes: [Shape; 4] = [
-        ("no generation", |d| without_generations(d, SHARDS, "docs")),
-        ("V2 log", |d| with_log(d, SHARDS, "docs", Some(b"SKWL\x02"))),
-        ("headerless log", |d| with_log(d, SHARDS, "docs", Some(b""))),
-        ("no log", |d| with_log(d, SHARDS, "docs", None)),
+    // `made` folds the base into a generation slot and logs in V3: without
+    // its generation it is not in the layout 0.7 wrote.
+    let shapes: [(Shape, LegacyForm); 4] = [
+        (("no generation", |d| without_generations(d, SHARDS, "docs")), LegacyForm::Rewritten),
+        (("V2 log", |d| with_log(d, SHARDS, "docs", Some(b"SKWL\x02"))), LegacyForm::Unversioned),
+        (("headerless log", |d| with_log(d, SHARDS, "docs", Some(b""))), LegacyForm::Unversioned),
+        (("no log", |d| with_log(d, SHARDS, "docs", None)), LegacyForm::Unversioned),
     ];
-    for (shape, make_legacy) in shapes {
+    for ((shape, make_legacy), form) in shapes {
         let d = TempDir::new().unwrap();
         made(d.path(), SHARDS, "docs").await;
         make_legacy(d.path());
-        writable_open_refused(d.path(), SHARDS, shape);
+        writable_open_refused(d.path(), SHARDS, shape, form);
     }
 }
 
@@ -171,7 +177,9 @@ async fn a_writable_open_refuses_a_store_that_needs_conversion() {
 /// the current index's garbage, not a blob the legacy one may own.
 #[tokio::test]
 async fn a_mixed_store_is_refused_whole() {
-    for (shape, legacy_log) in [("no generation", None), ("V2 log", Some(&b"SKWL\x02"[..]))] {
+    for (shape, legacy_log, form) in
+        [("no generation", None, LegacyForm::Rewritten), ("V2 log", Some(&b"SKWL\x02"[..]), LegacyForm::Unversioned)]
+    {
         let d = TempDir::new().unwrap();
         made(d.path(), SHARDS, "cur").await;
         made(d.path(), SHARDS, "docs").await;
@@ -179,7 +187,7 @@ async fn a_mixed_store_is_refused_whole() {
             None => without_generations(d.path(), SHARDS, "docs"),
             Some(log) => with_log(d.path(), SHARDS, "docs", Some(log)),
         }
-        writable_open_refused(d.path(), SHARDS, &format!("mixed, {shape}"));
+        writable_open_refused(d.path(), SHARDS, &format!("mixed, {shape}"), form);
     }
 }
 
@@ -211,7 +219,7 @@ fn store_files(dir: &Path) -> BTreeMap<String, (u64, u64)> {
 
 /// Every mutation refused naming the conversion, no flush, nothing on disk
 /// moved, the quota where it was, the rows as they were.
-async fn refuses_every_write(s: &ShardSet, dir: &Path, shape: &str) {
+async fn refuses_every_write(s: &ShardSet, dir: &Path, shape: &str, form: LegacyForm) {
     let mut rows_before = Vec::new();
     for id in [0u64, 7, 39, 45] {
         rows_before.push(s.vget("docs", id).await.unwrap());
@@ -219,7 +227,9 @@ async fn refuses_every_write(s: &ShardSet, dir: &Path, shape: &str) {
     let files_before = store_files(dir);
     let counted = s.tenant_vector_count(0);
 
-    let named = |e: &super::ShardError| names_the_conversion(&e.to_string());
+    let named = |e: &super::ShardError| {
+        matches!(e, super::ShardError::IndexNeedsConversion { form: f, .. } if *f == form) && names(&e.to_string(), form)
+    };
     let e = s.vset("docs", 7, v(1000), 0, None, Some(Bytes::from_static(b"tag=9"))).await.unwrap_err();
     assert!(named(&e), "{shape}: VSET: {e}");
     let e = s.vset("docs", 5000, v(5000), 0, None, None).await.unwrap_err();
@@ -254,19 +264,19 @@ async fn evict(s: &ShardSet, shards: usize) {
 
 #[tokio::test]
 async fn a_copy_replaced_under_a_running_server_takes_no_write() {
-    let shapes: [Shape; 2] = [
-        ("no generation", |d| without_generations(d, SHARDS, "docs")),
-        ("V2 log", |d| with_log(d, SHARDS, "docs", Some(b"SKWL\x02"))),
+    let shapes: [(Shape, LegacyForm); 2] = [
+        (("no generation", |d| without_generations(d, SHARDS, "docs")), LegacyForm::Rewritten),
+        (("V2 log", |d| with_log(d, SHARDS, "docs", Some(b"SKWL\x02"))), LegacyForm::Unversioned),
     ];
-    for (shape, make_legacy) in shapes {
+    for ((shape, make_legacy), form) in shapes {
         let d = TempDir::new().unwrap();
         made(d.path(), SHARDS, "docs").await;
         let s = ShardSet::open(d.path(), SHARDS).unwrap();
         evict(&s, SHARDS).await;
         make_legacy(d.path());
-        refuses_every_write(&s, d.path(), shape).await;
+        refuses_every_write(&s, d.path(), shape, form).await;
         evict(&s, SHARDS).await;
-        refuses_every_write(&s, d.path(), &format!("{shape}, evicted and reopened")).await;
+        refuses_every_write(&s, d.path(), &format!("{shape}, evicted and reopened"), form).await;
         s.shutdown().await.unwrap();
     }
 }
@@ -321,7 +331,7 @@ async fn a_store_written_by_072_is_refused_for_writing() {
     let dir = d.path().join("data");
     let registries = every_file(&dir).keys().filter(|k| k.ends_with(VINDEX_REGISTRY)).count();
     assert_eq!(registries, SHARDS_072, "the fixture");
-    writable_open_refused(&dir, SHARDS_072, "0.7.2");
+    writable_open_refused(&dir, SHARDS_072, "0.7.2", LegacyForm::Of07);
 }
 
 #[tokio::test]
@@ -441,7 +451,7 @@ async fn a_legacy_entry_is_refused_even_without_its_directory() {
     for shard in 0..SHARDS_072 {
         std::fs::remove_dir_all(dir.join(format!("shard-{shard}")).join("vindex-docs")).unwrap();
     }
-    writable_open_refused(&dir, SHARDS_072, "0.7.2 without its index directories");
+    writable_open_refused(&dir, SHARDS_072, "0.7.2 without its index directories", LegacyForm::Rewritten);
 }
 
 #[tokio::test]
@@ -632,7 +642,7 @@ async fn a_linked_shard_is_locked_and_judged_like_the_others() {
     let Err(e) = ShardSet::open(d.path(), SHARDS) else {
         panic!("a legacy registry behind a linked shard opened for writing");
     };
-    assert!(names_the_conversion(&e.to_string()), "{e}");
+    assert!(names(&e.to_string(), LegacyForm::Rewritten), "{e}");
     assert_eq!(differences(&untouched, &every_file(elsewhere.path())), Vec::<String>::new());
     assert_eq!(differences(&root_before, &every_file(d.path())), Vec::<String>::new(), "LAYOUT or anything else written");
 
@@ -973,4 +983,71 @@ async fn a_retried_drop_that_cannot_certify_keeps_its_intent() {
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     s.shutdown().await.unwrap();
     assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the next open did not finish it");
+}
+
+// ── The remedy by form ────────────────────────────────────────────────────
+//
+// `skeg convert` reads only the layout 0.7 wrote. A copy names it as the
+// remedy only in that layout; a copy a 0.8 build wrote into, and one whose
+// log records no versions, name loading the rows from their source.
+
+/// The form a copy opened from `vdir` under `generation` refuses a write with,
+/// and the incarnation it answers with.
+fn copy_form(vdir: &Path, generation: super::IndexGeneration) -> (LegacyForm, super::Incarnation) {
+    let idx = skeg_vector::DiskVamanaIndex::open_with_tier_full_read_only(vdir, TIER, false, false).unwrap();
+    let entry = super::Vindex::new_at(
+        super::VectorBackend::Disk(Box::new(idx)),
+        4,
+        generation,
+        crate::memory::MemoryGovernor::unlimited_for_tests(),
+    );
+    let Err(super::ShardError::IndexNeedsConversion { form, .. }) = entry.writable("docs") else {
+        panic!("{}: a copy that takes no write was writable", vdir.display());
+    };
+    (form, entry.identity().incarnation)
+}
+
+#[tokio::test]
+async fn a_copy_names_the_conversion_only_in_the_layout_07_wrote() {
+    let d = unpack_072();
+    let vdir = d.path().join("data").join("shard-0").join("vindex-docs");
+    assert!(!vdir.join("CURRENT").exists() && !skeg_vector::delta_log_records_versions(&vdir).unwrap(), "the fixture");
+    assert_eq!(
+        copy_form(&vdir, super::IndexGeneration::LEGACY),
+        (LegacyForm::Of07, super::Incarnation::LegacyUnknown(LegacyForm::Of07))
+    );
+
+    let d = TempDir::new().unwrap();
+    made(d.path(), SHARDS, "docs").await;
+    let vdir = d.path().join("shard-0").join("vindex-docs");
+    assert!(vdir.join("CURRENT").exists(), "the fixture folds into a generation slot");
+    assert_eq!(
+        copy_form(&vdir, super::IndexGeneration::LEGACY),
+        (LegacyForm::Rewritten, super::Incarnation::LegacyUnknown(LegacyForm::Rewritten))
+    );
+
+    with_log(d.path(), SHARDS, "docs", Some(b"SKWL\x02"));
+    let (form, _) = copy_form(&vdir, super::IndexGeneration::new(7));
+    assert_eq!(form, LegacyForm::Unversioned);
+}
+
+/// A store 0.7.2 wrote, served read-only: its copies name no incarnation and
+/// every one is in the layout 0.7 wrote, so the check and a search's refusal
+/// both name `skeg convert`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_written_by_072_name_the_conversion() {
+    let d = unpack_072();
+    let dir = d.path().join("data");
+    let s = ShardSet::open_mode_with_workers(&dir, SHARDS_072, true, TIER, 1).unwrap();
+    let report = s.check("docs").await.unwrap();
+    assert!(report.iter().any(|l| l.contains(super::convert_remedy!())), "{report:?}");
+    assert!(report.iter().all(|l| !l.contains(super::legacy_remedy!())), "{report:?}");
+    let refused = s.vsearch_with_probe("docs", vec![1.0, 0.0, 0.5, 0.5], 5, 0, 0, false, None, 1).await;
+    match refused {
+        Err(e @ super::ShardError::IndexPredatesGenerations { convertible: true, .. }) => {
+            assert!(e.to_string().contains(super::convert_remedy!()), "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    s.shutdown().await.unwrap();
 }

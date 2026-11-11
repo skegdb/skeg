@@ -260,11 +260,11 @@ impl ShardSet {
         }
         match copies {
             CopiesVerdict::OneIndex => {}
-            CopiesVerdict::Uncertified { copies } => out.push(format!(
+            CopiesVerdict::Uncertified { copies, convertible } => out.push(format!(
                 "legacy_multi_shard_unadopted {copies} of {} shards; nothing \
                  tells the copies apart, so every search of it is refused; {}",
                 self.inner.n,
-                crate::shard::legacy_remedy!()
+                if convertible { crate::shard::convert_remedy!() } else { crate::shard::legacy_remedy!() }
             )),
             CopiesVerdict::NotOneIndex { copies } => out.push(format!(
                 "copies_are_not_one_index {copies} of {} shards; they differ \
@@ -317,7 +317,9 @@ impl ShardSet {
         out.push(format!(
             "reason {}",
             match (state, copies) {
-                ("CRITICAL", CopiesVerdict::Uncertified { .. }) =>
+                ("CRITICAL", CopiesVerdict::Uncertified { convertible: true, .. }) =>
+                    concat!("the copies of this index name no incarnation: nothing tells them apart, so every search of it is refused; ", crate::shard::convert_remedy!()),
+                ("CRITICAL", CopiesVerdict::Uncertified { convertible: false, .. }) =>
                     concat!("the copies of this index name no incarnation: nothing tells them apart, so every search of it is refused; ", crate::shard::legacy_remedy!()),
                 ("CRITICAL", CopiesVerdict::NotOneIndex { .. }) =>
                     concat!("the shards hold different incarnations or configurations under this name: every search of it is refused. Recreate it; if a copy predates generations, ", crate::shard::legacy_remedy!()),
@@ -430,12 +432,12 @@ impl ShardSet {
         // name findings the files themselves cannot show.
         match self.copies_verdict(name).await? {
             CopiesVerdict::OneIndex => {}
-            CopiesVerdict::Uncertified { copies } => out.push(format!(
+            CopiesVerdict::Uncertified { copies, convertible } => out.push(format!(
                 "held by {copies} of {} shards with no incarnation to compare \
                  (written before index generations): every search of it is \
                  refused; {}",
                 self.inner.n,
-                crate::shard::legacy_remedy!()
+                if convertible { crate::shard::convert_remedy!() } else { crate::shard::legacy_remedy!() }
             )),
             CopiesVerdict::NotOneIndex { copies } => out.push(format!(
                 "{copies} of {} shards hold copies that differ in incarnation \
@@ -656,7 +658,7 @@ mod tests {
             let set = match (read_only, opened) {
                 (false, Err(e)) => {
                     drop(guard);
-                    assert!(e.to_string().contains("convert it offline"), "{e}");
+                    assert!(e.to_string().contains(crate::shard::LegacyForm::Rewritten.remedy()), "{e}");
                     continue;
                 }
                 (false, Ok(_)) => panic!("a writable open accepted a store that needs conversion"),

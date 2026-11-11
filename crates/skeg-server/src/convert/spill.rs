@@ -85,9 +85,7 @@ pub(crate) static RUNS_SPILLED: AtomicU64 = AtomicU64::new(0);
 /// charge never loses. `None` past 1 TiB.
 pub(crate) fn least_charge(max: u64) -> Option<u64> {
     let (mut lo, mut hi) = (1u64, 1u64 << 40);
-    if shape(hi, max).is_none() {
-        return None;
-    }
+    shape(hi, max)?;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if shape(mid, max).is_some() {
