@@ -244,10 +244,11 @@ async fn the_counts_hold_their_credit_while_they_live() {
 }
 
 /// A shard's segments: two per index and shard, and a run per full flush of
-/// the index's rows; at the flush's edges and past what a u64 holds.
+/// the index's rows (a conversion's flush); at the flush's edges and past
+/// what a u64 holds.
 #[test]
 fn segments_are_counted_at_the_flushs_edges() {
-    let flush = crate::shard::FLUSH_ROWS as u64;
+    let flush = crate::shard::CONVERSION_FLUSH_ROWS as u64;
     for (rows, runs) in [(0, 0), (flush - 1, 0), (flush, 1), (flush + 1, 1), (2 * flush, 2)] {
         assert_eq!(segments(3, [rows]), Some(6 + runs), "{rows}");
     }
@@ -369,6 +370,7 @@ fn held_by(counts: &crate::convert::classify::FloorCounts) -> u64 {
     (counts.tables.capacity() * std::mem::size_of::<KeyTable>()
         + counts.rows.capacity() * std::mem::size_of::<(String, u64)>()
         + counts.dims.capacity() * std::mem::size_of::<Option<u32>>()
+        + counts.payloads.capacity() * std::mem::size_of::<bool>()
         + counts.rows.iter().map(|(n, _)| n.capacity()).sum::<usize>()) as u64
 }
 
@@ -638,7 +640,7 @@ async fn legacy_mixed(root: &Path, rows: u64) {
 /// charges them and the rerank budget at zero: no credit the write does not
 /// own covers it. The source is read whole before the watch.
 #[test]
-#[ignore = "F4b measurement: --include-ignored, in a process of its own (SKEG_RERANK_CACHE_MB=0 set for the child)"]
+#[ignore = "measurement: --include-ignored, in a process of its own (SKEG_RERANK_CACHE_MB=0 set for the child)"]
 fn the_whole_write_holds_its_heap_within_its_credit() {
     if std::env::var_os(WRITE_WATCH_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -696,7 +698,7 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
                     }
                     let watch = ProcessWatch::arm(&governor);
                     process_reset_peak();
-                    let written = write(&locks, &dest, n, &budget, PrefixedKeys::Undeclared).await;
+                    let written = write(&locks, &dest, n, &budget, PrefixedKeys::Undeclared, &|_| true).await;
                     let ok = written.is_ok();
                     drop(written);
                     let heap = process_peak_bytes();
@@ -721,7 +723,7 @@ fn the_whole_write_holds_its_heap_within_its_credit() {
 /// The threads this process runs now. `None` where the platform does not say.
 // The one platform call that answers it on macOS takes a raw buffer.
 #[allow(unsafe_code)]
-pub(crate) fn process_threads() -> Option<usize> {
+fn process_threads() -> Option<usize> {
     #[cfg(target_os = "macos")]
     {
         let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };

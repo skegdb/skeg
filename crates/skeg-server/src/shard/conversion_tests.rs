@@ -710,7 +710,7 @@ async fn census(s: &ShardSet, name: &str) -> std::collections::BTreeMap<&'static
 /// destination holds, and each structure's length and capacity. A
 /// measurement, not a gate: one line per phase.
 #[test]
-#[ignore = "F4b measurement: --include-ignored, in a process of its own"]
+#[ignore = "measurement: --include-ignored, in a process of its own"]
 fn the_destination_alone_by_phase_and_owner() {
     if std::env::var_os(DESTINATION_MEMORY_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -833,6 +833,117 @@ async fn a_converted_write_s_credit_lives_until_its_task_is_reaped() {
     // Reaped with nothing else sent to the shard.
     settles(&budget, base + 1).await;
     assert_eq!(budget.reserved(), base, "the credit outlived the reaping");
+    Arc::try_unwrap(s).ok().unwrap().shutdown().await.unwrap();
+}
+
+/// The shards of a store being converted recover their value logs one at a
+/// time: while one is at its open, no other reaches its own.
+#[test]
+fn a_converting_store_s_shards_recover_one_at_a_time() {
+    use std::sync::mpsc;
+    let d = converting_store();
+    let (entered_tx, entered) = mpsc::channel::<usize>();
+    let mut releases = Vec::new();
+    for shard in 0..2 {
+        let (release, released) = mpsc::channel::<()>();
+        let entered_tx = entered_tx.clone();
+        super::OPEN_PROBES.lock().push((
+            d.path().join(format!("shard-{shard}")),
+            Box::new(move || {
+                entered_tx.send(shard).unwrap();
+                released.recv().unwrap();
+            }),
+        ));
+        releases.push(release);
+    }
+    let path = d.path().to_path_buf();
+    let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
+    let governor = budget.governor();
+    let opening = std::thread::spawn(move || ShardSet::open_for_conversion(&path, 2, false, governor).unwrap());
+    let wait = std::time::Duration::from_secs(30);
+    let first = entered.recv_timeout(wait).expect("no shard reached its open");
+    // The other is held before its open for as long as the first is at its own.
+    assert!(entered.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "two shards at their opens at once");
+    releases[first].send(()).unwrap();
+    let second = entered.recv_timeout(wait).expect("the other shard never reached its open");
+    assert_eq!(first + second, 1);
+    releases[second].send(()).unwrap();
+    let s = opening.join().unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(s.shutdown()).unwrap();
+}
+
+/// A served store's shards take no turn: both reach their opens together.
+#[test]
+fn a_served_store_s_shards_recover_together() {
+    use std::sync::mpsc;
+    let d = tempfile::TempDir::new().unwrap();
+    let (entered_tx, entered) = mpsc::channel::<usize>();
+    let mut releases = Vec::new();
+    for shard in 0..2 {
+        let (release, released) = mpsc::channel::<()>();
+        let entered_tx = entered_tx.clone();
+        super::OPEN_PROBES.lock().push((
+            d.path().join(format!("shard-{shard}")),
+            Box::new(move || {
+                entered_tx.send(shard).unwrap();
+                released.recv().unwrap();
+            }),
+        ));
+        releases.push(release);
+    }
+    let path = d.path().to_path_buf();
+    let opening = std::thread::spawn(move || ShardSet::open(&path, 2).unwrap());
+    let wait = std::time::Duration::from_secs(30);
+    let first = entered.recv_timeout(wait).expect("no shard reached its open");
+    let second = entered.recv_timeout(wait).expect("a served shard waited for another's open");
+    assert_eq!(first + second, 1);
+    for r in &releases {
+        r.send(()).unwrap();
+    }
+    let s = opening.join().unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(s.shutdown()).unwrap();
+}
+
+/// A held request that waited for a place among the shard's tasks is promised
+/// its task beside the tasks still running, none that ended while it waited:
+/// those are reaped, their credit back, before the promise is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_request_that_waited_for_a_place_finds_the_ended_tasks_reaped() {
+    use crate::failpoint::PlacementFailpoint::ConvertedWriteHeld;
+    use crate::failpoint::{arm_gate_at, release_gate_at};
+    use std::sync::atomic::Ordering::Acquire;
+    use super::worker::serving::{ENDED_AT_A_PROMISE, WAITED_FOR_A_PLACE};
+    const NAME: &str = "reaped-before-the-promise";
+    let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
+    let d = converting_store();
+    let s = Arc::new(ShardSet::open_for_conversion(d.path(), 1, false, budget.governor()).unwrap());
+    s.vindex_create_scoped(NAME, 4, 4, 1).await.unwrap();
+    let write = |id: u64| {
+        let (s, budget) = (Arc::clone(&s), Arc::clone(&budget));
+        tokio::spawn(async move {
+            let bytes = crate::shard::conversion::row_write_bytes(NAME, 4, None).unwrap();
+            let credit = budget.charge("a converted row", bytes).unwrap().into_reservation();
+            s.vset_converted(NAME, id, vec![id as f32, 1.0, 0.0, 0.5], 0, None, None, credit).await
+        })
+    };
+    // Every place among the shard's tasks taken, each task parked as it starts.
+    arm_gate_at(ConvertedWriteHeld, NAME);
+    let waited = WAITED_FOR_A_PLACE.load(Acquire);
+    let running: Vec<_> = (0..super::MAX_INFLIGHT_PER_SHARD as u64).map(&write).collect();
+    // One more: taken from the inbox and held for a place.
+    let waiting = write(super::MAX_INFLIGHT_PER_SHARD as u64);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while WAITED_FOR_A_PLACE.load(Acquire) == waited {
+        assert!(std::time::Instant::now() < deadline, "no request waited for a place: the test proves nothing");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    // The tasks end, each giving its place up; the one waiting gets the first.
+    release_gate_at(ConvertedWriteHeld, NAME);
+    waiting.await.unwrap().unwrap();
+    for r in running {
+        r.await.unwrap().unwrap();
+    }
+    assert_eq!(ENDED_AT_A_PROMISE.load(Acquire), 0, "a task was promised beside tasks ended and not reaped");
     Arc::try_unwrap(s).ok().unwrap().shutdown().await.unwrap();
 }
 
@@ -1061,7 +1172,7 @@ async fn flushed(s: &ShardSet) {
 ///
 /// A measurement: one line per case.
 #[test]
-#[ignore = "F4b measurement: --include-ignored, in a process of its own"]
+#[ignore = "measurement: --include-ignored, in a process of its own"]
 fn the_credit_a_destination_holds_against_its_heap() {
     if std::env::var_os(CREDIT_HELD_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())

@@ -79,10 +79,25 @@ fn incomplete(c: Converted) -> crate::convert::NotDecided {
 /// The routed rows streamed, joined across shards.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_routed_index_is_carried_by_hash_one_row_per_id() {
+    carried_by_hash(crate::convert::budget::DEFAULT_BUDGET).await;
+}
+
+/// The same, under a budget short of one sort's charge: the routed write's
+/// sorts take what its phase leaves, the data carried whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_index_is_carried_whole_under_a_budget_short_of_one_sort() {
+    assert!(ROUTED_SHORT_CAP < crate::convert::classify::sort_charge(), "the cap is not short of a sort");
+    carried_by_hash(ROUTED_SHORT_CAP).await;
+}
+
+/// A budget short of one sort's charge that the routed fixture converts in.
+const ROUTED_SHORT_CAP: u64 = 12 << 20;
+
+async fn carried_by_hash(cap: u64) {
     let (src, out) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
     store(src.path(), routed_rows(), router(), &[]).await;
     let to = out.path().join("converted");
-    let budget = Budget::new(crate::convert::budget::DEFAULT_BUDGET).unwrap();
+    let budget = Budget::new(cap).unwrap();
     let carried = match convert_with(src.path(), &to, &budget).await.unwrap() {
         Converted::Verified(c) => c,
         Converted::Incomplete(why) => panic!("{why:?}"),
@@ -692,7 +707,7 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
                 rt.block_on(async {
                     let watch = ProcessWatch::arm(&governor);
                     process_reset_peak();
-                    let written = write(&locks, &dest, n, &budget, PrefixedKeys::Undeclared).await;
+                    let written = write(&locks, &dest, n, &budget, PrefixedKeys::Undeclared, &|_| true).await;
                     let ok = written.is_ok();
                     drop(written);
                     let heap = process_peak_bytes();

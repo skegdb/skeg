@@ -60,7 +60,7 @@ fn streamed(locks: &SourceLocks, budget: &Budget) -> Read {
     let plan = plan::plan_vectors(locks, budget).unwrap();
     // The plan's own credit, held while it lives; the replays' comes back.
     let plan_held = budget.reserved();
-    let mut defects: Vec<Defect> = plan.defects.clone();
+    let mut defects = stream::Defects::default();
     let scratch = tempfile::TempDir::new().unwrap();
     let mut out = BTreeMap::new();
     for p in &plan.indexes {
@@ -100,10 +100,12 @@ fn streamed(locks: &SourceLocks, budget: &Budget) -> Read {
             out.insert((p.shard, p.name.clone()), index);
         }
     }
+    let named_all = plan.defects.iter().chain(defects.iter()).map(named).collect();
+    drop(defects);
     assert_eq!(budget.reserved(), plan_held, "credit kept past the replays");
     drop(plan);
     assert_eq!(budget.reserved(), 0, "the plan's credit outlived it");
-    (out, defects.iter().map(named).collect())
+    (out, named_all)
 }
 
 fn unpack(tgz: &str) -> tempfile::TempDir {
@@ -490,4 +492,42 @@ fn two_runs_of_one_sequence_are_a_defect_within_the_plan_s_credit() {
     let locks = crate::convert::lock_reopened(d.path()).unwrap();
     let p = plan::plan_vectors(&locks, &Budget::new(64 << 20).unwrap()).unwrap();
     assert!(p.defects.iter().any(|d| d.detail.contains("are both sequence 1")), "{:?}", p.defects);
+}
+
+/// The plan's first defect, at the limit and one byte short of it: the
+/// vector's first buffer (four slots) and the strings are charged before
+/// the push, so one byte short is refused with nothing kept, and at the
+/// limit what is kept is inside the charge.
+#[test]
+fn a_plan_s_first_defect_is_charged_as_the_vector_allocates_it() {
+    use crate::counting_allocator::live_bytes;
+    let mk = || defect(Path::new("vindex-a/wal.log"), None, DefectKind::MissingFile, "an index always has it");
+    let strings = {
+        let d = mk();
+        d.file.capacity() + d.detail.capacity()
+    };
+    let need = PLAN_WORK + (4 * std::mem::size_of::<Defect>() + strings) as u64;
+
+    let budget = Budget::new(need - 1).unwrap();
+    let mut held = Held(budget.charge("the source's plan", PLAN_WORK).unwrap());
+    let mut list = Vec::new();
+    match held.defect(&mut list, mk()) {
+        Err(StreamError::Refused(_)) => {}
+        other => panic!("one byte short: {other:?}"),
+    }
+    assert!(list.is_empty() && list.capacity() == 0);
+
+    let budget = Budget::new(need).unwrap();
+    let mut held = Held(budget.charge("the source's plan", PLAN_WORK).unwrap());
+    let mut list = Vec::new();
+    let d = mk();
+    let before = live_bytes();
+    crate::convert::unrecorded(|| held.defect(&mut list, d)).unwrap();
+    let buffer = u64::try_from(live_bytes() - before).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(
+        buffer + strings as u64 <= budget.reserved() - PLAN_WORK,
+        "{buffer} B of slots and {strings} B of strings on a charge of {} B",
+        budget.reserved() - PLAN_WORK
+    );
 }

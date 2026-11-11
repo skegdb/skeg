@@ -30,6 +30,7 @@ use futures_util::stream::{self, StreamExt};
 
 use super::budget::{Budget, Refusal, floor_bytes};
 use super::source072::{self, Defect};
+use super::source072::stream::Defects;
 use super::{Destination, SourceLocks};
 use crate::shard::{ShardError, ShardSet, shard_for};
 #[cfg(test)]
@@ -312,7 +313,7 @@ pub(super) fn replay_vectors(
     budget: &Budget,
     scratch: &std::path::Path,
     memory: source072::plan::ReplayMemory,
-    defects: &mut Vec<Defect>,
+    defects: &mut Defects,
     mut each: impl FnMut(u64, Replayed<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
     use super::fold::IdState;
@@ -357,7 +358,7 @@ fn replay_rows(
     ix: &source072::plan::IndexPlan,
     budget: &Budget,
     scratch: &std::path::Path,
-    defects: &mut Vec<Defect>,
+    defects: &mut Defects,
 ) -> io::Result<Replay> {
     let mut out = Replay::default();
     replay_vectors(locks, ix, budget, scratch, super::writer::REPLAY, defects, |id, replayed| {
@@ -559,14 +560,29 @@ async fn decide(
     // classifier's, the routed copies' when an index is routed, the replay's
     // own - share one sort's charge.
     let sorts = 2 + u64::from(!routers.is_empty());
-    let share = super::classify::sort_charge() / sorts;
-    let replay = source072::plan::ReplayMemory { sort: share, ..super::classify::replay_memory() };
-    verdict_sorts_fit(budget, share, sorts)?;
+    // Beside them: the floor's counts and each index's order, made next;
+    // and, while a replay lives, what reads its sort full or, as its merge
+    // hands rows on, the widest row's buffer.
+    let memory = super::classify::replay_memory();
+    // The registry's dims are not yet held to their bases: past the widest
+    // row the engine makes, a row or a record is refused by its own name.
+    let widest = plan.indexes.iter().map(|ix| ix.dim.min(skeg_vector::MAX_VECTOR_DIM as u32)).max().unwrap_or(0);
+    let longest = generations.keys().map(|name| name.len()).max().unwrap_or(0) as u64;
+    let slots = (plan.indexes.len() as u64).checked_mul(std::mem::size_of::<Option<Defect>>() as u64);
+    let others = super::writer::replay_reading_bytes(memory.window, widest as usize)
+        .map(|reading| reading.max(u64::from(widest) * 4))
+        .and_then(|replaying| replaying.checked_add(super::classify::FloorCounts::bytes(&generations, n)?)?.checked_add(slots?))
+        .ok_or_else(|| io::Error::other(Refusal::Overflow { what: "the verdict's sorts".into() }))?;
+    // The classifier's record is the longest of the three sorts'.
+    let share = super::spill::sort_quota(budget, "the verdict's sorts", super::classify::sort_charge(), sorts, others, super::classify::fact_max(longest)).map_err(io::Error::other)?;
+    let replay = source072::plan::ReplayMemory { sort: share, ..memory };
     let mut classifier = Classifier::new(Meta { generations, dim: &dim, routed: &routed_names }, n, prefixed, budget, scratch, share)?;
     // Replay every index before deciding any: damage anywhere decides the
-    // outcome. A version out of order voids that index on that shard only.
-    let mut damage = plan.defects.clone();
-    let mut orders = Vec::with_capacity(plan.indexes.len());
+    // outcome. A version out of order voids that index on that shard only,
+    // its line charged with the damage, which outlives it.
+    let mut damage = Defects::default();
+    let _orders = budget.charge_size("each index's version order", slots).map_err(io::Error::other)?;
+    let mut orders: Vec<Option<Defect>> = Vec::with_capacity(plan.indexes.len());
     // Each routed copy by (index, id, shard) with its vector's digest; no
     // vector held. A shard whose replay is not taken keeps its copies out of
     // every group.
@@ -580,16 +596,16 @@ async fn decide(
         // An index set aside - no tenant, or routed and current - pushes
         // nothing; its replay still looks for damage.
         let taken = index_tenant(&ix.name).is_ok() && !(routed && ix.generation != 0);
-        let mut found = Vec::new();
+        let found = damage.len();
         if taken && routed {
             let copies = copies.as_mut().expect("made for every routed index");
-            replay_vectors(locks, ix, budget, scratch, replay, &mut found, |id, replayed| match replayed {
+            replay_vectors(locks, ix, budget, scratch, replay, &mut damage, |id, replayed| match replayed {
                 Replayed::Live { bits, .. } => copies.push(&copy_key(&ix.name, id, ix.shard), &copy_digest(&ix.name, bits)).map_err(super::classify::spill),
                 Replayed::Tombstone(_) => Ok(()),
             })?;
         } else {
             let on = |id: u64| shard_for(&id.to_le_bytes(), n) == ix.shard;
-            replay_index(locks, ix, budget, scratch, replay, &mut found, |id, decided| {
+            replay_index(locks, ix, budget, scratch, replay, &mut damage, |id, decided| {
                 if !taken {
                     return Ok(());
                 }
@@ -610,17 +626,20 @@ async fn decide(
             })
             .map_err(stream_error)?;
         }
-        let (order, other): (Vec<Defect>, Vec<Defect>) = found.into_iter().partition(|d| d.kind == source072::DefectKind::VersionOrder);
-        damage.extend(other);
-        let order = order.into_iter().next().map(|d| Defect { file: std::path::PathBuf::from(format!("shard-{}", ix.shard)), ..d });
-        if order.is_some() {
-            classifier.exclude(&ix.name, ix.shard);
-            excluded.insert((ix.name.as_str(), ix.shard));
-        }
+        let order = match damage.take_first(found, source072::DefectKind::VersionOrder) {
+            Some(d) => {
+                let file = std::path::PathBuf::from(format!("shard-{}", ix.shard));
+                damage.grow(budget, Some(file.capacity() as u64)).map_err(stream_error)?;
+                classifier.exclude(&ix.name, ix.shard);
+                excluded.insert((ix.name.as_str(), ix.shard));
+                Some(Defect { file, ..d })
+            }
+            None => None,
+        };
         orders.push(order);
     }
-    if !damage.is_empty() {
-        for d in &damage {
+    if !plan.defects.is_empty() || !damage.is_empty() {
+        for d in plan.defects.iter().chain(damage.iter()) {
             diagnostics.record(Undecided::IndexDamage, |w| write!(w, "{}", DefectLine(d))).map_err(io::Error::other)?;
         }
         return Ok(None);
@@ -771,9 +790,9 @@ pub(crate) async fn read_counted(
     let mut damage = plan.defects.clone();
     let mut replays = Vec::with_capacity(plan.indexes.len());
     for ix in &plan.indexes {
-        let mut found = Vec::new();
+        let mut found = Defects::default();
         let replay = replay_rows(locks, ix, budget, scratch, &mut found)?;
-        let (order, other): (Vec<Defect>, Vec<Defect>) = found.into_iter().partition(|d| d.kind == source072::DefectKind::VersionOrder);
+        let (order, other): (Vec<Defect>, Vec<Defect>) = found.iter().cloned().partition(|d| d.kind == source072::DefectKind::VersionOrder);
         damage.extend(other);
         // Named by its shard, as the index's own undecided line.
         replays.push(match order.into_iter().next() {
@@ -1455,7 +1474,7 @@ fn write_failed(e: super::writer::WriteError) -> io::Error {
 /// The source written into the destination, which is marked `CONVERTING`:
 /// its records first, then each index declared, then its rows replayed from
 /// the source's files - a routed index's joined across its shards.
-pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, budget: &Budget, prefixed: PrefixedKeys) -> io::Result<()> {
+pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, budget: &Budget, prefixed: PrefixedKeys, has_payloads: &(dyn Fn(&str) -> bool + Sync)) -> io::Result<()> {
     let governor = budget.governor();
     let plan = source072::plan::plan_vectors(locks, budget).map_err(stream_error)?;
     if let Some(d) = plan.defects.first() {
@@ -1522,8 +1541,9 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
         drop(indexes);
         let mut vectors = super::trace::phase("write-vectors-streamed", Some(&governor));
         let stats = super::writer::WriterStats::default();
+        let flushes = skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceFlush);
         let r = async {
-            super::writer::write_vectors(s, locks, &plan, &routed, budget, scratch, &stats).await?;
+            super::writer::write_vectors(s, locks, &plan, &routed, has_payloads, budget, scratch, &stats).await?;
             for name in &routed {
                 super::writer::write_routed(s, locks, &plan, name, budget, scratch, &stats).await?;
             }
@@ -1546,6 +1566,8 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
         ] {
             vectors.add(c, v.load(Relaxed));
         }
+        // Process-wide: a traced run is alone in its process.
+        vectors.add("flushes", skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceFlush) - flushes);
         match r {
             Ok(()) => vectors.ok(),
             Err(super::writer::WriteError::Refused(r)) => {
@@ -1612,7 +1634,7 @@ pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only
         // measured.
         if !read_only && !dir.exists() {
             let bound = skeg_core::vlog::empty_open_bound();
-            scratch = scratch.saturating_add(bound.scratch);
+            scratch = scratch.max(bound.scratch);
             resident = resident.saturating_add(bound.resident);
             indexes.push(0);
             continue;
@@ -1632,7 +1654,7 @@ pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only
             (Err(_), Some(r)) => return Err(io::Error::other(r)),
             (Err(e), None) => return Err(io::Error::other(format!("{}: {e}", dir.display()))),
         };
-        scratch = scratch.saturating_add(bound.scratch);
+        scratch = scratch.max(bound.scratch);
         resident = resident.saturating_add(bound.resident);
         // Reopened to verify, the key index is the files', whatever the
         // source said it would be: a destination holding more keys is
@@ -1648,7 +1670,11 @@ pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only
         let requested = scratch.saturating_add(resident);
         return Err(io::Error::other(Refusal::Exceeds { what: opened_for.to_owned().into(), requested, reserved: budget.reserved(), cap: budget.cap() }));
     }
-    // The shards open at once: every one's recovery together.
+    // The measures' scan windows went with them: what their charge still
+    // covers, until the open's is taken, is a path.
+    measuring.resize(MEASURING_FIXED.min(measuring.bytes())).expect("a charge shrinks");
+    // The shards recover one at a time (`converting_opens`): the largest
+    // recovery, beside what every shard keeps once open.
     let mut open = budget
         .charge_size(opened_for, scratch.checked_add(resident))
         .map_err(io::Error::other)?;
@@ -1672,15 +1698,17 @@ pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only
 }
 
 /// What a shard's disk indexes are admitted for before they load: each
-/// index directory under it at its files' bound.
+/// index directory under it at its files' bound, at the tier its registry
+/// records when it records one.
 fn indexes_bound(shard: &std::path::Path) -> io::Result<u64> {
+    let tiers = crate::shard::recorded_tiers(shard)?;
     let mut total = 0u64;
     for entry in std::fs::read_dir(shard)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(index) = name.to_str().and_then(|n| n.strip_prefix("vindex-")) else { continue };
         if entry.file_type()?.is_dir() {
-            let bound = crate::shard::admitted_index_bytes(index, &entry.path()).map_err(|e| io::Error::other(format!("{}: {e}", entry.path().display())))?;
+            let bound = crate::shard::admitted_index_bytes(index, &entry.path(), tiers.get(index).copied()).map_err(|e| io::Error::other(format!("{}: {e}", entry.path().display())))?;
             total = total.saturating_add(bound);
         }
     }
@@ -1885,7 +1913,7 @@ pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) ->
 #[cfg(test)]
 fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) -> Option<(super::budget::Floor, Vec<super::budget::KeyTable>)> {
     use super::budget::{Floor, KeyTable};
-    let flush = crate::shard::FLUSH_ROWS as u64;
+    let flush = crate::shard::CONVERSION_FLUSH_ROWS as u64;
     let mut tables = vec![KeyTable::default(); n];
     let mut add = |shard: usize, len: u64| -> Option<()> {
         let t = &mut tables[shard];
@@ -1944,27 +1972,6 @@ pub(crate) async fn carried_by_whole_read(locks: &SourceLocks, budget: &Budget, 
             .map(|(name, ix)| CurrentCarried { name: name.clone(), generation: ix.generation, rows: ix.rows.len(), tombstones: ix.tombstones.len() })
             .collect(),
     }))
-}
-
-/// The verdict's sorts, alive together, composed before any is made: the
-/// classifier's and the routed copies' (all but one share), a replay's (one
-/// share), held to what the budget has free. Refused as the phase it is,
-/// not as whichever sort would have run out first.
-fn verdict_sorts_fit(budget: &Budget, share: u64, sorts: u64) -> io::Result<()> {
-    use super::phase::{OWNERS, Owner, PhaseError, bit, phase_total};
-    let what = "the verdict's sorts";
-    let mut bytes = [0u64; OWNERS];
-    bytes[Owner::VerdictSort as usize] = share.checked_mul(sorts - 1).ok_or_else(|| io::Error::other(Refusal::Overflow { what: what.into() }))?;
-    bytes[Owner::ReplaySort as usize] = share;
-    let (cap, reserved) = (budget.cap(), budget.reserved());
-    match phase_total(bytes, bit(Owner::VerdictSort) | bit(Owner::ReplaySort), cap.saturating_sub(reserved)) {
-        Ok(_) => Ok(()),
-        Err(PhaseError::Exceeds) => {
-            let requested = bytes[Owner::VerdictSort as usize] + share;
-            Err(io::Error::other(Refusal::Exceeds { what: what.into(), requested, reserved, cap }))
-        }
-        Err(PhaseError::Overflow | PhaseError::UnknownOwner) => Err(io::Error::other(Refusal::Overflow { what: what.into() })),
-    }
 }
 
 /// The verdict over the source, no row held: what leaves it undecided, or
@@ -2043,7 +2050,7 @@ pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: P
         }
     };
     let mut written = super::trace::phase("write", Some(&governor));
-    if let Err(e) = write(locks, dest, n, budget, prefixed).await {
+    if let Err(e) = write(locks, dest, n, budget, prefixed, &|name| counts.has_payloads(name)).await {
         return out_of_budget(e, &mut written);
     }
     written.ok();

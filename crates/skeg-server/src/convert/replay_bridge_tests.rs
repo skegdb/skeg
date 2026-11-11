@@ -160,7 +160,7 @@ fn replay_case(case: &Value) -> Value {
     if let [ix] = plan.indexes.as_slice() {
         let scratch = tempfile::TempDir::new().unwrap();
         let memory = ReplayMemory { sort: case["sort"].as_u64().unwrap_or(16 << 20), window: 64 << 10 };
-        let mut found = Vec::new();
+        let mut found = super::super::stream::Defects::default();
         let mut files = VectorFiles::new(&locks, ix);
         let mut row = [0u8; 4];
         replay_index(&locks, ix, &budget, scratch.path(), memory, &mut found, |id, decided| {

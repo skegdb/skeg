@@ -199,7 +199,7 @@ async fn the_verification_catches_a_record_also_on_a_shard_its_key_does_not_rout
     let scratch = tempfile::TempDir::new().unwrap();
     let content = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap().unwrap();
     let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-    write(&locks, &dest, 8, &crate::convert::budget::test_budget(), PrefixedKeys::Undeclared).await.unwrap();
+    write(&locks, &dest, 8, &crate::convert::budget::test_budget(), PrefixedKeys::Undeclared, &|_| true).await.unwrap();
     assert!(verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "the untampered write");
     let (key, value) = kv.iter().next().expect("a KV record to copy");
     let wrong = (shard_for(key, 8) + 1) % 8;
@@ -228,7 +228,7 @@ async fn the_verification_catches_an_index_one_shard_does_not_declare() {
     let dest = create_destination(&locks, &to).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let content = read_source(&locks, &crate::convert::budget::test_budget(), scratch.path()).await.unwrap().unwrap();
-    write(&locks, &dest, 8, &crate::convert::budget::test_budget(), PrefixedKeys::Undeclared).await.unwrap();
+    write(&locks, &dest, 8, &crate::convert::budget::test_budget(), PrefixedKeys::Undeclared, &|_| true).await.unwrap();
     assert!(verify_streamed(&locks, &dest, 8, PrefixedKeys::Undeclared, &crate::convert::budget::test_budget()).await.unwrap().is_empty(), "the untampered write");
     let (name, ix) = content.indexes.iter().next().expect("an index");
     let used: BTreeSet<usize> = ix.rows.keys().map(|id| shard_for(&id.to_le_bytes(), 8)).collect();
@@ -615,8 +615,10 @@ async fn the_verifying_reopen_is_refused_by_its_name_before_it_opens() {
     let locks = lock_reopened(src.path()).unwrap();
     let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
     let roomy = Budget::new(1 << 30).unwrap();
-    write(&locks, &dest, 2, &roomy, PrefixedKeys::Undeclared).await.unwrap();
-    let short = Budget::new(2 << 20).unwrap();
+    write(&locks, &dest, 2, &roomy, PrefixedKeys::Undeclared, &|_| true).await.unwrap();
+    // Its two shards recover one at a time: a budget past the measure's
+    // window and short of one recovery beside both shards' resident part.
+    let short = Budget::new(3 << 19).unwrap();
     let e = verify_streamed(&locks, &dest, 2, PrefixedKeys::Undeclared, &short).await.unwrap_err();
     match e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()) {
         Some(Refusal::Exceeds { what, .. }) => assert_eq!(what, "reopening the destination to verify it (recovery, resident)"),

@@ -307,7 +307,7 @@ pub(super) fn recover_vindexes(
         // index's bound, from its files, out of what this shard was given.
         let engine = match admitted.as_mut() {
             Some(pool) => {
-                let need = super::reopened_engine_bytes(&entry.name, &vdir)?;
+                let need = super::reopened_engine_bytes(&entry.name, &vdir, entry.kind.map(|_| open_tier))?;
                 let promise = pool.split(need).ok_or_else(|| {
                     std::io::Error::other(format!(
                         "shard {shard_id}: vindex '{}' needs {need} bytes past what its reopen was admitted for",

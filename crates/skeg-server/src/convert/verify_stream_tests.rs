@@ -659,3 +659,110 @@ async fn a_legacy_index_one_shard_declares_under_another_generation_is_caught() 
     assert!(report.examples().iter().any(|w| w.contains(&named)), "{:?}", report.examples());
     assert!(report.examples().iter().any(|w| w.contains("index docs reads back under two generations")), "{:?}", report.examples());
 }
+
+/// What a verification under a cap came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Under {
+    Verified,
+    /// A budget refusal, by the name of what was refused.
+    Refused(String),
+}
+
+/// The verification of `c` alone under `cap`: verified with nothing
+/// differing, or a budget refusal. Anything else fails the test.
+async fn under(c: &Converted2, cap: u64) -> Under {
+    let budget = crate::convert::budget::Budget::new(cap).unwrap();
+    let locks = c.locks.as_ref().unwrap();
+    match verify_streamed(locks, &c.dest, locks.shards().len(), PrefixedKeys::Undeclared, &budget).await {
+        Ok(wrong) => {
+            assert!(wrong.is_empty(), "at {cap} B: {wrong:?}");
+            Under::Verified
+        }
+        Err(e) => {
+            let text = e.to_string();
+            let what = text.strip_prefix("memory budget: ").and_then(|t| t.split_once(" needs ")).map(|(what, _)| what.to_owned());
+            Under::Refused(what.unwrap_or_else(|| panic!("at {cap} B, not a budget refusal: {text}")))
+        }
+    }
+}
+
+/// One shard, `docs` of 16 rows at dim 16, each with a payload of 320 KiB:
+/// a row's read-back wider than the two windows that read a replay's sort.
+async fn wide_rows() -> tempfile::TempDir {
+    let src = tempfile::TempDir::new().unwrap();
+    let rows: Vec<(u64, Vec<f32>)> = (0..16u64).map(|id| (id, vec![id as f32 + 1.0; 16])).collect();
+    test_store::write(src.path(), 1, &[test_store::Index { name: "docs", dim: 16, shards: vec![rows] }]);
+    let payloads: Vec<(Vec<u8>, Vec<u8>)> = (0..16u64).map(|id| (test_store::payload_key("docs", id), vec![7u8; 320 << 10])).collect();
+    test_store::put(src.path(), 0, &payloads).await;
+    src
+}
+
+/// What the verification charges before any of its sorts exists: the
+/// destination measured and reopened, its indexes reopened, a source
+/// shard's keys opened.
+const BEFORE_THE_SORTS: [&str; 4] = [
+    "measuring the destination to verify it",
+    "reopening the destination to verify it (recovery, resident)",
+    "a source shard's key index and its recovery",
+    "reopening the destination's indexes to verify it",
+];
+
+/// A verification's replay sorts take what their phase leaves, never a
+/// fixed size: under caps below one sort's ceiling the verification still
+/// passes, the windows that read each sort full charged beside it; under
+/// caps too small for what comes before the sorts, that is what is refused,
+/// by name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verification_below_its_sorts_ceiling_passes_or_refuses_what_comes_before_them() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let src = wide_rows().await;
+    let c = converted(src.path()).await;
+    // Above the ceiling with room for the windows, just above it (the sort
+    // at its ceiling leaves the windows less than they take), below it.
+    for cap in [20 << 20, 17_039_360, 16 << 20, 8 << 20, 5 << 20] {
+        assert_eq!(under(&c, cap).await, Under::Verified, "at {cap} B");
+    }
+    // At 2 MiB the destination's reopen itself is admitted, its measure no
+    // longer held beside it, and what is refused is the next charge before
+    // the sorts: its indexes. Below, the reopen.
+    assert_eq!(under(&c, 2 << 20).await, Under::Refused(BEFORE_THE_SORTS[3].to_owned()), "at 2 MiB");
+    assert_eq!(under(&c, 3 << 19).await, Under::Refused(BEFORE_THE_SORTS[1].to_owned()), "at 1.5 MiB");
+    drop(c);
+    // A versioned source, its segments read through two windows each and
+    // its rows narrow: the windows are what its replay's sort leaves room
+    // for, under a cap whose free space is below that sort's ceiling.
+    let d = current();
+    let c = converted(&d.path().join("M-ab").join("data")).await;
+    assert_eq!(under(&c, 20 << 20).await, Under::Verified, "0.8pre at 20 MiB");
+}
+
+/// Diagnostic: the same verification under every cap from 20 MiB down by
+/// 256 KiB. Each passes or is refused what comes before the sorts; no cap
+/// passes below one that is refused.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "diagnostic: cargo test -p skeg-server --lib convert::copy::verify_stream_tests::a_verification_under_every_cap -- --include-ignored --nocapture"]
+async fn a_verification_under_every_cap() {
+    let _one_destination = crate::convert::DESTINATIONS.lock().await;
+    let stores: [(&str, tempfile::TempDir, std::path::PathBuf); 2] = {
+        let wide = wide_rows().await;
+        let current = current();
+        let (w, m) = (wide.path().to_path_buf(), current.path().join("M-ab").join("data"));
+        [("wide rows", wide, w), ("0.8pre mixed", current, m)]
+    };
+    for (store, _dir, data) in &stores {
+        let c = converted(data).await;
+        let mut refused_above = None;
+        for step in (4..=80u64).rev() {
+            let cap = step * (256 << 10);
+            let at = under(&c, cap).await;
+            println!("UNDER-CAP {store} cap={cap} {at:?}");
+            match &at {
+                Under::Verified => assert_eq!(refused_above, None, "{store}: verified at {cap} B below a refusal"),
+                Under::Refused(what) => {
+                    assert!(BEFORE_THE_SORTS.contains(&what.as_str()), "{store} at {cap} B: {what} refused");
+                    refused_above.get_or_insert(cap);
+                }
+            }
+        }
+    }
+}

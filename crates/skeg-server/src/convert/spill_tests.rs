@@ -385,7 +385,7 @@ fn compile_with_spill(body: &str) -> (bool, String) {
          #[derive(Debug)] pub struct Charge(pub u64);\n\
          impl Charge { pub fn bytes(&self) -> u64 { self.0 } pub fn resize(&mut self, bytes: u64) -> Result<(), Refusal> { self.0 = bytes; Ok(()) } }\n\
          pub struct Budget;\n\
-         impl Budget { pub fn charge(&self, _what: &str, bytes: u64) -> Result<Charge, Refusal> { Ok(Charge(bytes)) } }\n",
+         impl Budget { pub fn charge(&self, _what: &str, bytes: u64) -> Result<Charge, Refusal> { Ok(Charge(bytes)) } pub fn cap(&self) -> u64 { u64::MAX } pub fn reserved(&self) -> u64 { 0 } }\n",
     )
     .unwrap();
     std::fs::write(
@@ -608,4 +608,98 @@ fn a_sorter_dropped_with_records_lets_its_credit_go_last() {
         (held, watch.finish())
     });
     println!("SORTER-DROP held>0={held} deficit={} after={}", seen.deficit, b.reserved());
+}
+
+// ---- the quota of a phase's sorts ----
+
+const MIB: u64 = 1 << 20;
+
+fn refused_as(r: Result<u64, Refusal>, phase: &str) -> (u64, u64, u64) {
+    match r {
+        Err(Refusal::Exceeds { what, requested, reserved, cap }) => {
+            assert_eq!(what.to_string(), phase);
+            (requested, reserved, cap)
+        }
+        other => panic!("not refused as exceeding: {other:?}"),
+    }
+}
+
+#[test]
+fn with_room_each_sort_gets_its_share_of_the_ceiling() {
+    let budget = Budget::new(1 << 32).unwrap();
+    assert_eq!(sort_quota(&budget, "the verdict's sorts", 16 * MIB, 3, 0, MAX), Ok(16 * MIB / 3));
+    assert_eq!(sort_quota(&budget, "the verdict's sorts", 16 * MIB, 2, 0, MAX), Ok(8 * MIB));
+    assert_eq!(sort_quota(&budget, "the KV sort", 16 * MIB, 1, 5 * MIB, MAX), Ok(16 * MIB));
+}
+
+#[test]
+fn what_is_held_and_what_the_phase_will_charge_lower_the_quota() {
+    let budget = Budget::new(24 * MIB).unwrap();
+    let _held = budget.charge("the destination's floor", 18 * MIB).unwrap();
+    assert_eq!(sort_quota(&budget, "the KV sort", 16 * MIB, 1, 0, MAX), Ok(6 * MIB));
+    assert_eq!(sort_quota(&budget, "the KV sort", 16 * MIB, 1, MIB, MAX), Ok(5 * MIB));
+    assert_eq!(sort_quota(&budget, "the verdict's sorts", 16 * MIB, 3, MIB, MAX), Ok(5 * MIB / 3));
+}
+
+#[test]
+fn at_its_minimum_a_quota_runs_and_one_byte_under_it_is_refused_naming_the_phase() {
+    let least = least_charge(MAX).unwrap();
+    let others = 1000;
+    let budget = Budget::new(2 * least + others).unwrap();
+    assert_eq!(sort_quota(&budget, "the verdict's sorts", 16 * MIB, 2, others, MAX), Ok(least));
+    let budget = Budget::new(2 * least + others - 1).unwrap();
+    let (requested, reserved, cap) = refused_as(sort_quota(&budget, "the verdict's sorts", 16 * MIB, 2, others, MAX), "the verdict's sorts");
+    assert_eq!((requested, reserved, cap), (2 * least + others, 0, 2 * least + others - 1));
+}
+
+#[test]
+fn the_minimum_is_the_largest_records() {
+    let least = least_charge(4 * KIB).unwrap();
+    assert!(least > least_charge(MAX).unwrap());
+    let budget = Budget::new(least - 1).unwrap();
+    refused_as(sort_quota(&budget, "the KV sort", 16 * MIB, 1, 0, 4 * KIB), "the KV sort");
+    let budget = Budget::new(least).unwrap();
+    assert_eq!(sort_quota(&budget, "the KV sort", 16 * MIB, 1, 0, 4 * KIB), Ok(least));
+}
+
+#[test]
+fn others_past_what_is_free_and_no_sorts_are_refused_never_wrapped() {
+    let budget = Budget::new(MIB).unwrap();
+    let _held = budget.charge("held", MIB / 2).unwrap();
+    refused_as(sort_quota(&budget, "the KV sort", 16 * MIB, 1, MIB, MAX), "the KV sort");
+    assert!(matches!(sort_quota(&budget, "the KV sort", 16 * MIB, 0, 0, MAX), Err(Refusal::Overflow { .. })));
+    assert!(matches!(sort_quota(&budget, "the KV sort", 16 * MIB, 1, u64::MAX, MAX), Err(Refusal::Exceeds { .. } | Refusal::Overflow { .. })));
+}
+
+/// A sorter set aside gives its charge back down to its run list, takes
+/// another when it goes on, and merges what was pushed before and after in
+/// the one order; a charge that cannot merge the runs it has is refused.
+#[test]
+fn a_parked_sorter_gives_its_charge_back_and_goes_on_within_another() {
+    let d = tempfile::TempDir::new().unwrap();
+    let budget = Budget::new(1 << 20).unwrap();
+    let all = records(4_000, 11);
+    let mut s = Sorter::new(&budget, d.path(), 64 * KIB, MAX).unwrap();
+    for (k, v) in &all[..1_500] {
+        s.push(k, v).unwrap();
+    }
+    s.park().unwrap();
+    let parked = budget.reserved();
+    assert!(parked < 4 * KIB, "a parked sorter still holds {parked} B");
+    // Too small to merge the runs written at 64 KiB, with one more.
+    let e = s.resume(least_charge(MAX).unwrap()).unwrap_err();
+    assert!(matches!(e, SpillError::Refused(Refusal::Exceeds { .. })), "{e:?}");
+    assert_eq!(budget.reserved(), parked, "a refused resume changed the charge");
+    s.resume(48 * KIB).unwrap();
+    assert_eq!(budget.reserved(), 48 * KIB);
+    for (k, v) in &all[1_500..] {
+        s.push(k, v).unwrap();
+    }
+    s.park().unwrap();
+    s.resume(96 * KIB).unwrap();
+    let mut expected: Vec<(usize, &(Vec<u8>, Vec<u8>))> = all.iter().enumerate().collect();
+    expected.sort_by(|a, b| a.1.0.cmp(&b.1.0).then(a.0.cmp(&b.0)));
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = expected.into_iter().map(|(_, r)| r.clone()).collect();
+    assert_eq!(drain(s.finish().unwrap()), expected);
+    assert_eq!(budget.reserved(), 0);
 }

@@ -60,7 +60,7 @@ mod lsm;
 mod sized_table;
 mod walk;
 mod open_bound;
-pub use open_bound::open_heap_bound;
+pub use open_bound::{open_heap_bound, open_heap_bound_for};
 #[cfg(test)]
 mod base_protocol_trace;
 #[cfg(test)]
@@ -1185,9 +1185,21 @@ fn rerank_mult() -> usize {
     })
 }
 
+static ENTRY_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 fn entry_cache_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("SKEG_ENTRY_CACHE").is_ok_and(|v| v == "0"))
+    *ENTRY_CACHE.get_or_init(|| !std::env::var("SKEG_ENTRY_CACHE").is_ok_and(|v| v == "0"))
+}
+
+/// Whether this process's indexes keep a base entry cache. Once, before any
+/// index is made or opened: a process that searches nothing (a conversion)
+/// says no, and its indexes neither allocate the cache nor count it.
+///
+/// # Errors
+///
+/// The choice already in force, when one was made or used before.
+pub fn install_entry_cache(on: bool) -> Result<(), bool> {
+    ENTRY_CACHE.set(on).map_err(|_| entry_cache_enabled())
 }
 
 /// The bytes an index's base entry cache holds, from its layout; zero
@@ -1564,6 +1576,101 @@ fn reopen_runs(dir: &Path, read_only: bool) -> io::Result<Vec<u64>> {
         }
     }
     Ok(seqs)
+}
+
+/// Each thread of a pool a build or an open runs on: its crossbeam-epoch
+/// participant and the bags of frees it defers (4.5 KiB and up to 6 KiB
+/// seen), the epoch's shared state once, and its random number generator;
+/// they outlive the work until the epoch advances.
+const POOL_THREAD: u64 = 16 << 10;
+
+/// The threads a build or an open may run at once: the larger of the cores
+/// and the global pool, which encodes.
+fn open_workers() -> u64 {
+    std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .max(rayon::current_num_threads()) as u64
+}
+
+/// The bytes of a hash table holding `rows` entries of `slot` bytes each.
+fn hash_table_bytes(rows: u64, slot: usize) -> u64 {
+    let buckets = match rows {
+        0 => 0,
+        1..=3 => 4,
+        4..=7 => 8,
+        r => r.saturating_mul(8).div_ceil(7).checked_next_power_of_two().unwrap_or(u64::MAX),
+    };
+    sized_table::table_bytes(usize::try_from(buckets).unwrap_or(usize::MAX), slot) as u64
+}
+
+/// What the tier of a segment of `n` rows at `dim` holds while the segment
+/// opens: its codes, and the scratch of building them from `vectors.bin`
+/// (the read chunk; `TurboQuant`'s encode chunk, per-row outputs and
+/// per-worker vectors, codes and scales three times while its cache is
+/// written, the 1-bit opt-ins' sample and f32 copy; PQ's training sample,
+/// codebooks and per-worker scratch).
+fn tier_open_bytes(n: u64, dim: usize, tier: QuantKind, workers: u64) -> u64 {
+    let d = dim as u64;
+    let mul = |a: u64, b: u64| a.saturating_mul(b);
+    let chunk = mul(n.min(4096), mul(4, d)).saturating_add(mul(8, d));
+    match tier {
+        QuantKind::Pq { m, k } => {
+            let (m, k) = (m as u64, k as u64);
+            let sample = n.min(50_000);
+            let sub = d / m.max(1);
+            mul(2, mul(sample, mul(4, d)))
+                .saturating_add(mul(4, mul(k, d)))
+                .saturating_add(mul(workers, mul(8, mul(k, sub)).saturating_add(mul(4, sample)).saturating_add(mul(4, k))))
+                .saturating_add(mul(n, m))
+                .saturating_add(chunk)
+        }
+        QuantKind::TurboQuant { bits } => {
+            let rot = crate::quant::tq_code_dim(dim, bits) as u64;
+            let padded = rot.checked_next_power_of_two().unwrap_or(u64::MAX);
+            let code = mul(rot, u64::from(bits)) / 8;
+            let rows = n.min(8192);
+            let mut t = mul(8192, mul(4, d))
+                .saturating_add(mul(rows, code.saturating_add(32)))
+                .saturating_add(mul(3, mul(n, code.saturating_add(4))).saturating_add(88))
+                .saturating_add(mul(workers, mul(4, d).saturating_add(mul(8, padded)).saturating_add(code)))
+                .saturating_add(chunk);
+            // The anisotropic and QuIVer opt-ins of 1-bit codes: a sample
+            // and a buffer of rows, and a full f32 copy.
+            if bits == 1 {
+                t = t.saturating_add(mul(2, mul(rows, mul(4, d)))).saturating_add(mul(n, mul(4, d)));
+            }
+            t
+        }
+        QuantKind::Int8 | QuantKind::F32 | QuantKind::Binary => mul(n, d).saturating_add(chunk),
+    }
+}
+
+/// What opening a segment of `n` rows at `dim` holds at its peak, what it
+/// keeps included: its graph file read whole (`graph_file` bytes), the ids,
+/// the graph, the id map, the versions read and kept, and the tier. Its
+/// row cache is paid from the query cache's own budget, not here.
+fn segment_open_bytes(n: u64, dim: usize, tier: QuantKind, graph_file: u64, workers: u64) -> u64 {
+    let node = std::mem::size_of::<Node>() as u64;
+    let mul = |a: u64, b: u64| a.saturating_mul(b);
+    graph_file
+        .saturating_add(mul(n, 8))
+        .saturating_add(mul(n, node))
+        .saturating_add(hash_table_bytes(n, 16))
+        .saturating_add(mul(n, 16))
+        .saturating_add(tier_open_bytes(n, dim, tier, workers))
+}
+
+/// What an open segment of `n` rows at `dim` keeps: ids, graph, codes, id
+/// map and versions.
+fn segment_kept_bytes(n: u64, dim: usize, tier: QuantKind) -> u64 {
+    let node = std::mem::size_of::<Node>() as u64;
+    let mul = |a: u64, b: u64| a.saturating_mul(b);
+    let codes = match tier {
+        QuantKind::Pq { m, .. } => mul(n, m as u64),
+        QuantKind::TurboQuant { bits } => mul(n, (mul(crate::quant::tq_code_dim(dim, bits) as u64, u64::from(bits)) / 8).saturating_add(4)),
+        QuantKind::Int8 | QuantKind::F32 | QuantKind::Binary => mul(n, dim as u64),
+    };
+    mul(n, 8).saturating_add(mul(n, node)).saturating_add(codes).saturating_add(hash_table_bytes(n, 16)).saturating_add(mul(n, 8))
 }
 
 fn open_segment(
@@ -3247,6 +3354,100 @@ impl DiskVamanaIndex {
             }
         }
     }
+    /// Upper bound on the heap one flush of at most `limit` rows
+    /// ([`Self::flush_begin_at_most`]) adds, from what it allocates and how
+    /// long each lives, the delta holding at most `written` rows at its
+    /// finish and at most `past` tombstones and payload references written
+    /// after this estimate. `limit` bounds the rows the begin takes, the
+    /// rows a dropped job gives back included; the delta's rows themselves
+    /// are already resident and are not counted again.
+    ///
+    /// The largest of four phases:
+    /// - the build: the job's rows, ids and versions (and, when the begin
+    ///   takes part of the delta, the list of their ids and the staging
+    ///   tables, grown by doubling), with the graph twice while it is made
+    ///   (a locked copy beside the plain one), the int8 walk proxy, the pass
+    ///   order, connectivity repair, and per worker two visited sets with
+    ///   their dirty lists and a candidate list (a walk can expand every
+    ///   row);
+    /// - the save: the job's rows and versions, the built graph, the
+    ///   writers' buffers and the version column's bytes;
+    /// - the reopen, the job's rows, ids, versions and built graph still
+    ///   alive: the graph file read whole, the ids, the graph again, the id
+    ///   map, the versions read and kept, the live-id set, the entry-slot
+    ///   cache, the read chunk, and the tier's codes
+    ///   and their scratch (int8: codes; `TurboQuant`: encode chunk, per-row
+    ///   outputs and per-worker vectors, codes and scales three times while
+    ///   the tier cache is written; the 1-bit opt-ins' sample and f32 copy);
+    /// - the finish, the run kept (its ids, graph, codes, id map and
+    ///   versions): the WAL rewritten from the delta left and
+    ///   the tombstones (an op and a record each), the payload
+    ///   references' table rebuilt, the ids kept on a failed mark.
+    ///
+    /// And, through all of them, the build pool's threads' own state.
+    /// Workers are the larger of the cores and the global pool, which
+    /// encodes. Saturating: an unrepresentable shape is an unreservable
+    /// `u64::MAX`.
+    #[must_use]
+    pub fn flush_working_set_bytes(&self, limit: usize, written: usize, past: usize) -> u64 {
+        let total = self.delta.len().saturating_add(self.flushing.len());
+        let n = total.min(limit) as u64;
+        if n == 0 {
+            return 0;
+        }
+        let d = self.dim as u64;
+        let node = std::mem::size_of::<Node>() as u64;
+        let locked = std::mem::size_of::<parking_lot::Mutex<Node>>() as u64;
+        let workers = open_workers();
+        let table = hash_table_bytes;
+        let mul = |a: u64, b: u64| a.saturating_mul(b);
+
+        let mut held = mul(n, mul(4, d).saturating_add(16));
+        if total > limit || self.fold_covered.is_some() {
+            let tables = table(n, std::mem::size_of::<(u64, Vec<f32>)>()).saturating_add(table(n, 16));
+            held = held.saturating_add(mul(n, 8)).saturating_add(tables.saturating_add(tables / 2));
+        }
+
+        let build = mul(n, node.saturating_add(locked).saturating_add(4))
+            .saturating_add(mul(n, d.saturating_add(4)))
+            .saturating_add(mul(n, 4))
+            .saturating_add(mul(n, 22))
+            .saturating_add(mul(workers, (n / 2).saturating_add(mul(8, n.saturating_add(MAX_R as u64 + 1))).saturating_add(64)));
+
+        // The reopen, with the built graph still alive: a segment's open,
+        // its graph file at the size the save writes, and the live-id set
+        // and the entry-slot cache an index's open adds.
+        let graph_file = mul(n, node.saturating_add(8)).saturating_add(HEADER_LEN as u64);
+        let reopen = mul(n, node)
+            .saturating_add(segment_open_bytes(n, self.dim, self.tier, graph_file, workers))
+            .saturating_add(table(n, 8))
+            .saturating_add(entry_cache_bytes() as u64);
+
+        let left = (total.saturating_sub(n as usize)).max(written) as u64;
+        // The WAL's records: an op each (an insert's vector cloned into it),
+        // the file's bytes at their bound, and one record being encoded.
+        let op = std::mem::size_of::<wal::DeltaWalOp>() as u64;
+        let record = wal::insert_record_bytes(self.dim).map_or(u64::MAX, |r| r as u64);
+        let empty = wal::insert_record_bytes(0).map_or(u64::MAX, |r| r as u64);
+        let finish = mul(left, op.saturating_add(mul(4, d)).saturating_add(record))
+            .saturating_add(mul(self.tombstones.len().saturating_add(past) as u64, op.saturating_add(empty)))
+            .saturating_add(record)
+            .saturating_add(
+                (self.payload_refs.heap_bytes() as u64)
+                    .max(table(self.payload_refs.len().saturating_add(past) as u64, std::mem::size_of::<(u64, PayloadRef)>())),
+            )
+            .saturating_add(mul(n, 8));
+        // The graph file's and the rows file's writers, and the version
+        // column's bytes.
+        let save = mul(n, locked).saturating_add((8u64 << 10) + (1 << 20)).saturating_add(mul(n, 8));
+
+        // What the run keeps past its reopen.
+        let kept = segment_kept_bytes(n, self.dim, self.tier);
+        let pool = mul(workers, POOL_THREAD);
+
+        held.saturating_add(build.max(save).max(reopen)).max(kept.saturating_add(finish)).saturating_add(pool)
+    }
+
     /// Open an index previously written by [`VamanaIndex::save`]. The graph is
     /// loaded into RAM; `vectors.bin` is streamed once to build the int8
     /// tier-1 quantisation, then left on disk.
@@ -5403,7 +5604,7 @@ mod tests {
     use super::*;
     // Only the tests still reach for the V3 magic; importing it at module
     // level would be an unused import in a non-test build.
-    use super::wal::DELTA_WAL_V3_MAGIC;
+    use wal::DELTA_WAL_V3_MAGIC;
     use ordered_float::OrderedFloat;
 
     /// The route decision, pinned at its measured boundaries. The dead-fraction

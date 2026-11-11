@@ -48,7 +48,7 @@ const BATCH_INBOX_CAP: usize = 8192;
 const MAX_ATTACHED_FILES: usize = 4096;
 const _: () = assert!(MAX_ATTACHED_FILES < BATCH_INBOX_CAP);
 /// Maximum number of write entries aggregated into one batch.
-const MAX_BATCH_ENTRIES: usize = 256;
+pub(crate) const MAX_BATCH_ENTRIES: usize = 256;
 /// Maximum total payload bytes aggregated into one batch.
 const MAX_BATCH_BYTES: usize = 256 * 1024;
 /// Soft deadline from the arrival of the first entry to the flush of
@@ -476,6 +476,7 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
             batch_bytes = 0;
             batch_deadline = None;
         }
+        crate::failpoint::batch_flushed(batch.capacity());
     }
 }
 
@@ -858,6 +859,34 @@ mod tests {
     fn flush_msg() -> (Msg, oneshot::Receiver<io::Result<()>>) {
         let (reply, rx) = oneshot::channel();
         (Msg::Flush { reply }, rx)
+    }
+
+    /// The batch buffer is reused, never shrunk, and never holds more than
+    /// one batch: three batches' worth of appends, queued before the loop
+    /// runs, leave its capacity at `MAX_BATCH_ENTRIES` entries.
+    #[tokio::test]
+    async fn the_batch_buffer_holds_one_batch_at_most() {
+        let dir = TempDir::new().unwrap();
+        let file = Arc::new(PlatformFile::create(&dir.path().join("batch.bin")).unwrap());
+        let (tx, rx) = mpsc::channel(4 * MAX_BATCH_ENTRIES);
+        tx.try_send(attach_msg(1, file)).unwrap();
+        let mut acks = Vec::new();
+        for _ in 0..3 * MAX_BATCH_ENTRIES + 10 {
+            let (m, ack) = append_msg(1, vec![7; 16], Durability::Relaxed);
+            tx.try_send(m).unwrap();
+            acks.push(ack);
+        }
+        let (m, flushed) = flush_msg();
+        tx.try_send(m).unwrap();
+        let task = tokio::spawn(committer_loop(rx));
+        flushed.await.unwrap().unwrap();
+        for ack in acks {
+            ack.await.unwrap().unwrap();
+        }
+        // Every committer in this process reports here: none went past one batch.
+        assert_eq!(crate::failpoint::batch_buffer::most(), MAX_BATCH_ENTRIES);
+        drop(tx);
+        task.await.unwrap();
     }
 
     /// The process-wide flush-failure counter, held across a whole test so the

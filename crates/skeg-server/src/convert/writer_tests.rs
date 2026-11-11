@@ -589,21 +589,32 @@ async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
     std::fs::create_dir(&dest).unwrap();
     std::fs::write(dest.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
     // Room for the largest shard's KV open and its measure, then, beside the
-    // open shard's index, the replay's sort and windows and a few rows - not
-    // the engine's first promise of a chunk: refused after rows were taken.
-    let (mut opening, mut held) = (0, 0);
-    for shard in locks.shards() {
-        let roomy = Budget::new(1 << 30).unwrap();
-        let kv = super::super::source_kv::SourceKv::open(&locks, shard, &roomy).await.map_err(|_| "refused").unwrap();
-        held = held.max(roomy.reserved());
-        drop(kv);
-        opening = opening.max(roomy.peak());
-    }
-    let replay = REPLAY.sort + 2 * REPLAY.window as u64 + (64 << 10);
+    // open shard's index, the replay's sort at its least, its pipeline and a
+    // window - not the engine's first promise of a chunk: refused after rows
+    // were taken.
     let plan = {
         let scratch = Budget::new(64 << 20).unwrap();
         super::super::source072::plan::plan_vectors(&locks, &scratch).unwrap()
     };
+    // The replay as the writer sizes it: its sort at the least that merges,
+    // beside the larger of a read window and the pipeline's bound.
+    let (mut opening, mut held, mut piped, mut read, mut tasked) = (0, 0, 0, 0, 0);
+    for shard in locks.shards() {
+        let roomy = Budget::new(1 << 30).unwrap();
+        let kv = super::super::source_kv::SourceKv::open(&locks, shard, &roomy).await.map_err(|_| "refused").unwrap();
+        held = held.max(roomy.reserved());
+        for ix in plan.indexes.iter().filter(|ix| ix.shard == shard) {
+            let ids = usize::try_from(super::super::source072::plan::facts_bound(&locks, ix).unwrap()).unwrap();
+            tasked = tasked.max((2 * IN_FLIGHT + 1).min(ids));
+            let pipeline = pipeline_bytes(ix, ix.dim as usize, Some(&kv), &roomy, ids).unwrap().unwrap();
+            let record = super::super::source072::stream::wal_record_max(ix.dim).unwrap() as u64;
+            let reading = (REPLAY.window as u64 + record).max(2 * REPLAY.window as u64);
+            piped = piped.max(pipeline);
+            read = read.max(reading);
+        }
+        drop(kv);
+        opening = opening.max(roomy.peak());
+    }
     let create = |s: ShardSet| {
         let plan = &plan;
         async move {
@@ -619,7 +630,8 @@ async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
     // What the destination keeps once its indexes are made, and what their
     // making needs at its peak, measured on a twin destination.
     let (made, making) = {
-        let twin = out.path().join("twin");
+        // As long a path as the destination's: a request's task copies it.
+        let twin = out.path().join("twin-dest");
         std::fs::create_dir(&twin).unwrap();
         std::fs::write(twin.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
         let roomy = Budget::new(1 << 30).unwrap();
@@ -628,14 +640,22 @@ async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
         s.shutdown().await.unwrap();
         (made, roomy.peak())
     };
-    let cap = opening.max(held + made + replay + (16 << 10) * 4).max(making);
+    // The replay as the writer sizes it, once a destination's workers have
+    // said what a request's task takes on a shard.
+    let least = super::super::spill::least_charge(super::super::source072::plan::FACT_MAX).unwrap();
+    let tasks = crate::shard::request_tasks_bytes(tasked).unwrap();
+    let replay = least + (piped + tasks).max(read) + REPLAY.window as u64 + (64 << 10);
+    // The source shard opens beside the destination's made indexes.
+    // And the consumer's set of writes in flight, charged before the
+    // producer sizes its sort: its nodes, past what the replay's slack holds.
+    let cap = (made + opening).max(held + made + replay + (16 << 10) * 4 + (256 << 10)).max(making);
     let budget = Budget::new(cap).unwrap();
     let s = create(ShardSet::open_for_conversion(&dest, locks.shards().len(), false, budget.governor()).unwrap()).await;
     let stats = WriterStats::default();
-    let r = write_vectors(&s, &locks, &plan, &std::collections::BTreeSet::new(), &budget, out.path(), &stats).await;
-    assert!(matches!(r, Err(WriteError::Refused(_))), "not refused part way: {r:?}");
+    let r = write_vectors(&s, &locks, &plan, &std::collections::BTreeSet::new(), &|_| true, &budget, out.path(), &stats).await;
+    assert!(matches!(r, Err(WriteError::Refused(_))), "not refused part way: {r:?} under {cap} B (made {made}, opening {opening}, held {held}, replay {replay}, making {making})");
     use std::sync::atomic::Ordering::Relaxed;
-    assert!(stats.writer_credit_peak.load(Relaxed) > 0, "the writer never held a row: it proves nothing");
+    assert!(stats.writer_credit_peak.load(Relaxed) > 0, "the writer never held a row: it proves nothing ({r:?} under {cap} B: made {made}, opening {opening}, held {held}, replay {replay}, making {making})");
     assert_eq!(stats.writer_credit.load(Relaxed), 0, "the counter kept credit no charge holds");
     s.shutdown().await.unwrap();
     assert_eq!(budget.reserved(), 0, "credit outlived the writer and the destination");
@@ -669,7 +689,7 @@ async fn a_writer_stopped_part_way_owns_no_credit_when_it_returns() {
     crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::VectorCommit, &name);
     let armed = Armed(name);
     let stats = WriterStats::default();
-    let r = write_vectors(&s, &locks, &plan, &std::collections::BTreeSet::new(), &budget, out.path(), &stats).await;
+    let r = write_vectors(&s, &locks, &plan, &std::collections::BTreeSet::new(), &|_| true, &budget, out.path(), &stats).await;
     drop(armed);
     assert!(matches!(r, Err(WriteError::Io(_))), "the failed write did not stop the writer: {r:?}");
     assert!(stats.writer_credit_peak.load(Relaxed) > 0);
@@ -791,7 +811,7 @@ fn producer_spills_in_this_process() {
     let before = super::super::spill::events().0;
     let produced = std::thread::scope(|scope| {
         scope.spawn(move || while rx.blocking_recv().is_some() {});
-        produce(&locks, ix, tenant, ix.dim as usize, &budget, scratch.path(), &stats, &pipeline, tx)
+        produce(&locks, ix, tenant, ix.dim as usize, Some(skeg_core::partition::KeyPartition::WHOLE), &budget, scratch.path(), &stats, &pipeline, 0, tx)
     });
     assert!(produced.is_ok(), "{produced:?}");
     println!("PRODUCER-REPLAY spilled={}", super::super::spill::events().0 - before);
@@ -860,7 +880,7 @@ async fn a_held_pipeline_fills_to_its_bound_and_drains() {
         })
     };
     let scratch = tempfile::TempDir::new().unwrap();
-    let written = write_index(&s, &locks, ix, &kv, &budget, scratch.path(), &stats).await;
+    let written = write_index(&s, &locks, ix, Some(&kv), &budget, scratch.path(), &stats).await;
     drop(release);
     let (seen, after, reserved) = watcher.join().unwrap();
     let full = (IN_FLIGHT as u64, IN_FLIGHT as u64, IN_FLIGHT as u64, 1);
@@ -873,4 +893,52 @@ async fn a_held_pipeline_fills_to_its_bound_and_drains() {
     drop(kv);
     s.shutdown().await.unwrap();
     assert_eq!(budget.reserved(), 0, "credit outlived the drained pipeline");
+}
+
+/// What reads a replay's sort full: a segment's two windows, or the log's
+/// window and its longest record from the dim at which that is longer.
+#[test]
+fn a_replay_reads_two_windows_or_a_window_and_the_longest_record() {
+    let window = REPLAY.window;
+    let two = 2 * window as u64;
+    assert_eq!(window, 256 << 10, "the dims below are this window's");
+    assert_eq!(replay_reading_bytes(window, 16), Some(two));
+    // A record of 4·dim + 30 B passes the window at dim 65 529.
+    assert_eq!(replay_reading_bytes(window, 65_528), Some(two));
+    assert_eq!(replay_reading_bytes(window, 65_529), Some(two + 2));
+    assert_eq!(replay_reading_bytes(window, skeg_vector::MAX_VECTOR_DIM), Some(two + 30));
+    assert_eq!(replay_reading_bytes(64, 16), Some(64 + 4 * 16 + 30));
+    assert_eq!(replay_reading_bytes(usize::MAX, 16), None);
+}
+
+/// A shard none of whose indexes has a payload, as the verdict counted, is
+/// written without opening its source keys: every row written, none with a
+/// payload. Told it may hold some, the writer opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_whose_indexes_have_no_payload_is_written_without_its_keys() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let name = "writer-no-payloads".to_owned();
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = (0..8u64).map(|s| (0..64u64).map(|i| (s * 64 + i, vec![i as f32, 1.0, 0.5, 0.25])).collect()).collect();
+    crate::convert::test_store::write(src.path(), 8, &[crate::convert::test_store::Index { name: &name, dim: 4, shards }]);
+    crate::convert::test_store::ensure_logs(src.path(), 8).await;
+    let locks = crate::convert::lock_reopened(src.path()).unwrap();
+    let plan = super::super::source072::plan::plan_vectors(&locks, &Budget::new(64 << 20).unwrap()).unwrap();
+    for may_hold in [false, true] {
+        let out = tempfile::TempDir::new().unwrap();
+        let dest = out.path().join("converted");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+        let budget = Budget::new(1 << 30).unwrap();
+        let s = ShardSet::open_for_conversion(&dest, locks.shards().len(), false, budget.governor()).unwrap();
+        let ix = &plan.indexes[0];
+        s.vindex_create_scoped(&ix.name, ix.dim, ix.kind.unwrap_or(4), 1).await.unwrap();
+        let stats = WriterStats::default();
+        write_vectors(&s, &locks, &plan, &std::collections::BTreeSet::new(), &|_| may_hold, &budget, out.path(), &stats).await.unwrap();
+        assert_eq!(stats.rows.load(Relaxed), 512, "may hold payloads: {may_hold}");
+        assert_eq!(stats.payloads.load(Relaxed), 0, "may hold payloads: {may_hold}");
+        assert_eq!(stats.source_shards.load(Relaxed), if may_hold { 8 } else { 0 }, "may hold payloads: {may_hold}");
+        s.shutdown().await.unwrap();
+        assert_eq!(budget.reserved(), 0);
+    }
 }

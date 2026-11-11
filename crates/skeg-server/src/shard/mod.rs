@@ -120,9 +120,16 @@ const REPLY_CHANNEL_STATE: usize = 64;
 
 /// The credit a held request's task takes, as the workers measured it at
 /// startup: zero before any worker has started.
-#[cfg(test)]
 pub(crate) fn request_task_credit() -> u64 {
-    worker::serving::TASK_CREDIT.load(std::sync::atomic::Ordering::Relaxed)
+    worker::TASK_CREDIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the shards reserve for `requests` held requests in flight at once,
+/// each its task ([`request_task_credit`]) and its reply's channel
+/// ([`reply_bytes`]): theirs, taken from the same budget, beside whatever
+/// the requests' sender holds. `None` on overflow.
+pub(crate) fn request_tasks_bytes(requests: usize) -> Option<u64> {
+    (requests as u64).checked_mul(request_task_credit().checked_add(reply_bytes())?)
 }
 use std::collections::BTreeMap;
 
@@ -146,7 +153,7 @@ use maintenance::maintenance_tick;
 // Seen by the tests through `use super::*`.
 #[cfg(test)]
 use maintenance::{
-    LsmState, fold_budget_for_tests, is_budgeted, ladder_plan, maintenance_tick_at, maintenance_tick_waiting, off_thread_maintenance,
+    LsmState, fold_budget_for_tests, fold_budget_size_for_tests, is_budgeted, ladder_plan, maintenance_tick_at, maintenance_tick_waiting, off_thread_maintenance,
     try_off_thread_maintenance_with_abort, try_off_thread_maintenance_with_abort_and_budget,
 };
 #[cfg(test)]
@@ -252,6 +259,10 @@ const IDLE_CONSOLIDATE_MIN: usize = 4096;
 /// The server disables the engine's inline auto-flush and drives it here, so
 /// ingest never blocks on a run build.
 pub(crate) const FLUSH_ROWS: usize = 4096;
+
+/// The most rows one flush of a store a conversion writes takes. A write to
+/// an index whose delta holds this many waits for the flush that takes them.
+pub(crate) const CONVERSION_FLUSH_ROWS: usize = 1024;
 
 /// The value cache of a store opened for its conversion, per shard: one
 /// byte, which no entry fits.
@@ -372,12 +383,35 @@ struct Vindex {
     /// rung starves the ones below it forever; this is the aging that breaks
     /// the tie.
     flush_streak: AtomicU64,
+    /// Set while the conversion's one flush works on this index, from
+    /// before its estimate to after its finish: the converted writes wait
+    /// it out, so the flush's rows and tombstones are bounded by the writes
+    /// already past that check.
+    converted_flushing: std::sync::atomic::AtomicBool,
 }
 
 /// Bytes reserved in one step. The delta grows a row at a time and the
 /// governor is an atomic compare-exchange, so asking per row would be correct
 /// and wasteful; a megabyte is about a thousand rows at 256 dimensions.
 const MEMORY_CHUNK: u64 = 1024 * 1024;
+
+/// The step in force: [`MEMORY_CHUNK`] unless the process chose another.
+static PROMISE_STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(MEMORY_CHUNK);
+
+/// Choose the step an index's promise moves by, for the whole process and
+/// before any index is made or loaded. A promise always covers the heap it
+/// is for, whatever the step: a smaller one keeps less beyond that heap and
+/// asks the governor more often. A conversion, whose budget is counted to
+/// the byte and whose every index would otherwise keep a megabyte, takes a
+/// small one.
+pub fn install_promise_step(bytes: u64) {
+    PROMISE_STEP.store(bytes.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `want` rounded up to a whole number of `step`s.
+fn stepped(want: u64, step: u64) -> u64 {
+    want.div_ceil(step).saturating_mul(step)
+}
 
 /// A fold's candidate and the credit covering it. Fields drop in order: the
 /// payload is freed before its credit.
@@ -484,7 +518,7 @@ impl Vindex {
     }
 
     fn chunked_memory(want: u64) -> u64 {
-        want.div_ceil(MEMORY_CHUNK).saturating_mul(MEMORY_CHUNK)
+        stepped(want, PROMISE_STEP.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Bring the vector promise to the heap the backend holds now, so it lies
@@ -663,6 +697,7 @@ impl Vindex {
             heavy: Arc::new(tokio::sync::Semaphore::new(1)),
             dropped: false,
             flush_streak: AtomicU64::new(0),
+            converted_flushing: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -866,17 +901,37 @@ pub(super) fn catalogue_entry_bytes(name: &str) -> u64 {
 /// What the read-only reopen of the disk index `name` at `vdir` holds at
 /// most: its engine at its files' bound, and the entry the shard keeps for
 /// the engine. Promised before the open, so the open is admitted rather
-/// than accounted for once loaded.
-pub(super) fn reopened_engine_bytes(name: &str, vdir: &Path) -> std::io::Result<u64> {
-    Ok(skeg_vector::open_heap_bound(vdir)?
+/// than accounted for once loaded. `recorded`: the tier the registry
+/// records for the index, which its open takes; without one, the bound
+/// from its files alone.
+pub(super) fn reopened_engine_bytes(name: &str, vdir: &Path, recorded: Option<QuantKind>) -> std::io::Result<u64> {
+    let engine = match recorded {
+        Some(tier) => skeg_vector::open_heap_bound_for(vdir, tier)?,
+        None => skeg_vector::open_heap_bound(vdir)?,
+    };
+    Ok(engine
         .saturating_add(skeg_vector::index_fixed_heap_bytes() as u64)
         .saturating_add(resident_entry_bytes(name)))
 }
 
 /// [`reopened_engine_bytes`] and the index's catalogue entry: what a reopen
 /// of the shard is admitted for, per disk index found under it.
-pub(crate) fn admitted_index_bytes(name: &str, vdir: &Path) -> std::io::Result<u64> {
-    Ok(reopened_engine_bytes(name, vdir)?.saturating_add(catalogue_entry_bytes(name)))
+pub(crate) fn admitted_index_bytes(name: &str, vdir: &Path, recorded: Option<QuantKind>) -> std::io::Result<u64> {
+    Ok(reopened_engine_bytes(name, vdir, recorded)?.saturating_add(catalogue_entry_bytes(name)))
+}
+
+/// The tier each index of the shard at `dir` records in its registry, by
+/// name: the one its reopen takes. An index with none recorded, or one this
+/// build cannot open, is absent.
+///
+/// # Errors
+///
+/// The registry does not read, as a reopen of the shard refuses it.
+pub(crate) fn recorded_tiers(dir: &Path) -> std::io::Result<std::collections::BTreeMap<String, QuantKind>> {
+    Ok(registry::read_registry(dir)?
+        .into_iter()
+        .filter_map(|e| Some((e.name, QuantKind::from_wire(e.kind?)?)))
+        .collect())
 }
 
 /// Both of what one shard keeps for an index beside its engine.
@@ -1356,6 +1411,14 @@ impl VectorBackend {
         }
     }
 
+    /// [`Self::flush_begin`] of at most `limit` rows.
+    fn flush_begin_at_most(&mut self, limit: usize) -> std::io::Result<Option<FlushJob>> {
+        match self {
+            Self::Flat(_) => Ok(None),
+            Self::Disk(i) => i.flush_begin_at_most(limit),
+        }
+    }
+
     fn flush_finish(&mut self, built: FlushBuilt) -> skeg_vector::FinishResult {
         match self {
             Self::Flat(_) => Ok(skeg_vector::FinishOutcome::Committed),
@@ -1509,6 +1572,23 @@ impl VectorBackend {
     /// Additional heap a maintenance operation can hold at its peak,
     /// including the snapshot allocated by its `begin` phase.
     fn maintenance_working_set_bytes(&self, label: &str) -> u64 {
+        if label == "converted-flush" {
+            return match self {
+                Self::Flat(_) => 0,
+                // A converted write waits while the conversion's flush works
+                // on its index, and a row also while the delta holds a
+                // flush's rows; at most `WRITES_IN_FLIGHT` are past those
+                // checks. At the begin the delta holds at most a flush's rows
+                // and those writes, with a dropped job's rows (at most a
+                // flush's) given back; the begin takes a flush's. At the
+                // finish: what it left and the writes past the check.
+                Self::Disk(i) => i.flush_working_set_bytes(
+                    CONVERSION_FLUSH_ROWS,
+                    CONVERSION_FLUSH_ROWS + 2 * crate::convert::WRITES_IN_FLIGHT,
+                    crate::convert::WRITES_IN_FLIGHT,
+                ),
+            };
+        }
         let kind = match label {
             "flush" => MaintenanceKind::Flush,
             "runs-merge" => MaintenanceKind::RunsMerge,
@@ -1732,6 +1812,10 @@ pub enum ShardError {
     RowKeptChanging { attempts: u32 },
     #[error("storage error: {0}")]
     Storage(String),
+    /// A store a conversion writes had no memory for the flush its delta
+    /// waits on: the write waiting for it is refused, nothing of it applied.
+    #[error("the flush of a converted index was refused: {0}")]
+    ConvertedFlush(crate::memory::MemoryRejected),
     /// The request was REFUSED before any of it happened, and the refusal
     /// carries its own classification.
     ///
@@ -1842,7 +1926,7 @@ impl ShardError {
             | Self::IndexInconsistent { .. }
             | Self::IndexPredatesGenerations { .. }
             | Self::IndexNeedsConversion { .. } => 2,
-            Self::Busy | Self::RowKeptChanging { .. } => 1,
+            Self::Busy | Self::RowKeptChanging { .. } | Self::ConvertedFlush(_) => 1,
             Self::Admission(a) => match a.retryability() {
                 crate::admission::Retryability::Retryable => 1,
                 crate::admission::Retryability::Permanent => 0,
@@ -1896,6 +1980,7 @@ impl ShardError {
             Self::Busy
             | Self::RowKeptChanging { .. }
             | Self::Admission(_)
+            | Self::ConvertedFlush(_)
             | Self::InvalidRequest(_)
             | Self::AlreadyExists(_)
             | Self::DimMismatch { .. } => ShardOutcome::Refused(self),
@@ -13887,6 +13972,32 @@ mod tests {
         ))
     }
 
+    /// A converted row or tombstone waits while the conversion's flush works
+    /// on its index, and goes on once it is done; a flag left by a flush
+    /// whose caller went is cleared by the next write, which then goes on.
+    #[tokio::test]
+    async fn a_converted_write_waits_out_the_conversion_s_flush_of_its_index() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-cw");
+        let arc = disk_entry(&vdir, "cw", 8);
+        for row in [false, true] {
+            let permit = crate::shard::maintenance::converted_flushes().acquire().await.unwrap();
+            arc.read_async().await.converted_flushing.store(true, Ordering::Release);
+            let gate = {
+                let (arc, vdir) = (Arc::clone(&arc), vdir.clone());
+                tokio::spawn(async move { crate::shard::maintenance::converted_write_gate(&arc, vdir.parent().unwrap(), "cw", 0, row).await })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!gate.is_finished(), "row={row}: written while the flush works");
+            arc.read_async().await.converted_flushing.store(false, Ordering::Release);
+            drop(permit);
+            gate.await.unwrap().unwrap();
+        }
+        arc.read_async().await.converted_flushing.store(true, Ordering::Release);
+        crate::shard::maintenance::converted_write_gate(&arc, vdir.parent().unwrap(), "cw", 0, false).await.unwrap();
+        assert!(!arc.read_async().await.converted_flushing.load(Ordering::Acquire), "the stale flag is cleared");
+    }
+
     /// A VINDEX.DROP racing a maintenance job of the same index, through the
     /// server's real drop and the real off-thread maintenance path. The job is
     /// held at the start of its build with a stage hook of the engine.
@@ -14007,6 +14118,43 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("the build never started");
+        }
+
+        /// The conversion's one flush lasts as long as its work: its caller
+        /// cancelled while the build is held, no other conversion flush
+        /// begins and no converted write of the index goes on until that
+        /// build is done; then both do.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cancelled_conversion_flush_keeps_the_one_flush_until_its_build_is_done() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (va, vb) = (dir.path().join("vindex-ca"), dir.path().join("vindex-cb"));
+            let (a, b) = (disk_entry(&va, "ca", 64), disk_entry(&vb, "cb", 64));
+            let (_hook, at_build, go) = hold_build(&va);
+            let first = {
+                let (a, va) = (Arc::clone(&a), va.clone());
+                tokio::spawn(async move { crate::shard::maintenance::converted_flush(&a, &va, 0, true, 1).await })
+            };
+            reached(at_build).await;
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled(), "the caller was cancelled");
+            assert_eq!(
+                crate::shard::maintenance::converted_flush(&b, &vb, 0, false, 1).await,
+                MaintenanceOutcome::BudgetBusy,
+                "a second conversion flush began beside a build still running"
+            );
+            let gate = {
+                let (a, va) = (Arc::clone(&a), va.clone());
+                tokio::spawn(async move { crate::shard::maintenance::converted_write_gate(&a, va.parent().unwrap(), "ca", 0, false).await })
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!gate.is_finished(), "a converted write went on beside the running build");
+            go.send(()).unwrap();
+            gate.await.unwrap().unwrap();
+            assert_eq!(
+                crate::shard::maintenance::converted_flush(&b, &vb, 0, true, 1).await,
+                MaintenanceOutcome::Ran,
+                "the next conversion flush runs once the build is done"
+            );
         }
 
         /// DROP, then CREATE under the same name, while a consolidate of the

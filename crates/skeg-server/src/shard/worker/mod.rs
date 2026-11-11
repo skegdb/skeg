@@ -101,6 +101,10 @@ pub(in crate::shard) async fn idle_maintenance_sweep(
     idle_maintenance_sweep_of(vindexes, dir, shard_id, prev, false).await;
 }
 
+/// The credit a held request's task takes on this build, the most of the
+/// workers started: what whoever sends such requests leaves room for.
+pub(in crate::shard) static TASK_CREDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Test probe: the shard directories whose worker has finished its startup
 /// and entered its request loop, past what it allocates once after its
 /// readiness. A test that watches allocations waits here, not on a timer.
@@ -111,9 +115,11 @@ pub(in crate::shard) mod serving {
 
     static ENTERED: (Mutex<Vec<PathBuf>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
-    /// The credit a held request's task takes on this build: what a test
-    /// expects held while such a task runs.
-    pub(in crate::shard) static TASK_CREDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Requests a worker held for a place among its tasks, every place taken.
+    pub(in crate::shard) static WAITED_FOR_A_PLACE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// The most tasks a worker's set held, ended and not reaped, as a held
+    /// request's task was promised.
+    pub(in crate::shard) static ENDED_AT_A_PROMISE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     pub(in crate::shard) fn entered(dir: &Path) {
         if !super::super::TEST_REGISTRIES.load(std::sync::atomic::Ordering::Relaxed) {
@@ -168,7 +174,8 @@ pub(in crate::shard) async fn idle_maintenance_sweep_of(
         let vdir = dir.join(format!("vindex-{name}"));
         // A fold reopens the index: the new object has a stamp of its own,
         // so the next sweep does not take it for quiet.
-        super::maintenance_tick_of(&arc, &vdir, shard_id, idle, super::FLUSH_ROWS, flush_only).await;
+        let flush_rows = if flush_only { super::CONVERSION_FLUSH_ROWS } else { super::FLUSH_ROWS };
+        super::maintenance_tick_of(&arc, &vdir, shard_id, idle, flush_rows, flush_only).await;
     }
 }
 
@@ -252,6 +259,12 @@ pub(super) fn run_shard(
 
     let store_cells = std::rc::Rc::clone(&cells);
     let ran = rt.block_on(async move {
+        // A converting store's shards recover their logs one after another.
+        let one_recovery = if converting {
+            Some(super::maintenance::converting_opens().acquire().await.expect("the conversion's opens are never closed"))
+        } else {
+            None
+        };
         #[cfg(test)]
         crate::shard::open_probe(&dir);
         let opened = match (read_only, lock) {
@@ -259,6 +272,7 @@ pub(super) fn run_shard(
             (false, Some(lock)) => VLog::open_with_shared_disk_locked(&dir, disk_counter, lock).await,
             (false, None) => VLog::open_with_shared_disk(&dir, disk_counter).await,
         };
+        drop(one_recovery);
         let vlog = match opened {
             Ok(v) => v,
             Err(e) => {
@@ -638,7 +652,21 @@ pub(super) fn run_shard(
                         let applied_key = credit.is_some().then(|| held_index(&req).to_owned());
                         #[cfg(any(test, feature = "failpoints"))]
                         let answered = answered_key(&req);
-                        let resp = process(
+                        // A converted row or tombstone waits out the
+                        // conversion's flush of its index, and a row the
+                        // flush of a full delta, before it is written.
+                        let gated = match &req {
+                            ShardReq::Vset { name, .. } | ShardReq::Vdel { name, .. } if credit.is_some() => {
+                                let row = matches!(req, ShardReq::Vset { .. });
+                                let arc = vindexes.read().get(name).cloned();
+                                match arc {
+                                    Some(arc) => super::maintenance::converted_write_gate(&arc, &dir, name, shard_id, row).await.err(),
+                                    None => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        let resp = if let Some(e) = gated { ShardResp::Refused(e) } else { process(
                             crate::shard::worker::WorkerCx {
                                 vlog: &vlog,
                                 vindexes: &vindexes,
@@ -657,7 +685,7 @@ pub(super) fn run_shard(
                             read_only,
                             Some(&msg.reply),
                         )
-                        .await;
+                        .await };
                         #[cfg(any(test, feature = "failpoints"))]
                         if let Some(key) = &applied_key {
                             crate::gate_at!(
@@ -706,8 +734,14 @@ pub(super) fn run_shard(
                     // Built, measured and dropped unpolled: nothing of it runs.
                     std::mem::size_of_val(&make_task(probe, permit))
                 };
+                // A process serves one store, its shards' paths a byte apart at
+                // most: the longest. A test's process starts many stores, and
+                // expects the last one's.
+                let credit = admitted_bytes(task_bytes) + dir.as_os_str().len() as u64;
+                #[cfg(not(test))]
+                TASK_CREDIT.fetch_max(credit, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(test)]
-                serving::TASK_CREDIT.store(admitted_bytes(task_bytes), std::sync::atomic::Ordering::Relaxed);
+                TASK_CREDIT.store(credit, std::sync::atomic::Ordering::Relaxed);
                 let mut requests = tokio::task::JoinSet::new();
                 let mut failures = Vec::new();
                 #[cfg(test)]
@@ -722,35 +756,45 @@ pub(super) fn run_shard(
                             None => break,
                         },
                         Some(done) = requests.join_next(), if !requests.is_empty() => {
-                            match done {
-                                // Reaped: the task and its cell are freed, so
-                                // the request's credit, then the task's, go.
-                                Ok((credit, task)) => {
-                                    drop(credit);
-                                    drop(task);
-                                }
-                                Err(e) => {
-                                    let failure = format!("shard {shard_id}: request task failed: {e}");
-                                    error!("{failure}");
-                                    failures.push(failure);
-                                }
-                            }
+                            reaped(done, shard_id, &mut failures);
                             continue;
                         }
                     };
+
                     // Block here once MAX_INFLIGHT_PER_SHARD tasks are running;
                     // this stops draining the inbox and propagates backpressure.
-                    let permit = inflight
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("inflight semaphore is never closed");
+                    let permit = match inflight.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            #[cfg(test)]
+                            serving::WAITED_FOR_A_PLACE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            inflight.clone().acquire_owned().await.expect("inflight semaphore is never closed")
+                        }
+                    };
                     // A request that carries credit (a store being converted) has
                     // its task promised before the task exists: the future, the
                     // wrapper that holds the promise, and the runtime's own
                     // bookkeeping. Refused, the request is answered and not run.
                     let task_credit = if matches!(msg.req, ShardReq::Held { .. }) {
-                        match memory.try_reserve(admitted_bytes(task_bytes)) {
+                        // A write's sender sees it answered; its task ends just
+                        // after, on this thread, before this loop runs again;
+                        // its credit goes back only once the task is reaped.
+                        // The select above reaps or takes a message as either
+                        // comes, and the wait for a place lets more tasks end:
+                        // so the ended ones are reaped here, with no await
+                        // between this and the promise. The new task is then
+                        // promised beside the tasks still running only, which
+                        // a sender bounds by the writes it has unanswered.
+                        while let Some(done) = requests.try_join_next() {
+                            reaped(done, shard_id, &mut failures);
+                        }
+                        #[cfg(test)]
+                        serving::ENDED_AT_A_PROMISE.fetch_max(
+                            requests.len().saturating_sub(MAX_INFLIGHT_PER_SHARD - inflight.available_permits() - 1),
+                            std::sync::atomic::Ordering::AcqRel,
+                        );
+                        // And the copy of the shard's directory the task takes.
+                        match memory.try_reserve(admitted_bytes(task_bytes) + dir.as_os_str().len() as u64) {
                             Ok(credit) => Some(credit),
                             Err(e) => {
                                 let _ = msg.reply.send(ShardResp::Refused(crate::shard::ShardError::Admission(
@@ -997,6 +1041,23 @@ impl<F: std::future::Future> std::future::Future for Admitted<F> {
     fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
         let this = self.get_mut();
         this.task.as_mut().poll(cx).map(|out| (out, this.credit.take()))
+    }
+}
+
+/// A request's task reaped: it and its cell are freed, so the request's
+/// credit, then the task's, go. A task that failed is said and kept for the
+/// shard's exit.
+fn reaped<A, B>(done: Result<(A, B), tokio::task::JoinError>, shard_id: usize, failures: &mut Vec<String>) {
+    match done {
+        Ok((credit, task)) => {
+            drop(credit);
+            drop(task);
+        }
+        Err(e) => {
+            let failure = format!("shard {shard_id}: request task failed: {e}");
+            error!("{failure}");
+            failures.push(failure);
+        }
     }
 }
 

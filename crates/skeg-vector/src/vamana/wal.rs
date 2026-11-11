@@ -385,7 +385,17 @@ pub(super) fn encode_wal_record(format: DeltaWalFormat, op: &DeltaWalOp) -> Vec<
 /// file and its name durable at the point its own protocol needs.
 pub(super) fn write_framed_wal(path: &Path, ops: &[DeltaWalOp]) -> io::Result<()> {
     const FORMAT: DeltaWalFormat = DeltaWalFormat::V3Versioned;
-    let mut bytes = FORMAT.magic().to_vec();
+    // Allocated once at the records' bound (a delete's is below an empty
+    // insert's), rather than doubled as it fills.
+    let bound = ops.iter().try_fold(FORMAT.magic().len(), |at, op| {
+        let record = match op {
+            DeltaWalOp::Insert { vector, .. } => insert_record_bytes(vector.len())?,
+            DeltaWalOp::Delete { .. } => insert_record_bytes(0)?,
+        };
+        at.checked_add(record)
+    });
+    let mut bytes = Vec::with_capacity(bound.unwrap_or(0));
+    bytes.extend_from_slice(FORMAT.magic());
     for op in ops {
         bytes.extend_from_slice(&encode_wal_record(FORMAT, op));
     }

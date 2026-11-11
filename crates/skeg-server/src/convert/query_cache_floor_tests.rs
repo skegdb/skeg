@@ -176,7 +176,7 @@ fn attribute(case: &str, events: &[Event], dest: &Path, src: &Path) -> String {
 /// measure-1 of the floor's query-cache term: no assertion on the term,
 /// only on the run (verified) and the log (complete). Read the `QC-` lines.
 #[test]
-#[ignore = "F-1 T3 measure-1: --include-ignored; one child process per case"]
+#[ignore = "measurement: --include-ignored; one child process per case"]
 fn the_conversions_query_cache_credit_attributed() {
     let Some(case) = std::env::var_os(CASE).map(|c| c.to_string_lossy().into_owned()) else {
         let only = std::env::var("SKEG_QC_ONLY").ok();
@@ -244,4 +244,46 @@ fn the_conversions_query_cache_credit_attributed() {
         let text: String = events.iter().map(|e| format!("{e:?}\n")).collect();
         std::fs::write(Path::new(&dir).join(format!("{case}.events")), text).unwrap();
     }
+}
+
+const CONVERSION_CHILD: &str = "SKEG_QC_CONVERSION_PROCESS";
+
+/// The process `skeg convert` runs in: its query cache installed at
+/// `CONVERSION_QUERY_CACHE_BYTES`, a store whose index flushes converted and
+/// verified with no credit asked of the process cache - no table, no row -
+/// and the floor's query-cache term none, as the memory gates assume.
+#[test]
+fn a_conversion_s_process_caches_no_row_and_its_floor_charges_none() {
+    const TEST_NAME: &str = "convert::copy::query_cache_floor_tests::a_conversion_s_process_caches_no_row_and_its_floor_charges_none";
+    if std::env::var_os(CONVERSION_CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([TEST_NAME, "--exact", "--nocapture", "--test-threads=1"]).env(CONVERSION_CHILD, "1").env("SKEG_IDLE_MAINT_MS", MAINT_MS);
+        let (code, stdout, stderr, _) = crate::test_child::run_within(child, crate::convert::ALONE_LIMIT);
+        assert!(code == 0, "the child failed\n{stdout}\n{stderr}");
+        assert!(super::query_cache_bound_tests::ran_one_test(&stdout), "the child ran not exactly one test\n{stdout}\n{stderr}");
+        return;
+    }
+    skeg_vector::install_query_cache_budget(crate::convert::CONVERSION_QUERY_CACHE_BYTES).expect("the child's first use of the process cache");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let d = tempfile::TempDir::new().unwrap();
+    let (src, dst) = (d.path().join("data"), d.path().join("converted"));
+    rt.block_on(source(&src, "flush"));
+    let locks = lock_reopened(&src).unwrap();
+    let budget = Budget::new(1 << 32).unwrap();
+    let scratch = tempfile::TempDir::new().unwrap();
+    let counts = rt.block_on(counted_verdict(&locks, &budget, scratch.path(), PrefixedKeys::Undeclared)).unwrap().unwrap();
+    let (floor, _) = counts.floor().expect("a floor");
+    assert!(floor.segments > 0, "a case with no segment proves nothing of the term");
+    assert_eq!(floor.query_cache_process, 0, "the floor's query-cache term");
+    drop(counts);
+    let dest = create_destination(&locks, &dst).unwrap();
+    probe::arm();
+    let outcome = rt.block_on(convert(&locks, &dest, PrefixedKeys::Undeclared, &budget));
+    drop((dest, locks));
+    let events = probe::take();
+    assert!(matches!(outcome, Ok(Converted::Verified(_))), "{outcome:?}");
+    let asked: Vec<&Event> = events.iter().filter(|e| matches!(e, Event::Reserve { .. })).collect();
+    assert!(asked.is_empty(), "credit asked of the process cache: {asked:?}");
+    let stats = skeg_vector::process_query_cache().stats();
+    assert_eq!((stats.used, stats.skipped_tables, stats.skipped_rows), (0, 0, 0), "{stats:?}");
 }

@@ -90,6 +90,8 @@ tokio = { workspace = true }
 sha2 = "0.10"
 serde_json = "1"
 tempfile = { workspace = true }
+# The flush estimate's check runs flushes on global pools of chosen sizes.
+rayon = "1"
 # The cgroup gates delete hundreds of thousands of keys; one round trip at a
 # time spends their minutes on the write path instead of the pass under test,
 # and `buffer_unordered` keeps a bounded number in flight.

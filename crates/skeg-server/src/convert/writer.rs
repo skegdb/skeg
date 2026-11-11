@@ -7,8 +7,10 @@
 //!
 //! Per source shard, in order, one at a time:
 //!
-//! 1. open its value log for payloads ([`SourceKv`]): whole cost charged
-//!    first, refused before allocating if it does not fit;
+//! 1. open its value log for payloads a key partition at a time
+//!    ([`SourceParts`]), each open charged first; a shard whose indexes have
+//!    no payload is not opened. Each partition replays the indexes and takes
+//!    the rows whose payload key it holds;
 //! 2. replay each of its indexes ([`replay_index`]) on its own thread, the
 //!    **producer**: per id the replay decides, take the row's charge,
 //!    allocate and read its vector through [`VectorFiles`] (a bounded set of
@@ -54,7 +56,9 @@ use futures_util::StreamExt;
 use super::SourceLocks;
 use super::budget::{Budget, Charge, Refusal};
 use super::fold::IdState;
-use super::source_kv::{Absorbs, SourceKv};
+use super::source_kv::{Absorbs, SourceKv, SourceParts};
+use skeg_core::partition::KeyPartition;
+use super::spill::{Largest, sort_quota};
 use super::source072::plan::{Decided, IndexPlan, ReplayMemory, VectorFiles, VectorPlan, replay_index};
 use super::source072::stream::StreamError;
 use super::spill::Sorter;
@@ -96,6 +100,7 @@ pub(crate) fn shard_error(what: &str, e: ShardError, cap: u64) -> WriteError {
         ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(rejected)) => {
             WriteError::Refused(engine_refusal(what, &rejected, cap))
         }
+        ShardError::ConvertedFlush(rejected) => WriteError::Refused(engine_refusal(&format!("the flush {what} waits on"), &rejected, cap)),
         e => WriteError::Io(io::Error::other(format!("{what}: {e}"))),
     }
 }
@@ -228,18 +233,32 @@ pub(crate) async fn write_vectors(
     locks: &SourceLocks,
     plan: &VectorPlan,
     routed: &BTreeSet<String>,
+    has_payloads: &(dyn Fn(&str) -> bool + Sync),
     budget: &Budget,
     scratch: &Path,
     stats: &WriterStats,
 ) -> Result<(), WriteError> {
     let shards: BTreeSet<usize> = plan.indexes.iter().filter(|ix| !routed.contains(&ix.name)).map(|ix| ix.shard).collect();
     for shard in shards {
-        let kv = SourceKv::open(locks, shard, budget).await?;
-        stats.source_shards.fetch_add(1, Ordering::Relaxed);
-        for ix in plan.indexes.iter().filter(|ix| ix.shard == shard && !routed.contains(&ix.name)) {
-            write_index(s, locks, ix, &kv, budget, scratch, stats).await?;
+        let on = || plan.indexes.iter().filter(move |ix| ix.shard == shard && !routed.contains(&ix.name));
+        // No row of its indexes has a payload, as the verdict counted: its
+        // keys are not read, the rows written with none.
+        if !on().any(|ix| has_payloads(&ix.name)) {
+            for ix in on() {
+                write_index(s, locks, ix, None, budget, scratch, stats).await?;
+            }
+            continue;
         }
-        drop(kv);
+        // A partition at a time: each index's rows whose payload key it
+        // holds, every index replayed once a partition.
+        let parts = SourceParts::measure(locks, shard, budget).await?;
+        stats.source_shards.fetch_add(1, Ordering::Relaxed);
+        for part in 0..parts.count()? {
+            let kv = parts.open(locks, shard, part, budget).await?;
+            for ix in on() {
+                write_index(s, locks, ix, Some(&kv), budget, scratch, stats).await?;
+            }
+        }
     }
     Ok(())
 }
@@ -250,20 +269,40 @@ async fn write_index(
     s: &ShardSet,
     locks: &SourceLocks,
     ix: &IndexPlan,
-    kv: &SourceKv,
+    kv: Option<&SourceKv>,
     budget: &Budget,
     scratch: &Path,
     stats: &WriterStats,
 ) -> Result<(), WriteError> {
     let tenant = super::copy::index_tenant(&ix.name).map_err(io::Error::other)?;
     let dim = usize::try_from(ix.dim).map_err(io::Error::other)?;
+    // The rows held at once and their tasks on the shards: no more than
+    // the pipeline holds with the writes answered and not yet reaped (a
+    // shard reaps the ended tasks whenever it admits a write, so at most
+    // as many as are unanswered), nor than the ids the replay can hand on.
+    let overflowed = || Refusal::Overflow { what: format!("the rows of {} in flight", ix.name).into() };
+    let ids = usize::try_from(super::source072::plan::facts_bound(locks, ix)?).unwrap_or(usize::MAX);
+    let in_flight = pipeline_bytes(ix, dim, kv, budget, ids)?
+        .and_then(|rows| rows.checked_add(crate::shard::request_tasks_bytes((2 * IN_FLIGHT + 1).min(ids))?))
+        .ok_or_else(overflowed)?;
     let (tx, rx) = tokio::sync::mpsc::channel::<Item<'_>>(IN_FLIGHT);
     let handle = tokio::runtime::Handle::current();
     let pipeline = Pipeline::default();
+    // Without a source shard open, no payload is looked for.
+    let part = kv.map(SourceKv::partition);
     let done = tokio::task::block_in_place(|| {
         std::thread::scope(|scope| {
-            let producer = scope.spawn(|| produce(locks, ix, tenant, dim, budget, scratch, stats, &pipeline, tx));
-            let consumed = handle.block_on(consume(s, &ix.name, tenant, dim, Some(kv), budget, stats, Some(&pipeline.writes), rx));
+            // The producer sizes its sort once the consumer's futures are
+            // charged; a consumer gone before that leaves it nothing to do.
+            let (charged, futures_charged) = std::sync::mpsc::channel();
+            let producer = scope.spawn(|| {
+                let futures_charged = futures_charged;
+                match futures_charged.recv() {
+                    Ok(()) => produce(locks, ix, tenant, dim, part, budget, scratch, stats, &pipeline, in_flight, tx),
+                    Err(_) => Ok(()),
+                }
+            });
+            let consumed = handle.block_on(consume(s, &ix.name, tenant, dim, kv, budget, stats, Some(&pipeline.writes), rx, Some(charged)));
             let produced = producer.join().map_err(|_| WriteError::Io(io::Error::other("the replay's thread panicked")))?;
             // The consumer's error first: a producer stopped because the
             // consumer went away says only that.
@@ -272,6 +311,48 @@ async fn write_index(
     });
     stats.pipeline_peak(pipeline.peak.load(Ordering::Acquire) as u64);
     done
+}
+
+/// The most the pipeline of index `ix` charges at once while its replay's
+/// merge hands rows on: `IN_FLIGHT` in the channel, `IN_FLIGHT` written and
+/// unanswered, as many answered whose tasks their shard has not reaped, and
+/// the one the producer charges before its send waits; no more than `ids`.
+/// Each is a row's
+/// write with its payload's key; one with a payload adds the payload's
+/// read, charged at twice its record while it is read, and the rest of
+/// the payload's write. A tombstone is charged less than a row. So: the
+/// largest such rows of the index's payloads on its shard, the others at a
+/// row's. `None` on an overflow.
+fn pipeline_bytes(ix: &IndexPlan, dim: usize, kv: Option<&SourceKv>, budget: &Budget, ids: usize) -> Result<Option<u64>, Refusal> {
+    // In the channel, written and unanswered, answered and not reaped, and
+    // the one being made; never more than the index has ids to hand on.
+    let rows: usize = (3 * IN_FLIGHT + 1).min(ids);
+    let Some(row) = row_write_bytes(&ix.name, dim, None).zip(crate::shard::blob_key_bytes(&ix.name)).and_then(|(r, k)| r.checked_add(k)) else { return Ok(None) };
+    let Some(base) = tombstone_write_bytes(&ix.name).map(|t| t.max(row)) else { return Ok(None) };
+    let mut largest = Largest::new(budget, rows)?;
+    let mut overflow = false;
+    // No source shard open: every row is a row's write, none a payload's.
+    let Some(kv) = kv else { return Ok(base.checked_mul(rows as u64)) };
+    kv.for_each_key(|key| {
+        let of_ix = super::copy::legacy_blob_parts(key).is_some_and(|(_, name, _)| name == ix.name)
+            || super::copy::blob_v2_of(key).is_some_and(|(_, _, name, _, _)| name == ix.name);
+        if !of_ix {
+            return;
+        }
+        let record = kv.record_size(key).map_or(0, u64::from);
+        let one = usize::try_from(record).ok().and_then(|r| row_write_bytes(&ix.name, dim, Some(r)))
+            .zip(row_write_bytes(&ix.name, dim, None))
+            .and_then(|(with, without)| with.checked_sub(without))
+            .and_then(|write| row.checked_add(record.checked_mul(2)?)?.checked_add(write));
+        match one {
+            Some(b) => largest.offer(b.max(base)),
+            None => overflow = true,
+        }
+    });
+    if overflow {
+        return Ok(None);
+    }
+    Ok(largest.sum().and_then(|(sum, held)| base.checked_mul((rows - held) as u64)?.checked_add(sum)))
 }
 
 /// One index's pipeline, as the producer sees it: the consumer's writes in
@@ -288,14 +369,16 @@ fn produce<'s>(
     ix: &IndexPlan,
     tenant: u128,
     dim: usize,
+    part: Option<KeyPartition>,
     budget: &Budget,
     scratch: &Path,
     stats: &'s WriterStats,
     pipeline: &Pipeline,
+    in_flight: u64,
     tx: tokio::sync::mpsc::Sender<Item<'s>>,
 ) -> Result<(), WriteError> {
     let mut files = VectorFiles::new(locks, ix);
-    let mut defects = Vec::new();
+    let mut defects = super::source072::stream::Defects::default();
     let closed = || StreamError::Io(io::Error::other("the writer stopped taking rows"));
     let send = |item: Item<'s>| -> Result<(), StreamError> {
         // Read as the send begins, when a full channel blocks it, and again
@@ -326,7 +409,30 @@ fn produce<'s>(
     let width = dim.checked_mul(4).ok_or_else(|| io::Error::other("a row too wide"))?;
     let _row_charge = budget.charge("the replay's row buffer", width as u64)?;
     let mut row = vec![0u8; width];
-    replay_index(locks, ix, budget, scratch, super::classify::replay_memory(), &mut defects, |id, decided| {
+    // Beside the sort while it lives: what reads it full (a segment's two
+    // windows, or the log's window and its longest record), then the
+    // pipeline while its merge hands rows on; never both.
+    let memory = super::classify::replay_memory();
+    let reading = replay_reading_bytes(memory.window, dim).ok_or_else(|| io::Error::other("a row too wide"))?;
+    let others = in_flight.max(reading);
+    let memory = ReplayMemory { sort: sort_quota(budget, "the replay's sort", memory.sort, 1, others, super::source072::plan::FACT_MAX)?, ..memory };
+    replay_index(locks, ix, budget, scratch, memory, &mut defects, |id, decided| {
+        // The row is the partition's that holds its payload's key, whether
+        // or not it has a payload.
+        let version = match &decided {
+            Decided::Legacy(_) => None,
+            Decided::Versioned(IdState { live: Some((_, version)), .. }) => Some(*version),
+            Decided::Versioned(IdState { tombstone: Some(version), .. }) => Some(*version),
+            Decided::Versioned(_) => return Ok(()),
+        };
+        let key = match version {
+            None => payload_key(tenant, &ix.name, id),
+            Some(v) => payload_blob_key(tenant, IndexGeneration::new(ix.generation), &ix.name, id, v),
+        };
+        if part.is_some_and(|p| !p.holds(&key)) {
+            return Ok(());
+        }
+        drop(key);
         // Where the row is, its version, and whether its payload is looked
         // for: nothing allocated yet.
         let (at, version, look) = match decided {
@@ -341,7 +447,7 @@ fn produce<'s>(
         };
         // Charged before the vector and the payload's key exist.
         let charge = Tracked::new(budget.charge_size("a converted row in flight", row_bytes).map_err(StreamError::Refused)?, stats);
-        let payload = match (look, version) {
+        let payload = match (look && part.is_some(), version) {
             (false, _) => Payload::None,
             (true, None) => Payload::Look(payload_key(tenant, &ix.name, id)),
             (true, Some(v)) => Payload::Look(payload_blob_key(tenant, IndexGeneration::new(ix.generation), &ix.name, id, v)),
@@ -364,6 +470,20 @@ fn produce<'s>(
     Ok(())
 }
 
+/// What reads a replay's sort full while it fills, beside it: a segment's
+/// two read windows of `window` bytes, or the log's window and its longest
+/// record at `dim`. `None` on overflow.
+pub(super) fn replay_reading_bytes(window: usize, dim: usize) -> Option<u64> {
+    let window = window as u64;
+    let record = super::source072::stream::wal_record_max(u32::try_from(dim).ok()?)? as u64;
+    Some(window.checked_add(record)?.max(window.checked_mul(2)?))
+}
+
+/// The size of the futures `f` makes.
+fn future_size<I, F>(_: &impl Fn(I) -> F) -> u64 {
+    std::mem::size_of::<F>() as u64
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn consume(
     s: &ShardSet,
@@ -375,6 +495,7 @@ async fn consume(
     stats: &WriterStats,
     in_flight: Option<&std::sync::atomic::AtomicUsize>,
     rx: tokio::sync::mpsc::Receiver<Item<'_>>,
+    charged: Option<std::sync::mpsc::Sender<()>>,
 ) -> Result<(), WriteError> {
     let cap = budget.cap();
     let items = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -388,8 +509,13 @@ async fn consume(
         }
         item.map(|i| (i, rx))
     });
-    let writes = items
-        .map(|item| async move {
+    // Each write also hands the shard its future's node: a write whose
+    // caller went away leaves its node allocated until the shard drops its
+    // end of the reply (the caller's waker is kept there), so while the
+    // shard works the node is promised twice, as the reply's block is.
+    let node_bytes = std::cell::Cell::new(None::<u64>);
+    let node_bytes = &node_bytes;
+    let write = |item| async move {
             // Counted while it is the consumer's: taken from the channel and
             // not yet written.
             struct Writing<'a>(Option<&'a std::sync::atomic::AtomicUsize>);
@@ -426,12 +552,14 @@ async fn consume(
                         stats.payloads.fetch_add(1, Ordering::Relaxed);
                         stats.payload_bytes.fetch_add(value.len() as u64, Ordering::Relaxed);
                     }
+                    charge.absorb(budget.charge_size("a converted write's future, handed over", node_bytes.get())?);
                     let r = s.vset_converted(name, id, vector, tenant, version, blob, charge.hand_over()).await;
                     r.map_err(|e| shard_error(&format!("writing rows of {name}"), e, cap))?;
                     stats.rows.fetch_add(1, Ordering::Relaxed);
                 }
                 Item::Tombstone { id, version } => {
-                    let charge = Tracked::new(budget.charge_size("a converted tombstone in flight", tombstone_write_bytes(name))?, stats);
+                    let mut charge = Tracked::new(budget.charge_size("a converted tombstone in flight", tombstone_write_bytes(name))?, stats);
+                    charge.absorb(budget.charge_size("a converted write's future, handed over", node_bytes.get())?);
                     s.vdel_converted(name, id, tenant, version, charge.hand_over())
                         .await
                         .map_err(|e| shard_error(&format!("writing tombstones of {name}"), e, cap))?;
@@ -439,8 +567,21 @@ async fn consume(
                 }
             }
             Ok::<(), WriteError>(())
-        })
-        .buffer_unordered(IN_FLIGHT);
+    };
+    // A write's future is the consumer's: it outlives the credit its write
+    // hands the shard, until its answer is taken. At most `IN_FLIGHT` of
+    // them, each in its node of the set, charged before the producer sizes
+    // its sort beside them.
+    let node = future_size(&write).checked_add(super::kv_stream::NODE);
+    node_bytes.set(node);
+    let _futures = budget.charge_size(
+        "the row writes' futures",
+        node.and_then(|b| b.checked_mul(IN_FLIGHT as u64 + 1)).and_then(|b| b.checked_add(super::kv_stream::NODE)),
+    )?;
+    if let Some(charged) = charged {
+        let _gone = charged.send(());
+    }
+    let writes = items.map(write).buffer_unordered(IN_FLIGHT);
     let mut writes = std::pin::pin!(writes);
     while let Some(done) = writes.next().await {
         done?;
@@ -477,13 +618,19 @@ pub(crate) async fn write_routed(
     // a copy's record, checked again on every value read.
     let names = BTreeSet::from([name]);
     let mut largest = 0u64;
+    // The most a shard's keys take while a partition of them is open.
+    let mut opening = 0u64;
     for ix in &indexes {
-        let kv = SourceKv::open(locks, ix.shard, budget).await?;
-        kv.for_each_key(|key| {
-            if super::copy::blob_of(key, &names).is_some() {
-                largest = largest.max(kv.record_size(key).map_or(0, u64::from));
-            }
-        });
+        let parts = SourceParts::measure(locks, ix.shard, budget).await?;
+        for part in 0..parts.count()? {
+            let kv = parts.open(locks, ix.shard, part, budget).await?;
+            opening = opening.max(kv.admitted());
+            kv.for_each_key(|key| {
+                if super::copy::blob_of(key, &names).is_some() {
+                    largest = largest.max(kv.record_size(key).map_or(0, u64::from));
+                }
+            });
+        }
     }
     let understated: Result<(), ()> = crate::fp_check_at!(crate::failpoint::WriteFailpoint::RoutedLargestUnderstated, name, Err(()));
     if understated.is_err() {
@@ -491,58 +638,79 @@ pub(crate) async fn write_routed(
     }
     let bounds = routed_bounds(name.len(), dim, largest).ok_or_else(|| Refusal::Overflow { what: format!("a copy's record of routed index {name}").into() })?;
     let width = bounds.width;
-    // The copies' sort and each replay's, alive together, share one sort's
-    // charge.
-    let share = super::classify::sort_charge() / 2;
-    let replay = super::source072::plan::ReplayMemory { sort: share, ..super::classify::replay_memory() };
+    // The copies' sort and each replay's, alive together, share what the
+    // phase leaves of one sort's charge. Beside them: a copy's record; then,
+    // while a shard is replayed, a partition of its keys open and what reads
+    // the replay's sort full or a row and its payload read; or, once the
+    // copies are merged, the rows in flight, each at most a row with the
+    // largest payload, and their tasks on the shards.
+    let memory = super::classify::replay_memory();
+    let others = (|| {
+        let reading = replay_reading_bytes(memory.window, dim)?;
+        let replaying = opening.checked_add(reading.max((width as u64).checked_add(largest.checked_mul(2)?)?))?;
+        let row = row_write_bytes(name, dim, Some(usize::try_from(largest).ok()?))?;
+        let emitting = row.checked_mul((3 * IN_FLIGHT + 1) as u64)?.checked_add(crate::shard::request_tasks_bytes(2 * IN_FLIGHT + 1)?)?;
+        (bounds.record as u64).checked_add(replaying.max(emitting))
+    })()
+    .ok_or_else(|| Refusal::Overflow { what: format!("the rows of routed index {name} in flight").into() })?;
+    let share = sort_quota(budget, "the routed write's sorts", super::classify::sort_charge(), 2, others, bounds.sorted.max(super::source072::plan::FACT_MAX))?;
+    let replay = super::source072::plan::ReplayMemory { sort: share, ..memory };
     let mut sorter = Sorter::new(budget, scratch, share, bounds.sorted).map_err(spilled)?;
     let _record_charge = budget.charge("a routed copy's record", bounds.record as u64)?;
     let mut record: Vec<u8> = Vec::with_capacity(bounds.record);
     for ix in &indexes {
-        let kv = SourceKv::open(locks, ix.shard, budget).await?;
+        // A partition at a time, each copy read in the one holding its
+        // payload key.
+        let parts = SourceParts::measure(locks, ix.shard, budget).await?;
         stats.source_shards.fetch_add(1, Ordering::Relaxed);
-        let mut defects = Vec::new();
-        tokio::task::block_in_place(|| {
-            replay_vectors(locks, ix, budget, scratch, replay, &mut defects, |id, replayed| {
-                let Replayed::Live { bits, .. } = replayed else { return Ok(()) };
-                // The record is sized for the index's width, read off its
-                // first shard: a shard of another width is refused before a
-                // copy could grow it.
-                if !bounds.fits(bits.len(), None) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("row {id} of {name} on shard-{} is {} bytes wide, the index's rows {width}", ix.shard, bits.len()),
-                    ));
-                }
-                record.clear();
-                record.extend_from_slice(bits);
-                match kv.value(&payload_key(tenant, name, id), budget) {
-                    Ok(None) => record.push(0),
-                    // Past the bound measured: refused, never a record grown.
-                    Ok(Some(held)) if !bounds.fits(bits.len(), Some(held.bytes().len())) => {
-                        return Err(io::Error::other(Refusal::Exceeds {
-                            what: format!("a payload of routed index {name} past the largest its shards held").into(),
-                            requested: held.bytes().len() as u64,
-                            reserved: 0,
-                            cap: largest,
-                        }));
+        for part in 0..parts.count()? {
+            let kv = parts.open(locks, ix.shard, part, budget).await?;
+            let mut defects = super::source072::stream::Defects::default();
+            tokio::task::block_in_place(|| {
+                replay_vectors(locks, ix, budget, scratch, replay, &mut defects, |id, replayed| {
+                    if !kv.holds(&payload_key(tenant, name, id)) {
+                        return Ok(());
                     }
-                    Ok(Some(held)) => {
-                        record.push(1);
-                        record.extend_from_slice(held.bytes());
+                    let Replayed::Live { bits, .. } = replayed else { return Ok(()) };
+                    // The record is sized for the index's width, read off its
+                    // first shard: a shard of another width is refused before a
+                    // copy could grow it.
+                    if !bounds.fits(bits.len(), None) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("row {id} of {name} on shard-{} is {} bytes wide, the index's rows {width}", ix.shard, bits.len()),
+                        ));
                     }
-                    Err(StreamError::Refused(r)) => return Err(io::Error::other(r)),
-                    Err(StreamError::Io(e)) => return Err(e),
-                }
-                sorter.push(&copy_key(name, id, ix.shard), &record).map_err(super::classify::spill)
+                    record.clear();
+                    record.extend_from_slice(bits);
+                    match kv.value(&payload_key(tenant, name, id), budget) {
+                        Ok(None) => record.push(0),
+                        // Past the bound measured: refused, never a record grown.
+                        Ok(Some(held)) if !bounds.fits(bits.len(), Some(held.bytes().len())) => {
+                            return Err(io::Error::other(Refusal::Exceeds {
+                                what: format!("a payload of routed index {name} past the largest its shards held").into(),
+                                requested: held.bytes().len() as u64,
+                                reserved: 0,
+                                cap: largest,
+                            }));
+                        }
+                        Ok(Some(held)) => {
+                            record.push(1);
+                            record.extend_from_slice(held.bytes());
+                        }
+                        Err(StreamError::Refused(r)) => return Err(io::Error::other(r)),
+                        Err(StreamError::Io(e)) => return Err(e),
+                    }
+                    sorter.push(&copy_key(name, id, ix.shard), &record).map_err(super::classify::spill)
+                })
             })
-        })
-        .map_err(io_write)?;
-        if let Some(d) = defects.first() {
-            return Err(WriteError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("index {name} on shard-{}: the replay found what the whole read did not: {d:?}", ix.shard),
-            )));
+            .map_err(io_write)?;
+            if let Some(d) = defects.first() {
+                return Err(WriteError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("index {name} on shard-{}: the replay found what the whole read did not: {d:?}", ix.shard),
+                )));
+            }
         }
     }
     drop((record, _record_charge));
@@ -561,7 +729,7 @@ pub(crate) async fn write_routed(
                 crate::gate_blocking_at!(crate::failpoint::PlacementFailpoint::RoutedMergeStopped, name);
                 produced
             });
-            let consumed = handle.block_on(consume(s, name, tenant, dim, None, budget, stats, None, rx));
+            let consumed = handle.block_on(consume(s, name, tenant, dim, None, budget, stats, None, rx, None));
             let produced = producer.join().map_err(|_| WriteError::Io(io::Error::other("the routed merge's thread panicked")))?;
             consumed.and(produced)
         })

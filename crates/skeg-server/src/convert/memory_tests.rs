@@ -42,8 +42,7 @@ struct Measured {
 /// well, and what it printed.
 fn run_child(test: &str, env: &[(&str, String)]) -> (bool, String, String) {
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-    cmd.args([&format!("convert::memory_tests::{test}"), "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
-        .env("SKEG_RERANK_CACHE_MB", "0");
+    cmd.args([&format!("convert::memory_tests::{test}"), "--exact", "--include-ignored", "--nocapture", "--test-threads=1"]);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -168,13 +167,43 @@ fn a_child_that_fails_or_contradicts_itself_after_a_good_measure_is_no_measure()
 
 /// In the child: the source is built first, then only the run is measured.
 fn measure(cap: u64, build: impl FnOnce(&Path)) {
+    // The process `skeg convert` runs in, as the floor above assumes.
+    skeg_vector::install_query_cache_budget(super::CONVERSION_QUERY_CACHE_BYTES).expect("the child's first use of the process cache");
+    assert_ne!(skeg_vector::install_entry_cache(false), Err(true), "the child's first index is not yet made");
+    crate::shard::install_promise_step(super::CONVERSION_PROMISE_STEP);
+    // The sorts' ceilings at the small size, the budget unchanged: every
+    // sort that holds more than that goes the disk's way.
+    if std::env::var_os("SKEG_TEST_SMALL_SORTS").is_some() {
+        super::classify::SMALL_SORTS.store(true, std::sync::atomic::Ordering::Release);
+    }
     let src = tempfile::TempDir::new().unwrap();
     build(src.path());
     let out = tempfile::TempDir::new().unwrap();
     let before = process_live_bytes();
+    let spilled = super::spill::RUNS_SPILLED.load(std::sync::atomic::Ordering::Relaxed);
     process_reset_peak();
+    let started = std::time::Instant::now();
     let report = super::run_with(src.path(), &out.path().join("converted"), PrefixedKeys::Undeclared, cap);
     let heap_peak = u64::try_from(process_peak_bytes() - before).expect("a peak below what was held before is not a measure");
+    // What the run left: runs its sorts spilled, scratch beside the
+    // destination, heap still live past what was before it.
+    let left: Vec<_> = std::fs::read_dir(out.path()).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != "converted").collect();
+    println!(
+        "CONVERSION-LEFT runs_spilled={} scratch_left={left:?} live_after={}",
+        super::spill::RUNS_SPILLED.load(std::sync::atomic::Ordering::Relaxed) - spilled,
+        i128::from(process_live_bytes() as i64) - i128::from(before as i64),
+    );
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        use super::source_kv::{SOURCE_BYTES_READ, SOURCE_OPENS, SOURCE_PARTITIONS_MOST};
+        println!(
+            "CONVERSION-SOURCE opens={} recovery_bytes_read={} partitions_most={} seconds={:.1}",
+            SOURCE_OPENS.load(Relaxed),
+            SOURCE_BYTES_READ.load(Relaxed),
+            SOURCE_PARTITIONS_MOST.load(Relaxed),
+            started.elapsed().as_secs_f64(),
+        );
+    }
     let outcome = match &report.outcome {
         super::Outcome::Verified(_) => "verified".to_owned(),
         super::Outcome::Incomplete(why) => format!("incomplete:{}", why.total),
@@ -187,7 +216,7 @@ fn measure(cap: u64, build: impl FnOnce(&Path)) {
 /// The engine's floor for a store with these indexes and these records, as
 /// the converter computes it: one key table per shard.
 fn floor(n_shards: u64, rows: &[u64], keys: &[Vec<u8>]) -> u64 {
-    let flush = crate::shard::FLUSH_ROWS as u64;
+    let flush = crate::shard::CONVERSION_FLUSH_ROWS as u64;
     let mut tables = vec![KeyTable::default(); n_shards as usize];
     for k in keys {
         let t = &mut tables[crate::shard::shard_for(k, n_shards as usize)];
@@ -199,7 +228,9 @@ fn floor(n_shards: u64, rows: &[u64], keys: &[Vec<u8>]) -> u64 {
             shards: n_shards,
             value_cache_per_shard: 0,
             segments: rows.iter().map(|r| 2 * n_shards + r / flush).sum(),
-            query_cache_process: 0,
+            // No row cache in the conversion's process: `measure` installs
+            // `CONVERSION_QUERY_CACHE_BYTES`, as `skeg convert` does.
+            query_cache_process: super::CONVERSION_QUERY_CACHE_BYTES,
         },
         &tables,
     )
@@ -237,7 +268,7 @@ fn one_index(root: &Path, n_shards: usize, rows: u64, dim: u32) {
 /// Oversize: a vectors file several times what the budget leaves past
 /// the floor. Read in windows it fits; read whole it cannot.
 #[test]
-#[ignore = "N-A3 integral memory gate currently red: materialised source and conversion scratch exceed the available budget; pending F5/F6: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+#[ignore = "integral memory gate, measured alone in a child process; run serially: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
 fn a_vectors_file_larger_than_the_budget_leaves_is_converted_within_it() {
     const ROWS: u64 = 16_384;
     if std::env::var(CHILD).is_ok() {
@@ -271,14 +302,12 @@ fn a_record_larger_than_the_budget_leaves_is_refused_before_it_is_read() {
 /// the engine's floor, which holds the destination's key index and grows with
 /// it, what the run holds does not grow with the source.
 #[test]
-#[ignore = "N-A3 integral memory gate currently red: fixed 16 MiB sort exceeds the 4 MiB working margin; pending F6/R5: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+#[ignore = "integral memory gate, measured alone in a child process; run serially: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
 fn ten_and_a_hundred_times_the_source_fit_the_same_budget() {
     if let Ok(scale) = std::env::var("SKEG_TEST_CONVERSION_SCALE") {
         let scale: u64 = scale.parse().unwrap();
-        let records = 2_000 * scale;
-        // Nine-byte keys: short enough that no declaration decides them.
-        let keys: Vec<Vec<u8>> = (0..records).map(|i| format!("k{i:08}").into_bytes()).collect();
-        measure(floor(2, &[16], &keys) + MARGIN, |root| {
+        let keys = scale_keys(scale);
+        measure(scale_floor(&keys) + MARGIN, |root| {
             one_index(root, 2, 16, 16);
             put_routed(root, 2, keys.into_iter().enumerate().map(|(i, k)| (k, vec![(i % 251) as u8; 64])).collect());
         });
@@ -292,9 +321,48 @@ fn ten_and_a_hundred_times_the_source_fit_the_same_budget() {
     }
 }
 
+/// The scale gate's source keys: nine bytes, short enough that no
+/// declaration decides them.
+fn scale_keys(scale: u64) -> Vec<Vec<u8>> {
+    (0..2_000 * scale).map(|i| format!("k{i:08}").into_bytes()).collect()
+}
+
+/// The scale gate's floor: the destination's key index holds each key
+/// under the anonymous owner, sixteen zero bytes before it, on the shard
+/// that longer key routes to.
+fn scale_floor(keys: &[Vec<u8>]) -> u64 {
+    let stored: Vec<Vec<u8>> = keys.iter().map(|k| [&[0u8; 16][..], k].concat()).collect();
+    floor(2, &[16], &stored)
+}
+
+#[test]
+fn the_scale_gate_s_floor_holds_the_destination_s_keys() {
+    for scale in [1u64, 10, 100] {
+        let keys = scale_keys(scale);
+        let mut tables = vec![KeyTable::default(); 2];
+        for k in &keys {
+            let mut stored = vec![0u8; 16];
+            stored.extend_from_slice(k);
+            assert_eq!(stored.len(), 25);
+            let t = &mut tables[crate::shard::shard_for(&stored, 2)];
+            t.keys += 1;
+            t.key_bytes += 25;
+        }
+        assert_eq!(tables.iter().map(|t| t.key_bytes).sum::<u64>(), 25 * 2_000 * scale);
+        let flush = crate::shard::CONVERSION_FLUSH_ROWS as u64;
+        let expected = floor_bytes(
+            &Floor { shards: 2, value_cache_per_shard: 0, segments: 4 + 16 / flush, query_cache_process: super::CONVERSION_QUERY_CACHE_BYTES },
+            &tables,
+        )
+        .unwrap();
+        assert_eq!(scale_floor(&keys), expected, "scale {scale}");
+        println!("SCALE-FLOOR scale={scale} destination={expected} source_keys={}", floor(2, &[16], &keys));
+    }
+}
+
 /// Two shards together: one budget for both, not one each.
 #[test]
-#[ignore = "N-A3 integral memory gate currently red: materialised source and conversion scratch exceed the available budget; pending F5/F6: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+#[ignore = "integral memory gate, measured alone in a child process; run serially: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
 fn two_shards_converted_together_stay_under_one_budget() {
     const ROWS: u64 = 16_384;
     if std::env::var(CHILD).is_ok() {
@@ -302,6 +370,32 @@ fn two_shards_converted_together_stay_under_one_budget() {
         return;
     }
     let m = in_child("two_shards_converted_together_stay_under_one_budget");
+    assert_eq!(m.outcome, "verified", "{m:?}");
+    assert!(m.heap_peak <= m.cap, "the run held {} B at once under a budget of {} B", m.heap_peak, m.cap);
+}
+
+/// What the payload fixture may hold beyond the engine's floor: its sorts
+/// at their ceiling and the records in flight beside them.
+const PAYLOAD_MARGIN: u64 = 18 * MIB;
+
+/// Rows with payloads, which A and B have none of: 16 rows, each with a
+/// payload of 160 KiB under its 0.7 key, so the KV records' sort, the
+/// payloads read with their rows and the records read back are all on the
+/// heap the gate measures.
+#[test]
+#[ignore = "integral memory gate, measured alone in a child process; run serially: cargo test -p skeg-server --lib convert::memory_tests -- --include-ignored --test-threads=1"]
+fn rows_with_payloads_are_converted_within_the_budget() {
+    const ROWS: u64 = 16;
+    if std::env::var(CHILD).is_ok() {
+        let keys: Vec<Vec<u8>> = (0..ROWS).map(|id| test_store::payload_key("docs", id)).collect();
+        measure(floor(1, &[ROWS], &keys) + PAYLOAD_MARGIN, |root| {
+            one_index(root, 1, ROWS, 16);
+            let payloads: Vec<(Vec<u8>, Vec<u8>)> = keys.iter().map(|k| (k.clone(), vec![7u8; 160 << 10])).collect();
+            tokio::runtime::Runtime::new().unwrap().block_on(test_store::put(root, 0, &payloads));
+        });
+        return;
+    }
+    let m = in_child("rows_with_payloads_are_converted_within_the_budget");
     assert_eq!(m.outcome, "verified", "{m:?}");
     assert!(m.heap_peak <= m.cap, "the run held {} B at once under a budget of {} B", m.heap_peak, m.cap);
 }
@@ -904,7 +998,6 @@ fn measure_reference(rows: u64) {
 /// it: what holding it costs at this
 /// scale, apart from the conversion's temporaries.
 fn measure_scale(rows: u64) {
-    use crate::counting_allocator::{process_live_bytes, process_peak_bytes, process_reset_peak};
     const N: usize = 8;
     super::classify::SMALL_SORTS.store(true, std::sync::atomic::Ordering::Release);
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -930,6 +1023,21 @@ fn measure_scale(rows: u64) {
         let report = super::run_with(src.path(), &out.path().join("converted"), PrefixedKeys::Undeclared, 1 << 32);
         assert!(matches!(report.outcome, super::Outcome::Verified(_)), "the first run: {:?}", report.stopped);
     }
+    // The engine's process-wide WAL committer keeps its batch buffer at the
+    // largest batch it has seen, up to one batch: a cost of the process,
+    // which a 64-row first run does not reach. Brought to that bound and
+    // drained here, kept attached until the measure is over.
+    let warm = tempfile::TempDir::new().unwrap();
+    let committer = rt.block_on(skeg_core::failpoint::batch_buffer::fill_to_bound(warm.path())).unwrap_or_else(|e| panic!("the committer's warm-up: {e}"));
+    super::unrecorded_everywhere(|| measured_scale(&rt, &build, rows));
+    drop(committer);
+}
+
+/// [`measure_scale`]'s measured part, the test-only record of source events
+/// off on every thread: it is not the run's memory.
+fn measured_scale(rt: &tokio::runtime::Runtime, build: &dyn Fn(&Path, u64), rows: u64) {
+    use crate::counting_allocator::{process_live_bytes, process_peak_bytes, process_reset_peak};
+    const N: usize = 8;
     let src = tempfile::TempDir::new().unwrap();
     build(src.path(), rows);
     let out = tempfile::TempDir::new().unwrap();
@@ -1231,7 +1339,7 @@ const BOUNDARY_CHILD: &str = "SKEG_TEST_REFERENCE_BOUNDARY";
 /// input made before the watch and consumed inside it comes in unmeasured,
 /// and its release lowers the delta.
 #[test]
-#[ignore = "F6-0 reference boundary: cargo test -p skeg-server --lib convert::memory_tests::the_reference_counts_its_records_inside_the_watch -- --exact --include-ignored --nocapture --test-threads=1"]
+#[ignore = "reference boundary: cargo test -p skeg-server --lib convert::memory_tests::the_reference_counts_its_records_inside_the_watch -- --exact --include-ignored --nocapture --test-threads=1"]
 fn the_reference_counts_its_records_inside_the_watch() {
     if std::env::var_os(BOUNDARY_CHILD).is_some() {
         let _ = engine_build(64);
@@ -1254,7 +1362,7 @@ fn the_reference_counts_its_records_inside_the_watch() {
 /// are reported, not judged. Small sorts: this is a diagnosis of copies held,
 /// not of the production sizes.
 #[test]
-#[ignore = "F6-0 scale judge: cargo test -p skeg-server --lib convert::memory_tests::only_the_destination_grows_with_the_rows -- --exact --include-ignored --nocapture --test-threads=1"]
+#[ignore = "scale judge: cargo test -p skeg-server --lib convert::memory_tests::only_the_destination_grows_with_the_rows -- --exact --include-ignored --nocapture --test-threads=1"]
 fn only_the_destination_grows_with_the_rows() {
     if let Ok(rows) = std::env::var(REFERENCE_CHILD) {
         measure_reference(rows.parse().unwrap());
@@ -1272,7 +1380,7 @@ fn only_the_destination_grows_with_the_rows() {
 /// The judge still finds a copy held: the writer keeping every row it hands
 /// on is past the reference's growth.
 #[test]
-#[ignore = "F6-0 scale judge's own counterexample: cargo test -p skeg-server --lib convert::memory_tests::the_scale_judge_finds_a_copy_held -- --exact --include-ignored --nocapture --test-threads=1"]
+#[ignore = "scale judge's own counterexample: cargo test -p skeg-server --lib convert::memory_tests::the_scale_judge_finds_a_copy_held -- --exact --include-ignored --nocapture --test-threads=1"]
 fn the_scale_judge_finds_a_copy_held() {
     let (one, ten) = (scaled(scale_rows(), true), scaled(10 * scale_rows(), true));
     let wrong = judged(&one, &ten);

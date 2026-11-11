@@ -326,6 +326,10 @@ async fn maintenance_tick_admitted(
                     return Some(Rung::RunsMerge);
                 }
             }
+            Rung::Flush if flush_only => {
+                let outcome = converted_flush(arc, vdir, shard_id, false, 1).await;
+                return (outcome == MaintenanceOutcome::Ran).then_some(Rung::Flush);
+            }
             Rung::Flush => {
                 // No abort: the engine gives a failed flush's rows back itself
                 // - from its finish before the commit, or at the next begin
@@ -444,6 +448,12 @@ pub(super) fn fold_budget_for_tests() -> &'static tokio::sync::Semaphore {
     fold_budget()
 }
 
+/// How many permits the fold budget holds in the test binary.
+#[cfg(test)]
+pub(super) fn fold_budget_size_for_tests() -> usize {
+    valid_fold_concurrency(std::env::var("SKEG_FOLD_CONCURRENCY").ok().as_deref(), 64)
+}
+
 fn fold_budget() -> &'static tokio::sync::Semaphore {
     static BUDGET: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     BUDGET.get_or_init(|| {
@@ -464,6 +474,117 @@ fn valid_fold_concurrency(raw: Option<&str>, default: usize) -> usize {
     raw.and_then(|s| s.parse::<usize>().ok())
         .filter(|n| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(n))
         .unwrap_or(default)
+}
+
+/// The value logs of the stores a conversion opens, recovered one at a time
+/// in the process: the conversion's budget holds one shard's recovery at
+/// its peak beside what the shards already open keep, not every shard's at
+/// once. A serving store's shards never take it.
+pub(super) fn converting_opens() -> &'static tokio::sync::Semaphore {
+    static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    &ONE
+}
+
+/// The flushes of the stores a conversion writes, one at a time in the
+/// process: the conversion's budget holds one flush at its peak, not one
+/// per shard. A serving store's flushes never take it.
+pub(super) fn converted_flushes() -> &'static tokio::sync::Semaphore {
+    static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    &ONE
+}
+
+/// One flush of a store a conversion writes, of at most
+/// [`super::CONVERSION_FLUSH_ROWS`] rows, under the conversion's one flush:
+/// waited for with `wait`, the attempt busy without. Not begun when, by
+/// then, the delta holds fewer than `at_least` rows: another flush took them
+/// while this one waited.
+///
+/// The permit travels with the work: taken by the begin with its job, kept
+/// by the build with what it built, given up by the finish. A caller that
+/// goes away while the build runs leaves the permit to the build, so no
+/// other conversion flush begins until that build is done.
+pub(super) async fn converted_flush(arc: &VectorEntry, vdir: &Path, shard_id: usize, wait: bool, at_least: usize) -> MaintenanceOutcome {
+    let one = if wait {
+        converted_flushes().acquire().await.expect("the conversion's flush is never closed")
+    } else {
+        match converted_flushes().try_acquire() {
+            Ok(p) => p,
+            Err(_) => return MaintenanceOutcome::BudgetBusy,
+        }
+    };
+    {
+        let g = arc.read_async().await;
+        if g.backend.delta_len() < at_least.max(1) {
+            return MaintenanceOutcome::NotNeeded;
+        }
+        g.converted_flushing.store(true, Ordering::Release);
+    }
+    let d = vdir.to_path_buf();
+    let outcome = off_thread_maintenance_admitted(
+        arc,
+        "converted-flush",
+        shard_id,
+        false,
+        move |b| Ok(b.flush_begin_at_most(super::CONVERSION_FLUSH_ROWS)?.map(|job| (job, one))),
+        move |(job, one)| job.build(&d).map(|built| (built, one)),
+        |b, (built, _one)| b.flush_finish(built),
+    )
+    .await;
+    arc.read_async().await.converted_flushing.store(false, Ordering::Release);
+    outcome
+}
+
+/// Before a converted row or tombstone is written to `arc`: while the
+/// conversion's flush works on the index, its end; for a row, while its
+/// delta holds a flush's worth of rows, the flush that takes them, so the
+/// delta stops there rather than growing until the budget refuses a row.
+/// Refused when the flush has no memory; an error when it cannot otherwise
+/// run.
+///
+/// The index's directory is made only for a flush: a write that goes on
+/// allocates nothing here.
+pub(super) async fn converted_write_gate(arc: &VectorEntry, shard_dir: &Path, name: &str, shard_id: usize, row: bool) -> Result<(), super::ShardError> {
+    let limit = super::CONVERSION_FLUSH_ROWS;
+    loop {
+        if arc.read_async().await.converted_flushing.load(Ordering::Acquire) {
+            // The flush holds the conversion's one permit until it is done.
+            // Had its caller gone, the flag outlives it: with the permit
+            // held here, no flush is working, and the flag is cleared.
+            let _done = converted_flushes().acquire().await.expect("the conversion's flush is never closed");
+            arc.read_async().await.converted_flushing.store(false, Ordering::Release);
+            continue;
+        }
+        if !row {
+            break;
+        }
+        let delta = arc.read_async().await.backend.delta_len();
+        if delta < limit {
+            break;
+        }
+        match converted_flush(arc, &shard_dir.join(format!("vindex-{name}")), shard_id, true, limit).await {
+            MaintenanceOutcome::Ran => {}
+            // Taken by another flush while this one waited, or not begun at
+            // all: only the second stops the write.
+            MaintenanceOutcome::NotNeeded => {
+                if arc.read_async().await.backend.delta_len() >= limit {
+                    return Err(super::ShardError::Storage(format!("index {}: the flush its converted rows wait on did not begin", arc.name())));
+                }
+            }
+            MaintenanceOutcome::BudgetBusy => {
+                // The typed refusal, asked again: when the room is there now,
+                // the flush is tried again.
+                let g = arc.read_async().await;
+                let bytes = g.backend.maintenance_working_set_bytes("converted-flush");
+                if let Err(rejected) = g.governor.try_reserve(bytes) {
+                    return Err(super::ShardError::ConvertedFlush(rejected));
+                }
+            }
+            MaintenanceOutcome::Failed => {
+                return Err(super::ShardError::Storage(format!("index {}: a flush of its converted rows failed", arc.name())));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Which maintenance kinds count against the fold budget.
@@ -883,7 +1004,7 @@ where
 fn maintenance_counter(label: &str) -> Option<skeg_telemetry::Counter> {
     use skeg_telemetry::Counter;
     match label {
-        "flush" => Some(Counter::MaintenanceFlush),
+        "flush" | "converted-flush" => Some(Counter::MaintenanceFlush),
         "consolidate" => Some(Counter::MaintenanceConsolidate),
         "runs-merge" => Some(Counter::MaintenanceRunsMerge),
         "delete-patch" => Some(Counter::MaintenanceDeletePatch),

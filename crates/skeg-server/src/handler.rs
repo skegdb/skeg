@@ -341,6 +341,13 @@ fn shard_err_to_response(req_id: u64, e: &ShardError) -> Bytes {
             crate::admission::log_refusal(a);
             (a.code(), a.to_string())
         }
+        // Only a conversion's store refuses so, and none is served; as the
+        // memory refusal it is.
+        ShardError::ConvertedFlush(m) => {
+            let a = crate::admission::AdmissionError::MemoryAtWrite(*m);
+            crate::admission::log_refusal(&a);
+            (a.code(), a.to_string())
+        }
         // Same mapping as the RESP3 handler's, to the same classification:
         // a full pool is momentary, and the code says so.
         ShardError::Busy => {

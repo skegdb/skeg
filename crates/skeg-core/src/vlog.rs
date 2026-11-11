@@ -43,6 +43,7 @@ use crate::cache::S3Fifo;
 use crate::compaction_budget::COMPACTION_WINDOW_BYTES;
 use crate::group_commit::{Durability, GroupCommitter};
 use crate::index::{Index, IndexEntry, fingerprint};
+use crate::partition::{BucketCounts, KEY_BUCKETS, KeyPartition};
 use crate::record::{Record, RecordKind, decode_record_ref, encode_record, padded_record_size};
 use futures_util::stream::{self, StreamExt};
 
@@ -834,6 +835,18 @@ impl Root<'_> {
         }
     }
 
+    /// The snapshot file, opened; `None` when there is none.
+    fn snapshot_file(self) -> std::io::Result<Option<std::fs::File>> {
+        match self {
+            Root::Path(p) => match std::fs::File::open(snapshot::snapshot_path(p)) {
+                Ok(f) => Ok(Some(f)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            },
+            Root::Dir(d) => snapshot::open_beneath(d),
+        }
+    }
+
     fn read_snapshot(self) -> std::io::Result<Option<snapshot::Snapshot>> {
         match self {
             Root::Path(p) => Ok(snapshot::read(p)),
@@ -945,13 +958,100 @@ pub fn open_bound_in(root: Root<'_>) -> std::io::Result<OpenBound> {
 ///
 /// As [`open_bound_in`]; the window refused.
 pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<OpenBound> {
+    measure(root, hold, None).map(|(bound, _, _)| bound)
+}
+
+/// [`open_bound_within`], each key counted in its [`crate::partition`]
+/// bucket: what any partition of the store holds when it opens alone
+/// ([`PartitionedBound::of`]). Its counts are [`PARTITIONED_BOUND_BYTES`],
+/// held by the caller.
+///
+/// # Errors
+///
+/// As [`open_bound_within`].
+pub fn open_bound_partitioned(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<PartitionedBound> {
+    let mut counts = Box::new(([(0u64, 0u64); KEY_BUCKETS], [(0u64, 0u64); KEY_BUCKETS]));
+    let (whole, windows, read_bytes) = measure(root, hold, Some((&mut counts.0, &mut counts.1)))?;
+    Ok(PartitionedBound { whole, counts, windows, read_bytes })
+}
+
+/// What a [`PartitionedBound`] holds.
+pub const PARTITIONED_BOUND_BYTES: u64 = (2 * std::mem::size_of::<BucketCounts>()) as u64;
+
+/// A store's [`OpenBound`] with its keys counted by bucket: the snapshot's
+/// entries and the records recovery reads past it, or every record when it
+/// reads every segment.
+pub struct PartitionedBound {
+    /// The bound of the whole store.
+    pub whole: OpenBound,
+    /// `(snapshot entries, records)` by bucket.
+    counts: Box<(BucketCounts, BucketCounts)>,
+    /// What the scan holds beside the records it keeps.
+    windows: u64,
+    /// The bytes a partition's recovery reads: the records it scans, and
+    /// the snapshot when it starts from one.
+    pub read_bytes: u64,
+}
+
+impl PartitionedBound {
+    /// What opening only `part` of the store holds
+    /// ([`VLog::open_read_only_part`]): the bound's keys and scratch for that
+    /// partition's buckets, recovery taking the path the whole bound took. A
+    /// partition read from the snapshot streams the snapshot through
+    /// [`snapshot::READ_PART_WORKING`] and keeps only its entries; one read
+    /// from every segment never reads the snapshot.
+    #[must_use]
+    pub fn of(&self, part: KeyPartition) -> OpenBound {
+        let (records, record_bytes) = part.sum(&self.counts.1);
+        if !self.whole.from_snapshot {
+            let winners = (recovery_cache_slots(records, RECOVERY_META_SLOTS) * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
+            return OpenBound {
+                keys: records,
+                key_bytes: record_bytes,
+                scratch: self.windows.saturating_add(winners),
+                resident: self.whole.resident,
+                from_snapshot: false,
+            };
+        }
+        let (entries, entry_bytes) = part.sum(&self.counts.0);
+        let decoded = snapshot::READ_PART_WORKING
+            .saturating_add(entries.saturating_mul(std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64))
+            .saturating_add(entry_bytes);
+        let summary = record_bytes.saturating_mul(2).saturating_add(records.saturating_mul(TAIL_SUMMARY_OVERHEAD as u64));
+        OpenBound {
+            keys: entries.saturating_add(records),
+            key_bytes: entry_bytes.saturating_add(record_bytes),
+            scratch: decoded.saturating_add(summary).saturating_add(self.windows),
+            resident: self.whole.resident,
+            from_snapshot: true,
+        }
+    }
+
+    /// The snapshot entries `part` holds, at most.
+    #[must_use]
+    pub fn snapshot_entries(&self, part: KeyPartition) -> u64 {
+        part.sum(&self.counts.0).0
+    }
+}
+
+/// The bound, and what its scan holds beside the records it keeps; with
+/// `buckets`, `(snapshot entries, records)` counted by bucket.
+fn measure(
+    root: Root<'_>,
+    hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+    buckets: Option<(&mut BucketCounts, &mut BucketCounts)>,
+) -> std::io::Result<(OpenBound, u64, u64)> {
+    let (snapshot_buckets, record_buckets) = match buckets {
+        Some((s, r)) => (Some(s), Some(r)),
+        None => (None, None),
+    };
     // What the measure itself keeps while it reads: the segments' ids, then
     // the ids the snapshot names - each asked for before it is allocated.
     let ids = root.segments_held(0, hold)?;
     let mut kept = 2 * ids.capacity() as u64;
     let snap = match root {
-        Root::Path(p) => snapshot::stats_held(p, kept, hold)?,
-        Root::Dir(d) => snapshot::stats_beneath_held(d, kept, hold)?,
+        Root::Path(p) => snapshot::stats_held(p, kept, hold, snapshot_buckets)?,
+        Root::Dir(d) => snapshot::stats_beneath_held(d, kept, hold, snapshot_buckets)?,
     };
     kept = kept.saturating_add(snap.as_ref().map_or(0, |st| 2 * st.segments.capacity() as u64));
     let resident = OPEN_FIXED.saturating_add(OPEN_PER_SEGMENT.saturating_mul(ids.len() as u64));
@@ -969,6 +1069,9 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
     // their slots ([`BatchGate`]).
     let batch = std::cell::Cell::new(0u64);
     let hold = std::cell::RefCell::new(hold);
+    let record_buckets = std::cell::RefCell::new(record_buckets);
+    // The records' bytes the last pass read.
+    let scanned = std::cell::Cell::new(0u64);
     let read = |pf: &PlatformFile, start: u64| -> std::io::Result<(u64, u64)> {
         let (mut records, mut keys) = (0u64, 0u64);
         // As recovery's own gate for this segment holds them.
@@ -983,7 +1086,11 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
             |_, rec| {
                 records += 1;
                 keys += rec.key.len() as u64;
+                if let Some(b) = record_buckets.borrow_mut().as_deref_mut() {
+                    crate::partition::count(b, xxhash_rust::xxh3::xxh3_64(rec.key), rec.key.len() as u64);
+                }
                 largest.set(largest.get().max(padded_record_size(rec.key.len(), rec.value.len()) as u64));
+                scanned.set(scanned.get().saturating_add(padded_record_size(rec.key.len(), rec.value.len()) as u64));
                 batch.set(batch.get().max(gate.feed(rec.kind, rec.key.len(), rec.value)));
                 std::ops::ControlFlow::Continue(())
             },
@@ -1013,7 +1120,12 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
             .saturating_add(st.entries.saturating_mul(std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64))
             .saturating_add(st.key_bytes),
     };
-    let scan = |scratch: u64| -> std::io::Result<OpenBound> {
+    let scan = |scratch: u64| -> std::io::Result<(OpenBound, u64, u64)> {
+        // Every record counted again, the tail's among them.
+        if let Some(b) = record_buckets.borrow_mut().as_deref_mut() {
+            b.fill((0, 0));
+        }
+        scanned.set(0);
         let (mut keys, mut key_bytes) = (0u64, 0u64);
         for &id in &ids {
             let (r, k) = read(&root.open_segment(id)?, 0)?;
@@ -1023,8 +1135,9 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
         // A full scan decides winners with a cache of a slot per key - every
         // record read counted as one, at most - and rereads a record at a time, the largest at most, inside its scan.
         let winners = (recovery_cache_slots(keys, RECOVERY_META_SLOTS) * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
-        let scratch = scratch.saturating_add(windows(largest.get())).saturating_add(winners);
-        Ok(OpenBound { keys, key_bytes, scratch, resident, from_snapshot: false })
+        let held = windows(largest.get());
+        let scratch = scratch.saturating_add(held).saturating_add(winners);
+        Ok((OpenBound { keys, key_bytes, scratch, resident, from_snapshot: false }, held, scanned.get()))
     };
     let Some(st) = snap.filter(|st| st.segments.iter().all(|id| ids.binary_search(id).is_ok())) else {
         return scan(decoded);
@@ -1044,13 +1157,17 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
     if summary > MAX_TRACKED_TAIL_BYTES as u64 {
         return scan(decoded.saturating_add(MAX_TRACKED_TAIL_BYTES as u64));
     }
-    Ok(OpenBound {
-        keys: st.entries.saturating_add(tail_keys),
-        key_bytes: st.key_bytes.saturating_add(tail_key_bytes),
-        scratch: decoded.saturating_add(summary).saturating_add(windows(0)),
-        resident,
-        from_snapshot: true,
-    })
+    Ok((
+        OpenBound {
+            keys: st.entries.saturating_add(tail_keys),
+            key_bytes: st.key_bytes.saturating_add(tail_key_bytes),
+            scratch: decoded.saturating_add(summary).saturating_add(windows(0)),
+            resident,
+            from_snapshot: true,
+        },
+        windows(0),
+        scanned.get().saturating_add(st.file_bytes),
+    ))
 }
 
 /// What a scan holds of the records it read beside its window, kept in step
@@ -1149,7 +1266,6 @@ const TENANT_SLOT_BYTES: usize = std::mem::size_of::<(u128, u64)>() + 1;
 
 impl TenantDisk {
     /// The entries the table has room for, and the credit held for it.
-    #[cfg(any(test, feature = "failpoints"))]
     #[must_use]
     pub fn table(&self) -> (usize, u64) {
         (self.counts.capacity(), self.credit)
@@ -1619,6 +1735,7 @@ fn summarise_snapshot_tail(
     snap: &snapshot::Snapshot,
     read_segments: &[ReadSegment],
     last_id: Option<u16>,
+    keep: KeyPartition,
 ) -> std::io::Result<Option<TailSummary>> {
     let mut winners: AHashMap<Vec<u8>, (u64, RecordKind, IndexEntry)> = AHashMap::new();
     let mut summary_bytes = 0usize;
@@ -1654,7 +1771,7 @@ fn summarise_snapshot_tail(
                 tombs = tombs.saturating_add(padded);
             }
             gate.feed(offset, rec, |off, r| {
-                if over_budget {
+                if over_budget || !keep.holds(&r.key) {
                     return;
                 }
                 // The snapshot is an instant: it holds the winning state of
@@ -1886,7 +2003,41 @@ impl VLog {
     ///
     /// As [`Self::open_read_only_beneath`]; a refusal of the counter's hold.
     pub async fn open_read_only_beneath_on(dir: &skeg_platform::Dir, path: &Path, lock: skeg_platform::DirLock, tenant_disk: SharedTenantDisk) -> Result<Self> {
-        Self::open_rooted(path, Some(dir), MAX_SEGMENT_SIZE, tenant_disk, true, Some(lock)).await
+        Self::open_rooted(path, Some(dir), MAX_SEGMENT_SIZE, tenant_disk, true, Some(lock), None).await
+    }
+
+    /// [`Self::open_read_only_beneath_on`], its index holding only the keys
+    /// `part` holds, within `bound.of(part)`.
+    ///
+    /// Recovery reads and checks every record it would read opening the
+    /// whole store, through the same scan and batch gate; a record whose key
+    /// `part` does not hold is then left out of the index, of the tail's
+    /// summary and of the snapshot's entries. Every version of a key is in
+    /// one partition, so each key the partition holds ends as the whole open
+    /// leaves it. Recovery takes the path `bound` measured: from the snapshot,
+    /// streamed and only its entries kept, or every segment without reading
+    /// the snapshot. A key outside `part` is not in the index: it reads as
+    /// absent, and the caller asks only for the keys `part` holds. The tenant
+    /// table and the segments' live bytes count the partition's keys.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_read_only_beneath_on`]; a snapshot holding more of the
+    /// partition's entries than `bound` measured.
+    pub async fn open_read_only_part(
+        dir: &skeg_platform::Dir,
+        path: &Path,
+        lock: skeg_platform::DirLock,
+        tenant_disk: SharedTenantDisk,
+        bound: &PartitionedBound,
+        part: KeyPartition,
+    ) -> Result<Self> {
+        let expected = if bound.whole.from_snapshot {
+            Some(usize::try_from(bound.snapshot_entries(part)).map_err(std::io::Error::other)?)
+        } else {
+            None
+        };
+        Self::open_rooted(path, Some(dir), MAX_SEGMENT_SIZE, tenant_disk, true, Some(lock), Some((part, expected))).await
     }
 
     /// Open read-only while sharing recovered tenant disk accounting across a
@@ -1932,11 +2083,15 @@ impl VLog {
         held: Option<skeg_platform::DirLock>,
     ) -> Result<Self> {
         let max_seg_size = crate::failpoint::segment_cap(max_seg_size);
-        Self::open_rooted(dir, None, max_seg_size, tenant_disk, read_only, held).await
+        Self::open_rooted(dir, None, max_seg_size, tenant_disk, read_only, held, None).await
     }
 
     /// [`Self::open_shared_mode`], its files read beneath `anchor` when one
     /// is given - a read-only open only; `dir` then names it for messages.
+    /// With `part`, only that partition's keys are indexed, from the
+    /// snapshot's entries it is expected to hold or, without them, from
+    /// every segment ([`Self::open_read_only_part`]).
+    #[allow(clippy::too_many_arguments)]
     async fn open_rooted(
         dir: &Path,
         anchor: Option<&skeg_platform::Dir>,
@@ -1944,8 +2099,11 @@ impl VLog {
         tenant_disk: SharedTenantDisk,
         read_only: bool,
         held: Option<skeg_platform::DirLock>,
+        part: Option<(KeyPartition, Option<usize>)>,
     ) -> Result<Self> {
         debug_assert!(anchor.is_none() || (read_only && held.is_some()), "an anchored open reads, under a lock held");
+        debug_assert!(part.is_none() || read_only, "a partial index is read, never written through");
+        let keep = part.map_or(KeyPartition::WHOLE, |(p, _)| p);
         let root = anchor.map_or(Root::Path(dir), Root::Dir);
         if !read_only {
             std::fs::create_dir_all(dir)?;
@@ -2019,18 +2177,25 @@ impl VLog {
         let opened_at = std::time::Instant::now();
         // Fast path: a snapshot is usable only if every segment it references
         // still exists (a compaction since the snapshot would have removed one).
-        let snap = root.read_snapshot()?.filter(|s| {
-            s.entries
-                .iter()
-                .all(|(_, e)| seg_ids.binary_search(&e.segment_id).is_ok())
-        });
+        let snap = match part {
+            None => root.read_snapshot()?.filter(|s| {
+                s.entries
+                    .iter()
+                    .all(|(_, e)| seg_ids.binary_search(&e.segment_id).is_ok())
+            }),
+            Some((_, None)) => None,
+            Some((p, Some(expected))) => match root.snapshot_file()? {
+                Some(f) => snapshot::read_part(&f, p, expected, &|id| seg_ids.binary_search(&id).is_ok())?,
+                None => None,
+            },
+        };
 
         // Whether the snapshot is usable is decided BEFORE the index exists.
         // Sizing the index from a snapshot that is then abandoned leaves a
         // table for every key it held standing beside the full scan's own, and
         // the fallback is the path with the least room to spare.
         let summary = match &snap {
-            Some(s) => summarise_snapshot_tail(s, &read_segments, last_id)?,
+            Some(s) => summarise_snapshot_tail(s, &read_segments, last_id, keep)?,
             None => None,
         };
         // Sized up front from the snapshot when it is the one being applied.
@@ -2121,7 +2286,7 @@ impl VLog {
                         seg.tombs.set(seg.tombs.get().saturating_add(padded));
                     }
                     gate.feed(offset, rec, |off, r| {
-                        if failure.is_some() {
+                        if failure.is_some() || !keep.holds(&r.key) {
                             return;
                         }
                         let entry = IndexEntry {
@@ -3404,7 +3569,6 @@ impl VLog {
     }
 
     /// The entries this store's tenant table has room for, and its credit.
-    #[cfg(any(test, feature = "failpoints"))]
     #[must_use]
     pub fn tenant_table(&self) -> (usize, u64) {
         self.inner.tenant_disk.lock().table()
@@ -4980,6 +5144,10 @@ mod open_bound_tests;
 #[cfg(test)]
 #[path = "vlog_read_tests.rs"]
 mod read_tests;
+
+#[cfg(test)]
+#[path = "vlog_partition_tests.rs"]
+mod partition_tests;
 
 #[cfg(test)]
 #[path = "vlog_crash_tests.rs"]

@@ -3936,6 +3936,13 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
             crate::admission::log_refusal(a);
             Frame::Error(a.wire_message())
         }
+        // Only a conversion's store refuses so, and none is served; as the
+        // memory refusal it is.
+        crate::shard::ShardError::ConvertedFlush(m) => {
+            let a = crate::admission::AdmissionError::MemoryAtWrite(*m);
+            crate::admission::log_refusal(&a);
+            Frame::Error(a.wire_message())
+        }
         // A full VSEARCH pool is an admission refusal that predates the
         // enum, so it is mapped to its classification here rather than
         // classified here: the retryable bit is still decided in one place.

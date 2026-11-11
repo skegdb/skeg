@@ -276,6 +276,18 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("{usage}");
         return 2;
     };
+    // Before anything opens an index: the conversion's process caches no row.
+    if let Err(held) = skeg_vector::install_query_cache_budget(skeg_server::convert::CONVERSION_QUERY_CACHE_BYTES) {
+        eprintln!("query cache budget: {held} bytes already in force, {} not applied", skeg_server::convert::CONVERSION_QUERY_CACHE_BYTES);
+        return 1;
+    }
+    // Its indexes' promises move by a small step, not the server's megabyte.
+    skeg_server::shard::install_promise_step(skeg_server::convert::CONVERSION_PROMISE_STEP);
+    // Nor a search's entry cache: a conversion searches nothing.
+    if skeg_vector::install_entry_cache(false) == Err(true) {
+        eprintln!("entry cache: already in use, not turned off");
+        return 1;
+    }
     let report = skeg_server::convert::run_with(
         &from,
         &to,

@@ -376,6 +376,7 @@ fn an_occupied_fold_budget_holds_the_patch_until_it_is_free() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
+        println!("{stdout}");
         assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
         assert!(stdout.contains("FOLD-BUDGET-CASE held back, then patched"), "{stdout}");
         return;
@@ -386,15 +387,27 @@ fn an_occupied_fold_budget_holds_the_patch_until_it_is_free() {
     let (arc, vdir) = rt.block_on(ready_for_a_patch(d.path()));
     rt.block_on(async {
         let budget = super::fold_budget_for_tests();
-        let held = budget.acquire_many(u32::try_from(budget.available_permits()).unwrap()).await.unwrap();
+        let whole = super::fold_budget_size_for_tests();
+        // The fixture's own shard set is shut down: none of its jobs may
+        // still hold a permit, or the one it returns later admits the tick.
+        let before = budget.available_permits();
+        println!("FOLD-BUDGET-PERMITS before={before} whole={whole}");
+        assert_eq!(before, whole, "a job of the fixture's shard set holds the fold budget past its shutdown");
+        let held = budget.acquire_many(u32::try_from(whole).unwrap()).await.unwrap();
         assert_eq!(budget.available_permits(), 0, "the whole budget held");
         assert_eq!(super::maintenance_tick_at(&arc, &vdir, 0, true, 4096).await, None, "a busy budget chose a rung");
         assert_eq!(arc.read().backend.tombstone_count(), 600, "a busy budget reclaimed tombstones");
         let mut waiting = Box::pin(super::maintenance_tick_waiting(&arc, &vdir, 0, true, 4096));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
-        for _ in 0..100 {
-            assert!(waiting.as_mut().poll(&mut cx).is_pending(), "the waiting tick ran on a held budget");
+        for round in 0..100 {
+            if let std::task::Poll::Ready(rung) = waiting.as_mut().poll(&mut cx) {
+                panic!(
+                    "the waiting tick ran on a held budget: round {round}, {rung:?}, {} permits free of {before} held, {} tombstones",
+                    budget.available_permits(),
+                    arc.read().backend.tombstone_count()
+                );
+            }
             tokio::task::yield_now().await;
         }
         assert_eq!(arc.read().backend.tombstone_count(), 600, "the waiting tick reclaimed while held back");

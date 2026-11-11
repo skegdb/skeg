@@ -73,8 +73,8 @@ fn a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write() {
         return;
     }
     let _one_destination = crate::convert::DESTINATIONS.blocking_lock();
-    // 1 MiB: short of the verdict's sorts, admitted as one phase before any
-    // is charged.
+    // 1 MiB: short of the window a source shard is verified through, which
+    // the verdict reaches before any write.
     {
         let cap = 1u64 << 20;
         let d = unpack_072();
@@ -87,7 +87,7 @@ fn a_budget_below_the_engine_floor_is_a_resource_refusal_before_any_write() {
         let Outcome::OutOfBudget(crate::convert::budget::Refusal::Exceeds { what, requested, reserved, cap: refused_at }) = &report.outcome else {
             panic!("{cap}: {report:?}")
         };
-        assert!(what.contains("the verdict's sorts"), "{cap}: {what}");
+        assert!(what.contains("verifying a source shard"), "{cap}: {what}");
         assert!(requested.saturating_add(*reserved) > *refused_at, "{cap}: {report:?}");
         assert_eq!(report.stopped.0, Phase::Convert, "{cap}: {report:?}");
         assert_eq!(report.destination, DestinationState::Marked { path: dst.clone(), certified: true });

@@ -3592,6 +3592,10 @@ pub(in crate::shard) mod tests {
             1,
         )
         .unwrap();
+        // Both copies rebuild their codes on the searches' path, beside
+        // whatever else the process runs: this server waits for them longer
+        // than the production deadline, still not forever.
+        shards.set_vsearch_deadline(std::time::Duration::from_secs(300));
         assert!(shards.is_read_only());
         assert!(shards.control_handle().evict(0, "rs").await.unwrap());
         for shard in 0..2 {

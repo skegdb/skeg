@@ -384,9 +384,14 @@ thread_local! {
     static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
+/// Sections that turn the record off on every thread: a measure of the
+/// whole process, whose run records from threads it does not own.
+#[cfg(test)]
+static UNRECORDED_EVERYWHERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(test)]
 fn record(root: &Path, event: SourceEvent) {
-    if RECORDING.with(std::cell::Cell::get) {
+    if RECORDING.with(std::cell::Cell::get) && UNRECORDED_EVERYWHERE.load(std::sync::atomic::Ordering::Acquire) == 0 {
         SOURCE_EVENTS.lock().push((root.to_path_buf(), event));
     }
 }
@@ -413,6 +418,22 @@ pub(crate) fn unrecorded<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// `f` with the source events of every thread unrecorded; as before however
+/// the call ends, unwinding included.
+#[cfg(test)]
+pub(crate) fn unrecorded_everywhere<R>(f: impl FnOnce() -> R) -> R {
+    use std::sync::atomic::Ordering;
+    struct Resume;
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            UNRECORDED_EVERYWHERE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    UNRECORDED_EVERYWHERE.fetch_add(1, Ordering::AcqRel);
+    let _resume = Resume;
+    f()
+}
+
 #[cfg(test)]
 pub(crate) fn events_of(root: &Path) -> Vec<SourceEvent> {
     SOURCE_EVENTS
@@ -428,6 +449,9 @@ mod declare;
 mod destination;
 mod digest;
 mod copy;
+/// The most converted writes past the shards' admission at once: what a
+/// conversion's flush finds written meanwhile.
+pub(crate) use copy::WRITES_IN_FLIGHT;
 #[cfg(test)]
 pub(crate) mod test_store;
 mod run;
@@ -437,7 +461,6 @@ mod trace;
 pub(crate) mod writer;
 pub(crate) mod fold;
 pub(crate) mod spill;
-pub(crate) mod phase;
 pub(crate) mod diagnostics;
 mod classify;
 pub(crate) mod source072;
@@ -446,7 +469,7 @@ pub use copy::{Carried, Converted, CurrentCarried, PrefixedKeys, RoutedCarried};
 pub use declare::{CheckedFile, DeclareError, DeclareOutcome, DeclareReached, declare, headline};
 pub use destination::{Destination, DestinationError, Reached, check_destination, create_destination};
 pub use digest::{Change, SourceDigest, differences};
-pub use budget::DEFAULT_BUDGET;
+pub use budget::{CONVERSION_PROMISE_STEP, CONVERSION_QUERY_CACHE_BYTES, DEFAULT_BUDGET};
 pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, NotDecided, Outcome, Phase, Report, SourceCheck, run, run_with};
 
 /// A converted destination preallocates every shard's segments: tests that
@@ -459,6 +482,11 @@ mod tests;
 
 #[cfg(test)]
 mod memory_tests;
+
+#[cfg(test)]
+mod flush_estimate_tests;
+#[cfg(test)]
+mod open_bound_tests;
 
 #[cfg(test)]
 mod reopen_tests;

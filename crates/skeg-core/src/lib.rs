@@ -194,6 +194,7 @@ pub mod failpoint;
 pub mod group_commit;
 pub mod index;
 pub mod keyspace;
+pub mod partition;
 pub mod record;
 pub mod segment;
 mod segment_lookup;

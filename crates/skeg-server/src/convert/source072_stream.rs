@@ -34,6 +34,99 @@ impl From<io::Error> for StreamError {
     }
 }
 
+/// Defects a replay found, each charged as it is kept: the vector's slots as
+/// allocated (the old and the new together while it grows) and each
+/// defect's strings' capacity. One the budget has no room for is a refusal,
+/// never a defect dropped.
+#[derive(Debug, Default)]
+pub(crate) struct Defects {
+    list: Vec<Defect>,
+    held: Option<Charge>,
+}
+
+impl Defects {
+    /// # Errors
+    /// The budget has no room for it, or its size overflows.
+    pub(crate) fn push(&mut self, budget: &Budget, d: Defect) -> Result<(), StreamError> {
+        let growth = DefectGrowth::of(&self.list, &d);
+        self.grow(budget, growth.adds)?;
+        let freed = growth.push(&mut self.list, d);
+        if freed != 0 {
+            let held = self.held.as_mut().expect("just grown");
+            held.resize(held.bytes() - freed).expect("a shrink is never refused");
+        }
+        Ok(())
+    }
+
+    /// Charge `bytes` more for what is kept here.
+    ///
+    /// # Errors
+    /// As [`Defects::push`].
+    pub(crate) fn grow(&mut self, budget: &Budget, bytes: Option<u64>) -> Result<(), StreamError> {
+        const WHAT: &str = "a replay's defects";
+        match &mut self.held {
+            None => self.held = Some(budget.charge_size(WHAT, bytes).map_err(StreamError::Refused)?),
+            Some(held) => {
+                let want = bytes.and_then(|b| held.bytes().checked_add(b)).ok_or_else(|| StreamError::Refused(Refusal::Overflow { what: WHAT.into() }))?;
+                held.resize(want).map_err(StreamError::Refused)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Let every defect go, and its charge.
+    pub(crate) fn clear(&mut self) {
+        self.list = Vec::new();
+        self.held = None;
+    }
+
+    /// The first defect from `from` on of `kind`, taken out, the rest kept
+    /// in their order; its charge stays here, so this outlives it.
+    pub(crate) fn take_first(&mut self, from: usize, kind: DefectKind) -> Option<Defect> {
+        let at = self.list.get(from..)?.iter().position(|d| d.kind == kind)?;
+        Some(self.list.remove(from + at))
+    }
+}
+
+/// What keeping one more defect in a vector costs. A full vector moves to a
+/// buffer of twice its slots (four at least), both buffers live while it
+/// moves; the defect's strings are kept with it. Charge [`DefectGrowth::adds`]
+/// first, then [`DefectGrowth::push`] and let go what it returns.
+pub(crate) struct DefectGrowth {
+    /// The bytes held more while it is pushed; `None` past `u64`.
+    pub(crate) adds: Option<u64>,
+    more: usize,
+    old: u64,
+}
+
+impl DefectGrowth {
+    pub(crate) fn of(list: &Vec<Defect>, d: &Defect) -> Self {
+        const SLOT: usize = std::mem::size_of::<Defect>();
+        let cap = list.capacity();
+        let more = if list.len() == cap { cap.max(4) } else { 0 };
+        let slots = if more == 0 { Some(0) } else { cap.checked_add(more).and_then(|c| c.checked_mul(SLOT)) };
+        let strings = d.file.capacity().checked_add(d.detail.capacity());
+        let adds = slots.zip(strings).and_then(|(a, b)| a.checked_add(b)).map(|b| b as u64);
+        Self { adds, more, old: if more == 0 { 0 } else { (cap * SLOT) as u64 } }
+    }
+
+    /// Push `d`, the vector grown as charged: the bytes of the buffer let go.
+    pub(crate) fn push(self, list: &mut Vec<Defect>, d: Defect) -> u64 {
+        if self.more != 0 {
+            list.reserve_exact(self.more);
+        }
+        list.push(d);
+        self.old
+    }
+}
+
+impl std::ops::Deref for Defects {
+    type Target = [Defect];
+    fn deref(&self) -> &[Defect] {
+        &self.list
+    }
+}
+
 /// What a segment's headers say, its files' lengths agreeing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SegmentShape {
@@ -89,7 +182,7 @@ pub(crate) fn segment_facts(
     run: Option<u64>,
     budget: &Budget,
     window: usize,
-    defects: &mut Vec<Defect>,
+    defects: &mut Defects,
     mut emit: impl FnMut(u64, u64, Fact) -> Result<(), StreamError>,
 ) -> Result<Option<SegmentShape>, StreamError> {
     let (gp, vp, sp) = (dir.join(GRAPH), dir.join(VECTORS), dir.join(VERSIONS));
@@ -99,11 +192,11 @@ pub(crate) fn segment_facts(
         Err(e) => Err(e),
     };
     let Some(mut graph) = open(&gp)? else {
-        defects.push(defect(&gp, None, DefectKind::MissingFile, "a segment always has it"));
+        defects.push(budget, defect(&gp, None, DefectKind::MissingFile, "a segment always has it"))?;
         return Ok(None);
     };
     let Some(mut vectors) = open(&vp)? else {
-        defects.push(defect(&vp, None, DefectKind::MissingFile, "a segment always has it"));
+        defects.push(budget, defect(&vp, None, DefectKind::MissingFile, "a segment always has it"))?;
         return Ok(None);
     };
     let versions = open(&sp)?;
@@ -111,23 +204,23 @@ pub(crate) fn segment_facts(
     let (n, dim) = match header(&gp, &mut graph, GRAPH_MAGIC)? {
         Ok(h) => h,
         Err(d) => {
-            defects.push(d);
+            defects.push(budget, d)?;
             return Ok(None);
         }
     };
     let (vn, vdim) = match header(&vp, &mut vectors, VECTORS_MAGIC)? {
         Ok(h) => h,
         Err(d) => {
-            defects.push(d);
+            defects.push(budget, d)?;
             return Ok(None);
         }
     };
     if vdim != dim {
-        defects.push(defect(&vp, Some(12), DefectKind::DimMismatch, format!("dim {vdim}, the graph's {dim}")));
+        defects.push(budget, defect(&vp, Some(12), DefectKind::DimMismatch, format!("dim {vdim}, the graph's {dim}")))?;
         return Ok(None);
     }
     if vn != n {
-        defects.push(defect(&vp, Some(8), DefectKind::CountMismatch, format!("{vn} rows, the graph's {n}")));
+        defects.push(budget, defect(&vp, Some(8), DefectKind::CountMismatch, format!("{vn} rows, the graph's {n}")))?;
         return Ok(None);
     }
     for (file, len, want) in [
@@ -135,7 +228,7 @@ pub(crate) fn segment_facts(
         (&vp, vlen, dim.checked_mul(4).and_then(|row| exact_len(&[(n, row)]))),
     ] {
         if want.map(|w| w as u64) != Some(len) {
-            defects.push(defect(file, None, DefectKind::SizeMismatch, format!("{len} bytes, its header implies {want:?}")));
+            defects.push(budget, defect(file, None, DefectKind::SizeMismatch, format!("{len} bytes, its header implies {want:?}")))?;
             return Ok(None);
         }
     }
@@ -143,7 +236,7 @@ pub(crate) fn segment_facts(
     if let Some(f) = &versions {
         let len = f.metadata()?.len();
         if Some(len) != shape.rows.checked_mul(8) {
-            defects.push(defect(&sp, None, DefectKind::VersionsMismatch, format!("{len} bytes for {} rows", shape.rows)));
+            defects.push(budget, defect(&sp, None, DefectKind::VersionsMismatch, format!("{len} bytes for {} rows", shape.rows)))?;
             return Ok(None);
         }
     }

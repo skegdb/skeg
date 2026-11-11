@@ -165,6 +165,15 @@ impl Drop for Phase<'_> {
         for (c, v) in &self.counters {
             line.push_str(&format!(" {c}={v}"));
         }
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            // Cumulative: a phase's own are the difference from the last line.
+            line.push_str(&format!(
+                " source_opens={} source_bytes_read={}",
+                super::source_kv::SOURCE_OPENS.load(Relaxed),
+                super::source_kv::SOURCE_BYTES_READ.load(Relaxed)
+            ));
+        }
         #[cfg(test)]
         {
             use crate::counting_allocator::{process_peak_bytes, process_raise_peak};

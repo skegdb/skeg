@@ -17,6 +17,18 @@ use crate::memory::{Headroom, MemoryGovernor, MemoryRejected, MemoryReservation,
 /// The budget when the operator gives none.
 pub const DEFAULT_BUDGET: u64 = 1 << 30;
 
+/// The process query cache of a conversion's own process: none. A conversion
+/// queries nothing and its verification reads each row once, so a row cache
+/// would only hold memory the budget charges; with none, the engine makes no
+/// cache and the floor charges none (`classify::query_cache_bound` reads it).
+pub const CONVERSION_QUERY_CACHE_BYTES: u64 = 0;
+
+/// The step a destination index's promise moves by in a conversion's own
+/// process (`shard::install_promise_step`): at the engine's megabyte, every
+/// index would keep that much of the budget on every shard, whatever it
+/// holds.
+pub const CONVERSION_PROMISE_STEP: u64 = 64 << 10;
+
 /// What a refusal names: a charge's literal, which allocates nothing, or a
 /// text made for the refusal.
 pub type What = std::borrow::Cow<'static, str>;
@@ -324,7 +336,7 @@ impl KeyTable {
 /// index, two per shard plus a run per full flush. `None` on overflow.
 #[must_use]
 pub fn segments(shards: u64, rows: impl IntoIterator<Item = u64>) -> Option<u64> {
-    let flush = crate::shard::FLUSH_ROWS as u64;
+    let flush = crate::shard::CONVERSION_FLUSH_ROWS as u64;
     let mut segments = 0u64;
     for r in rows {
         segments = segments.checked_add(shards.checked_mul(2)?.checked_add(r / flush)?)?;
@@ -345,11 +357,16 @@ const COMMITTER_THREADS: usize = 3;
 /// The threads a conversion of `n_shards` shards runs beside its caller:
 /// the thread its runtime runs on, the runtime's workers and blocking
 /// threads, a writer's replay thread, and per shard its thread and its
-/// blocking threads, with the shared committer's. `None` on overflow.
+/// blocking threads, with the shared committer's; and its flushes, one at a
+/// time: the build's own pool (a quarter of the cores, as the engine sizes
+/// it while serving) and the process's pool (a thread per core), which the
+/// new run's reopen encodes on. `None` on overflow.
 #[cfg(test)]
 pub(crate) fn conversion_threads(n_shards: usize) -> Option<usize> {
     let per_shard = 1usize.checked_add(crate::shard::SHARD_IO_CONVERTING)?;
-    (1 + CONVERT_WORKERS + CONVERT_BLOCKING + 1 + COMMITTER_THREADS).checked_add(n_shards.checked_mul(per_shard)?)
+    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let flush = cores.checked_add((cores / 4).max(1))?;
+    (1 + CONVERT_WORKERS + CONVERT_BLOCKING + 1 + COMMITTER_THREADS + flush).checked_add(n_shards.checked_mul(per_shard)?)
 }
 
 #[must_use]

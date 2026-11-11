@@ -161,27 +161,25 @@ pub(crate) fn window_bytes(records: usize, bytes: usize) -> Option<u64> {
     u64::try_from(total).ok()
 }
 
-/// What any request holds in flight besides its fields, on the caller's
-/// side: the box it travels in and the reply's oneshot. The worker's task is
-/// not in it: the worker takes that task's credit itself, from the task's own
-/// size, before it spawns it (`worker::admitted_bytes`).
-// Sized when it also covered the task, so it over-covers the caller's share;
-// narrowing it needs its own measured bound.
-pub(crate) const REQUEST_IN_FLIGHT: usize = 6 << 10;
-
 /// What a request with no data of its own holds in flight on a store being
-/// converted: the request and [`REQUEST_IN_FLIGHT`].
+/// converted: the box the request travels in. The rest of a request is
+/// charged by whoever holds it: the held request itself rides in the shard's
+/// inbox (its slots charged with the inbox) and then in the worker's task
+/// (charged by the worker from the task's size, `worker::admitted_bytes`);
+/// the reply's channel carries a promise of its own while the caller holds
+/// its end ([`reply_bytes`](super::reply_bytes)); a future that awaits the
+/// request is its caller's, charged where the caller keeps it (a writer's
+/// set of writes in flight).
 pub(crate) fn request_bytes() -> u64 {
-    (std::mem::size_of::<ShardReq>() + REQUEST_IN_FLIGHT) as u64
+    std::mem::size_of::<ShardReq>() as u64
 }
 
-/// What a converted row holds while written, payload blob included: request
-/// with its vector and payload, the vector's WAL record, the blob's key,
-/// record and write-through copy, plus [`REQUEST_IN_FLIGHT`]. `None` on
+/// What a converted row holds while written, payload blob included:
+/// [`request_bytes`], the request's name, vector and payload, the vector's
+/// WAL record, the blob's key, record and write-through copy. `None` on
 /// overflow.
 pub(crate) fn row_write_bytes(name: &str, dim: usize, payload: Option<usize>) -> Option<u64> {
     let mut total = std::mem::size_of::<ShardReq>()
-        .checked_add(REQUEST_IN_FLIGHT)?
         .checked_add(name.len())?
         .checked_add(dim.checked_mul(std::mem::size_of::<f32>())?)?
         .checked_add(skeg_vector::insert_record_bytes(dim)?)?;
@@ -195,12 +193,11 @@ pub(crate) fn row_write_bytes(name: &str, dim: usize, payload: Option<usize>) ->
     u64::try_from(total).ok()
 }
 
-/// What a converted KV record holds while written: request and its
-/// in-flight share, key copy, value, the value log's record and the value's
+/// What a converted KV record holds while written: [`request_bytes`], key
+/// copy, value, the value log's record and the value's
 /// write-through copy. `None` on overflow.
 pub(crate) fn kv_write_bytes(key: usize, value: usize) -> Option<u64> {
     let total = std::mem::size_of::<ShardReq>()
-        .checked_add(REQUEST_IN_FLIGHT)?
         .checked_add(key)?
         .checked_add(value)?
         .checked_add(skeg_core::record::checked_padded_record_size(key, value)?)?
@@ -208,12 +205,12 @@ pub(crate) fn kv_write_bytes(key: usize, value: usize) -> Option<u64> {
     u64::try_from(total).ok()
 }
 
-/// What a converted tombstone holds while written: request, its WAL record,
-/// the key and record of the blob it reclaims, plus [`REQUEST_IN_FLIGHT`].
+/// What a converted tombstone holds while written: [`request_bytes`], the
+/// request's name, its WAL record, the key and record of the blob it
+/// reclaims.
 pub(crate) fn tombstone_write_bytes(name: &str) -> Option<u64> {
     let key = blob_key_len(name)?;
     let total = std::mem::size_of::<ShardReq>()
-        .checked_add(REQUEST_IN_FLIGHT)?
         .checked_add(name.len())?
         .checked_add(skeg_vector::insert_record_bytes(0)?)?
         .checked_add(key)?

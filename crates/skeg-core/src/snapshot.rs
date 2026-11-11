@@ -30,6 +30,8 @@ use std::path::{Path, PathBuf};
 use crc32c::{crc32c, crc32c_append};
 
 use crate::index::IndexEntry;
+use crate::partition::{BucketCounts, KeyPartition};
+use xxhash_rust::xxh3::Xxh3;
 
 const MAGIC: u32 = 0x534B_5350;
 /// v2 adds `hwm_offset`: how many bytes of the hwm segment the snapshot covers.
@@ -410,7 +412,7 @@ pub struct Stats {
 /// An I/O error other than the file being absent.
 pub fn stats(dir: &Path) -> std::io::Result<Option<Stats>> {
     match std::fs::File::open(snapshot_path(dir)) {
-        Ok(f) => stats_of(f, 0, &mut |_| std::ops::ControlFlow::Continue(())),
+        Ok(f) => stats_of(f, 0, &mut |_| std::ops::ControlFlow::Continue(()), None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -429,13 +431,15 @@ const STATS_BUFFER: usize = 64 << 10;
 /// An I/O error other than the file being absent; a snapshot that is not a
 /// regular file.
 pub fn stats_beneath(dir: &skeg_platform::Dir) -> std::io::Result<Option<Stats>> {
-    stats_beneath_held(dir, 0, &mut |_| std::ops::ControlFlow::Continue(()))
+    stats_beneath_held(dir, 0, &mut |_| std::ops::ControlFlow::Continue(()), None)
 }
 
 /// [`stats_beneath`], asking `hold` before it holds anything: the total it
 /// is about to hold, `held` included - its working memory before the read,
 /// the named segments' list once they are counted. Refused, an
-/// [`std::io::ErrorKind::OutOfMemory`] error.
+/// [`std::io::ErrorKind::OutOfMemory`] error. With `buckets`, each entry's
+/// key is counted in its [`crate::partition`] bucket; of a file that turns
+/// out not to be a snapshot, what was counted is of no snapshot.
 ///
 /// # Errors
 ///
@@ -444,9 +448,10 @@ pub fn stats_beneath_held(
     dir: &skeg_platform::Dir,
     held: u64,
     hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+    buckets: Option<&mut BucketCounts>,
 ) -> std::io::Result<Option<Stats>> {
     match open_beneath(dir)? {
-        Some(f) => stats_of(f, held, hold),
+        Some(f) => stats_of(f, held, hold, buckets),
         None => Ok(None),
     }
 }
@@ -456,9 +461,14 @@ pub fn stats_beneath_held(
 /// # Errors
 ///
 /// As [`stats`]; a hold refused.
-pub fn stats_held(dir: &Path, held: u64, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<Option<Stats>> {
+pub fn stats_held(
+    dir: &Path,
+    held: u64,
+    hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+    buckets: Option<&mut BucketCounts>,
+) -> std::io::Result<Option<Stats>> {
     match std::fs::File::open(snapshot_path(dir)) {
-        Ok(f) => stats_of(f, held, hold),
+        Ok(f) => stats_of(f, held, hold, buckets),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -499,7 +509,12 @@ pub fn read_beneath(dir: &skeg_platform::Dir) -> std::io::Result<Option<Snapshot
     Ok(decode(&raw))
 }
 
-fn stats_of(mut f: std::fs::File, held: u64, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<Option<Stats>> {
+fn stats_of(
+    mut f: std::fs::File,
+    held: u64,
+    hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+    mut buckets: Option<&mut BucketCounts>,
+) -> std::io::Result<Option<Stats>> {
     use std::io::Read;
     let file_bytes = f.metadata()?.len();
     if file_bytes < (HEADER_LEN + 4) as u64 {
@@ -541,14 +556,22 @@ fn stats_of(mut f: std::fs::File, held: u64, hold: &mut dyn FnMut(u64) -> std::o
         if !take(&mut reader, &mut klen)? {
             return Ok(None);
         }
-        let mut left = u64::from(u32::from_le_bytes(klen));
+        let klen = u64::from(u32::from_le_bytes(klen));
+        let mut left = klen;
         key_bytes += left;
+        let mut hash = Xxh3::new();
         while left > 0 {
             let part = left.min(chunk.len() as u64) as usize;
             if !take(&mut reader, &mut chunk[..part])? {
                 return Ok(None);
             }
+            if buckets.is_some() {
+                hash.update(&chunk[..part]);
+            }
             left -= part as u64;
+        }
+        if let Some(b) = buckets.as_deref_mut() {
+            crate::partition::count(b, hash.digest(), klen);
         }
         let mut tail = [0u8; 14];
         if !take(&mut reader, &mut tail)? {
@@ -610,10 +633,30 @@ pub(crate) fn for_each_entry_at(
     f: &std::fs::File,
     each: &mut dyn FnMut(u64, u64, u32, u16, u32, u32) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
+    Ok(walk(f, false, &mut |e| each(e.ordinal, e.key_at, e.klen, e.segment, e.offset, e.size))?.is_some())
+}
+
+/// One entry as [`walk`] finds it.
+struct Walked {
+    ordinal: u64,
+    key_at: u64,
+    klen: u32,
+    /// `xxh3_64` of the key, when the walk hashes.
+    hash: u64,
+    fingerprint: u32,
+    segment: u16,
+    offset: u32,
+    size: u32,
+}
+
+/// [`for_each_entry_at`]'s walk: the header once the whole file is found a
+/// snapshot, `None` otherwise. With `hashing`, each key is hashed as it
+/// passes through the buffer.
+fn walk(f: &std::fs::File, hashing: bool, each: &mut dyn FnMut(Walked) -> std::io::Result<()>) -> std::io::Result<Option<[u8; HEADER_LEN]>> {
     use std::io::Read;
     let file_bytes = f.metadata()?.len();
     if file_bytes < (HEADER_LEN + 4) as u64 {
-        return Ok(false);
+        return Ok(None);
     }
     let body = file_bytes - 4;
     let mut reader = std::io::BufReader::with_capacity(STATS_BUFFER, f);
@@ -630,10 +673,10 @@ pub(crate) fn for_each_entry_at(
     };
     let mut head = [0u8; HEADER_LEN];
     if !take(&mut reader, &mut head)? {
-        return Ok(false);
+        return Ok(None);
     }
     if u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) != MAGIC || head[4] != VERSION {
-        return Ok(false);
+        return Ok(None);
     }
     let n = u64::from(u32::from_le_bytes(head[23..27].try_into().expect("4 bytes")));
     let mut chunk = [0u8; 4096];
@@ -642,34 +685,84 @@ pub(crate) fn for_each_entry_at(
     for ordinal in 0..n {
         let mut klen = [0u8; 4];
         if !take(&mut reader, &mut klen)? {
-            return Ok(false);
+            return Ok(None);
         }
         let key_at = entry_at + 4;
         let klen = u32::from_le_bytes(klen);
         entry_at = key_at + u64::from(klen) + 14;
         let mut left = u64::from(klen);
+        let mut hash = Xxh3::new();
         while left > 0 {
             let part = left.min(chunk.len() as u64) as usize;
             if !take(&mut reader, &mut chunk[..part])? {
-                return Ok(false);
+                return Ok(None);
+            }
+            if hashing {
+                hash.update(&chunk[..part]);
             }
             left -= part as u64;
         }
         let mut tail = [0u8; 14];
         if !take(&mut reader, &mut tail)? {
-            return Ok(false);
+            return Ok(None);
         }
-        let segment = u16::from_le_bytes(tail[4..6].try_into().expect("2 bytes"));
-        let offset = u32::from_le_bytes(tail[6..10].try_into().expect("4 bytes"));
-        let size = u32::from_le_bytes(tail[10..14].try_into().expect("4 bytes"));
-        each(ordinal, key_at, klen, segment, offset, size)?;
+        each(Walked {
+            ordinal,
+            key_at,
+            klen,
+            hash: if hashing { hash.digest() } else { 0 },
+            fingerprint: u32::from_le_bytes(tail[0..4].try_into().expect("4 bytes")),
+            segment: u16::from_le_bytes(tail[4..6].try_into().expect("2 bytes")),
+            offset: u32::from_le_bytes(tail[6..10].try_into().expect("4 bytes")),
+            size: u32::from_le_bytes(tail[10..14].try_into().expect("4 bytes")),
+        })?;
     }
     if at != body {
-        return Ok(false);
+        return Ok(None);
     }
     let mut stored = [0u8; 4];
     reader.read_exact(&mut stored)?;
-    Ok(u32::from_le_bytes(stored) == crc)
+    Ok((u32::from_le_bytes(stored) == crc).then_some(head))
+}
+
+/// What [`read_part`] holds beside the entries it keeps: its read buffer and
+/// its chunk.
+pub const READ_PART_WORKING: u64 = (STATS_BUFFER + 4096) as u64;
+
+/// The snapshot `f` holds, only the entries whose key `part` holds, in the
+/// file's order: read through a fixed buffer, each kept key read again from
+/// the file once its hash places it. `None` for a file [`decode`] refuses,
+/// and for one with an entry naming a segment `segment_ok` refuses, as
+/// recovery drops a snapshot that names a segment gone. Room for `expected`
+/// entries is taken first; an entry past them is an error, nothing grown.
+///
+/// # Errors
+///
+/// A read's error; more entries than `expected`.
+pub fn read_part(f: &std::fs::File, part: KeyPartition, expected: usize, segment_ok: &dyn Fn(u16) -> bool) -> std::io::Result<Option<Snapshot>> {
+    use std::os::unix::fs::FileExt;
+    let mut entries: Vec<(Vec<u8>, IndexEntry)> = Vec::with_capacity(expected);
+    let mut usable = true;
+    let head = walk(f, part != KeyPartition::WHOLE, &mut |e| {
+        usable &= segment_ok(e.segment);
+        if !usable || (part != KeyPartition::WHOLE && !part.holds_hash(e.hash)) {
+            return Ok(());
+        }
+        if entries.len() == expected {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("a snapshot holds more than the {expected} entries measured in its partition")));
+        }
+        let mut key = vec![0u8; e.klen as usize];
+        f.read_exact_at(&mut key, e.key_at)?;
+        entries.push((key, IndexEntry { fingerprint: e.fingerprint, segment_id: e.segment, _pad: 0, offset: e.offset, size: e.size }));
+        Ok(())
+    })?;
+    let Some(head) = head.filter(|_| usable) else { return Ok(None) };
+    Ok(Some(Snapshot {
+        hwm: u16::from_le_bytes(head[5..7].try_into().expect("2 bytes")),
+        hwm_offset: u64::from_le_bytes(head[7..15].try_into().expect("8 bytes")),
+        max_ts: u64::from_le_bytes(head[15..23].try_into().expect("8 bytes")),
+        entries,
+    }))
 }
 
 /// Remove the snapshot file, if present. Used to invalidate a snapshot that a

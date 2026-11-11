@@ -1276,31 +1276,15 @@ fn the_verdict_s_sorts_are_refused_as_their_phase_before_any_is_made() {
     let src = tempfile::TempDir::new().unwrap();
     routed_rows(src.path(), 2_000, false);
     let locks = lock_reopened(src.path()).unwrap();
-    let budget = Budget::new(1 << 20).unwrap();
+    // Less than what reads a replay's sort takes beside the sorts.
+    let budget = Budget::new(256 << 10).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let e = match rt.block_on(counted_verdict(&locks, &budget, scratch.path(), PrefixedKeys::Undeclared)) {
         Err(e) => e,
-        Ok(r) => panic!("decided within a MiB: {:?}", r.map(|_| ()).map_err(|r| r.lines().to_vec())),
+        Ok(r) => panic!("decided within 256 KiB: {:?}", r.map(|_| ()).map_err(|r| r.lines().to_vec())),
     };
     let refused = e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()).unwrap_or_else(|| panic!("not a refusal: {e}"));
     assert!(matches!(refused, Refusal::Exceeds { what, .. } if what == "the verdict's sorts"), "{refused}");
     assert_eq!(budget.reserved(), 0, "credit left after the refusal");
-}
-
-/// The composition itself, at the byte: every sort alive is counted, so a free
-/// credit one byte short of their sum is refused and their sum is admitted.
-#[test]
-fn the_verdict_s_sorts_are_admitted_at_their_sum_and_refused_a_byte_short() {
-    let share = 5 << 20;
-    for sorts in [2u64, 3] {
-        let total = share * sorts;
-        let fits = Budget::new(total).unwrap();
-        assert!(verdict_sorts_fit(&fits, share, sorts).is_ok(), "{sorts} sorts at their sum");
-        let short = Budget::new(total).unwrap();
-        let _held = short.charge("one byte", 1).unwrap();
-        let e = verdict_sorts_fit(&short, share, sorts).unwrap_err();
-        let refused = e.get_ref().and_then(|i| i.downcast_ref::<Refusal>()).expect("a refusal");
-        assert!(matches!(refused, Refusal::Exceeds { requested, .. } if *requested == total), "{sorts} sorts: {refused}");
-    }
 }

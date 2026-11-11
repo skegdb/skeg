@@ -43,7 +43,7 @@ fn decoded(root: &Path) -> Result<(Vec<u64>, Vec<u64>), Defect> {
 /// What the streamed reader makes of it.
 fn streamed(root: &Path) -> Result<(Vec<u64>, Vec<u64>), Defect> {
     let locks = crate::convert::lock_source(root).unwrap();
-    let mut defects = Vec::new();
+    let mut defects = Defects::default();
     let mut rows = Vec::new();
     let budget = Budget::new(1 << 20).unwrap();
     let shape = segment_facts(&locks, &seg_dir(), None, &budget, 64, &mut defects, |id, row, f| {
@@ -60,7 +60,7 @@ fn streamed(root: &Path) -> Result<(Vec<u64>, Vec<u64>), Defect> {
     } else {
         assert_eq!(defects.len(), 1, "{defects:?}");
         assert!(rows.is_empty(), "rows emitted before a defect: {rows:?}");
-        Err(defects.pop().unwrap())
+        Err(defects[0].clone())
     }
 }
 
@@ -370,11 +370,11 @@ fn a_segment_charges_its_windows_and_releases_them() {
     let locks = crate::convert::lock_source(d.path()).unwrap();
     // Two windows needed, one available.
     let b = Budget::new(WINDOW as u64 + 1).unwrap();
-    let got = segment_facts(&locks, &seg_dir(), None, &b, WINDOW, &mut Vec::new(), |_, _, _| Ok(()));
+    let got = segment_facts(&locks, &seg_dir(), None, &b, WINDOW, &mut Defects::default(), |_, _, _| Ok(()));
     assert!(matches!(got, Err(StreamError::Refused(_))), "{got:?}");
     let b = Budget::new(1 << 20).unwrap();
     let mut n = 0;
-    let got = segment_facts(&locks, &seg_dir(), None, &b, WINDOW, &mut Vec::new(), |_, _, _| {
+    let got = segment_facts(&locks, &seg_dir(), None, &b, WINDOW, &mut Defects::default(), |_, _, _| {
         n += 1;
         if n == 10 { Err(StreamError::Io(std::io::Error::other("the sort failed"))) } else { Ok(()) }
     });
@@ -422,4 +422,36 @@ fn a_growing_record_buffer_holds_no_more_than_its_credit() {
     assert!(matches!(got, Ok(Ok(LogShape { records: 3, .. }))), "{got:?}");
     assert_eq!(n, 3);
     assert!(held <= cap, "the allocator gave {held} B on a credit of {cap} B");
+}
+
+/// A defect found is kept on the budget, its slot and strings inside its
+/// charge until it is let go; one the budget has no room for is a refusal
+/// that names it, never a defect dropped.
+#[test]
+fn a_defect_found_is_kept_on_the_budget_or_refused() {
+    let d = store(3);
+    std::fs::remove_file(file(d.path(), GRAPH)).unwrap();
+    let locks = crate::convert::lock_source(d.path()).unwrap();
+    let b = Budget::new(1 << 20).unwrap();
+    let mut defects = Defects::default();
+    let before = live_bytes();
+    let got = crate::convert::unrecorded(|| segment_facts(&locks, &seg_dir(), None, &b, WINDOW, &mut defects, |_, _, _| Ok(())));
+    let kept = u64::try_from(live_bytes() - before).unwrap();
+    assert!(matches!(got, Ok(None)), "{got:?}");
+    assert_eq!(defects.len(), 1);
+    assert_eq!(defects[0].kind, DefectKind::MissingFile);
+    assert!(kept > 0 && kept <= b.reserved(), "{kept} B kept on a charge of {} B", b.reserved());
+    defects.clear();
+    assert!(defects.is_empty());
+    assert_eq!(b.reserved(), 0);
+
+    let b = Budget::new(1).unwrap();
+    let mut defects = Defects::default();
+    let got = segment_facts(&locks, &seg_dir(), None, &b, WINDOW, &mut defects, |_, _, _| Ok(()));
+    match got {
+        Err(StreamError::Refused(r)) => assert!(r.to_string().contains("a replay's defects"), "{r}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(defects.is_empty());
+    assert_eq!(b.reserved(), 0);
 }

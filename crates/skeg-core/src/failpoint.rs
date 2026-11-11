@@ -417,6 +417,79 @@ pub(crate) fn detached(files: usize, room: usize) {
 #[cfg(not(any(test, feature = "failpoints")))]
 pub(crate) fn detached(_files: usize, _room: usize) {}
 
+/// The shared committer's batch buffer, in entries: its capacity after each
+/// turn of the committer's loop. The buffer is reused, never shrunk, so its
+/// capacity is what the process keeps for it from then on.
+#[cfg(any(test, feature = "failpoints"))]
+pub mod batch_buffer {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    static MOST: AtomicUsize = AtomicUsize::new(0);
+
+    /// The capacity the last turn left, of any committer in the process.
+    #[must_use]
+    pub fn last() -> usize {
+        LAST.load(Ordering::Acquire)
+    }
+
+    /// The largest capacity any turn has left in this process.
+    #[must_use]
+    pub fn most() -> usize {
+        MOST.load(Ordering::Acquire)
+    }
+
+    /// The entries a batch holds at most: it is flushed when it reaches them.
+    #[must_use]
+    pub fn bound() -> usize {
+        crate::shared_committer::MAX_BATCH_ENTRIES
+    }
+
+    pub(crate) fn flushed(capacity: usize) {
+        LAST.store(capacity, Ordering::Release);
+        MOST.fetch_max(capacity, Ordering::AcqRel);
+    }
+
+    /// The process-wide committer's batch buffer brought to [`bound`] and
+    /// drained: appends of a file in `dir`, concurrent, until a turn leaves
+    /// that capacity, then a flush. The returned guard keeps the file
+    /// attached, so its detach does not land inside the caller's measure.
+    ///
+    /// It reads [`most`], which any committer of the process moves: it says
+    /// which instance was warmed only in a process where the global one is
+    /// the only committer, as in a test's child process of its own.
+    ///
+    /// # Errors
+    /// The file cannot be made, an append or the flush fails, or 20 rounds
+    /// do not reach the bound.
+    pub async fn fill_to_bound(dir: &std::path::Path) -> std::io::Result<Box<dyn Send>> {
+        let file = std::sync::Arc::new(skeg_platform::PlatformFile::create(&dir.join("batch-warm.bin"))?);
+        let entry = crate::shared_committer::SharedCommitter::global().attach_held(file, 0, None, None).await;
+        for _ in 0..20 {
+            if most() >= bound() {
+                break;
+            }
+            let appends = (0..2 * bound()).map(|_| entry.append(vec![0; 16], crate::Durability::Relaxed, None));
+            for r in futures_util::future::join_all(appends).await {
+                r?;
+            }
+        }
+        entry.flush().await?;
+        if most() < bound() {
+            return Err(std::io::Error::other(format!("the batch buffer reached {} of {} entries", most(), bound())));
+        }
+        Ok(Box::new(entry))
+    }
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+pub(crate) fn batch_flushed(capacity: usize) {
+    batch_buffer::flushed(capacity);
+}
+
+#[cfg(not(any(test, feature = "failpoints")))]
+pub(crate) fn batch_flushed(_capacity: usize) {}
+
 /// Gates a test can close in front of one store's snapshot file write, after
 /// its entries are captured: puts a compaction between the two with no
 /// timing guess. Keyed by store directory and point.

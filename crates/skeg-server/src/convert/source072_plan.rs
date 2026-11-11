@@ -13,7 +13,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::stream::{StreamError, log_facts, segment_facts};
+use super::stream::{DefectGrowth, Defects, StreamError, log_facts, segment_facts};
 use super::*;
 use crate::convert::SourceFile;
 use crate::convert::budget::{Budget, Charge, Refusal};
@@ -55,12 +55,15 @@ impl Held {
         self.0.resize(want).expect("a shrink is never refused");
     }
 
-    /// Keep a defect, charged: its strings' capacity (a `format!` may
-    /// allocate past the text) and its slot (the vector grows to at most
-    /// twice its length).
+    /// Keep a defect, charged as [`DefectGrowth`] says before it is pushed.
     fn defect(&mut self, defects: &mut Vec<Defect>, d: Defect) -> Result<(), StreamError> {
-        self.grow(2 * std::mem::size_of::<Defect>() + d.file.capacity() + d.detail.capacity())?;
-        defects.push(d);
+        let growth = DefectGrowth::of(defects, &d);
+        let adds = growth.adds.and_then(|b| usize::try_from(b).ok()).ok_or_else(|| {
+            StreamError::Refused(Refusal::Overflow { what: "the source's plan".into() })
+        })?;
+        self.grow(adds)?;
+        let freed = growth.push(defects, d);
+        self.shrink(freed as usize);
         Ok(())
     }
 }
@@ -441,7 +444,29 @@ pub(crate) struct ReplayMemory {
 }
 
 /// The largest fact the sort holds: its key and its longest encoding.
-const FACT_MAX: u64 = 16 + 26;
+pub(crate) const FACT_MAX: u64 = 16 + 26;
+
+/// No fewer than the ids a replay of `plan` hands on, from its files'
+/// lengths alone: an id is eight bytes of a segment's graph file and a row
+/// of the plan's dim in its vectors file (a segment of another dim hands on
+/// none), and eight bytes of any record of the log. A file not there holds
+/// none.
+///
+/// # Errors
+/// I/O other than a file's absence.
+pub(crate) fn facts_bound(locks: &SourceLocks, plan: &IndexPlan) -> io::Result<u64> {
+    let len = |path: PathBuf| match locks.open(&path) {
+        Ok(f) => Ok(f.metadata()?.len()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    };
+    let row = (u64::from(plan.dim) * 4).max(1);
+    let mut facts = len(plan.dir.join(DELTA_LOG))? / 8;
+    for dir in std::iter::once(&plan.base).chain(plan.runs.iter().map(|(_, dir)| dir)) {
+        facts = facts.saturating_add((len(dir.join(GRAPH))? / 8).min(len(dir.join(VECTORS))? / row));
+    }
+    Ok(facts)
+}
 
 /// Replay one index: segments and log streamed into the external sort under
 /// `scratch`, each id's facts folded, every id with an outcome handed to
@@ -456,7 +481,7 @@ pub(crate) fn replay_index(
     budget: &Budget,
     scratch: &Path,
     memory: ReplayMemory,
-    defects: &mut Vec<Defect>,
+    defects: &mut Defects,
     mut decided: impl FnMut(u64, Decided) -> Result<(), StreamError>,
 ) -> Result<(), StreamError> {
     let mut sorter = Sorter::new(budget, scratch, memory.sort, FACT_MAX)?;
@@ -475,16 +500,16 @@ pub(crate) fn replay_index(
         let Some(shape) = shape else { return Ok(()) };
         match (run, dim) {
             (None, _) if shape.dim != plan.dim => {
-                defects.push(defect(
+                defects.push(budget, defect(
                     &dir.join(GRAPH),
                     Some(12),
                     DefectKind::DimMismatch,
                     format!("dim {}, the registry's {}", shape.dim, plan.dim),
-                ));
+                ))?;
                 return Ok(());
             }
             (Some(seq), Some(base)) if shape.dim != base => {
-                defects.push(defect(&plan.dir, None, DefectKind::DimMismatch, format!("run {seq} has dim {}", shape.dim)));
+                defects.push(budget, defect(&plan.dir, None, DefectKind::DimMismatch, format!("run {seq} has dim {}", shape.dim)))?;
                 return Ok(());
             }
             _ => {}
@@ -500,17 +525,17 @@ pub(crate) fn replay_index(
     })?;
     match log {
         Err(d) => {
-            defects.push(d);
+            defects.push(budget, d)?;
             return Ok(());
         }
         Ok(shape) => {
             if let Some((at, len)) = shape.torn_tail {
-                defects.push(Defect {
+                defects.push(budget, Defect {
                     file: wp.clone(),
                     offset: Some(at),
                     kind: DefectKind::WalTornTail,
                     detail: format!("{len} bytes of an incomplete record"),
-                });
+                })?;
                 // Said, and the records before it still read, as the whole
                 // reader reads them.
                 found = defects.len();
@@ -568,7 +593,7 @@ pub(crate) fn replay_index(
             Fold::Versioned(v) => v.push(fact),
         };
         if let Err(e) = pushed {
-            defects.push(damaged(e, id));
+            defects.push(budget, damaged(e, id))?;
             return Ok(());
         }
     }

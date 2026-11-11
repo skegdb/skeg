@@ -1063,7 +1063,18 @@ impl DiskVamanaIndex {
     /// Creating the job's staging directory can fail; the delta is then left
     /// where it was and the flush can be retried.
     pub fn flush_begin(&mut self) -> io::Result<Option<FlushJob>> {
-        if self.flush_in_flight() {
+        self.flush_begin_at_most(usize::MAX)
+    }
+
+    /// [`flush_begin`](Self::flush_begin), taking at most `limit` rows: the
+    /// rest stay in the delta, served, for the next flush. The rows a dropped
+    /// job gives back count with the delta's, so the limit holds for them too.
+    ///
+    /// # Errors
+    ///
+    /// As [`flush_begin`](Self::flush_begin).
+    pub fn flush_begin_at_most(&mut self, limit: usize) -> io::Result<Option<FlushJob>> {
+        if limit == 0 || self.flush_in_flight() {
             return Ok(None);
         }
         // A reservation whose job was dropped - a failed build, a panic, a
@@ -1083,10 +1094,12 @@ impl DiskVamanaIndex {
         if self.fold_covered.as_ref().is_some_and(|(lease, _)| lease.strong_count() == 0) {
             self.fold_covered = None;
         }
-        let moving: Option<Vec<u64>> = self.fold_covered.as_ref().map(|(_, taken)| {
+        let taken = self.fold_covered.as_ref().map(|(_, taken)| taken);
+        let moving: Option<Vec<u64>> = (taken.is_some() || self.delta.len() > limit).then(|| {
             self.delta
                 .keys()
-                .filter(|id| !taken.contains(id))
+                .filter(|id| taken.is_none_or(|t| !t.contains(id)))
+                .take(limit)
                 .copied()
                 .collect()
         });

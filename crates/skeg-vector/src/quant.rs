@@ -93,7 +93,7 @@ const TQ1_EXPAND_TO: usize = 512;
 /// Working (rotation/code) dimension for a `TurboQuant` tier: native `dim`, except
 /// low-dim 1-bit which expands to [`TQ1_EXPAND_TO`] for more code bits.
 #[must_use]
-fn tq_code_dim(dim: usize, bits: u8) -> usize {
+pub(crate) fn tq_code_dim(dim: usize, bits: u8) -> usize {
     if bits == 1 && dim < TQ1_EXPAND_BELOW {
         TQ1_EXPAND_TO
     } else {

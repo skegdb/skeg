@@ -80,11 +80,96 @@ pub(crate) fn events() -> (u64, u64, u64) {
 #[cfg(test)]
 pub(crate) static RUNS_SPILLED: AtomicU64 = AtomicU64::new(0);
 
-/// The least charge, to the KiB, whose sort merges records of up to `max`
-/// bytes: the merge and push requirements of [`shape`].
-#[cfg(test)]
+/// The least charge, in bytes, whose sort merges records of up to `max`
+/// bytes: the merge and push requirements of [`shape`], which a larger
+/// charge never loses. `None` past 1 TiB.
 pub(crate) fn least_charge(max: u64) -> Option<u64> {
-    (1..=1u64 << 30).map(|k| k << 10).find(|&c| shape(c, max).is_some())
+    let (mut lo, mut hi) = (1u64, 1u64 << 40);
+    if shape(hi, max).is_none() {
+        return None;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if shape(mid, max).is_some() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some(lo)
+}
+
+/// The `k` largest of the sizes offered, summed: what `k` of them in flight
+/// at once can hold, however the rest are sized. Its own table is charged.
+pub(crate) struct Largest {
+    k: usize,
+    sizes: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
+    _charge: Charge,
+}
+
+impl Largest {
+    /// # Errors
+    /// The budget cannot hold the table of `k` sizes.
+    pub(crate) fn new(budget: &Budget, k: usize) -> Result<Self, Refusal> {
+        let bytes = (k as u64).checked_mul(std::mem::size_of::<u64>() as u64).ok_or(Refusal::Overflow { what: "the largest writes, counted".into() })?;
+        let _charge = budget.charge("the largest writes, counted", bytes)?;
+        Ok(Self { k, sizes: std::collections::BinaryHeap::with_capacity(k), _charge })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sizes.is_empty()
+    }
+
+    pub(crate) fn offer(&mut self, size: u64) {
+        if self.sizes.len() < self.k {
+            self.sizes.push(std::cmp::Reverse(size));
+        } else if self.sizes.peek().is_some_and(|std::cmp::Reverse(least)| size > *least) {
+            self.sizes.pop();
+            self.sizes.push(std::cmp::Reverse(size));
+        }
+    }
+
+    /// The most of its sizes, largest first, that fit `room` with `each`
+    /// more bytes apiece, and their sum; whether every size it holds fits.
+    pub(crate) fn fitting(self, each: u64, room: u64) -> (usize, u64, bool) {
+        // Ascending by `Reverse`: the largest size first.
+        let sizes = self.sizes.into_sorted_vec();
+        let (mut count, mut sum, mut held) = (0usize, 0u64, 0u64);
+        for std::cmp::Reverse(size) in &sizes {
+            let Some(with) = held.checked_add(*size).and_then(|h| h.checked_add(each)).filter(|h| *h <= room) else { break };
+            held = with;
+            sum += size;
+            count += 1;
+        }
+        (count, sum, count == sizes.len())
+    }
+
+    /// The sum, and how many sizes it holds (at most `k`); `None` past `u64`.
+    pub(crate) fn sum(&self) -> Option<(u64, usize)> {
+        self.sizes.iter().try_fold(0u64, |a, std::cmp::Reverse(b)| a.checked_add(*b)).map(|s| (s, self.sizes.len()))
+    }
+}
+
+/// What each of a phase's `sorts`, alive together, may be charged: the
+/// phase's `ceiling` shared among them, lowered only when
+/// the budget has less free, after what is held and the `others` the phase
+/// charges while they live. Refused, naming the phase, when that quota
+/// cannot merge two runs of records of up to `max` bytes; an overflow or no
+/// sort at all is refused too.
+pub(crate) fn sort_quota(budget: &Budget, phase: &'static str, ceiling: u64, sorts: u64, others: u64, max: u64) -> Result<u64, Refusal> {
+    let overflow = || Refusal::Overflow { what: phase.into() };
+    if sorts == 0 {
+        return Err(overflow());
+    }
+    let (cap, reserved) = (budget.cap(), budget.reserved());
+    // Less free than `others` leaves nothing: refused below, never wrapped.
+    let available = cap.saturating_sub(reserved).saturating_sub(others);
+    let quota = ceiling.min(available) / sorts;
+    if shape(quota, max).is_some() {
+        return Ok(quota);
+    }
+    let requested = least_charge(max).and_then(|least| least.checked_mul(sorts)).and_then(|b| b.checked_add(others)).ok_or_else(overflow)?;
+    Err(Refusal::Exceeds { what: phase.into(), requested, reserved, cap })
 }
 
 #[cfg(test)]
@@ -227,6 +312,44 @@ impl Sorter {
         let charge = budget.charge("an external sort", bytes).map_err(SpillError::Refused)?;
         let scratch = Scratch::make(dir, shape.fan_in)?;
         Ok(Self { max, shape, buf: Vec::new(), pushed: 0, held: 0, scratch, charge })
+    }
+
+    /// Set aside while what it cannot size takes the budget: its buffer
+    /// written out as a run, its charge down to the sorter and its run list.
+    /// Nothing is pushed or merged until [`Self::resume`].
+    ///
+    /// # Errors
+    /// A scratch write.
+    pub(crate) fn park(&mut self) -> Result<(), SpillError> {
+        self.spill()?;
+        let parked = FIXED + (self.scratch.runs.capacity() * 16) as u64;
+        if parked < self.charge.bytes() {
+            self.charge.resize(parked).map_err(SpillError::Refused)?;
+        }
+        Ok(())
+    }
+
+    /// Charged `bytes` again, to push and merge within them.
+    ///
+    /// # Errors
+    /// The budget cannot give `bytes`, or `bytes` cannot merge, with one
+    /// more, the runs already written.
+    pub(crate) fn resume(&mut self, bytes: u64) -> Result<(), SpillError> {
+        let runs = self.scratch.runs.len();
+        // More runs than `bytes` merges at once are refused, not merged in
+        // passes.
+        let shape = shape(bytes, self.max).filter(|s| s.fan_in > runs).ok_or_else(|| {
+            SpillError::Refused(Refusal::Exceeds {
+                what: format!("an external sort of {bytes} bytes merging its {runs} runs of records up to {} bytes", self.max).into(),
+                requested: bytes,
+                reserved: 0,
+                cap: bytes,
+            })
+        })?;
+        self.charge.resize(bytes).map_err(SpillError::Refused)?;
+        self.scratch.runs.reserve_exact(shape.fan_in - runs);
+        self.shape = shape;
+        Ok(())
     }
 
     /// # Errors

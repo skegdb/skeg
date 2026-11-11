@@ -130,7 +130,7 @@ pub(super) const BASE_ID_FILE: &str = "base.id";
 /// exactly the trap being avoided here: a version column dropped because it
 /// did not fit would bring the index back serving zeros, tie-breaking by shard
 /// number again, with nothing anywhere saying so.
-const VERSIONS_FILE: &str = "versions.bin";
+pub(super) const VERSIONS_FILE: &str = "versions.bin";
 
 /// Read a segment's version column. See [`VERSIONS_FILE`] for the rules.
 pub(super) fn read_versions(bdir: &Path, n: usize) -> io::Result<Vec<u64>> {
