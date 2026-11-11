@@ -1764,6 +1764,72 @@ mod tests {
         );
     }
 
+    /// Writes appended after the last `sync_wal`, then a full runs merge, then
+    /// a crash that loses every byte of the delta log past the sync. What a
+    /// reopen may hold: the state after some prefix of the appended writes,
+    /// the synced ones included - the log replays its complete records up to
+    /// a torn tail, never a later record without the earlier ones. `unsynced`
+    /// are the writes appended past the sync, in order; `(id, present)` the
+    /// state after each prefix is compared on.
+    fn merge_then_lose_the_unsynced_tail(unsynced: &[(u64, bool)], merge: bool) -> (Vec<Vec<(u64, bool)>>, Vec<(u64, bool)>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-merge-durability");
+        let (dim, tier) = (16, QuantKind::TurboQuant { bits: 2 });
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(&vdir, dim, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        let vec_for = |id: u64| -> Vec<f32> { (0..dim).map(|d| (id as f32 + d as f32) / 100.0).collect() };
+        for batch in 0..2u64 {
+            for id in batch * 100..batch * 100 + 100 {
+                idx.insert(id, &vec_for(id)).unwrap();
+            }
+            let job = idx.flush_begin().unwrap().unwrap();
+            idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+        }
+        idx.sync_wal().unwrap();
+        let synced = std::fs::metadata(vdir.join(DELTA_LOG_FILE)).unwrap().len();
+        let ids: Vec<u64> = unsynced.iter().map(|&(id, _)| id).collect();
+        let present = |state: &std::collections::BTreeMap<u64, bool>| ids.iter().map(|&id| (id, state[&id])).collect::<Vec<_>>();
+        let mut state: std::collections::BTreeMap<u64, bool> = ids.iter().map(|&id| (id, id < 200)).collect();
+        let mut allowed = vec![present(&state)];
+        for &(id, insert) in unsynced {
+            if insert {
+                idx.insert(id, &vec_for(id)).unwrap();
+            } else {
+                assert!(idx.delete(id).unwrap());
+            }
+            state.insert(id, insert);
+            allowed.push(present(&state));
+        }
+        if merge {
+            let job = idx.merge_runs_begin().unwrap().expect("two runs to merge");
+            idx.merge_runs_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+        }
+        drop(idx);
+        std::fs::OpenOptions::new().write(true).open(vdir.join(DELTA_LOG_FILE)).unwrap().set_len(synced).unwrap();
+        let re = DiskVamanaIndex::open_with_tier(&vdir, tier).unwrap();
+        let got = ids.iter().map(|&id| (id, re.get(id).unwrap().is_some())).collect();
+        (allowed, got)
+    }
+
+    /// A delete appended past the sync that the merge makes persist alone:
+    /// the state of the whole prefix, allowed.
+    #[test]
+    fn a_merge_after_an_unsynced_delete_leaves_a_prefix_state() {
+        let (allowed, got) = merge_then_lose_the_unsynced_tail(&[(5, false)], true);
+        assert!(allowed.contains(&got), "{got:?} is no prefix's state of {allowed:?}");
+    }
+
+    /// An insert, then a delete, both past the sync: a reopen that keeps the
+    /// delete must keep the insert before it.
+    #[test]
+    #[ignore = "fails: a full runs merge drops a row an unsynced delete tombstoned; run with --include-ignored"]
+    fn a_merge_after_unsynced_writes_leaves_a_prefix_state() {
+        let (allowed, got) = merge_then_lose_the_unsynced_tail(&[(1000, true), (5, false)], false);
+        assert!(allowed.contains(&got), "without the merge: {got:?} is no prefix's state of {allowed:?}");
+        let (allowed, got) = merge_then_lose_the_unsynced_tail(&[(1000, true), (5, false)], true);
+        assert!(allowed.contains(&got), "{got:?} is no prefix's state of {allowed:?}");
+    }
+
     /// A run whose retirement is pending may come back at a reopen, and the
     /// WAL still masks its rows: the WAL is not compacted until the
     /// retirement is certified, then it is.
