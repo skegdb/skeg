@@ -107,6 +107,13 @@ jobs:
           else
             python3 scripts/check-release-versions.py
           fi
+      - name: release notes exist for the tag
+        # Checked here, before any build or promotion: a tag whose notes are
+        # missing, empty, of another version or over GitHub's size limit
+        # stops the release with nothing public. promote-release renders the
+        # same notes again from the same commit.
+        if: github.event_name == 'push'
+        run: python3 scripts/release-notes.py --tag "$GITHUB_REF_NAME" --out /dev/null
 
   test:
     needs: [guard, version-gate]
@@ -347,6 +354,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # Tags and history: the release notes thank everyone since the
+          # previous tag.
+          fetch-depth: 0
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           pattern: skeg-${{ github.sha }}-*
@@ -359,11 +370,22 @@ jobs:
           path: evidence
       - name: verify and assemble release evidence
         run: python3 scripts/collect-release-evidence.py evidence "$GITHUB_SHA" dist/release-evidence.json
+      - name: release notes from the released commit
+        # The logo, the release text (releases/<version>.md, or the version's
+        # CHANGELOG.md section), the contributors since the previous tag. A
+        # validate-promote draft gets a fixed text, never a version's notes.
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            python3 scripts/release-notes.py --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --out dist/release-notes.md
+          else
+            python3 scripts/release-notes.py --validation "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --out dist/release-notes.md
+          fi
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
           tag_name: ${{ github.event_name == 'push' && github.ref_name || format('validate-{0}', github.sha) }}
           draft: ${{ github.event_name != 'push' }}
           target_commitish: ${{ github.sha }}
+          body_path: dist/release-notes.md
           files: |
             dist/skeg-*.tar.gz
             dist/skeg-*.tar.gz.sha256
