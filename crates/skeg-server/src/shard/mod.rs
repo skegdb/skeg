@@ -648,7 +648,10 @@ impl Vindex {
     }
 
     /// The form of this copy were it recorded before generations, from the
-    /// layout it opened in. A flat index is never recorded, so never one.
+    /// layout it opened in. Read only for such a copy, which takes no write
+    /// and no maintenance job (`takes_writes`): nothing installs a base or
+    /// rewrites its log while it is open, and a reopen reads the layout
+    /// again. A flat index is never recorded, so never one.
     fn legacy_form(&self) -> LegacyForm {
         match &self.backend {
             VectorBackend::Disk(d) => LegacyForm::of_legacy(d.opened_from_slot(), d.records_versions(), true),
