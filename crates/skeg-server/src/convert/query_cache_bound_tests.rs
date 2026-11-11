@@ -214,7 +214,7 @@ fn the_floor_charges_the_row_caches_the_rows_can_fill() {
 /// Every cache of both widths full: the most the conversion's caches held
 /// at once is the term the floor charged, to the byte.
 #[test]
-#[ignore = "F-1 T3 red: in a child process of its own"]
+#[ignore = "measured in a child process of its own: --include-ignored --test-threads=1"]
 fn the_floor_is_the_full_caches_of_every_index() {
     const TEST: &str = "convert::copy::query_cache_bound_tests::the_floor_is_the_full_caches_of_every_index";
     if std::env::var_os(CHILD).is_none() {
@@ -236,7 +236,7 @@ fn the_floor_is_the_full_caches_of_every_index() {
 /// The process limit below the rows' bound: the term is the limit, and
 /// the caches stay within it.
 #[test]
-#[ignore = "F-1 T3 red: in a child process of its own"]
+#[ignore = "measured in a child process of its own: --include-ignored --test-threads=1"]
 fn the_floor_is_the_process_limit_when_the_rows_pass_it() {
     const TEST: &str = "convert::copy::query_cache_bound_tests::the_floor_is_the_process_limit_when_the_rows_pass_it";
     const LIMIT: u64 = 64 << 10;
@@ -261,7 +261,7 @@ fn the_floor_is_the_process_limit_when_the_rows_pass_it() {
 /// Credit other caches already hold is not taken off the term: it may go
 /// before the caches the conversion fills need it.
 #[test]
-#[ignore = "F-1 T3 red: in a child process of its own"]
+#[ignore = "measured in a child process of its own: --include-ignored --test-threads=1"]
 fn the_floor_does_not_count_on_credit_others_hold() {
     const TEST: &str = "convert::copy::query_cache_bound_tests::the_floor_does_not_count_on_credit_others_hold";
     const LIMIT: u64 = 4 << 20;
@@ -307,7 +307,7 @@ fn a_budget_below_the_process_limit_converts_a_small_source() {
 /// `M-ab`): the rows the destination's segments hold are at most what the
 /// verdict counts, and the caches stay within the term.
 #[test]
-#[ignore = "F-1 T3 red: in a child process of its own"]
+#[ignore = "measured in a child process of its own: --include-ignored --test-threads=1"]
 fn copies_versions_and_tombstones_stay_within_the_counted_rows() {
     const TEST: &str = "convert::copy::query_cache_bound_tests::copies_versions_and_tombstones_stay_within_the_counted_rows";
     let Some(case) = std::env::var_os(CHILD).and(std::env::var("SKEG_QCB_CASE").ok()) else {
