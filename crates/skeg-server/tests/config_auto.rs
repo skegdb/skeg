@@ -356,6 +356,7 @@ fn without_the_flag_the_environments_data_dir_is_checked() {
     assert!(!d.path().join("data").exists());
 }
 
+#[cfg(target_os = "macos")]
 fn grant_everyone_write(path: &Path) {
     let ok = Command::new("chmod").args(["+a", "everyone allow write"]).arg(path).status().unwrap();
     assert!(ok.success(), "chmod +a");

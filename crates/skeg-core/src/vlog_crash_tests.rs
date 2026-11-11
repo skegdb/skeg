@@ -530,6 +530,7 @@ async fn a_set_confirmed_after_a_failed_shared_batch_wins_over_it() {
 /// The snapshot's entries are covered by a sync before the snapshot is
 /// written: a write a snapshot names must survive the loss the snapshot
 /// survives. A sync that cannot be made leaves no snapshot behind.
+#[cfg(target_os = "macos")]
 async fn a_snapshot_over_a_sync_that_fails(model: skeg_platform::durability::DurabilityModel, sealed: bool) {
     use crate::failpoint::{self, CommitFailpoint};
     use skeg_platform::durability::{self, DurabilityModel};
