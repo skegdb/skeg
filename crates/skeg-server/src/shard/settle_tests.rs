@@ -469,7 +469,6 @@ async fn writes_then_a_reopen_between_two_sweeps_are_not_quiet() {
 /// nothing. Whatever the maintenance does with them, it must not let them
 /// pile up for ever: the WAL is what every reopen replays.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "open: with the delta empty no rung is due, so the WAL and the tombstones of deleted rows grow without bound"]
 async fn transient_rows_do_not_pile_up_in_the_wal() {
     let dir = TempDir::new().unwrap();
     let (set, arc) = store(dir.path(), "queue");

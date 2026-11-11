@@ -88,6 +88,10 @@ pub(super) enum Rung {
     Flush,
     DeletePatch,
     Consolidate,
+    /// The WAL rewritten to the recoverable state, on a store whose delta is
+    /// empty: rows inserted and deleted again leave records no other rung
+    /// would ever remove.
+    CompactWal,
     /// The IVF router of a base that lacks one, on a quiet store: a sidecar
     /// refused at open, or never built, would otherwise stay missing until
     /// the next fold, and a quiet store folds nothing.
@@ -211,6 +215,13 @@ pub(super) fn ladder_plan(s: &LsmState, flush_rows: usize) -> Vec<Rung> {
     }
     if flush_due {
         plan.push(Rung::Flush);
+    }
+    // With the delta empty no flush is due, yet the WAL keeps every insert
+    // and delete of rows that came and went, and a tombstone each. Rewritten
+    // once it holds `flush_rows` more records than a reopen needs (one per
+    // live tombstone), so the rewrite always removes at least that many.
+    if s.delta == 0 && s.wal_records >= s.tombs + flush_rows {
+        plan.push(Rung::CompactWal);
     }
     if s.delete_patch_due() {
         plan.push(Rung::DeletePatch);
@@ -407,6 +418,31 @@ async fn maintenance_tick_admitted(
                 // reset the caller's idle tracking over work that never
                 // happened. The retry is the next tick.
                 return (ran == MaintenanceOutcome::Ran).then_some(Rung::Consolidate);
+            }
+            Rung::CompactWal => {
+                // Under the write lock, as a flush's finish rewrites the WAL:
+                // the cost is one record per live tombstone, the delta being
+                // empty. Same refusals as any job: a dropped index, or a copy
+                // kept as it is for a conversion.
+                let mut g = arc.write_async().await;
+                if g.dropped || !g.takes_writes() {
+                    continue;
+                }
+                match g.backend.compact_wal_when_idle() {
+                    // A job holds the log; its own finish rewrites it.
+                    None => {}
+                    Some(Ok(outcome)) => {
+                        if let Some(e) = outcome.cleanup_error() {
+                            skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceCleanupFailures);
+                            tracing::error!(job = "compact-wal", error = %e, "the WAL was rewritten, its directory not synced");
+                        }
+                        return Some(Rung::CompactWal);
+                    }
+                    Some(Err(e)) => {
+                        error!("shard {shard_id}: compact-wal: {e}");
+                        skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceFailures);
+                    }
+                }
             }
             Rung::Ivf => {
                 let ran = off_thread_maintenance_admitted(

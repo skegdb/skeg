@@ -1450,6 +1450,30 @@ impl DiskVamanaIndex {
         self.replace_wal(&ops)
     }
 
+    /// Rewrite the WAL to what a reopen needs, after dropping the tombstones
+    /// that mask nothing, when no job holds rows or tombstones of this index.
+    ///
+    /// Rows inserted and deleted again inside the delta leave both records in
+    /// the WAL and a tombstone that masks nothing. With the delta empty no
+    /// flush is due and no other job rewrites the log, so without this they
+    /// pile up for as long as the store lives, and every reopen replays them.
+    ///
+    /// `None`, nothing done, while a flush or a heavy job is in flight, a run
+    /// is pending retirement or the base is not certified: each of those may
+    /// still need records the rewrite would drop, and its own finish settles
+    /// the WAL. A flush job that was dropped gives its rows back first, as
+    /// the next flush would.
+    pub fn compact_wal_when_idle(&mut self) -> Option<FinishResult> {
+        if self.flush_in_flight() || self.heavy_slot_free().is_err() || !self.retiring.is_empty() || self.base_uncertified {
+            return None;
+        }
+        if self.flush_slot.take().is_some() {
+            self.return_flushing();
+        }
+        self.prune_tombstones();
+        Some(self.compact_wal())
+    }
+
     /// Replace the delta WAL with exactly `ops`, atomically, and take the new
     /// append handle.
     ///
@@ -1738,6 +1762,92 @@ mod tests {
             patch_set > idx.maintenance_working_set_bytes(crate::vamana::MaintenanceKind::DeletePatch),
             "the delete patch estimate did not cover the set its pruning builds from the pending ids"
         );
+    }
+
+    /// A run whose retirement is pending may come back at a reopen, and the
+    /// WAL still masks its rows: the WAL is not compacted until the
+    /// retirement is certified, then it is.
+    #[test]
+    fn the_wal_is_not_compacted_while_a_retirement_is_pending() {
+        use crate::failpoint::{self, WriteFailpoint};
+        let dir = tempfile::TempDir::new().unwrap();
+        let vdir = dir.path().join("vindex-pending-wal");
+        let (dim, tier) = (16, QuantKind::TurboQuant { bits: 2 });
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(&vdir, dim, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        let vec_for = |id: u64| -> Vec<f32> { (0..dim).map(|d| (id as f32 + d as f32) / 100.0).collect() };
+        for id in 0u64..200 {
+            idx.insert(id, &vec_for(id)).unwrap();
+        }
+        idx.consolidate().unwrap().expect_clean();
+        for batch in 0..2u64 {
+            for id in 0..500u64 {
+                idx.insert(1000 + batch * 1000 + id, &vec_for(id)).unwrap();
+            }
+            let job = idx.flush_begin().unwrap().unwrap();
+            idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+        }
+        let job = idx.merge_runs_begin().unwrap().expect("two runs to merge");
+        let built = job.build(&vdir).unwrap();
+        failpoint::arm(WriteFailpoint::DroppedRunRemove);
+        let out = idx.merge_runs_finish(built).unwrap();
+        failpoint::disarm_all();
+        assert!(out.cleanup_error().is_some(), "the fixture needs the sources left pending");
+        assert!(!idx.retiring.is_empty());
+        for id in 9000..9100u64 {
+            idx.insert(id, &vec_for(id)).unwrap();
+            assert!(idx.delete(id).unwrap());
+        }
+        let records = idx.wal_records();
+        assert!(idx.compact_wal_when_idle().is_none(), "compacted with a retirement pending");
+        assert_eq!(idx.wal_records(), records);
+        assert!(idx.settle_retirements(Vec::new()).is_none(), "the retry did not certify the retirements");
+        idx.compact_wal_when_idle().expect("idle once retired").unwrap().expect_clean();
+        assert!(idx.wal_records() < records, "nothing compacted");
+        drop(idx);
+        let re = DiskVamanaIndex::open_with_tier(&vdir, tier).unwrap();
+        assert_eq!(re.len(), 1200);
+        for id in 9000..9100u64 {
+            assert_eq!(re.get(id).unwrap(), None, "deleted row {id} came back");
+        }
+    }
+
+    /// A base whose `CURRENT` is not durable may be lost to a crash, and the
+    /// old base does not hold what the WAL does: the WAL is not compacted
+    /// until the base is certified, then it is.
+    #[test]
+    fn the_wal_is_not_compacted_while_the_base_is_uncertified() {
+        use crate::failpoint::{self, WriteFailpoint};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dim = 16;
+        let mut idx = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..100u64 {
+            idx.insert(id, &random_vectors(1, dim, id)).unwrap();
+        }
+        failpoint::arm(WriteFailpoint::BaseCurrentDirSync);
+        let out = idx.consolidate().unwrap();
+        failpoint::disarm_all();
+        assert!(failpoint::fired(WriteFailpoint::BaseCurrentDirSync), "window never entered");
+        assert!(out.cleanup_error().is_some());
+        assert!(idx.base_uncertified);
+        for id in 9000..9100u64 {
+            idx.insert(id, &random_vectors(1, dim, id)).unwrap();
+            assert!(idx.delete(id).unwrap());
+        }
+        let records = idx.wal_records();
+        assert!(idx.compact_wal_when_idle().is_none(), "compacted on an uncertified base");
+        assert_eq!(idx.wal_records(), records);
+        assert!(idx.settle_retirements(Vec::new()).is_none(), "the base was not certified");
+        assert!(!idx.base_uncertified);
+        idx.compact_wal_when_idle().expect("idle once certified").unwrap().expect_clean();
+        assert!(idx.wal_records() < records, "nothing compacted");
+        drop(idx);
+        let re = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert_eq!(re.len(), 100);
+        for id in 9000..9100u64 {
+            assert_eq!(re.get(id).unwrap(), None, "deleted row {id} came back");
+        }
     }
 
     /// The documented precedence is `delta > flushing > runs > base`. The

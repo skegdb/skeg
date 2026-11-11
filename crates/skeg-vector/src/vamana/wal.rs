@@ -1011,4 +1011,72 @@ mod tests {
             "the recorded writes are not the WAL left on disk"
         );
     }
+
+    /// A base with some rows deleted (tombstones that mask base rows), and
+    /// rows inserted and deleted again in the delta: the WAL carries every
+    /// one of those writes. Compacted, it keeps only what a reopen needs.
+    #[test]
+    fn a_compacted_wal_keeps_only_the_tombstones_that_mask_a_row() {
+        let (dim, n) = (16, 150);
+        let index = VamanaIndex::build(random_vectors(n, dim, 8), (0..n as u64).collect(), dim, &VamanaConfig::default());
+        let tmp = tempfile::TempDir::new().unwrap();
+        index.save(tmp.path()).unwrap();
+        let mut disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+        disk.set_auto_flush(false);
+        for id in 0..10u64 {
+            assert!(disk.delete(id).unwrap());
+        }
+        for id in 9000..9100u64 {
+            disk.insert(id, &random_vectors(1, dim, id)).unwrap();
+            assert!(disk.delete(id).unwrap());
+        }
+        assert_eq!((disk.wal_records(), disk.tombstone_count()), (210, 110), "fixture");
+        disk.compact_wal_when_idle().expect("idle").unwrap().expect_clean();
+        assert_eq!((disk.wal_records(), disk.tombstone_count()), (10, 10));
+        drop(disk);
+        let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert_eq!(disk.len(), n - 10);
+        assert_eq!(disk.wal_records(), 10);
+        for id in (0..10u64).chain(9000..9100) {
+            assert_eq!(disk.get(id).unwrap(), None, "deleted row {id} came back");
+        }
+        assert!(disk.get(10).unwrap().is_some());
+    }
+
+    /// A flush or a heavy job in flight holds rows and tombstones the WAL
+    /// must keep until its own finish: the compaction waits.
+    #[test]
+    fn the_wal_is_not_compacted_while_a_job_is_in_flight() {
+        let dim = 16;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut disk = DiskVamanaIndex::create_empty(tmp.path(), dim, 64).unwrap();
+        disk.set_auto_flush(false);
+        for id in 0..40u64 {
+            disk.insert(id, &random_vectors(1, dim, id)).unwrap();
+        }
+        for id in 0..20u64 {
+            assert!(disk.delete(id).unwrap());
+        }
+        let records = disk.wal_records();
+        let flush = disk.flush_begin().unwrap().expect("a flush job");
+        assert!(disk.compact_wal_when_idle().is_none(), "compacted under a flush");
+        assert_eq!(disk.wal_records(), records);
+        drop(flush);
+        disk.compact_wal_when_idle().expect("idle once the job is gone").unwrap().expect_clean();
+        assert_eq!(disk.len(), 20, "the dropped flush gave its rows back");
+        for id in 20..25u64 {
+            assert!(disk.delete(id).unwrap());
+        }
+        let fold = disk.consolidate_begin().unwrap().expect("a fold job");
+        let records = disk.wal_records();
+        assert!(disk.compact_wal_when_idle().is_none(), "compacted under a fold");
+        assert_eq!(disk.wal_records(), records);
+        drop(fold);
+        drop(disk);
+        let disk = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert_eq!(disk.len(), 15);
+        for id in 0..25u64 {
+            assert_eq!(disk.get(id).unwrap(), None);
+        }
+    }
 }

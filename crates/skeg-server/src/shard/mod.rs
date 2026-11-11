@@ -1536,6 +1536,15 @@ impl VectorBackend {
         }
     }
 
+    /// The WAL rewritten to what a reopen needs; `None` while a job of this
+    /// index holds records it may still need, or for flat (no WAL).
+    fn compact_wal_when_idle(&mut self) -> Option<skeg_vector::FinishResult> {
+        match self {
+            Self::Flat(_) => None,
+            Self::Disk(i) => i.compact_wal_when_idle(),
+        }
+    }
+
     /// When the index last changed logically; equal across two readings =
     /// no write in between on the same object. A flat index has no
     /// maintenance to be quiet for.
@@ -13299,6 +13308,22 @@ mod tests {
             let mut s = st(0, 0, 0, 0, 10_000);
             s.wal_records = 5000;
             assert!(!ladder_plan(&s, 4096).contains(&Rung::Flush));
+        }
+
+        #[test]
+        fn a_wal_past_what_a_reopen_needs_by_flush_rows_is_compacted() {
+            for (wal, tombs, due) in [(4096, 0, true), (4095, 0, false), (5096, 1000, true), (5095, 1000, false), (5000, 5000, false)] {
+                let mut s = st(0, 0, 0, tombs, 10_000);
+                s.wal_records = wal;
+                assert_eq!(ladder_plan(&s, 4096).contains(&Rung::CompactWal), due, "wal {wal}, tombs {tombs}");
+            }
+        }
+
+        #[test]
+        fn a_delta_leaves_the_wal_to_the_flush() {
+            let mut s = st(10, 0, 0, 0, 10_000);
+            s.wal_records = 9000;
+            assert_eq!(ladder_plan(&s, 4096), vec![Rung::Flush]);
         }
 
         #[test]
