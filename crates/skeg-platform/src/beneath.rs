@@ -557,7 +557,9 @@ fn stat_at(dir: &File, name: &[u8]) -> io::Result<Stat> {
         libc::S_IFLNK => Kind::Symlink,
         _ => Kind::Other,
     };
-    #[allow(clippy::unnecessary_cast)]
+    // The stat fields differ in width by platform: `from` and `as` widen on one and are
+    // the identity on another.
+    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
     Ok(Stat {
         kind,
         mode: u32::from(st.st_mode),

@@ -106,8 +106,8 @@ pub fn cpu_seconds() -> f64 {
     }
     // SAFETY: rc == 0 means the struct was written.
     let ru = unsafe { ru.assume_init() };
-    #[allow(clippy::cast_precision_loss)] // sub-second fields, exact in f64
-    let tv = |t: libc::timeval| t.tv_sec as f64 + f64::from(t.tv_usec) / 1e6;
+    #[allow(clippy::cast_precision_loss)] // `tv_usec` is i32 on macOS, i64 on Linux; below 1e6, exact in f64
+    let tv = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
     tv(ru.ru_utime) + tv(ru.ru_stime)
 }
 
