@@ -165,6 +165,8 @@ mod payload_cache_tests;
 #[cfg(test)]
 mod settle_tests;
 #[cfg(test)]
+mod q1_profile_tests;
+#[cfg(test)]
 mod legacy_store_tests;
 #[cfg(test)]
 mod intent_table_tests;
@@ -9565,6 +9567,50 @@ mod tests {
         let built = job.build().unwrap();
         idx.ivf_finish(built).unwrap().expect_clean();
         measure(&idx, "ivf");
+    }
+
+    /// A planned runs merge holds, at its peak, no more heap than its plan
+    /// says to reserve: the whole process, every thread, from the begin's
+    /// snapshot to the finish, at dimension 384 as Knot's index.
+    #[test]
+    fn a_planned_runs_merge_stays_within_its_plan() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["shard::tests::planned_merge_child", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let m = stdout.lines().find_map(|l| l.split_once("PLANNED-MERGE ").map(|(_, m)| m.to_owned())).expect(&stdout);
+        let f: Vec<i64> = m.split(' ').map(|x| x.parse().unwrap()).collect();
+        let (plan, peak, rows) = (f[0], f[1], f[2]);
+        assert_eq!(rows, 8192, "the plan took two runs");
+        assert!(peak <= plan, "peak {peak} over the plan's {plan}");
+        assert!(peak > 0, "nothing measured");
+    }
+
+    #[test]
+    #[ignore = "measures the whole process: run alone, by the test above"]
+    fn planned_merge_child() {
+        use crate::counting_allocator::{process_live_bytes, process_peak_bytes, process_reset_peak};
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut idx = DiskVamanaIndex::create_empty(dir.path(), 384, 64).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..3 * 4096u64 {
+            let v: Vec<f32> = (0..384).map(|d| ((id * 7 + d) % 97) as f32 / 97.0).collect();
+            idx.insert(id, &v).unwrap();
+            if idx.delta_len() == 4096 {
+                let job = idx.flush_begin().unwrap().unwrap();
+                idx.flush_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
+            }
+        }
+        let plan = idx.runs_merge_plan(8192, false).unwrap().unwrap();
+        let before = process_live_bytes();
+        process_reset_peak();
+        let job = idx.merge_runs_begin_planned(&plan).unwrap().unwrap();
+        let built = job.build(dir.path()).unwrap();
+        idx.merge_runs_finish(built).unwrap().expect_clean();
+        let peak = process_peak_bytes() - before;
+        println!("PLANNED-MERGE {} {peak} {}", plan.bytes(), plan.rows());
     }
 
     /// An index is charged for what it holds from the moment its lock exists,
