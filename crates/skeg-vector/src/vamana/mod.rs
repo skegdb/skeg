@@ -1232,6 +1232,13 @@ fn new_entry_cache() -> Option<std::sync::Mutex<EntrySlotCache>> {
 /// `CURRENT` and keep their base flat in the vindex dir; that stays readable.
 const CURRENT_FILE: &str = "CURRENT";
 
+#[cfg(test)]
+thread_local! {
+    /// The delta log's length at this thread's last successful `sync_wal`:
+    /// what a crash test keeps of the log.
+    pub(crate) static WAL_SYNCED_LEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Run-debt ratio at which SEARCH stops
 /// trusting the short beam on them and scans them exactly on the proxy.
 ///
@@ -2525,8 +2532,73 @@ fn consolidate_thread_cap(pace: ConsolidatePace) -> Option<usize> {
     (n >= 1 && n < avail).then_some(n)
 }
 
+/// The physical rows an index answers for on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalRows {
+    /// Rows of the base and the served runs, live or not: the occupancy
+    /// writes are admitted against. A runs merge in flight is not in it until
+    /// its finish swaps its run for the ones it took, which hold at least as
+    /// many rows.
+    pub served: usize,
+    /// Rows of runs out of the served set whose retirement is not certified:
+    /// a cleanup's residue, owned by no job. `None` when a pending run's ids
+    /// are unknown.
+    pub pending: Option<usize>,
+    /// Those runs.
+    pub pending_runs: usize,
+}
+
+/// A bounded runs merge, chosen from what the index holds before anything
+/// is allocated per row: the runs it takes, their rows, and the heap a
+/// caller reserves before [`DiskVamanaIndex::merge_runs_begin_planned`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunsMergePlan {
+    seqs: Vec<u64>,
+    rows: usize,
+    vacuum: bool,
+    pressure: bool,
+    bytes: u64,
+}
+
+impl RunsMergePlan {
+    /// The physical rows of the runs taken.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The runs taken.
+    #[must_use]
+    pub fn runs(&self) -> usize {
+        self.seqs.len()
+    }
+
+    /// One run rewritten without its dead rows.
+    #[must_use]
+    pub fn is_vacuum(&self) -> bool {
+        self.vacuum
+    }
+
+    /// The heap to reserve before the begin, its snapshot included
+    /// ([`DiskVamanaIndex::rewrite_working_set_bytes`] of [`Self::rows`]).
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// Why no bounded runs merge can be planned now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeBlocked {
+    /// Runs out of the served set wait for their retirement. No new copies
+    /// are made until [`DiskVamanaIndex::retry_retirements`] certifies them.
+    PendingRetirements { runs: usize },
+    /// A heavy job of this index holds its slot.
+    JobInFlight,
+}
+
 /// Snapshot for a background runs-only merge. Holds the live vectors folded out
-/// of the front `n_merged` runs; an off-thread [`RunMergeJob::build`] turns them
+/// of the runs it takes; an off-thread [`RunMergeJob::build`] turns them
 /// into one replacement run. Unlike [`ConsolidateJob`] it never touches the base
 /// or the WAL: runs are immutable, so the merge is a read-only fold whose result
 /// the search precedence (delta > newer runs > this merged run > base) slots in
@@ -2555,7 +2627,6 @@ pub struct RunMergeJob {
     tier: QuantKind,
     placement: Placement,
     merged_seq: u64,
-    n_merged: usize,
     /// Reuse route: the largest non-flat run donates its graph (adjacency
     /// copy + medoid); only the other runs' rows get inserted. `None` falls
     /// back to the from-scratch build (no worthy donor).
@@ -2577,7 +2648,6 @@ pub struct RunMergeBuilt {
     /// retires them.
     merged: Option<Segment>,
     merged_seq: u64,
-    n_merged: usize,
 }
 
 impl RunMergeJob {
@@ -2603,13 +2673,12 @@ impl RunMergeJob {
             tier,
             placement,
             merged_seq,
-            n_merged,
             patch,
             donor_seg,
         } = self;
         let dir = staging.start(index_dir)?.to_path_buf();
         if survivors.is_empty() {
-            return Ok(RunMergeBuilt { lease, vacuum_of, sources, staging, merged: None, merged_seq, n_merged });
+            return Ok(RunMergeBuilt { lease, vacuum_of, sources, staging, merged: None, merged_seq });
         }
         // Read survivor vectors OFF-THREAD from the duped run fds.
         let mut vectors: Vec<f32> = Vec::with_capacity(survivors.len() * dim);
@@ -2652,7 +2721,6 @@ impl RunMergeJob {
             staging,
             merged: Some(merged),
             merged_seq,
-            n_merged,
         })
     }
 }
@@ -3278,6 +3346,33 @@ impl DiskVamanaIndex {
     /// delta search never grows large.
     pub(crate) const FLUSH: usize = 4096;
 
+    /// Conservative upper bound for the additional heap of one rewrite of
+    /// `rows` rows into a segment, its begin's snapshot and survivor map, the
+    /// build, the save and the reopen of the result included (the terms are
+    /// those of [`Self::maintenance_working_set_bytes`]). Zero for no rows.
+    #[must_use]
+    pub fn rewrite_working_set_bytes(&self, rows: usize) -> u64 {
+        const FIXED: u64 = 8 * 1024 * 1024;
+        const META_PER_ROW: u64 = 512;
+        if rows == 0 {
+            return 0;
+        }
+        let dim = self.dim as u64;
+        let node = std::mem::size_of::<Node>() as u64;
+        let per_row = dim
+            .saturating_mul(12)
+            .saturating_add(node.saturating_mul(4))
+            .saturating_add(META_PER_ROW);
+        let worker_count = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get) as u64;
+        // Two bitsets per build worker, rounded conservatively to a byte
+        // per row each. Real storage is one bit per row.
+        let scratch = (rows as u64).saturating_mul(2).saturating_mul(worker_count);
+        FIXED
+            .saturating_add((rows as u64).saturating_mul(per_row))
+            .saturating_add(scratch)
+    }
+
     /// Conservative upper bound for the additional heap used by one
     /// maintenance job of `kind`, including its `begin` snapshot.
     ///
@@ -3293,27 +3388,7 @@ impl DiskVamanaIndex {
     #[must_use]
     pub fn maintenance_working_set_bytes(&self, kind: MaintenanceKind) -> u64 {
         const FIXED: u64 = 8 * 1024 * 1024;
-        const META_PER_ROW: u64 = 512;
-
-        let rewrite = |rows: usize| {
-            if rows == 0 {
-                return 0;
-            }
-            let dim = self.dim as u64;
-            let node = std::mem::size_of::<Node>() as u64;
-            let per_row = dim
-                .saturating_mul(12)
-                .saturating_add(node.saturating_mul(4))
-                .saturating_add(META_PER_ROW);
-            let worker_count = std::thread::available_parallelism()
-                .map_or(4, std::num::NonZeroUsize::get) as u64;
-            // Two bitsets per build worker, rounded conservatively to a byte
-            // per row each. Real storage is one bit per row.
-            let scratch = (rows as u64).saturating_mul(2).saturating_mul(worker_count);
-            FIXED
-                .saturating_add((rows as u64).saturating_mul(per_row))
-                .saturating_add(scratch)
-        };
+        let rewrite = |rows: usize| self.rewrite_working_set_bytes(rows);
 
         match kind {
             // Counted whether or not a flush is in flight: the job holding
@@ -5062,6 +5137,15 @@ impl DiskVamanaIndex {
 
     /// Make every acknowledged append in the mutable delta WAL durable.
     ///
+    /// What a recovery of this index holds after a crash: the state after a
+    /// prefix of its writes in the order the delta WAL records them, that
+    /// prefix holding at least every write a successful `sync_wal` covered.
+    /// Writes past it may be there or not, never a later one without the
+    /// earlier ones. Maintenance keeps this: a job that drops a persisted
+    /// copy because a write superseded it makes the WAL durable first. Within
+    /// one index; nothing is promised across indexes, nor for a log damaged
+    /// other than at its tail.
+    ///
     /// Inserts append directly to the delta log. The server calls this
     /// after it has stopped every request and maintenance task, as the vector
     /// half of its process shutdown barrier. Segment builders sync their own
@@ -5076,7 +5160,10 @@ impl DiskVamanaIndex {
             crate::failpoint::WriteFailpoint::DeltaWalSync,
             Err(io::Error::other("failpoint: delta WAL sync refused"))
         );
-        self.delta_log.sync_all()
+        self.delta_log.sync_all()?;
+        #[cfg(test)]
+        WAL_SYNCED_LEN.set(Some(self.delta_log.metadata()?.len()));
+        Ok(())
     }
 
     /// Tombstone `id`. Returns `true` if it was live.
